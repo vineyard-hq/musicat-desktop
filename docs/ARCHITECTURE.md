@@ -135,7 +135,8 @@ once one of them is a file of its own.
 [`file.rs`](../crates/state/src/settings/file.rs) maps each setting to its table.
 
 The Nix module's `programs.musicat.settings` merges into the same file on switch and on each
-launch, editing it in place so comments and settings it leaves out stay. It moves keys spelt the
+launch, editing it in place so comments and settings it leaves out stay. If a running Musicat
+saves the file while the merge runs, the merge starts over from that save. It moves keys spelt the
 `settings.json` way to their tables with a warning, through
 [`legacy-keys.json`](../packaging/nix/legacy-keys.json), which mirrors `PLACES` in `file.rs`.
 Change both together. `python3 packaging/nix/test-settings.py` checks that they match and tests the

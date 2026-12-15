@@ -30,6 +30,8 @@
   "appearance.theme_overrides": "appearance.theme_overrides",
   "appearance.transparent": "window.transparent",
   "appearance.transparency": "window.transparency",
+  "appearance.background_image": "window.background_image",
+  "appearance.background_image_transparency": "window.background_image_transparency",
   "appearance.blur_window": "window.blur",
   "appearance.server_side_decorations": "window.server_side_decorations",
   "appearance.window_rounding": "window.rounding",

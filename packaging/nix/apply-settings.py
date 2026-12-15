@@ -18,6 +18,8 @@ FOLDER = "musicat"
 SETTINGS = "settings.toml"
 LEGACY = "settings.json"
 BACKUP = "settings.backup.toml"
+# How many times a merge starts over when Musicat saves the file while it runs.
+ATTEMPTS = 5
 
 
 def config_home():
@@ -32,9 +34,10 @@ def resolve(path):
     return os.path.realpath(path) if os.path.islink(path) else path
 
 
-def write(path, text):
+def write(path, text, replace=True):
     """Replaces `path` with `text` through a synced file beside it, so an interrupted write
-    leaves the previous contents intact. Refuses a file made read-only on purpose."""
+    leaves the previous contents intact. Refuses a file made read-only on purpose. Without
+    `replace`, a file that appeared meanwhile is kept and FileExistsError raised."""
     target = resolve(path)
     if os.path.exists(target) and not os.access(target, os.W_OK):
         raise PermissionError(f"{target} is read-only")
@@ -47,11 +50,22 @@ def write(path, text):
             file.flush()
             os.fsync(file.fileno())
         os.chmod(temporary, 0o600)
-        os.replace(temporary, target)
-    except BaseException:
+        if replace:
+            os.replace(temporary, target)
+        else:
+            os.link(temporary, target)
+    finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-        raise
+
+
+def snapshot(path):
+    """The bytes of `path`, or None when there is no such file."""
+    try:
+        with open(path, "rb") as file:
+            return file.read()
+    except FileNotFoundError:
+        return None
 
 
 def is_table(item):
@@ -63,6 +77,18 @@ def plain(item):
     return item.unwrap() if hasattr(item, "unwrap") else item
 
 
+def same(left, right):
+    """Whether two TOML values are equal and of the same type, so `1` never passes for `true`
+    nor `1.0` for `1`, since Musicat refuses a value of the wrong type."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same(left[key], right[key]) for key in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def merge(table, wanted):
     """Sets every key of `wanted` in `table`, descending into tables both hold. A value
     that already reads the same is left untouched, and a replaced value keeps the comment
@@ -72,7 +98,7 @@ def merge(table, wanted):
         if is_table(value) and is_table(held):
             merge(held, value)
             continue
-        if held is not None and plain(held) == value:
+        if held is not None and same(plain(held), value):
             continue
         item = tomlkit.item(value)
         trivia = getattr(held, "trivia", None)
@@ -83,38 +109,58 @@ def merge(table, wanted):
 
 
 def apply(generated, folder):
-    """Merges the declared settings in `generated` into the settings file in `folder`."""
+    """Merges the declared settings in `generated` into the settings file in `folder`. A
+    running Musicat may save the file meanwhile, so the file is read again before each write,
+    and a merge that finds it changed starts over from what Musicat saved."""
     with open(generated, "rb") as file:
         wanted = tomllib.load(file)
     path = os.path.join(folder, SETTINGS)
-    target = resolve(path)
+    for _ in range(ATTEMPTS):
+        if merged(wanted, folder, path):
+            return
+    print(
+        f"musicat: {path} kept changing, so the Nix settings apply from the next launch",
+        file=sys.stderr,
+    )
 
-    if not os.path.exists(target):
+
+def merged(wanted, folder, path):
+    """One attempt at `apply`. False when the file changed under it, so nothing was written."""
+    target = resolve(path)
+    raw = snapshot(target)
+    if raw is None:
         if os.path.isfile(os.path.join(folder, LEGACY)):
             print(
                 f"musicat: {LEGACY} has not moved over to {SETTINGS} yet, "
                 "so the Nix settings apply from the launch after Musicat moves it",
                 file=sys.stderr,
             )
-            return
-        write(path, tomlkit.dumps(wanted))
-        return
+            return True
+        try:
+            write(path, tomlkit.dumps(wanted), replace=False)
+        except FileExistsError:
+            return False
+        return True
 
-    with open(target, encoding="utf-8", newline="") as file:
-        current = file.read()
+    current = raw.decode("utf-8")
     try:
         document = tomlkit.parse(current.removeprefix("\ufeff"))
     except Exception:
         print(f"musicat: {target} is not valid TOML, so the Nix settings were not applied", file=sys.stderr)
-        return
+        return True
     merge(document, wanted)
     text = document.as_string()
     if text == current.removeprefix("\ufeff"):
-        return
+        return True
     if not os.access(target, os.W_OK):
         raise PermissionError(f"{target} is read-only")
+    if snapshot(target) != raw:
+        return False
     write(os.path.join(folder, BACKUP), current)
+    if snapshot(target) != raw:
+        return False
     write(path, text)
+    return True
 
 
 def main():

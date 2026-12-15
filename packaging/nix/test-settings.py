@@ -99,6 +99,58 @@ class Merge(unittest.TestCase):
         self.assertIn('next = ["n"]\n', text)
         self.assertIn('folders = ["/c"]\n', text)
 
+    def test_a_value_of_another_type_is_replaced(self):
+        self.write(self.path, "[playback]\ngapless = 1 # mine\n\n[appearance]\nfont_size = 14\n")
+        self.run_apply("[playback]\ngapless = true\n\n[appearance]\nfont_size = 14\n")
+        text = self.read(self.path)
+        self.assertIn("gapless = true # mine\n", text)
+        self.assertIn("font_size = 14\n", text)
+
+    def test_a_save_musicat_makes_during_the_merge_is_kept(self):
+        self.write(self.path, APP_FILE)
+        saved = APP_FILE.replace("karaoke = true", "karaoke = false")
+        merge = apply_settings.merge
+        calls = []
+
+        def save_meanwhile(document, wanted):
+            # Musicat saves after the helper has read the file and before it writes
+            if not calls:
+                self.write(self.path, saved)
+            calls.append(None)
+            merge(document, wanted)
+
+        apply_settings.merge = save_meanwhile
+        try:
+            self.run_apply("[appearance]\ntheme = \"dark\"\n")
+        finally:
+            apply_settings.merge = merge
+        text = self.read(self.path)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("# my favourite\nkaraoke = false\n", text)
+        self.assertIn('[appearance]\ntheme = "dark"\n', text)
+        self.assertEqual(self.read(os.path.join(self.folder, "settings.backup.toml")), saved)
+
+    def test_a_file_musicat_writes_before_the_first_merge_is_kept(self):
+        snapshot = apply_settings.snapshot
+        calls = []
+
+        def missing_at_first(path):
+            # the file did not exist when the helper looked, and Musicat wrote it right after
+            if not calls:
+                calls.append(None)
+                self.write(self.path, APP_FILE)
+                return None
+            return snapshot(path)
+
+        apply_settings.snapshot = missing_at_first
+        try:
+            self.run_apply("[appearance]\ntheme = \"dark\"\n")
+        finally:
+            apply_settings.snapshot = snapshot
+        text = self.read(self.path)
+        self.assertIn("gapless = false # off for live albums\n", text)
+        self.assertIn('[appearance]\ntheme = "dark"\n', text)
+
     def test_a_table_set_empty_on_purpose_is_written(self):
         self.write(self.path, APP_FILE)
         self.run_apply("[panels]\n")
