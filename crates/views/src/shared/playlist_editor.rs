@@ -346,22 +346,21 @@ impl PlaylistEditor {
     }
 
     /// Asks for a picture and shows it in the preview once it passes a quick check. A file
-    /// that fails says why in a toast and leaves the cover as it was.
-    fn choose_cover(&mut self, cx: &mut Context<Self>) {
+    /// that fails says why in a toast and leaves the cover as it was. Choose cover is still
+    /// while the picker is up, so the focus comes back to it once the picker closes, whatever
+    /// it answered.
+    fn choose_cover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
         });
-        self.picking = Some(cx.spawn(async move |this, cx| {
+        self.picking = Some(cx.spawn_in(window, async move |this, cx| {
             // a dialog cancelled, failed or left empty gives Choose cover back at once
             let Some(path) = picked(receiver.await) else {
-                this.update(cx, |this, cx| {
-                    this.picking = None;
-                    cx.notify();
-                })
-                .ok();
+                this.update_in(cx, |this, window, cx| this.picked_cover(window, cx))
+                    .ok();
                 return;
             };
             let checked = cx
@@ -370,16 +369,24 @@ impl PlaylistEditor {
                     async move { music::cover::check_file(&path) }
                 })
                 .await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 match checked {
                     Ok(()) => this.cover = CoverEdit::Replace(path),
                     Err(unusable) => Toasts::show(Outcome::Failed, cover_problem(unusable), cx),
                 }
-                this.picking = None;
-                cx.notify();
+                this.picked_cover(window, cx);
             })
             .ok();
         }));
+    }
+
+    /// Gives Choose cover back once the picker closed, with the focus on it.
+    fn picked_cover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picking = None;
+        if self.edit.is_some() {
+            window.focus(&self.buttons.covers[0], cx);
+        }
+        cx.notify();
     }
 
     fn choose_shelf(&mut self, chosen: Shelf, cx: &mut Context<Self>) {
@@ -1046,9 +1053,9 @@ impl PlaylistEditor {
                                         .icon("icons/image.svg")
                                         .label(t!("playlist-cover-choose"))
                                         .disabled(self.picking.is_some())
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.choose_cover(cx)),
-                                        ),
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_cover(window, cx)
+                                        })),
                                 )
                                 .when(removable, |row| {
                                     row.child(
@@ -1059,7 +1066,10 @@ impl PlaylistEditor {
                                             .focus(remove_focus)
                                             .icon("icons/image-off.svg")
                                             .label(t!("playlist-cover-remove"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                // the button goes with the cover, so the focus
+                                                // moves to Choose cover first
+                                                window.focus(&this.buttons.covers[0], cx);
                                                 this.remove_cover(&origin, cx)
                                             })),
                                     )
