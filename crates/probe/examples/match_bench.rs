@@ -7,8 +7,9 @@
 //! asked again, so an interrupted run resumes. `MODE=measure` runs the real ladder with the
 //! default policy against the live catalogs, in a shuffled order, and prints the requests each
 //! recording took and the wall time after 50 and after 250 recordings. `MODE=albums` asks every
-//! album track list already in the answers file again and rewrites it in place, keeping the
-//! other answers. `MODE=trim` reads the
+//! album track list already in the answers file again, appending each new answer to
+//! `<ANSWERS>.albums` so an interrupted run resumes, then rewrites the answers file with them in
+//! their places. `MODE=trim` reads the
 //! answers file named by `RAW` and writes the committed fixtures to `ANSWERS`, keeping every
 //! answer but leaving out the candidates whose title no entry asking for them could accept, as
 //! judged with a far looser title test than the matcher's, and the fields nothing reads.
@@ -19,7 +20,9 @@
 //! An album's track list is read the way the production provider reads it: the album page,
 //! then every video row swapped for the catalog song it matches (`swap_playable`, one row at a
 //! time so the pace holds), keeping that song's id and length. A row still a video after the
-//! swap is recorded with the kind `video`, and every row keeps whether it can be played.
+//! swap is recorded with the kind `video`, and every row keeps whether it can be played. Only
+//! the video rows some entry asking for the album could accept by title are swapped, judged with
+//! the trim's loose title test: the trim leaves every other row out of the fixtures anyway.
 //!
 //! ```sh
 //! cargo run -p probe --example match_bench
@@ -47,6 +50,7 @@ use logic::matching::{
     TitleMatch, Verdict, every_search, observe,
 };
 use music::features::GuestCatalog;
+use music::import::SourceRecording;
 use music::{Album, ItemId, Track, TrackId};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -65,6 +69,9 @@ const VIDEO_TYPE: &[&str] = &[
 /// The live catalogs, asked one request at a time at a polite pace.
 struct Live {
     youtube: Arc<YtMusic>,
+    /// For an album's id, the entries that would open its track list, read as sources, so only
+    /// rows one of them could accept are swapped. Empty asks every row to be swapped.
+    askers: std::sync::Mutex<HashMap<String, Vec<SourceRecording>>>,
     soundcloud: Option<Arc<dyn GuestCatalog>>,
     next: Mutex<Instant>,
     gap: Duration,
@@ -101,6 +108,7 @@ async fn main() -> Result<()> {
     }
     let live = Live {
         youtube: Arc::new(YtMusic::anonymous()),
+        askers: std::sync::Mutex::new(HashMap::new()),
         soundcloud: (std::env::var("SOUNDCLOUD").as_deref() != Ok("0")).then(soundcloud::guest),
         next: Mutex::new(Instant::now()),
         gap: Duration::from_secs_f64(1.0 / rate),
@@ -114,7 +122,10 @@ async fn main() -> Result<()> {
     let started = Instant::now();
     match std::env::var("MODE").as_deref() {
         Ok("measure") => measure(&live, entries).await?,
-        Ok("albums") => albums(&live, &answers).await?,
+        Ok("albums") => {
+            *live.askers.lock().unwrap() = album_askers(&entries, &answers)?;
+            albums(&live, &answers).await?
+        }
         _ => record(&live, &entries, &answers).await?,
     }
     eprintln!(
@@ -164,6 +175,12 @@ async fn record(live: &Live, entries: &[Entry], answers: &PathBuf) -> Result<()>
                 if done.contains(&request.key()) {
                     continue;
                 }
+                live.askers
+                    .lock()
+                    .unwrap()
+                    .entry(album.id.clone())
+                    .or_default()
+                    .push(source.clone());
                 let recorded = live.ask(&request).await?;
                 keep(&mut file, &recorded)?;
                 done.insert(request.key());
@@ -184,6 +201,19 @@ async fn record(live: &Live, entries: &[Entry], answers: &PathBuf) -> Result<()>
 /// their places.
 async fn albums(live: &Live, answers: &PathBuf) -> Result<()> {
     let text = fs::read_to_string(answers).context("cannot read the answers")?;
+    let progress = answers.with_extension("albums");
+    let mut fresh_by_key: HashMap<RequestKey, String> = HashMap::new();
+    if let Ok(done) = fs::read_to_string(&progress) {
+        for line in done.lines().filter(|line| !line.trim().is_empty()) {
+            let recorded: Recorded = serde_json::from_str(line)?;
+            fresh_by_key.insert(recorded.request().key(), line.to_owned());
+        }
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&progress)
+        .context("cannot open the album progress file")?;
     let mut lines = Vec::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let recorded: Recorded = serde_json::from_str(line).context("cannot read an answer")?;
@@ -191,7 +221,12 @@ async fn albums(live: &Live, answers: &PathBuf) -> Result<()> {
             lines.push(line.to_owned());
             continue;
         }
+        if let Some(done) = fresh_by_key.get(&recorded.request().key()) {
+            lines.push(done.clone());
+            continue;
+        }
         let fresh = live.ask(&recorded.request()).await?;
+        keep(&mut file, &fresh)?;
         lines.push(serde_json::to_string(&fresh)?);
         eprintln!(
             "{:<20} {} rows, {} still videos",
@@ -205,6 +240,37 @@ async fn albums(live: &Live, answers: &PathBuf) -> Result<()> {
         );
     }
     fs::write(answers, lines.join("\n") + "\n").context("cannot write the answers")
+}
+
+/// For every album id in `answers`, the entries whose album search would open its track list.
+fn album_askers(
+    entries: &[Entry],
+    answers: &PathBuf,
+) -> Result<HashMap<String, Vec<SourceRecording>>> {
+    let album_hits: usize = number("ALBUM_HITS").unwrap_or(3);
+    let text = fs::read_to_string(answers).context("cannot read the answers")?;
+    let mut searches: HashMap<RequestKey, Vec<String>> = HashMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let recorded: Recorded = serde_json::from_str(line)?;
+        if recorded.endpoint == Endpoint::Albums {
+            let ids = recorded
+                .albums
+                .iter()
+                .take(album_hits)
+                .map(|album| album.id.clone());
+            searches.insert(recorded.request().key(), ids.collect());
+        }
+    }
+    let mut askers: HashMap<String, Vec<SourceRecording>> = HashMap::new();
+    for (at, entry) in entries.iter().enumerate() {
+        let source = entry.recording(at as u32);
+        for request in every_search(&source) {
+            for id in searches.get(&request.key()).into_iter().flatten() {
+                askers.entry(id.clone()).or_default().push(source.clone());
+            }
+        }
+    }
+    Ok(askers)
 }
 
 /// Runs the ladder live over `entries` in a shuffled order, as one import.
@@ -263,11 +329,7 @@ fn trim(entries: &[Entry], raw: &PathBuf, out: &PathBuf) -> Result<()> {
         .enumerate()
         .map(|(at, recorded)| (recorded.request().key(), at))
         .collect();
-    let loose = Policy {
-        near: 0.4,
-        near_shortest: 3,
-        ..Policy::default()
-    };
+    let loose = loose();
     let mut askers: Vec<Vec<usize>> = vec![Vec::new(); answers.len()];
     for (at, entry) in entries.iter().enumerate() {
         for request in every_search(&entry.recording(at as u32)) {
@@ -311,6 +373,15 @@ fn trim(entries: &[Entry], raw: &PathBuf, out: &PathBuf) -> Result<()> {
         answers.len()
     );
     Ok(())
+}
+
+/// A title test far looser than any policy the benchmark compares, for keeping candidates.
+fn loose() -> Policy {
+    Policy {
+        near: 0.4,
+        near_shortest: 3,
+        ..Policy::default()
+    }
 }
 
 impl Live {
@@ -396,9 +467,23 @@ impl Live {
                 self.youtube_sent.fetch_add(1, Ordering::Relaxed);
                 let detail = self.youtube.album(&query).await?;
                 let name = detail.album.title.clone();
+                let askers = self.askers.lock().unwrap().get(&query).cloned();
+                let everything = self.askers.lock().unwrap().is_empty();
+                let loose = loose();
                 for track in detail.tracks {
-                    // the production read path: each video swapped for the song it matches
-                    let track = match track.is_video() {
+                    // the production read path: each video swapped for the song it matches,
+                    // here only when an entry asking could accept the row's title
+                    let wanted = everything
+                        || askers.as_ref().is_some_and(|askers| {
+                            song(track.clone(), None).is_some_and(|row| {
+                                let candidate = row.candidate(Endpoint::AlbumTracks, true);
+                                askers.iter().any(|source| {
+                                    observe(source, &candidate, &loose).title
+                                        != TitleMatch::Different
+                                })
+                            })
+                        });
+                    let track = match track.is_video() && wanted {
                         true => {
                             self.wait().await;
                             self.youtube_sent.fetch_add(1, Ordering::Relaxed);
