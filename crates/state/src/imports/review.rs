@@ -514,26 +514,19 @@ impl Imports {
                         .id
                         .clone()
                         .context("cannot add a song with no id")?;
+                    // the playlist's gate is held from reading the anchors until the choice is
+                    // saved, so a second choice made at once sees this one as an anchor
+                    let _held = crate::gate::hold(&[ItemId::provider(&playlist)]).await;
                     // the anchors are the songs this import wrote, read as they are now
                     let written = {
                         let (database, job) = (database.clone(), job.clone());
                         join(io.spawn_blocking(move || store::entries(&database, &job))).await?
                     };
-                    let written: Vec<(u32, TrackId)> = written
-                        .iter()
-                        .filter(|entry| entry.written)
-                        .filter_map(|entry| {
-                            Some((entry.position, entry.pick.as_ref()?.id.clone()?))
-                        })
-                        .collect();
-                    let song = placement(&written, entry.position, chosen.track.clone());
+                    let song = placement(&anchors(&written), entry.position, chosen.track.clone());
                     let answered = {
                         let (feature, playlist) = (feature.clone(), playlist.clone());
-                        join(io.spawn(async move {
-                            let _held = crate::gate::hold(&[ItemId::provider(&playlist)]).await;
-                            feature.place(&playlist, &[song]).await
-                        }))
-                        .await?
+                        join(io.spawn(async move { feature.place(&playlist, &[song]).await }))
+                            .await?
                     };
                     let wanted = song_key(identity.as_ref(), &id);
                     let named = |songs: &[TrackId]| {
@@ -756,6 +749,16 @@ fn placement(written: &[(u32, TrackId)], position: u32, track: Track) -> Placed 
     }
 }
 
+/// The songs among `entries` the import wrote, with their source positions in source order, which
+/// a reviewed song is placed beside.
+fn anchors(entries: &[Entry]) -> Vec<(u32, TrackId)> {
+    entries
+        .iter()
+        .filter(|entry| entry.written)
+        .filter_map(|entry| Some((entry.position, entry.pick.as_ref()?.id.clone()?)))
+        .collect()
+}
+
 /// The id two copies of one song share in the account's playlists.
 fn song_key(identity: Option<&Arc<dyn SongIdentity>>, id: &TrackId) -> TrackId {
     let id = match identity {
@@ -829,6 +832,67 @@ mod tests {
         );
         // nothing was proposed for an entry nothing matched, so nothing is rejected
         assert_eq!(decisions(None, &other).len(), 1);
+    }
+
+    #[test]
+    fn a_second_choice_made_at_once_lands_after_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = storage::Database::at(dir.path().join("state.sqlite"));
+        let scope = store::admit("musicat:reviewer");
+        let job = Job {
+            id: "a".to_owned(),
+            batch: "a".to_owned(),
+            refresh: false,
+            source: music::import::SourceRef {
+                kind: SourceKind::Spotify,
+                list: music::import::ListKind::Playlist,
+                id: "list".to_owned(),
+                region: None,
+            },
+            name: "Road trip".to_owned(),
+            artwork: None,
+            expected: Some(3),
+            completeness: music::import::Completeness::Whole,
+            part: 1,
+            playlist: "playlist".to_owned(),
+            created: true,
+            phase: Phase::NeedsAttention,
+            failure: None,
+            started_at: 1,
+            counts: Default::default(),
+            revisit: false,
+        };
+        store::save_job(&database, &scope, &job).unwrap();
+        let mut first = entry(0, EntryOutcome::Confident, "s0");
+        first.pick = Some(song("zero").track);
+        first.written = true;
+        let neighbours = [
+            first,
+            entry(1, EntryOutcome::Ambiguous, "s1"),
+            entry(2, EntryOutcome::Ambiguous, "s2"),
+        ];
+        store::save_entries(&database, &scope, "a", &neighbours).unwrap();
+
+        // the first choice is saved while it holds the gate
+        let mut chosen = neighbours[1].clone();
+        chosen.outcome = EntryOutcome::Confident;
+        chosen.pick = Some(song("one").track);
+        chosen.written = true;
+        store::resolve(
+            &database,
+            &scope,
+            "a",
+            &chosen,
+            &decisions(None, &song("one")),
+        )
+        .unwrap();
+
+        // the second, waiting on the gate, reads its anchors only then and goes after the first
+        let read = store::entries(&database, "a").unwrap();
+        let placed = placement(&anchors(&read), 2, song("two").track);
+        let id = |id: &str| TrackId::Provider(id.to_owned());
+        assert_eq!(placed.after, [id("one"), id("zero")]);
+        assert!(placed.before.is_empty());
     }
 
     #[test]
