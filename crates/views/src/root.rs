@@ -6,7 +6,7 @@ use input::{
     OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenSearch, OpenSettings,
     OpenSongs, POWERBAR_CONTEXT, Refresh, SETTINGS_CONTEXT, ShowMembers, Throttle as _,
     ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleWindowFullscreen,
-    ZoomWindow,
+    WINDOW_CONTEXT, ZoomWindow,
 };
 use music::TrackId;
 use music::features::Playcounts;
@@ -29,7 +29,7 @@ use crate::chrome::{
 };
 use crate::screens::customize::{self, CustomizeView};
 use crate::screens::search::SearchView;
-use crate::screens::settings::SettingsModal;
+use crate::screens::settings::{self, SettingsModal};
 use crate::shared::ambient::{self, Ambient};
 use crate::shared::confirm::Confirm;
 use crate::shared::menus::CardMenu;
@@ -613,8 +613,8 @@ impl Root {
 
     /// Opens the search page with the keyboard in its field. The shortcut and the sidebar's
     /// Search entry come here, and nothing else focuses the field on its own.
-    fn open_search(&mut self, cx: &mut Context<Self>) {
-        if self.signing_in {
+    fn open_search(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.signing_in || covered(window, cx) {
             return;
         }
         navigate(Destination::Search, cx);
@@ -654,8 +654,16 @@ impl Root {
     fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = router::trail(cx).read(cx).current();
         if current.in_settings() {
+            // only settings' own search, and only with no dialog over settings
+            if !Modal::is_on_top(settings::DIALOG_ID, window, cx) {
+                return;
+            }
             let search = self.screens.settings.read(cx).search();
             search.update(cx, |search, cx| search.focus(window, cx));
+            return;
+        }
+        // the page's filter lies behind any dialog, and its list keys would act there
+        if Modal::any_open(window, cx) {
             return;
         }
         let Some(toolbar) = self.toolbar.clone() else {
@@ -664,14 +672,20 @@ impl Root {
         toolbar.update(cx, |toolbar, cx| toolbar.focus(window, cx));
     }
 
-    fn show_side(&self, tab: SideTab, cx: &mut Context<Self>) {
+    fn show_side(&self, tab: SideTab, window: &Window, cx: &mut Context<Self>) {
+        if covered(window, cx) {
+            return;
+        }
         self.shells
             .workspace
             .update(cx, |workspace, cx| workspace.show_side(tab, cx));
     }
 
     /// Opens the right sidebar on `tab`, leaving it be when it already shows there.
-    fn reveal_side(&self, tab: SideTab, cx: &mut Context<Self>) {
+    fn reveal_side(&self, tab: SideTab, window: &Window, cx: &mut Context<Self>) {
+        if covered(window, cx) {
+            return;
+        }
         self.shells
             .workspace
             .update(cx, |workspace, cx| workspace.reveal_side(tab, cx));
@@ -733,10 +747,18 @@ impl Root {
     /// on any screen. Otherwise it leaves fullscreen, and on a settings page it closes an open
     /// menu or dialog, then clears the search. It never leaves settings.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // a dialog other than settings answers its own Escape, and nothing behind it moves
+        if covered(window, cx) {
+            return;
+        }
         let typing = window
             .context_stack()
             .iter()
             .any(|context| context.contains(INPUT_CONTEXT));
+        // a field in settings lets go to settings, never to the page behind it
+        if typing && Modal::focus_top(window, cx) {
+            return;
+        }
         if typing {
             match self.view {
                 RootView::Workspace => self
@@ -1965,19 +1987,43 @@ impl Render for Root {
             })
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
-                |_, _, cx| back(cx),
+                |_, window, cx| {
+                    if !covered(window, cx) {
+                        back(cx);
+                    }
+                },
             )
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Forward),
-                |_, _, cx| forward(cx),
+                |_, window, cx| {
+                    if !covered(window, cx) {
+                        forward(cx);
+                    }
+                },
             )
+            // Tab walks the whole window from here, so the title bar, which sits beside the
+            // shell rather than in it, passes the key on like any other control
+            .key_context(crate::shells::shell_context(WINDOW_CONTEXT))
+            .map(crate::shells::tab_through)
             // A toggle pressed twice in a row would open and close its screen mid-animation.
             .throttle_toggles()
-            .on_action(cx.listener(|_, _: &NavigateBack, _, cx| back(cx)))
-            .on_action(cx.listener(|_, _: &NavigateForward, _, cx| forward(cx)))
+            .on_action(cx.listener(|_, _: &NavigateBack, window, cx| {
+                if !covered(window, cx) {
+                    back(cx);
+                }
+            }))
+            .on_action(cx.listener(|_, _: &NavigateForward, window, cx| {
+                if !covered(window, cx) {
+                    forward(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenFilter, window, cx| this.open_filter(window, cx)))
-            .on_action(cx.listener(|this, _: &OpenSearch, _, cx| this.open_search(cx)))
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
+            .on_action(cx.listener(|this, _: &OpenSearch, window, cx| this.open_search(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                if !covered(window, cx) {
+                    this.open_settings(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenHome, window, cx| {
                 this.open_page(Destination::Home, window, cx)
             }))
@@ -1997,27 +2043,34 @@ impl Render for Root {
                 this.open_page(Destination::Library(LibraryTab::Playlists), window, cx)
             }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
-            .on_action(cx.listener(|this, _: &ToggleFullscreen, _, cx| this.toggle_fullscreen(cx)))
+            .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| {
+                if !Modal::any_open(window, cx) {
+                    this.toggle_fullscreen(cx);
+                }
+            }))
             .on_action(|_: &CloseWindow, window, cx| ui::request_window_close(window, cx))
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleWindowFullscreen, window, _| window.toggle_fullscreen())
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &ToggleQueue, _, cx| this.show_side(SideTab::Queue, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ToggleLyrics, _, cx| this.show_side(SideTab::Lyrics, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ToggleQueue, window, cx| {
+                this.show_side(SideTab::Queue, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLyrics, window, cx| {
+                this.show_side(SideTab::Lyrics, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &TogglePowerbar, window, cx| {
-                // The sign-in screen stands in for every shell, so there is nothing to search.
-                if !this.signing_in && !this.screens.settings_open {
+                // The sign-in screen stands in for every shell, so there is nothing to search,
+                // and over a dialog the key only closes a quick search already open.
+                let over = Modal::any_open(window, cx)
+                    && !Modal::is_on_top(crate::shared::powerbar::OVERLAY_ID, window, cx);
+                if !this.signing_in && !this.screens.settings_open && !over {
                     Powerbar::toggle(window, cx);
                 }
             }))
-            .on_action(
-                cx.listener(|this, _: &ShowMembers, _, cx| this.reveal_side(SideTab::Members, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ShowMembers, window, cx| {
+                this.reveal_side(SideTab::Members, window, cx)
+            }))
             // The ambient background sits behind everything, title bar included.
             .when(ambient && !opening, |this| this.child(self.ambient.clone()))
             .children(leaving)
@@ -2054,6 +2107,13 @@ impl Render for Root {
         let root = root.child(WindowFrame::new());
         root
     }
+}
+
+/// Whether a dialog or an overlay other than settings covers the page, so a shortcut that acts
+/// on the page or moves focus to it keeps away. Settings answers its own navigation, search and
+/// Escape while it is the dialog on top.
+fn covered(window: &Window, cx: &App) -> bool {
+    Modal::any_open(window, cx) && !Modal::is_on_top(settings::DIALOG_ID, window, cx)
 }
 
 /// Whether a page navigation shortcut may run: not during sign-in, not while settings or a

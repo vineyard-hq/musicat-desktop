@@ -74,6 +74,10 @@ actions!(
     ]
 );
 
+/// The context of the window's root, above the title bar, the shells and every overlay, where
+/// Tab walks the window's controls. Every other context is deeper, so a menu, a form or a
+/// dialog that binds Tab in its own context answers it first.
+pub const WINDOW_CONTEXT: &str = "Window";
 pub const WORKSPACE_CONTEXT: &str = "Workspace";
 /// The context of the cover viewer, open above an album, playlist or artist page.
 pub const COVER_VIEWER_CONTEXT: &str = "CoverViewer";
@@ -126,7 +130,6 @@ fn shared() -> Vec<KeyBinding> {
     let browsing = browsing();
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
     let settings = format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT}");
-    let reaching = format!("{WORKSPACE_CONTEXT} && !{POWERBAR_CONTEXT}");
     let control = Some(CONTROL_CONTEXT);
     let slider = Some(SLIDER_CONTEXT);
 
@@ -194,8 +197,9 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("home", SelectFirst, menu),
         KeyBinding::new("end", SelectLast, menu),
         KeyBinding::new("escape", Dismiss, menu),
-        KeyBinding::new("tab", NextControl, Some(&reaching)),
-        KeyBinding::new("shift-tab", PreviousControl, Some(&reaching)),
+        // anywhere in the window, the title bar and the search field included
+        KeyBinding::new("tab", NextControl, Some(WINDOW_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousControl, Some(WINDOW_CONTEXT)),
         // a control the keyboard reached takes Enter and Space as a press of itself
         KeyBinding::new("space", NoAction, control),
         KeyBinding::new("enter", NoAction, control),

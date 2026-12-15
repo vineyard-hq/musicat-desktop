@@ -50,6 +50,7 @@ mod themes;
 
 use layout::section_title;
 pub(crate) use layout::{Layout, SettingsFrame};
+pub(crate) use modal::DIALOG_ID;
 pub use modal::SettingsModal;
 pub(crate) use rows::Row;
 

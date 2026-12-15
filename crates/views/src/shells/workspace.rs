@@ -474,8 +474,6 @@ impl Render for Workspace {
             .min_h_0()
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
-            // Tab with focus left behind a dialog moves it into the dialog
-            .map(super::tab_through)
             // a dialog over the page keeps the page's list keys to itself, so a key pressed in
             // settings never walks or plays the rows beneath it
             .when(self.dialog.is_none(), |this| {
@@ -724,6 +722,10 @@ fn on_listing_focus<A: gpui::Action>(
     run: fn(&(dyn Listing + 'static), &mut Window, &mut App),
 ) -> impl Fn(&A, &mut Window, &mut App) {
     move |_, window, cx| {
+        // a dialog or an overlay over the page keeps its list still, whatever holds focus
+        if ui::Modal::any_open(window, cx) {
+            return;
+        }
         if let Some(table) = shown_listing(cx) {
             table.focus(window, cx);
             run(table.as_ref(), window, cx);
@@ -735,7 +737,10 @@ fn on_listing_focus<A: gpui::Action>(
 fn on_listing<A: gpui::Action>(
     run: fn(&(dyn Listing + 'static), &mut App),
 ) -> impl Fn(&A, &mut Window, &mut App) {
-    move |_, _, cx| {
+    move |_, window, cx| {
+        if ui::Modal::any_open(window, cx) {
+            return;
+        }
         if let Some(table) = shown_listing(cx) {
             run(table.as_ref(), cx);
             cx.stop_propagation();

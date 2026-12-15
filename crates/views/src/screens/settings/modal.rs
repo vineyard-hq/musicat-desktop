@@ -16,6 +16,8 @@ use crate::shared::nav::{nav_icon, nav_row};
 
 /// How much stronger the settings scrim is than the standard dialog scrim.
 const SCRIM_STRENGTH: f32 = 1.25;
+/// The id settings is drawn under, so the window can tell when settings is the dialog on top.
+pub(crate) const DIALOG_ID: &str = "settings-dialog";
 
 /// The dialog settings open in, centred over the page they were opened on: the search and the
 /// categories in a sidebar flush beside the page of the category on show, the way the app's
@@ -272,7 +274,7 @@ impl Render for SettingsModal {
 
         let view = self.view.clone();
         let equalizer = self.equalizer.clone();
-        Modal::new("settings-dialog", t!("nav-settings"))
+        Modal::new(DIALOG_ID, t!("nav-settings"))
             .bg(theme.sidebar)
             .window_inset(Layout::window_inset(&metrics))
             .scrim(gpui::Hsla {
