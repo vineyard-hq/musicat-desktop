@@ -38,8 +38,10 @@ pub enum Outcome {
     NoMatch { nearest: Vec<Candidate> },
 }
 
-/// Why a proposal is not confident, in terms the review screen can put into plain words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Why a proposal is not confident, in terms the review screen can put into plain words. Stored
+/// as JSON with an import's outcomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Doubt {
     /// Both name this kind of version, in different words and on different albums, such as two
     /// remixes or two live recordings.

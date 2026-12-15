@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 /// YouTube Music lists an official video and a fan upload as the same
 /// [`music::ContentKind::Video`], so a catalog that cannot tell the two apart gives
 /// [`Upload::FanVideo`], the kind the matcher trusts least.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Upload {
     /// A catalog song, such as a YouTube Music song from the songs filter or an album listing.
     Song,
@@ -26,8 +27,9 @@ pub enum Upload {
     SoundCloud,
 }
 
-/// A song the catalog offered for a recording, with what kind of upload it is.
-#[derive(Clone, Debug, PartialEq)]
+/// A song the catalog offered for a recording, with what kind of upload it is. Stored as JSON
+/// with an import's outcomes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Candidate {
     pub track: Track,
     pub upload: Upload,
