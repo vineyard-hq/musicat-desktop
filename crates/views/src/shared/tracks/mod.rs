@@ -47,10 +47,21 @@ use sort::hits;
 /// How strongly an unsaved track's heart shows on its row.
 const SETTLED: f32 = 0.5;
 
-/// The current track, its `Playback::control` and its queue origin. A screen keeps the last
-/// status and redraws only when it changes, including a move between collections of the same song.
+/// The current track, its `Playback::control`, its queue origin and the collection a press is
+/// still fetching, as the player shows them, then this app's own track and control. A screen
+/// keeps the last status and redraws only when it changes, including a move between collections
+/// of the same song and a play button that turns engaged on its press. The last two matter while
+/// another device is steered: a track card or a song's play button reads this app's own player,
+/// which a transfer back can change while what the player shows stays the same.
 #[derive(PartialEq)]
-pub(crate) struct PlaybackStatus(pub Option<TrackId>, pub Option<bool>, pub Option<Origin>);
+pub(crate) struct PlaybackStatus(
+    pub Option<TrackId>,
+    pub Option<bool>,
+    pub Option<Origin>,
+    pub Option<Origin>,
+    Option<TrackId>,
+    Option<bool>,
+);
 
 impl PlaybackStatus {
     /// Keeps the latest status and reports whether a screen needs to refresh.
@@ -67,7 +78,14 @@ impl PlaybackStatus {
 pub(crate) fn playback_status(playback: &Entity<Playback>, cx: &App) -> PlaybackStatus {
     let playback = playback.read(cx);
     let (track, playing) = track_playback(playback, cx);
-    PlaybackStatus(track, playing, playback.shown_origin(cx))
+    PlaybackStatus(
+        track,
+        playing,
+        playback.shown_origin(cx),
+        playback.awaited().cloned(),
+        playback.track().and_then(|track| track.id.clone()),
+        playback.control(),
+    )
 }
 
 fn track_playback(playback: &Playback, cx: &App) -> (Option<TrackId>, Option<bool>) {

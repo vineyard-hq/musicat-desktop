@@ -3,11 +3,13 @@
 //! grows and shrinks to fit what it says, and fades away once closed. Every card can be closed
 //! and told never to show again.
 
+use std::time::Duration;
+
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FontWeight, Hsla, Pixels, Render, SharedString,
-    SpringConfig, Window, div, point, px, relative, svg,
+    SpringConfig, Task, Window, div, point, px, relative, svg,
 };
 use i18n::t;
 use music::SoundServer;
@@ -36,6 +38,9 @@ const SWAP_FROM: f32 = 0.4;
 const SWAP_REST: f32 = 0.002;
 /// How close the progress bar has to come to the amount done to stop moving.
 const FILL_REST: f32 = 0.001;
+/// How often the card reads how far an update download has got, which is written off the main
+/// thread and so tells no one when it moves.
+const POLL: Duration = Duration::from_millis(100);
 /// Where the README says what to install alongside Musicat.
 const INSTALL: &str = "https://github.com/vineyard-hq/musicat-desktop#linux";
 
@@ -45,6 +50,9 @@ pub(crate) struct AppNotice {
     updates: Entity<Updates>,
     requirements: Entity<Requirements>,
     settings: Entity<AppSettings>,
+    /// Reads the download's progress while an update downloads, and redraws the card only when
+    /// the whole percent it shows moves.
+    polling: Option<Task<()>>,
 }
 
 /// One card's content. The layout is shared, so every card closes and silences the same way.
@@ -134,12 +142,46 @@ impl AppNotice {
         let updates = musicat.updates.clone();
         let requirements = musicat.requirements.clone();
         let settings = musicat.settings.clone();
-        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+        cx.observe(&updates, |this, _, cx| {
+            this.follow_download(cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe(&requirements, |_, _, cx| cx.notify()).detach();
-        Self {
+        let mut notice = Self {
             updates,
             requirements,
             settings,
+            polling: None,
+        };
+        notice.follow_download(cx);
+        notice
+    }
+
+    /// Starts reading the download's progress once an update downloads, and stops once it no
+    /// longer does.
+    fn follow_download(&mut self, cx: &mut Context<Self>) {
+        let fetching = matches!(self.updates.read(cx).state(), UpdateState::Fetching(_));
+        match (fetching, self.polling.is_some()) {
+            (false, _) => self.polling = None,
+            (true, true) => {}
+            (true, false) => {
+                let updates = self.updates.clone();
+                self.polling = Some(cx.spawn(async move |this, cx| {
+                    let mut shown = None;
+                    loop {
+                        cx.background_executor().timer(POLL).await;
+                        let percent =
+                            updates.read_with(cx, |updates, _| percent(updates.progress()));
+                        if percent != shown {
+                            shown = percent;
+                            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }));
+            }
         }
     }
 
@@ -297,12 +339,6 @@ impl Render for AppNotice {
         if cards.is_empty() {
             return div().into_any_element();
         }
-        // The download writes its progress off the main thread, so the bar follows it by
-        // drawing again on every frame while it runs.
-        if matches!(self.updates.read(cx).state(), UpdateState::Fetching(_)) {
-            window.request_animation_frame();
-        }
-
         div()
             .id("app-notices")
             .role(Role::Group)
@@ -380,12 +416,8 @@ fn card_element(card: Card, window: &mut Window, cx: &mut App) -> AnyElement {
             .color(theme.status_info)
             .into_any_element(),
     };
-    let percent = progress.map(|done| {
-        t!(
-            "unit-percent",
-            value = (done.unwrap_or(0.) * 100.).floor() as usize
-        )
-    });
+    let percent =
+        progress.map(|done| t!("unit-percent", value = percent(done).unwrap_or(0) as usize));
     // The percentage drawn beside the progress bar is read after the detail.
     let about = match (detail.clone(), percent.clone()) {
         (Some(detail), Some(percent)) => Some(SharedString::from(format!("{detail}, {percent}"))),
@@ -544,4 +576,10 @@ fn link(id: SharedString, label: SharedString, url: String) -> Button {
         .label(label)
         .trailing("icons/external-link.svg")
         .on_click(move |_, _, cx| cx.open_url(&url))
+}
+
+/// A download's progress in whole percent, as the card prints it. Polling compares the same
+/// value, so the card redraws exactly when the printed number moves.
+fn percent(progress: Option<f32>) -> Option<u8> {
+    progress.map(|done| (done.clamp(0., 1.) * 100.).floor() as u8)
 }

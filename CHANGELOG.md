@@ -141,6 +141,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Password fields no longer copy or cut their text to the clipboard.
+- History offers Try again when it cannot load.
+- Opening another album or playlist no longer keeps the filter text from the last one.
 - A restored queue shows right away when Musicat starts signed in, and comes back even if the first check of its songs fails.
 - Songs of a restored queue, its history included, get their names once the connection comes back.
 - History no longer counts time a song spends buffering toward a play.
