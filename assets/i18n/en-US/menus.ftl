@@ -192,13 +192,19 @@ playlist-import-start = Import
 playlist-import-update = Update playlist
 playlist-import-new = Import as new
 playlist-import-card = { $list ->
-    [album] { $service } album
+    [album] { $service } album · { $count ->
+        [one] { $count } song
+       *[other] { $count } songs
+    }
     [track] { $service } song
-    [likes] Liked on { $service }
-   *[playlist] { $service } playlist
-} · { $count ->
-    [one] { $count } song
-   *[other] { $count } songs
+    [likes] Liked on { $service } · { $count ->
+        [one] { $count } song
+       *[other] { $count } songs
+    }
+   *[playlist] { $service } playlist · { $count ->
+        [one] { $count } song
+       *[other] { $count } songs
+    }
 }
 playlist-import-card-uncounted = { $list ->
     [album] { $service } album
@@ -208,8 +214,8 @@ playlist-import-card-uncounted = { $list ->
 }
 playlist-import-card-owner = { $line } · { $owner }
 playlist-import-parts = Playlists here hold up to 5,000 songs, so this one goes into { $count } playlists
-playlist-import-earlier = You imported this before. Updating adds new songs and keeps your edits.
-playlist-import-earlier-named = You imported this into { $name } before. Updating adds new songs and keeps your edits.
+playlist-import-earlier = You imported this before (last import: { $when }). Updating adds new songs and keeps your edits.
+playlist-import-earlier-named = You imported this into { $name } before (last import: { $when }). Updating adds new songs and keeps your edits.
 playlist-import-unrecognised = Musicat can't import this link
 playlist-import-unrecognised-hint = Paste a link to a playlist, album or song on YouTube Music, YouTube, SoundCloud, Spotify, Apple Music or Deezer.
 playlist-import-mix = Mixes can't be imported

@@ -14,6 +14,8 @@ use ui::{
     Spinner, Text,
 };
 
+use crate::shared::format::relative_stamp;
+
 /// What clearing a chosen file calls.
 type Clear = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -99,10 +101,21 @@ impl RenderOnce for ImportCard {
             None => line,
         };
         let parts = (found.parts > 1).then(|| t!("playlist-import-parts", count = found.parts));
-        // the note names the playlist Update would touch, as it is called now
-        let earlier = found.earlier.map(|_| match &found.earlier_name {
-            Some(name) => t!("playlist-import-earlier-named", name = name.as_str()),
-            None => t!("playlist-import-earlier"),
+        // The note names the playlist Update would touch, as it is called now, and when that
+        // import ran, which tells it from other playlists of the same name.
+        // GAP(state): the time alone may not settle which of several same-named playlists it is,
+        // since none of them shows when it was imported. Something the listener can see on the
+        // playlist itself, such as its song count now (`Found::earlier_count: Option<u32>`), would.
+        let earlier = found.earlier.map(|at| {
+            let when = relative_stamp(Some(at));
+            match &found.earlier_name {
+                Some(name) => t!(
+                    "playlist-import-earlier-named",
+                    name = name.as_str(),
+                    when = when.as_ref()
+                ),
+                None => t!("playlist-import-earlier", when = when.as_ref()),
+            }
         });
         let from = found
             .file
