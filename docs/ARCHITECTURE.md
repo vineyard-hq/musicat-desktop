@@ -8,7 +8,7 @@ YouTube Music and SoundCloud as a guest. Only the Musicat account requires sign-
 
 | To change | Start in |
 | --- | --- |
-| Startup and service registration | [`sonora/src/main.rs`](../crates/sonora/src/main.rs) |
+| Startup and service registration | [`desktop/src/main.rs`](../crates/desktop/src/main.rs) |
 | Screens, player controls and reusable widgets | [`views`](../crates/views/src) and [`ui`](../crates/ui/src) |
 | Sign-in and session restoration | [`identity`](../crates/identity/src) and [`state/src/session.rs`](../crates/state/src/session.rs) |
 | Playlists and library sync | [`musicat/src/api.rs`](../crates/musicat/src/api.rs) and [`library.rs`](../crates/musicat/src/api/library.rs) |

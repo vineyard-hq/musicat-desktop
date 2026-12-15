@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
         .restore()
         .await
         .context("cannot restore the cached session")?
-        .context("no cached YouTube Music credentials; sign in with sonora first")?;
+        .context("no cached YouTube Music credentials; sign in with Musicat first")?;
     if !session.authenticated {
         bail!("YouTube Music restored a guest session, not an account");
     }

@@ -106,8 +106,6 @@ settings-theme = 主题
 settings-theme-detail = 选择应用的配色方案
 settings-opacity = 不透明度
 settings-opacity-detail = 调整应用背景的不透明度
-settings-theme-explore = 探索社区主题
-settings-theme-explore-detail = 发现其他人制作的主题，一键安装
 settings-theme-delete = 删除主题
 settings-theme-delete-title = 删除 { $name }？
 settings-theme-delete-detail = 这会将其从你的主题文件夹中移除。此操作无法撤销。
@@ -223,7 +221,6 @@ settings-discord-preview-hint = 点击名称、徽章或按钮即可更改
 
 # the Discord status when the track is left out of it
 discord-listening = 正在听音乐
-get-sonora = 获取 Sonora
 settings-fullscreen-controls-autohide-automatic = 自动
 settings-fullscreen-controls-autohide-always-hidden = 始终隐藏
 settings-fullscreen-controls-autohide-always-shown = 始终显示

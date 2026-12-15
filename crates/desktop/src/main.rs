@@ -35,7 +35,7 @@ use gpui::{
 use music::LyricsProvider;
 use music::link::Linked;
 use router::{Destination, Screen};
-use state::{Opened, Outcome, Sonora, Toasts};
+use state::{Musicat, Opened, Outcome, Toasts};
 use ui::ActiveTheme as _;
 use ui::ThemeKind;
 use views::Root;
@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         Err(refusal) => return refusal.exit(),
     };
     logging::init();
-    log::info!("sonora: running as instance {}", instance.folder());
+    log::info!("musicat: running as instance {}", instance.folder());
 
     let (sender, mut links) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
     let (asked, mut commands) = tokio::sync::mpsc::unbounded_channel::<single::Asked>();
@@ -111,7 +111,7 @@ fn main() -> ExitCode {
     let io = match state::Io::new() {
         Ok(io) => io,
         Err(error) => {
-            eprintln!("sonora: cannot start runtime: {error:#}");
+            eprintln!("musicat: cannot start runtime: {error:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -120,8 +120,8 @@ fn main() -> ExitCode {
     let browser = match identity::Config::configured() {
         Ok(config) => config,
         Err(error) => {
-            log::error!("sonora: cannot configure the musicat sign-in: {error:#}");
-            eprintln!("sonora: cannot configure the musicat sign-in: {error:#}");
+            log::error!("musicat: cannot configure the musicat sign-in: {error:#}");
+            eprintln!("musicat: cannot configure the musicat sign-in: {error:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -139,7 +139,7 @@ fn main() -> ExitCode {
         #[cfg(target_os = "macos")]
         dock::install_icon();
         if let Err(error) = assets::Assets.load_fonts(cx) {
-            log::error!("sonora: cannot load bundled fonts: {error:#}");
+            log::error!("musicat: cannot load bundled fonts: {error:#}");
         }
 
         let database = storage::Database::standard();
@@ -194,7 +194,7 @@ fn main() -> ExitCode {
             Arc::new(lyric_sources::netease::NetEase::new(lyrics_http)),
         ];
         state::init(cx, io, database, providers, local_provider, lyrics);
-        let settings = Sonora::global(cx).settings.clone();
+        let settings = Musicat::global(cx).settings.clone();
         soundcloud_search.store(settings.read(cx).include_soundcloud(), Ordering::Relaxed);
         cx.observe(&settings, move |settings, cx| {
             soundcloud_search.store(settings.read(cx).include_soundcloud(), Ordering::Relaxed);
@@ -204,13 +204,13 @@ fn main() -> ExitCode {
         state::install_rounded_window_hook(set_corner_preference, cx);
         #[cfg(target_os = "macos")]
         state::install_rounded_window_hook(set_toolbar_style, cx);
-        let startup = Sonora::global(cx).settings.read(cx).startup().to_owned();
+        let startup = Musicat::global(cx).settings.read(cx).startup().to_owned();
         let start = Screen::from_id(&startup)
             .unwrap_or(Screen::Home)
             .destination();
         router::init(start, cx);
         let (look, overrides, language, pack, stillness, pace, remembered) = {
-            let settings = Sonora::global(cx).settings.read(cx);
+            let settings = Musicat::global(cx).settings.read(cx);
             (
                 settings.look(),
                 settings.theme_overrides(),
@@ -232,7 +232,7 @@ fn main() -> ExitCode {
         };
         ThemeKind::assume(reported.unwrap_or(remembered));
         if let Some(reported) = reported.filter(|reported| *reported != remembered) {
-            Sonora::global(cx)
+            Musicat::global(cx)
                 .settings
                 .clone()
                 .update(cx, |settings, cx| settings.set_system_theme(reported, cx));
@@ -250,13 +250,13 @@ fn main() -> ExitCode {
 
         open_window(cx);
         assets::Assets.load_late_fonts(cx);
-        let session = Sonora::global(cx).session.clone();
+        let session = Musicat::global(cx).session.clone();
         session.update(cx, |session, cx| session.restore(cx));
 
         // A cold launch with files or links goes through the same batch a hot hand-off uses, now
         // that state exists to open them into. A link waits there for its provider to sign in.
         cx.subscribe(
-            &Sonora::global(cx).links.clone(),
+            &Musicat::global(cx).links.clone(),
             |_, opened: &Opened, cx| {
                 if let Some(destination) = destination(&opened.0) {
                     router::navigate(destination, cx);
@@ -269,7 +269,7 @@ fn main() -> ExitCode {
         }
 
         // Commands skip the open batching, since nothing arrives in bursts there.
-        let control = Sonora::global(cx).control.clone();
+        let control = Musicat::global(cx).control.clone();
         cx.spawn(async move |cx| {
             while let Some(asked) = commands.recv().await {
                 match asked {
@@ -317,10 +317,10 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Answers an IPC `sonora quit` once shutdown decides whether pending removals allow exiting.
+/// Answers an IPC `musicat quit` once shutdown decides whether pending removals allow exiting.
 fn answer_quit(reply: single::QuitReply, cx: &mut App) {
     let (reply, flushed) = reply.into_parts();
-    state::Sonora::quit_with(
+    state::Musicat::quit_with(
         move |outcome| {
             let _ = reply.send(quit_reply(outcome));
         },
@@ -347,7 +347,7 @@ fn follow(items: &[String], tail: bool, cx: &mut App) {
     if !tail {
         show_window(cx);
     }
-    let links = Sonora::global(cx).links.clone();
+    let links = Musicat::global(cx).links.clone();
     let mut paths: Vec<PathBuf> = Vec::new();
     for item in items {
         if links.update(cx, |links, cx| links.open(item, cx)) {
@@ -360,7 +360,7 @@ fn follow(items: &[String], tail: bool, cx: &mut App) {
     }
     if !tail
         && !paths.is_empty()
-        && Sonora::global(cx)
+        && Musicat::global(cx)
             .settings
             .read(cx)
             .now_playing_on_file_open()
@@ -368,7 +368,7 @@ fn follow(items: &[String], tail: bool, cx: &mut App) {
         router::navigate(Destination::Fullscreen, cx);
     }
     if !paths.is_empty() {
-        let playback = Sonora::global(cx).playback.clone();
+        let playback = Musicat::global(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.open_paths(paths, tail, cx));
     }
 }
@@ -461,13 +461,13 @@ fn window_action(visible: Option<bool>) -> WindowAction {
 }
 
 fn open_window(cx: &mut App) {
-    let Sonora {
+    let Musicat {
         session,
         library,
         playback,
         queue,
         ..
-    } = Sonora::global(cx);
+    } = Musicat::global(cx);
     let (session, library, playback, queue) = (
         session.clone(),
         library.clone(),
@@ -483,7 +483,7 @@ fn open_window(cx: &mut App) {
             )
         });
 
-    let settings = Sonora::global(cx).settings.read(cx);
+    let settings = Musicat::global(cx).settings.read(cx);
     let battery_saver = settings.battery_saver();
     let frame_cap = settings.frame_cap();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -525,7 +525,7 @@ fn open_window(cx: &mut App) {
             #[cfg(target_os = "windows")]
             set_corner_preference(
                 window,
-                Sonora::global(cx).settings.read(cx).window_rounding(),
+                Musicat::global(cx).settings.read(cx).window_rounding(),
             );
             let handle = platform_handle(window);
             state::attach_remote(handle, cx);
@@ -612,7 +612,7 @@ fn set_toolbar_style(window: &gpui::Window, rounding: ui::Rounding) {
             if native.toolbar().is_none() {
                 let toolbar = NSToolbar::initWithIdentifier(
                     NSToolbar::alloc(mtm),
-                    &NSString::from_str("sonora.corners"),
+                    &NSString::from_str("musicat.corners"),
                 );
                 native.setToolbar(Some(&toolbar));
             }

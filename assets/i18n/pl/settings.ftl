@@ -107,8 +107,6 @@ settings-theme = Motyw
 settings-theme-detail = Paleta kolorów aplikacji
 settings-opacity = Krycie
 settings-opacity-detail = Dostosuj krycie tła aplikacji
-settings-theme-explore = Odkrywaj motywy społeczności
-settings-theme-explore-detail = Znajdź motywy stworzone przez innych i zainstaluj je jednym kliknięciem
 settings-theme-delete = Usuń motyw
 settings-theme-delete-title = Usunąć { $name }?
 settings-theme-delete-detail = Motyw zostanie usunięty z folderu motywów. Nie można tego cofnąć.
@@ -224,7 +222,6 @@ settings-discord-preview-hint = Kliknij nazwę, ikonę lub przycisk, aby to zmie
 
 # the Discord status when the track is left out of it
 discord-listening = Słucha muzyki
-get-sonora = Pobierz Sonorę
 settings-fullscreen-controls-autohide-automatic = Automatycznie
 settings-fullscreen-controls-autohide-always-hidden = Zawsze ukryte
 settings-fullscreen-controls-autohide-always-shown = Zawsze widoczne

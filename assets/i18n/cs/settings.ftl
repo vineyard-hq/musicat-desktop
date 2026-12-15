@@ -107,8 +107,6 @@ settings-theme = Motiv
 settings-theme-detail = Vyber barevnou paletu aplikace
 settings-opacity = Průhlednost
 settings-opacity-detail = Uprav průhlednost pozadí aplikace
-settings-theme-explore = Procházet motivy komunity
-settings-theme-explore-detail = Najdi motivy od ostatních a nainstaluj je jedním kliknutím
 settings-theme-delete = Smazat motiv
 settings-theme-delete-title = Smazat { $name }?
 settings-theme-delete-detail = Motiv se odstraní ze složky motivů. Tuto akci nelze vzít zpět.
@@ -231,7 +229,6 @@ settings-discord-preview-hint = Kliknutím na název, odznak nebo tlačítko je 
 
 # the Discord status when the track is left out of it
 discord-listening = Poslouchá hudbu
-get-sonora = Získat Sonoru
 settings-fullscreen-controls-autohide-automatic = Automaticky
 settings-fullscreen-controls-autohide-always-hidden = Vždy skryté
 settings-fullscreen-controls-autohide-always-shown = Vždy zobrazené

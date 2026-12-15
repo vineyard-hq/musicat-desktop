@@ -51,7 +51,7 @@ pub enum Item {
     Fullscreen,
     Lyrics,
     Queue,
-    /// The right panel's list of who listens along in a Sonora Session.
+    /// The right panel's list of who listens along in a listen-together session.
     Members,
     Sessions,
     /// The quick search over pages, songs and actions.

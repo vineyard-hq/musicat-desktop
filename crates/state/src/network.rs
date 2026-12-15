@@ -4,7 +4,7 @@ use gpui::{App, Context, Entity, EventEmitter, Task};
 
 use crate::library::Shelf;
 use crate::session::Session;
-use crate::{AppSettings, Io, Sonora};
+use crate::{AppSettings, Io, Musicat};
 
 /// How long to wait before each check of whether the network is back. The last one repeats
 /// for as long as the network stays gone.
@@ -50,15 +50,15 @@ impl Network {
     }
 
     pub fn global(cx: &App) -> Entity<Self> {
-        Sonora::global(cx).network.clone()
+        Musicat::global(cx).network.clone()
     }
 
     /// Whether the network is gone, or offline mode is on. Every screen that needs one asks this
     /// rather than waiting for its own load to fail.
     pub fn lost(cx: &App) -> bool {
-        match cx.try_global::<Sonora>() {
-            Some(sonora) => {
-                let network = sonora.network.read(cx);
+        match cx.try_global::<Musicat>() {
+            Some(musicat) => {
+                let network = musicat.network.read(cx);
                 network.lost || network.offline
             }
             None => false,
@@ -68,8 +68,8 @@ impl Network {
     /// Whether the listener turned offline mode on, which a screen tells apart from a lost
     /// connection by offering to go online rather than to try again.
     pub fn offline(cx: &App) -> bool {
-        cx.try_global::<Sonora>()
-            .is_some_and(|sonora| sonora.network.read(cx).offline)
+        cx.try_global::<Musicat>()
+            .is_some_and(|musicat| musicat.network.read(cx).offline)
     }
 
     /// Whether offline mode keeps the lists of `shelf` to what was downloaded. Local files need
@@ -113,8 +113,8 @@ impl Network {
             return;
         }
         let Some(network) = cx
-            .try_global::<Sonora>()
-            .map(|sonora| sonora.network.clone())
+            .try_global::<Musicat>()
+            .map(|musicat| musicat.network.clone())
         else {
             return;
         };
@@ -133,8 +133,8 @@ impl Network {
     /// Notes that something reached the network, which is the quickest way back online.
     pub fn reached(cx: &mut App) {
         let Some(network) = cx
-            .try_global::<Sonora>()
-            .map(|sonora| sonora.network.clone())
+            .try_global::<Musicat>()
+            .map(|musicat| musicat.network.clone())
         else {
             return;
         };

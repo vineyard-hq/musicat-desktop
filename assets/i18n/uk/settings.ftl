@@ -107,8 +107,6 @@ settings-theme = Тема
 settings-theme-detail = Кольорова палітра застосунку
 settings-opacity = Непрозорість
 settings-opacity-detail = Налаштуйте непрозорість фону застосунку
-settings-theme-explore = Теми спільноти
-settings-theme-explore-detail = Знаходьте теми, створені іншими, і встановлюйте їх в один клік
 settings-theme-delete = Видалити тему
 settings-theme-delete-title = Видалити { $name }?
 settings-theme-delete-detail = Тему буде вилучено з вашої папки тем. Це неможливо скасувати.
@@ -224,7 +222,6 @@ settings-discord-preview-hint = Натисніть назву, значок аб
 
 # the Discord status when the track is left out of it
 discord-listening = Слухає музику
-get-sonora = Завантажити Sonora
 settings-fullscreen-controls-autohide-automatic = Автоматично
 settings-fullscreen-controls-autohide-always-hidden = Завжди приховано
 settings-fullscreen-controls-autohide-always-shown = Завжди показано

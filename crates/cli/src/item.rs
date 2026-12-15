@@ -1,13 +1,15 @@
 use std::path::{self, PathBuf};
 
 /// Whether a launch argument is an address rather than a path, so one no provider reads is
-/// never tried as a file. Musicat's own scheme is case-insensitive and has no `//` when bare.
+/// never tried as a file. Musicat's own scheme, and Sonora's whose theme links it
+/// still reads, are case-insensitive and have no `//` when bare.
 pub fn is_address(item: &str) -> bool {
     !item.starts_with("file://")
         && (item.contains("://")
-            || item
-                .get(.."sonora:".len())
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("sonora:")))
+            || ["musicat:", "sonora:"].into_iter().any(|own| {
+                item.get(..own.len())
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case(own))
+            }))
 }
 
 /// An item as the running Musicat should read it. A path is made absolute against this
@@ -79,7 +81,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_bare_sonora_link_is_an_address() {
+    fn a_bare_own_link_is_an_address() {
+        assert!(is_address("musicat:"));
+        assert!(is_address("MUSICAT:"));
         assert!(is_address("sonora:"));
         assert!(is_address("SONORA:"));
         assert!(is_address("sonora://"));

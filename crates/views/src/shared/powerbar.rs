@@ -7,7 +7,7 @@ use gpui::{
 };
 use i18n::t;
 use input::{POWERBAR_CONTEXT, PowerbarDetails, PowerbarQueue};
-use state::{Hit, Playback, Search, SessionEvent, Sonora};
+use state::{Hit, Musicat, Playback, Search, SessionEvent};
 use ui::{
     ActiveTheme as _, Button, Card, Cascade, Dismiss, Dropdown, Input, Kbd, Label, Scrollbar,
     Scroller, SelectNext, SelectPrevious, Spinner, Submit, Text, snapped,
@@ -147,7 +147,7 @@ impl Powerbar {
             .detach();
 
             // The view survives sign-out even when nothing was submitted to the Search tab.
-            let session = Sonora::global(cx).session.clone();
+            let session = Musicat::global(cx).session.clone();
             cx.subscribe(&session, |this: &mut Powerbar, _, event, cx| {
                 if matches!(event, SessionEvent::SignedOut) {
                     this.hits.clear();
@@ -183,8 +183,10 @@ impl Powerbar {
                 }
             })
             .detach();
-            cx.observe(&Sonora::global(cx).settings.clone(), |_, _, cx| cx.notify())
-                .detach();
+            cx.observe(&Musicat::global(cx).settings.clone(), |_, _, cx| {
+                cx.notify()
+            })
+            .detach();
             let chrome = Chrome::entity(cx);
             cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
             let scroll = ScrollHandle::new();
@@ -272,7 +274,7 @@ impl Powerbar {
         self.cursor = None;
         self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
         let query = self.draft.trim();
-        let query = match Sonora::global(cx).links.read(cx).recognizes(query, cx) {
+        let query = match Musicat::global(cx).links.read(cx).recognizes(query, cx) {
             true => "",
             false => query,
         };
@@ -381,7 +383,7 @@ impl Powerbar {
     /// A submitted query belongs to the results page even if a suggestion just arrived.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.input.read(cx).text().trim().to_owned();
-        let links = Sonora::global(cx).links.clone();
+        let links = Musicat::global(cx).links.clone();
         if !links.update(cx, |links, cx| links.open(&query, cx)) {
             cx.emit(PowerbarEvent::Submit {
                 query,
@@ -637,7 +639,7 @@ impl Powerbar {
         let results = self.results(window, cx);
         let quiet = self.quiet(cx);
         let query = self.input.read(cx).text().trim();
-        let action = match Sonora::global(cx).links.read(cx).recognizes(query, cx) {
+        let action = match Musicat::global(cx).links.read(cx).recognizes(query, cx) {
             true => t!("search-open-link"),
             false => t!("powerbar-all", query = query.to_owned()),
         };

@@ -1,5 +1,5 @@
 //! Links handed to the app from outside, by the system or on the command line, opened on the
-//! provider they belong to. Musicat's own `sonora:` links offer a theme to install, or name nothing
+//! provider they belong to. Musicat's own `musicat:` links, and Sonora's `sonora:` ones, offer a theme to install, or name nothing
 //! and only bring the window forward. Links going out are here too, when the provider's server
 //! has to make one before it can be copied.
 
@@ -76,7 +76,7 @@ impl Links {
         self.following = None;
         self.waiting = None;
         if let Some(address) = link::address(text).filter(|address| {
-            address.scheme() == "sonora"
+            matches!(address.scheme(), "musicat" | "sonora")
                 && address
                     .host_str()
                     .is_some_and(|host| host.eq_ignore_ascii_case("open"))
@@ -286,7 +286,8 @@ impl Links {
     }
 }
 
-/// Whether a Musicat link names nothing to open: the bare scheme, or `sonora://open` without a `url`.
+/// Whether a Musicat link names nothing to open: the bare scheme, or `musicat://open` without a
+/// `url`.
 fn is_bare_own_link(text: &str) -> bool {
     if !is_own_link(text) {
         return false;
@@ -310,8 +311,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_sonora_link_with_nothing_to_open_is_bare() {
+    fn only_an_own_link_with_nothing_to_open_is_bare() {
         for link in [
+            "musicat:",
+            "musicat://",
+            "MUSICAT://OPEN?url=",
             "sonora:",
             "sonora://",
             "sonora:///",
@@ -327,6 +331,7 @@ mod tests {
         for link in [
             "sonora://open?url=https%3A%2F%2Fopen.spotify.com%2Ftrack%2Fabc",
             "sonora://theme/abc",
+            "musicat://theme/abc",
             "sonora:open",
         ] {
             assert!(!is_bare_own_link(link), "{link}");

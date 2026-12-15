@@ -3159,8 +3159,8 @@ fn download_io() -> MutexGuard<'static, ()> {
 
 /// Whether a track is downloaded, for code with no handle on the [`Downloads`] entity.
 pub fn downloaded(id: &str, cx: &App) -> bool {
-    cx.try_global::<crate::Sonora>()
-        .is_some_and(|sonora| sonora.downloads.read(cx).has(id))
+    cx.try_global::<crate::Musicat>()
+        .is_some_and(|musicat| musicat.downloads.read(cx).has(id))
 }
 
 /// Whether a track can be downloaded at all. It has to play and be a song of the streaming

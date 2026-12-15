@@ -106,8 +106,6 @@ settings-theme = Tema
 settings-theme-detail = Zgjidh paletën e ngjyrave të aplikacionit
 settings-opacity = Tejdukshmëria
 settings-opacity-detail = Rregullo tejdukshmërinë e sfondit të aplikacionit
-settings-theme-explore = Eksploro temat e komunitetit
-settings-theme-explore-detail = Gjej tema që kanë bërë të tjerët dhe instaloji me një klik
 settings-theme-delete = Fshi temën
 settings-theme-delete-title = Të fshihet { $name }?
 settings-theme-delete-detail = Kjo e heq nga dosja jote e temave. Nuk mund të zhbëhet.
@@ -223,7 +221,6 @@ settings-discord-preview-hint = Kliko emrin, emblemën ose një buton për ta nd
 
 # the Discord status when the track is left out of it
 discord-listening = Duke dëgjuar muzikë
-get-sonora = Merr Sonora
 settings-fullscreen-controls-autohide-automatic = Automatike
 settings-fullscreen-controls-autohide-always-hidden = Gjithmonë e fshehur
 settings-fullscreen-controls-autohide-always-shown = Gjithmonë e shfaqur

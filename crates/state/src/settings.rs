@@ -43,10 +43,10 @@ use crate::panels::{Item, Panels, StoredPanels};
 use crate::pins::PinSort;
 use crate::queue::{QueueKind, Resume, Stub, gap_target};
 use crate::updates::{Channel, updates_itself};
-use crate::{Hit, Outcome, Repeat, Sonora, Toasts, Whence};
+use crate::{Hit, Musicat, Outcome, Repeat, Toasts, Whence};
 
 /// The small picture on the Discord status's cover. `Artist` is the track's first artist's
-/// picture and `Sonora` Musicat's icon. Settings saved before the choice existed, and ones that
+/// picture and `Musicat` Musicat's icon. Settings saved before the choice existed, and ones that
 /// chose the provider badge since removed, read as `Off`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -54,17 +54,17 @@ pub enum DiscordBadge {
     #[default]
     Off,
     Artist,
-    Sonora,
+    Musicat,
 }
 
 impl DiscordBadge {
-    pub const ALL: [Self; 3] = [Self::Artist, Self::Sonora, Self::Off];
+    pub const ALL: [Self; 3] = [Self::Artist, Self::Musicat, Self::Off];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Artist => "artist",
-            Self::Sonora => "sonora",
+            Self::Musicat => "musicat",
         }
     }
 
@@ -72,7 +72,7 @@ impl DiscordBadge {
         match self {
             Self::Off => "settings-discord-badge-off",
             Self::Artist => "settings-discord-badge-artist",
-            Self::Sonora => "common-musicat",
+            Self::Musicat => "common-musicat",
         }
     }
 
@@ -85,19 +85,22 @@ impl<'de> Deserialize<'de> for DiscordBadge {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         // an older boolean or a removed choice reads as the default rather than failing the load
         let saved = serde_json::Value::deserialize(deserializer)?;
-        Ok(saved.as_str().and_then(Self::from_id).unwrap_or_default())
+        Ok(match saved.as_str() {
+            Some("sonora") => Self::Musicat,
+            saved => saved.and_then(Self::from_id).unwrap_or_default(),
+        })
     }
 }
 
-/// What the Discord status calls itself. `Sonora` leaves Discord's own name, Musicat, and also
-/// reads the provider name since removed. `AlbumArtist` is who the album is credited to, and
-/// `ArtistTitle` shows as "Artist - Title".
+/// What the Discord status calls itself. `Musicat` leaves Discord's own name, Musicat, and is also
+/// what the provider name since removed and the name from before the rename read as.
+/// `AlbumArtist` is who the album is credited to, and `ArtistTitle` shows as "Artist - Title".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiscordName {
     #[default]
-    #[serde(alias = "provider")]
-    Sonora,
+    #[serde(alias = "sonora", alias = "provider")]
+    Musicat,
     Music,
     Title,
     Artist,
@@ -107,7 +110,7 @@ pub enum DiscordName {
 
 impl DiscordName {
     pub const ALL: [Self; 6] = [
-        Self::Sonora,
+        Self::Musicat,
         Self::Music,
         Self::Title,
         Self::Artist,
@@ -117,7 +120,7 @@ impl DiscordName {
 
     pub fn id(self) -> &'static str {
         match self {
-            Self::Sonora => "sonora",
+            Self::Musicat => "musicat",
             Self::Music => "music",
             Self::Title => "title",
             Self::Artist => "artist",
@@ -129,7 +132,7 @@ impl DiscordName {
     /// Whether this name is read off the track, so hidden details must not send it.
     pub fn names_track(self) -> bool {
         match self {
-            Self::Sonora | Self::Music => false,
+            Self::Musicat | Self::Music => false,
             Self::Title | Self::Artist | Self::AlbumArtist | Self::ArtistTitle => true,
         }
     }
@@ -144,7 +147,7 @@ impl DiscordName {
 
     pub fn key(self) -> &'static str {
         match self {
-            Self::Sonora => "common-musicat",
+            Self::Musicat => "common-musicat",
             Self::Music => "settings-discord-name-music",
             Self::Title => "settings-discord-name-title",
             Self::Artist => "settings-discord-name-artist",
@@ -203,7 +206,7 @@ pub enum SideTab {
     #[default]
     Queue,
     Lyrics,
-    /// The people in the Sonora Session the listener is in.
+    /// The people in the listen-together session the listener is in.
     Members,
 }
 
@@ -941,7 +944,7 @@ impl Default for Values {
             equalizer_treble: 0.,
             youtube_cast: true,
             discord_presence: false,
-            discord_name: DiscordName::Sonora,
+            discord_name: DiscordName::Musicat,
             discord_show_paused: false,
             discord_badge: DiscordBadge::Off,
             discord_without_details: false,
@@ -949,7 +952,7 @@ impl Default for Values {
             discord_provider_button: true,
             // finding a cover by name sends the track's title and artist to Deezer, iTunes and
             // MusicBrainz, and an upload sends the cover to a server, so both wait for the
-            // listener, and the upload never defaults to Sonora's cover server
+            // listener, and the upload never defaults to the official cover server
             artwork_for_local_files: false,
             discord_upload_covers: false,
             discord_cover_official: false,
@@ -3564,7 +3567,7 @@ impl AppSettings {
 
 /// The saved window frame and its display, if its centre still lands on a connected display.
 pub fn window_placement(least: Size<Pixels>, cx: &App) -> Option<(WindowBounds, DisplayId)> {
-    let frame = Sonora::global(cx).settings.read(cx).state.window?;
+    let frame = Musicat::global(cx).settings.read(cx).state.window?;
     if !frame.sane() {
         return None;
     }
@@ -3579,7 +3582,7 @@ pub fn window_placement(least: Size<Pixels>, cx: &App) -> Option<(WindowBounds, 
 
 /// Starts saving the window frame for the next launch.
 pub fn remember_window(window: &mut Window, cx: &mut App) {
-    let settings = Sonora::global(cx).settings.clone();
+    let settings = Musicat::global(cx).settings.clone();
     settings.update(cx, |settings, cx| settings.watch_window(window, cx));
 }
 
@@ -3733,7 +3736,7 @@ fn absolute_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_owned())
 }
 
-/// Keeps the previous valid settings in `sonora.backup.json` before saving a new version.
+/// Keeps the previous valid settings in `musicat.backup.json` before saving a new version.
 /// Unchanged saves and empty or broken previous files leave the backup alone. The caller must
 /// check that `previous` still matches the last contents it accepted from disk.
 fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<()> {
@@ -3743,7 +3746,7 @@ fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<(
     if let Some(previous) =
         previous.filter(|previous| serde_json::from_slice::<Values>(json(previous)).is_ok())
     {
-        write_settings(&path.with_file_name("sonora.backup.json"), previous)
+        write_settings(&path.with_file_name("musicat.backup.json"), previous)
             .context("cannot back up settings")?;
     }
     write_settings(path, bytes)
@@ -4181,6 +4184,24 @@ fn drop_hidden_picks(picks: &mut Vec<Picked>, scope: &PinScope) -> bool {
 mod tests {
     use super::*;
     use ui::PinKind;
+
+    #[test]
+    fn discord_choices_save_as_musicat_and_read_the_old_name() {
+        for saved in ["\"sonora\"", "\"musicat\""] {
+            let badge: DiscordBadge = serde_json::from_str(saved).unwrap();
+            assert_eq!(badge, DiscordBadge::Musicat);
+            let name: DiscordName = serde_json::from_str(saved).unwrap();
+            assert_eq!(name, DiscordName::Musicat);
+        }
+        assert_eq!(
+            serde_json::to_string(&DiscordBadge::Musicat).unwrap(),
+            "\"musicat\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DiscordName::Musicat).unwrap(),
+            "\"musicat\""
+        );
+    }
 
     #[test]
     fn cast_opt_out_survives_a_settings_save_and_rollback() {

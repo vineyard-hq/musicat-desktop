@@ -22,7 +22,7 @@
 Run this command from the repository root.
 
 ```sh
-cargo run --locked --release --package sonora
+cargo run --locked --release --package musicat-desktop
 ```
 
 If your account disappears after an update, **check for offline downloads or an
@@ -31,6 +31,20 @@ credential. See [Recover a saved sign-in](docs/ARCHITECTURE.md#recover-a-saved-s
 
 To reconnect, use a build that targets `https://api.musicat.studio`, remove any
 outdated `MUSICAT_API_URL` override and restart. Sign in through your browser if prompted.
+
+## Linux
+
+Musicat plays through ALSA, so on a desktop running a sound server it needs the ALSA plugin for
+that server:
+
+| Sound server | Arch | Debian and Ubuntu | Fedora |
+| --- | --- | --- | --- |
+| PipeWire | `pipewire-alsa` | `pipewire-alsa` | `pipewire-alsa` |
+| PulseAudio | `pulseaudio-alsa` | `libasound2-plugins` | `alsa-plugins-pulseaudio` |
+
+Signing in to YouTube Music in a browser window needs WebKitGTK 4.1: `webkit2gtk-4.1` on Arch,
+`libwebkit2gtk-4.1-0` on Debian and Ubuntu, and `webkit2gtk4.1` on Fedora. Without it, paste your
+cookies instead.
 
 ## Contributing
 

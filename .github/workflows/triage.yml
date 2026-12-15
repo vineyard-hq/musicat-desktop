@@ -44,14 +44,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # With the app configured the timeline says Sonora Buddy and carries its icon. Without
+      # With the app configured the timeline says Musicat Buddy and carries its icon. Without
       # it everything still works, signed github-actions.
       - uses: actions/create-github-app-token@v3
         id: buddy
-        if: vars.SONORA_BUDDY_APP_ID != ''
+        if: vars.MUSICAT_BUDDY_APP_ID != ''
         with:
-          app-id: ${{ vars.SONORA_BUDDY_APP_ID }}
-          private-key: ${{ secrets.SONORA_BUDDY_KEY }}
+          app-id: ${{ vars.MUSICAT_BUDDY_APP_ID }}
+          private-key: ${{ secrets.MUSICAT_BUDDY_KEY }}
 
       - name: label, assign and ask for what is missing
         if: ${{ !inputs.duplicates_only }}

@@ -108,7 +108,7 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// `$XDG_CACHE_HOME/sonora/cache.sqlite` and equivalent on Windows. Every caller gets the same
+    /// `$XDG_CACHE_HOME/musicat/cache.sqlite` and equivalent on Windows. Every caller gets the same
     /// one, so the file is prepared once and its connections are shared.
     pub fn standard() -> Self {
         STANDARD.clone()
@@ -471,7 +471,7 @@ mod tests {
 
     fn cache(name: &str) -> Cache {
         let path = std::env::temp_dir().join(format!(
-            "sonora-cache-test-{name}-{}.sqlite",
+            "musicat-cache-test-{name}-{}.sqlite",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
