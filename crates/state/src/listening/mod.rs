@@ -1734,6 +1734,13 @@ impl Listening {
         };
         let queued = mark.queued();
         let capped = queued_here(self.queue.read(cx)) > queued.len();
+        // the queue here never took in the room's while held, so a host taking over makes the
+        // edits made here on the room's hand queue as it stands, never taking out a song another
+        // member queued meanwhile
+        let (queued, capped) = match taking_over {
+            Some(_) => self.on_room(queued, capped),
+            None => (queued, capped),
+        };
         let local = Local {
             current: Now::of(mark.track.as_ref()),
             playing,
@@ -1921,6 +1928,26 @@ impl Listening {
             }
             OnHold::TakenOver => HoldGate::TakeOver(song),
         }
+    }
+
+    /// `here`, the hand queue here, with the edits made since it was last shared made on the
+    /// room's hand queue as it stands, and whether it is only the start of the queue here, as
+    /// [`taken_over`] says.
+    fn on_room(&self, here: Vec<TrackId>, capped: bool) -> (Vec<TrackId>, bool) {
+        let (published, known) = match &self.rebased {
+            Some(edits) => (edits.published.clone(), &edits.known),
+            None => (
+                self.baseline
+                    .mark
+                    .as_ref()
+                    .map(Mark::queued)
+                    .unwrap_or_default(),
+                &self.baseline.entries,
+            ),
+        };
+        let you = self.room.as_ref().map_or("", |room| room.you.as_str());
+        let room = self.mirror.standing(known, you);
+        taken_over(&published, &here, capped, &room)
     }
 
     /// Keeps the hold after the host played something the room cannot be moved to, taking
@@ -2504,6 +2531,22 @@ fn passed(held: &[String], here: &[String]) -> usize {
     held.iter().take_while(|row| !here.contains(row)).count()
 }
 
+/// The hand queue a host taking the session off a held song shares: the edits from
+/// `published` to `here` made on `room`, the room's hand queue as [`Mirror::standing`] gives it,
+/// so a song another member queued while playback here was held stays. No more than `UPCOMING`
+/// go, with whether that is only the start of the queue, as `capped` already says of `here`.
+fn taken_over(
+    published: &[TrackId],
+    here: &[TrackId],
+    capped: bool,
+    room: &[(TrackId, bool)],
+) -> (Vec<TrackId>, bool) {
+    let mut queued = rebase(published, here, room);
+    let capped = capped || queued.len() > UPCOMING;
+    queued.truncate(UPCOMING);
+    (queued, capped)
+}
+
 /// Whether the session is moved on from the song `held` that cannot play here: it is still the
 /// one the session plays, plays on, and would have played out by now.
 fn moves_on(held: &TrackId, playing: Option<&TrackId>, running: bool, over: bool) -> bool {
@@ -2526,8 +2569,10 @@ mod tests {
         ANSWER, Applied, Changed, END_TRIES, GiveUp, Intent, Look, Mark, OnHold, Overdue,
         PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING, Waits,
         apply_track_switch, capped, end_due, end_spent, give_up, held_for, moves_on, on_hold,
-        overdue, overflow, own_echo, passed, seat_request, signed, switches,
+        overdue, overflow, own_echo, passed, seat_request, signed, switches, taken_over,
     };
+    use crate::listening::mirror::{Local, Mirror, Now};
+    use crate::listening::wire::{Op, State, WireEntry, WireTrack};
 
     fn mark(track: &str, playing: bool, upcoming: &[(&str, bool)]) -> Mark {
         Mark {
@@ -3084,5 +3129,125 @@ mod tests {
         assert!(!moves_on(&a, Some(&a), false, true));
         assert!(!moves_on(&a, Some(&b), true, true));
         assert!(!moves_on(&a, None, true, true));
+    }
+
+    /// A room playing `a`, held here, after member `m2` queued `x` while the host's last
+    /// published hand queue was `published`, each a (entry, song) pair queued by the host.
+    fn held_room(published: &[(&str, &str)]) -> (Mirror, HashSet<String>) {
+        let entry = |entry: &str, song: &str, by: &str| WireEntry {
+            entry: entry.to_owned(),
+            by: Some(by.to_owned()),
+            track: WireTrack {
+                id: song.to_owned(),
+                name: song.to_owned(),
+                duration: 200_000,
+                ..WireTrack::default()
+            },
+        };
+        let mut mirror = Mirror::default();
+        let queue = |extra: Option<&str>| {
+            published
+                .iter()
+                .map(|(entry, _)| (*entry).to_owned())
+                .chain(extra.map(str::to_owned))
+                .collect()
+        };
+        let tracks = |extra: bool| {
+            std::iter::once(entry("e1", "a", "m1"))
+                .chain(published.iter().map(|(e, s)| entry(e, s, "m1")))
+                .chain(extra.then(|| entry("ex", "x", "m2")))
+                .collect()
+        };
+        let state = |revision, extra| State {
+            revision,
+            current: Some("e1".into()),
+            playing: true,
+            position: 0,
+            at: 0,
+            queue: Some(queue(extra)),
+            context: Some(Vec::new()),
+            tracks: tracks(extra.is_some()),
+        };
+        assert!(mirror.replace(state(1, None)).is_ok());
+        let known = mirror.queued_entries();
+        assert!(mirror.update(state(2, Some("ex"))).is_ok());
+        (mirror, known)
+    }
+
+    fn wired(id: &TrackId) -> Option<WireTrack> {
+        id.provider().map(|id| WireTrack {
+            id: id.to_owned(),
+            ..WireTrack::default()
+        })
+    }
+
+    /// A host held on `a` takes the session over with `b` after queueing `y` here, while member
+    /// `m2` queued `x` in the room, which the queue here never took in while held: both stay.
+    #[test]
+    fn a_host_taking_over_keeps_a_song_queued_by_another_member_while_held() {
+        let (mirror, known) = held_room(&[]);
+        let room = mirror.standing(&known, "m1");
+        let (queued, capped) = taken_over(&[], &[song("y")], false, &room);
+        assert_eq!(queued, vec![song("y"), song("x")]);
+        assert!(!capped);
+        let changed = Changed {
+            track: true,
+            playback: true,
+            queue: true,
+            ..Changed::default()
+        };
+        let local = Local {
+            current: Now::Song(song("b")),
+            playing: true,
+            queued,
+            context: Vec::new(),
+            capped,
+        };
+        let ops = mirror.plan(&local, changed, 0, wired);
+        assert!(ops.iter().any(Op::moves));
+        assert!(!ops.iter().any(|op| matches!(op, Op::Remove { .. })));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::Enqueue { tracks, .. } if tracks.iter().any(|track| track.id == "y")
+        )));
+    }
+
+    /// A song the host took out here while held still goes, and another member's song queued
+    /// meanwhile stays, wherever it stood.
+    #[test]
+    fn a_takeover_removes_only_what_the_host_took_out_while_held() {
+        let (mirror, known) = held_room(&[("ep", "p"), ("eq", "q")]);
+        let room = mirror.standing(&known, "m1");
+        let published = [song("p"), song("q")];
+        let (queued, _) = taken_over(&published, &[song("q"), song("y")], false, &room);
+        assert_eq!(queued, vec![song("q"), song("y"), song("x")]);
+        let local = Local {
+            current: Now::Song(song("b")),
+            playing: true,
+            queued,
+            context: Vec::new(),
+            capped: false,
+        };
+        let changed = Changed {
+            track: true,
+            queue: true,
+            ..Changed::default()
+        };
+        let ops = mirror.plan(&local, changed, 0, wired);
+        assert!(ops.contains(&Op::Remove {
+            entries: vec!["ep".into()]
+        }));
+    }
+
+    /// The hand queue a takeover shares never runs past what the room takes, and says it was
+    /// cut, so the room's entries past it stay.
+    #[test]
+    fn a_takeover_queue_is_capped_at_what_the_room_takes() {
+        let room: Vec<(TrackId, bool)> = (0..UPCOMING)
+            .map(|at| (song(&format!("r{at}")), false))
+            .collect();
+        let (queued, capped) = taken_over(&[], &[song("y")], false, &room);
+        assert_eq!(queued.len(), UPCOMING);
+        assert!(capped);
     }
 }
