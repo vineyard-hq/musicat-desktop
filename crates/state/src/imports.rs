@@ -270,7 +270,7 @@ struct Run {
     catalog: Option<Arc<MatchCatalog>>,
     database: Database,
     io: Io,
-    scope: String,
+    scope: store::Admitted,
     stop: Arc<AtomicBool>,
     /// Set once the run saved a decision, a written song or a read list.
     progressed: Arc<AtomicBool>,
@@ -283,8 +283,8 @@ pub struct Imports {
     database: Database,
     io: Io,
     sources: Arc<[Arc<dyn Source>]>,
-    /// The account the jobs belong to, while one that imports is signed in.
-    scope: Option<String>,
+    /// The account the jobs belong to, as it was let in, while one that imports is signed in.
+    scope: Option<store::Admitted>,
     /// The jobs under way, oldest first. The first is the one running.
     jobs: Vec<Job>,
     recognition: Option<Recognition>,
@@ -803,13 +803,13 @@ impl Imports {
             return;
         }
         self.close(cx);
+        let scope = store::admit(&scope);
         self.scope = Some(scope.clone());
         let database = self.database.clone();
         // an older matcher's doubts are asked again only as their playlist's page opens
-        let read = self.io.spawn_blocking(move || {
-            store::admit(&scope);
-            store::jobs(&database, &scope)
-        });
+        let read = self
+            .io
+            .spawn_blocking(move || store::jobs(&database, &scope));
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let loaded = join(read).await;
             this.update(cx, |this, cx| {

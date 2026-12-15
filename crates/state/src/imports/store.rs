@@ -1,8 +1,10 @@
 //! The import tables of `state.sqlite`: each job, and each entry with the recording exactly as
 //! its source gave it. Every function blocks, so callers run them on a blocking thread.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::{PoisonError, RwLock};
+use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use anyhow::{Context as _, Result, bail};
 use logic::matching::{Candidate, Doubt, Memory};
@@ -25,10 +27,23 @@ const UNSETTLED: &str = "('\"ambiguous\"', '\"unresolved\"')";
 /// How `import_decisions.verdict` stores a confirmed pick; a rejected one is `0`.
 const CONFIRMED: i64 = 1;
 
-/// The accounts whose imports were removed while the app runs. Every write of an import holds
-/// this for reading and refuses an account in it, and [`forget`] holds it for writing, so a save
-/// still on its way when an account is removed never leaves its rows behind.
-static PURGED: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
+/// Held for reading by every write of an import and for writing by [`forget`], so a save still on
+/// its way when an account is removed finishes before its rows go, or is refused.
+static WRITES: RwLock<()> = RwLock::new(());
+/// The write generation each account was let in under, by account. [`forget`] takes an account
+/// out, so every save made under its old generation is refused, even once it signs in again.
+static ADMITTED: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+/// The last write generation handed out.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// An account whose imports may be saved, as it was let in by [`admit`]. A save made with it is
+/// refused once the account's imports were removed, also after the account signs in again. It
+/// reads as the account's scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Admitted {
+    scope: String,
+    generation: u64,
+}
 
 /// What an earlier import of a list left to update: when it started and the playlists made for
 /// each part by it and the imports it updated, by part, latest first within a part.
@@ -116,7 +131,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
 }
 
 /// Saves the job as it is now.
-pub(super) fn save_job(database: &Database, scope: &str, job: &Job) -> Result<()> {
+pub(super) fn save_job(database: &Database, scope: &Admitted, job: &Job) -> Result<()> {
     guarded(scope, || write_job(&database.open()?, scope, job))
 }
 
@@ -166,7 +181,7 @@ fn write_job(connection: &rusqlite::Connection, scope: &str, job: &Job) -> Resul
 /// Answers the ids of the jobs it saved.
 pub(super) fn save_parts(
     database: &Database,
-    scope: &str,
+    scope: &Admitted,
     parts: &[(Job, Vec<Entry>)],
 ) -> Result<Vec<String>> {
     guarded(scope, || {
@@ -202,7 +217,7 @@ pub(super) fn save_parts(
 /// Saves what changed about `entries` of `job`, in one transaction.
 pub(super) fn save_entries(
     database: &Database,
-    scope: &str,
+    scope: &Admitted,
     job: &str,
     entries: &[Entry],
 ) -> Result<()> {
@@ -266,7 +281,7 @@ pub(super) fn entries(database: &Database, job: &str) -> Result<Vec<Entry>> {
 /// transaction, so a decision is on disk whole or not at all.
 pub(super) fn save_outcome(
     database: &Database,
-    scope: &str,
+    scope: &Admitted,
     job: &str,
     entry: &Entry,
 ) -> Result<()> {
@@ -334,7 +349,7 @@ pub(super) fn memory(database: &Database, scope: &str) -> Result<Memory> {
 /// toast of its own. Answers the ids of the jobs reopened.
 pub(super) fn reopen(
     database: &Database,
-    scope: &str,
+    scope: &Admitted,
     matcher: u32,
     playlist: &str,
 ) -> Result<Vec<String>> {
@@ -527,7 +542,7 @@ pub(super) fn latest(
 /// song.
 pub(super) fn resolve(
     database: &Database,
-    scope: &str,
+    scope: &Admitted,
     job: &str,
     entry: &Entry,
     decisions: &[Decision],
@@ -600,11 +615,17 @@ pub(super) fn skipped_before(
 }
 
 /// Removes every import of `scope`: its jobs, their entries and alternatives, and the decisions
-/// remembered for it. A save of the account's imports that comes after is refused until the
-/// account is let in again with [`admit`].
+/// remembered for it. A save made under the account's admission so far is refused from now on,
+/// and one after it only under a new admission from [`admit`].
 pub(super) fn forget(database: &Database, scope: &str) -> Result<()> {
-    let mut purged = PURGED.write().unwrap_or_else(PoisonError::into_inner);
-    purged.insert(scope.to_owned());
+    let _writes = WRITES.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(admitted) = ADMITTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        admitted.remove(scope);
+    }
     let mut connection = database.open()?;
     let transaction = connection.transaction()?;
     for table in ["import_entries", "import_alternatives"] {
@@ -621,22 +642,41 @@ pub(super) fn forget(database: &Database, scope: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lets the account `scope` keep imports again, as it signs in after its imports were removed.
-pub(super) fn admit(scope: &str) {
-    PURGED
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(scope);
+/// Lets the account `scope` keep imports as it signs in: under the generation it was let in under
+/// before, or a new one once its imports were removed. Never waits on the database.
+pub(super) fn admit(scope: &str) -> Admitted {
+    let mut admitted = ADMITTED.lock().unwrap_or_else(PoisonError::into_inner);
+    let generation = *admitted
+        .get_or_insert_with(HashMap::new)
+        .entry(scope.to_owned())
+        .or_insert_with(|| GENERATION.fetch_add(1, Ordering::Relaxed) + 1);
+    Admitted {
+        scope: scope.to_owned(),
+        generation,
+    }
 }
 
-/// Runs `write` unless the imports of `scope` were removed, keeping them from being removed
-/// while it runs.
-fn guarded<T>(scope: &str, write: impl FnOnce() -> Result<T>) -> Result<T> {
-    let purged = PURGED.read().unwrap_or_else(PoisonError::into_inner);
-    if purged.contains(scope) {
+/// Runs `write` while `scope` is still let in under the generation it holds, keeping its imports
+/// from being removed while it runs.
+fn guarded<T>(scope: &Admitted, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _writes = WRITES.read().unwrap_or_else(PoisonError::into_inner);
+    let current = ADMITTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|admitted| admitted.get(&scope.scope).copied());
+    if current != Some(scope.generation) {
         bail!("cannot save an import of an account whose imports were removed");
     }
     write()
+}
+
+impl Deref for Admitted {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.scope
+    }
 }
 
 /// The playlists made for each part by every import whose first part filled `first`, other
@@ -803,15 +843,15 @@ mod tests {
     fn a_job_cut_off_while_saving_comes_back_where_it_was() {
         let dir = tempfile::tempdir().unwrap();
         let database = Database::at(dir.path().join("state.sqlite"));
-        save_job(&database, SCOPE, &job("a", Phase::Saving, true)).unwrap();
+        save_job(&database, &admit(SCOPE), &job("a", Phase::Saving, true)).unwrap();
         save_entries(
             &database,
-            SCOPE,
+            &admit(SCOPE),
             "a",
             &[entry(0, "one", false), entry(1, "two", false)],
         )
         .unwrap();
-        save_entries(&database, SCOPE, "a", &[entry(0, "one", true)]).unwrap();
+        save_entries(&database, &admit(SCOPE), "a", &[entry(0, "one", true)]).unwrap();
 
         let resumed = jobs(&database, SCOPE).unwrap();
         assert_eq!(resumed.len(), 1);
@@ -830,16 +870,16 @@ mod tests {
     fn an_update_finds_the_earlier_import_and_what_it_wrote() {
         let dir = tempfile::tempdir().unwrap();
         let database = Database::at(dir.path().join("state.sqlite"));
-        save_job(&database, LEAVING, &job("a", Phase::Done, true)).unwrap();
+        save_job(&database, &admit(LEAVING), &job("a", Phase::Done, true)).unwrap();
         save_entries(
             &database,
-            LEAVING,
+            &admit(LEAVING),
             "a",
             &[entry(0, "one", true), entry(1, "two", false)],
         )
         .unwrap();
         // a job that never made its playlist offers nothing to update
-        save_job(&database, LEAVING, &job("b", Phase::Failed, false)).unwrap();
+        save_job(&database, &admit(LEAVING), &job("b", Phase::Failed, false)).unwrap();
 
         let found = earlier(&database, LEAVING, SourceKind::YouTubeMusic, "PLroad")
             .unwrap()
@@ -850,10 +890,11 @@ mod tests {
         let before = written_before(&database, &playlist, "update").unwrap();
         assert_eq!(before, [TrackId::outside("youtube", "one")]);
 
+        let before = admit(LEAVING);
         forget(&database, LEAVING).unwrap();
         // a save still on its way when the account was removed leaves nothing behind
-        assert!(save_job(&database, LEAVING, &job("late", Phase::Matching, false)).is_err());
-        assert!(save_entries(&database, LEAVING, "a", &[entry(0, "one", true)]).is_err());
+        assert!(save_job(&database, &before, &job("late", Phase::Matching, false)).is_err());
+        assert!(save_entries(&database, &before, "a", &[entry(0, "one", true)]).is_err());
         assert!(jobs(&database, LEAVING).unwrap().is_empty());
         assert!(
             earlier(&database, LEAVING, SourceKind::YouTubeMusic, "PLroad")
@@ -861,10 +902,19 @@ mod tests {
                 .is_none()
         );
         assert!(entries(&database, "a").unwrap().is_empty());
-        // the same account signing in again keeps imports again
-        admit(LEAVING);
-        save_job(&database, LEAVING, &job("again", Phase::Matching, false)).unwrap();
-        assert_eq!(jobs(&database, LEAVING).unwrap().len(), 1);
+        // the same account signing in again keeps imports again under a new admission, while a
+        // save queued under the old one stays refused and cannot bring a removed job back
+        let again = admit(LEAVING);
+        assert_ne!(again, before);
+        assert_eq!(admit(LEAVING), again);
+        save_job(&database, &again, &job("again", Phase::Matching, false)).unwrap();
+        assert!(save_job(&database, &before, &job("a", Phase::Done, true)).is_err());
+        let left: Vec<String> = jobs(&database, LEAVING)
+            .unwrap()
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert_eq!(left, ["again"]);
     }
 
     #[test]
@@ -885,7 +935,7 @@ mod tests {
         third.created = false;
         save_parts(
             &database,
-            SCOPE,
+            &admit(SCOPE),
             &[
                 (part("a1", "first", 1, "one", 1), vec![entry(0, "x", true)]),
                 (
@@ -907,14 +957,14 @@ mod tests {
         let mut update = part("b1", "second", 1, "one", 10);
         update.refresh = true;
         update.phase = Phase::Retrieving;
-        save_job(&database, SCOPE, &update).unwrap();
+        save_job(&database, &admit(SCOPE), &update).unwrap();
         assert_eq!(
             earlier_parts(&database, SCOPE, "one", 1, "second").unwrap(),
             both
         );
         save_parts(
             &database,
-            SCOPE,
+            &admit(SCOPE),
             &[
                 (part("b1", "second", 1, "one", 10), Vec::new()),
                 (part("b2", "second", 2, "two", 11), Vec::new()),
@@ -937,7 +987,7 @@ mod tests {
         running.phase = Phase::Saving;
         save_parts(
             &database,
-            SCOPE,
+            &admit(SCOPE),
             &[
                 (part("c1", "shrunk", 1, "one", 20), Vec::new()),
                 (running, Vec::new()),
@@ -967,13 +1017,13 @@ mod tests {
         // gone falls back to the one an older import made
         save_parts(
             &database,
-            SCOPE,
+            &admit(SCOPE),
             &[(part("d2", "other", 2, "two-again", 30), Vec::new())],
         )
         .unwrap();
         let mut first_of_other = part("d1", "other", 1, "one", 29);
         first_of_other.phase = Phase::Done;
-        save_job(&database, SCOPE, &first_of_other).unwrap();
+        save_job(&database, &admit(SCOPE), &first_of_other).unwrap();
         let latest_first = earlier_parts(&database, SCOPE, "one", 1, "regrown").unwrap();
         assert_eq!(
             latest_first,
@@ -998,7 +1048,7 @@ mod tests {
         };
         save_parts(
             &database,
-            SCOPE,
+            &admit(SCOPE),
             &[
                 (part("p1", 1, Phase::Retrieving), Vec::new()),
                 (part("p2", 2, Phase::Retrieving), Vec::new()),
@@ -1006,10 +1056,10 @@ mod tests {
         )
         .unwrap();
         // the listener stops the second part while the first reads the list
-        save_job(&database, SCOPE, &part("p2", 2, Phase::Stopped)).unwrap();
+        save_job(&database, &admit(SCOPE), &part("p2", 2, Phase::Stopped)).unwrap();
         let saved = save_parts(
             &database,
-            SCOPE,
+            &admit(SCOPE),
             &[
                 (part("p1", 1, Phase::Matching), vec![entry(0, "one", false)]),
                 (
@@ -1037,10 +1087,10 @@ mod tests {
     fn a_decision_reads_back_whole_and_an_older_matchers_doubts_are_asked_again() {
         let dir = tempfile::tempdir().unwrap();
         let database = Database::at(dir.path().join("state.sqlite"));
-        save_job(&database, SCOPE, &job("a", Phase::Saving, true)).unwrap();
+        save_job(&database, &admit(SCOPE), &job("a", Phase::Saving, true)).unwrap();
         save_entries(
             &database,
-            SCOPE,
+            &admit(SCOPE),
             "a",
             &[entry(0, "one", true), entry(1, "two", false)],
         )
@@ -1071,7 +1121,7 @@ mod tests {
             candidate("other", Upload::Song),
         ];
         doubted.matcher = Some(1);
-        save_outcome(&database, SCOPE, "a", &doubted).unwrap();
+        save_outcome(&database, &admit(SCOPE), "a", &doubted).unwrap();
 
         let read = entries(&database, "a").unwrap();
         assert_eq!(read[1].outcome, EntryOutcome::Ambiguous);
@@ -1083,18 +1133,30 @@ mod tests {
 
         // a job still under way is left alone, and so is an entry of the current matcher
         assert!(
-            reopen(&database, SCOPE, 2, "playlist-of-a")
+            reopen(&database, &admit(SCOPE), 2, "playlist-of-a")
                 .unwrap()
                 .is_empty()
         );
-        save_job(&database, SCOPE, &job("a", Phase::NeedsAttention, true)).unwrap();
+        save_job(
+            &database,
+            &admit(SCOPE),
+            &job("a", Phase::NeedsAttention, true),
+        )
+        .unwrap();
         assert!(
-            reopen(&database, SCOPE, 1, "playlist-of-a")
+            reopen(&database, &admit(SCOPE), 1, "playlist-of-a")
                 .unwrap()
                 .is_empty()
         );
-        assert!(reopen(&database, SCOPE, 2, "elsewhere").unwrap().is_empty());
-        assert_eq!(reopen(&database, SCOPE, 2, "playlist-of-a").unwrap(), ["a"]);
+        assert!(
+            reopen(&database, &admit(SCOPE), 2, "elsewhere")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reopen(&database, &admit(SCOPE), 2, "playlist-of-a").unwrap(),
+            ["a"]
+        );
         let reopened = jobs(&database, SCOPE).unwrap();
         assert_eq!(reopened[0].phase, Phase::Matching);
         // a second look ends quietly, even after a restart
@@ -1109,7 +1171,12 @@ mod tests {
     fn a_review_choice_is_written_with_what_it_teaches_and_a_skip_is_kept_apart() {
         let dir = tempfile::tempdir().unwrap();
         let database = Database::at(dir.path().join("state.sqlite"));
-        save_job(&database, SCOPE, &job("a", Phase::NeedsAttention, true)).unwrap();
+        save_job(
+            &database,
+            &admit(SCOPE),
+            &job("a", Phase::NeedsAttention, true),
+        )
+        .unwrap();
         let mut source = SourceRecording::new(1, "Song");
         source.id = Some(music::import::RecordingId::new(SourceKind::Spotify, "s1"));
         let mut doubted = entry(1, "best", false);
@@ -1119,7 +1186,7 @@ mod tests {
         skipped.outcome = EntryOutcome::Skipped;
         save_entries(
             &database,
-            SCOPE,
+            &admit(SCOPE),
             "a",
             &[entry(0, "one", true), doubted.clone(), skipped],
         )
@@ -1135,7 +1202,7 @@ mod tests {
         let mut running = job("b", Phase::Matching, true);
         running.playlist = "playlist-of-a".to_owned();
         running.started_at = 2;
-        save_job(&database, SCOPE, &running).unwrap();
+        save_job(&database, &admit(SCOPE), &running).unwrap();
         assert!(latest(&database, SCOPE, "playlist-of-a").unwrap().is_none());
 
         let candidate = |id: &str| {
@@ -1151,7 +1218,7 @@ mod tests {
         resolved.written = true;
         resolve(
             &database,
-            SCOPE,
+            &admit(SCOPE),
             "a",
             &resolved,
             &super::super::review::decisions(Some(&best), &chosen),
