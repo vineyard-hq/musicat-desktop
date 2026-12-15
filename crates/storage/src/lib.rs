@@ -145,6 +145,57 @@ const SCHEMA: &str = "
         key TEXT PRIMARY KEY,
         destination TEXT NOT NULL,
         at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS import_jobs (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        source_kind TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        list_kind TEXT NOT NULL,
+        source TEXT NOT NULL,
+        name TEXT NOT NULL,
+        artwork TEXT,
+        expected INTEGER,
+        completeness TEXT NOT NULL,
+        part INTEGER NOT NULL DEFAULT 1,
+        playlist_id TEXT NOT NULL,
+        created INTEGER NOT NULL DEFAULT 0,
+        phase TEXT NOT NULL,
+        halt TEXT,
+        matcher INTEGER NOT NULL DEFAULT 0,
+        started_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS import_jobs_scope
+        ON import_jobs (scope, started_at);
+    CREATE INDEX IF NOT EXISTS import_jobs_source
+        ON import_jobs (scope, source_kind, source_id);
+    CREATE TABLE IF NOT EXISTS import_entries (
+        job TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        original TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        pick TEXT,
+        doubts TEXT,
+        written INTEGER NOT NULL DEFAULT 0,
+        matcher INTEGER,
+        PRIMARY KEY (job, position)
+    );
+    CREATE TABLE IF NOT EXISTS import_alternatives (
+        job TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        rank INTEGER NOT NULL,
+        track TEXT NOT NULL,
+        PRIMARY KEY (job, position, rank)
+    );
+    CREATE TABLE IF NOT EXISTS import_decisions (
+        scope TEXT NOT NULL,
+        source_key TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        verdict INTEGER NOT NULL,
+        track TEXT NOT NULL,
+        decided_at INTEGER NOT NULL,
+        PRIMARY KEY (scope, source_key, track_id)
     );";
 
 #[derive(Clone)]
