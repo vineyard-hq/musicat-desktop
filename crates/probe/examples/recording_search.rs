@@ -62,7 +62,12 @@ async fn main() -> Result<()> {
         .chain(&videos)
         .take(4)
         .filter_map(|hit| hit.track.id.as_ref()?.provider())
-        .chain(std::env::var("MISSING").ok().as_deref().map(|_| "xxxxxxxxxxx"))
+        .chain(
+            std::env::var("MISSING")
+                .ok()
+                .as_deref()
+                .map(|_| "xxxxxxxxxxx"),
+        )
         .collect();
     let turn = youtube.turn().await;
     let known = search.tracks(&ids).await?;
