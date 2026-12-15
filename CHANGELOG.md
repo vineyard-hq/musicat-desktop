@@ -147,6 +147,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Stopping, skipping or seeking a YouTube Music song that waits on a stalled connection now takes effect at once, and a YouTube Music song whose connection breaks is reported as failed instead of ending early.
 - Pausing while a song waits on a slow connection now pauses at once and stays paused when the output device changes or the app reconnects.
 - A song whose connection breaks partway through while paused now waits for you to press play before moving on.
+- On a see-through window, the visualizer band no longer darkens and then jumps as the fullscreen player opens.
+- The player bar's controls no longer jump a pixel as the fullscreen player opens in a narrow window.
 - Password fields no longer copy or cut their text to the clipboard.
 - History offers Try again when it cannot load.
 - Opening another album or playlist no longer keeps the filter text from the last one.
