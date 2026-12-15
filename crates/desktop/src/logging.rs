@@ -7,7 +7,7 @@ use env_logger::{Env, Logger, Target};
 use log::{Log, Metadata, Record};
 
 const CONSOLE: &str = "warn,symphonia=error,lofty=error,discord_rich_presence=error";
-const DISK: &str = "warn,symphonia=error,lofty=error,discord_rich_presence=error,musicat=debug,musicat::memory=info,ui=debug,music=debug,sound=debug,engine=debug,youtube=debug,soundcloud=debug,musicat=debug,artwork=debug,identity=debug,state::account=info,local=debug,scrobble=debug,lyrics=debug,lyric_sources=debug,ytmusic=debug,state::ahead=debug,state::potoken=debug,state::lyrics=debug,state::listening=debug,state::playback=debug,state::ai_filter=info,logic::lyrics=debug,webview=debug,gpui::window=info,gpui::window::a11y=warn";
+const DISK: &str = "warn,symphonia=error,lofty=error,discord_rich_presence=error,musicat=debug,musicat::memory=info,ui=debug,music=debug,sound=debug,engine=debug,youtube=debug,soundcloud=debug,musicat=debug,artwork=debug,identity=debug,state::account=info,local=debug,scrobble=debug,lyrics=debug,lyric_sources=debug,ytmusic=debug,state::ahead=debug,state::potoken=debug,state::lyrics=debug,state::listening=debug,state::playback=debug,state::ai_filter=info,state::imports=info,logic::lyrics=debug,webview=debug,gpui::window=info,gpui::window::a11y=warn";
 const FILTER: &str = "MUSICAT_LOG";
 const PREVIOUS: &str = "musicat.log.1";
 const LIMIT: u64 = 16 * 1024 * 1024;
@@ -203,4 +203,23 @@ fn append(path: &Path) -> Option<File> {
 fn rotate(path: &Path) {
     let Some(folder) = path.parent() else { return };
     let _ = fs::rename(path, folder.join(PREVIOUS));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether the log file's filter writes a line of `level` from `target`.
+    fn written(target: &str, level: log::Level) -> bool {
+        let logger = env_logger::Builder::new().parse_filters(DISK).build();
+        logger.enabled(&Metadata::builder().target(target).level(level).build())
+    }
+
+    #[test]
+    fn the_log_file_keeps_what_an_import_left_out() {
+        // each song an import leaves out is logged at info, which the file has to keep
+        assert!(written("state::imports", log::Level::Info));
+        assert!(written("state::imports::second_look", log::Level::Info));
+        assert!(!written("state::imports", log::Level::Debug));
+    }
 }

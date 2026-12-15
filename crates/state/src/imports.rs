@@ -1661,6 +1661,7 @@ async fn stopped(
     cx: &mut AsyncApp,
 ) -> std::result::Result<(), Halt> {
     job.phase = Phase::Stopped;
+    log_left_out(job, entries);
     save_job(run, job).await?;
     publish(job, entries, this, cx)
 }
@@ -2877,8 +2878,9 @@ fn stays(job: &Job) -> bool {
     }
 }
 
-/// Logs each row of a finished job that did not go into its playlist, with why, so a playlist
-/// shorter than its list can be explained from the log alone.
+/// Logs each row of a finished or stopped job that did not go into its playlist, with why, so a
+/// playlist shorter than its list can be explained from the log alone. The lines are at info,
+/// which the log file keeps for `state::imports`.
 fn log_left_out(job: &Job, entries: &[Entry]) {
     for entry in entries.iter().filter(|entry| !entry.written) {
         let why = match entry.outcome {
@@ -2889,6 +2891,8 @@ fn log_left_out(job: &Job, entries: &[Entry]) {
             EntryOutcome::Refused => "the account would not take it".to_owned(),
             EntryOutcome::Full => "the playlist was full".to_owned(),
             EntryOutcome::Skipped => "the listener skipped it".to_owned(),
+            // a stopped import leaves the rest of the list undecided, which needs no line each
+            EntryOutcome::Pending if job.phase == Phase::Stopped => continue,
             EntryOutcome::Pending => "it was never decided".to_owned(),
             EntryOutcome::Confident | EntryOutcome::Earlier => continue,
         };
