@@ -5014,28 +5014,41 @@ server_side_decorations = true
         assert_eq!(after.page_width(), PageWidth::Wide);
     }
 
-    #[test]
-    fn a_background_image_keeps_its_own_transparency_apart_from_the_desktops() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
-        fs::write(
-            &path,
-            r#"{"appearance": {"transparent": false, "transparency": 0.15,
-                "background_image": "picture.png", "background_image_transparency": 0.4}}"#,
-        )
-        .unwrap();
+    /// Settings loaded from an empty folder, as on a first launch, in whichever file they keep.
+    fn first_launch(root: &tempfile::TempDir) -> AppSettings {
+        let path = root.path().join(settings_path().file_name().unwrap());
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
-        let backed = AppSettings::load_from(path.clone(), store);
+        AppSettings::load_from(path, store)
+    }
+
+    #[gpui::test]
+    fn a_background_image_keeps_its_own_transparency_apart_from_the_desktops(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let settings = cx.new(|_| first_launch(&root));
+        settings.update(cx, |settings, cx| {
+            settings.set_transparency(0.15, cx);
+            settings.set_background_image(Some(PathBuf::from("picture.png")), cx);
+            assert_eq!(settings.background_image(), Some(Path::new("picture.png")));
+            assert_eq!(settings.transparency(), ui::WALLPAPER_TRANSPARENCY);
+            settings.set_transparency(0.4, cx);
+            assert!(matches!(settings.save_now(cx), SettingsSave::Complete));
+        });
+
+        // A fresh launch reads back what the save wrote.
+        let backed = first_launch(&root);
         assert_eq!(backed.background_image(), Some(Path::new("picture.png")));
         assert!(backed.transparent());
         assert_eq!(backed.transparency(), 0.4);
 
-        // Write what a save would write, then load again as a fresh launch does.
-        let mut values = backed.values;
-        values.appearance.background_image = None;
-        fs::write(&path, serde_json::to_vec(&values).unwrap()).unwrap();
-        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
-        let plain = AppSettings::load_from(path, store);
+        settings.update(cx, |settings, cx| {
+            settings.set_background_image(None, cx);
+            assert!(matches!(settings.save_now(cx), SettingsSave::Complete));
+        });
+        let plain = first_launch(&root);
         assert_eq!(plain.background_image(), None);
         assert!(!plain.transparent());
         assert_eq!(plain.transparency(), 0.15);
@@ -5044,15 +5057,15 @@ server_side_decorations = true
     #[test]
     fn a_fully_opaque_background_image_leaves_the_window_fills_whole() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("settings.json");
-        fs::write(
-            &path,
-            r#"{"appearance": {"transparent": true, "background_image": "picture.gif",
-                "background_image_transparency": 0}}"#,
-        )
-        .unwrap();
-        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
-        let settings = AppSettings::load_from(path, store);
+        let mut settings = first_launch(&root);
+        let appearance = &mut settings.values.appearance;
+        appearance.transparent = true;
+        appearance.background_image = Some(PathBuf::from("picture.gif"));
+        appearance.background_image_transparency = 0.2;
+        assert_eq!(settings.background_image(), Some(Path::new("picture.gif")));
+        assert!(settings.transparent());
+
+        settings.values.appearance.background_image_transparency = 0.;
         assert!(!settings.transparent());
     }
 
