@@ -162,6 +162,8 @@ pub struct Button {
     hidden_until_hover: Option<(SharedString, bool)>,
     /// Whether Tab stops on the button, see [`Button::reachable`].
     reachable: bool,
+    /// The focus handle a reachable button holds, see [`Button::focus`].
+    focus: Option<gpui::FocusHandle>,
 }
 
 impl Button {
@@ -209,6 +211,7 @@ impl Button {
             unannounced: false,
             hidden_until_hover: None,
             reachable: false,
+            focus: None,
         }
     }
 
@@ -444,6 +447,14 @@ impl Button {
         self
     }
 
+    /// Makes a reachable button hold `handle`, so its owner can give the focus back to it, as
+    /// a part that opened from the button does when Escape closes it. The handle has to be a
+    /// tab stop of its own.
+    pub fn focus(mut self, handle: &gpui::FocusHandle) -> Self {
+        self.focus = Some(handle.clone());
+        self
+    }
+
     /// Blurs whatever the hover and press fills float over. Only for buttons
     /// that sit on real content, like the fullscreen transport over the ambient
     /// background. Anywhere else the backdrop is flat paint and the blur buys
@@ -601,6 +612,7 @@ impl RenderOnce for Button {
             unannounced,
             hidden_until_hover,
             reachable,
+            focus,
         } = self;
         // a button with a tooltip of its own keeps a cut-short label from raising a second one
         let tipped = tooltip.is_some() || reason.is_some();
@@ -1189,9 +1201,12 @@ impl RenderOnce for Button {
                     spread_radius: FOCUS_RING,
                     inset: false,
                 };
-                this.focusable()
-                    .tab_stop(true)
-                    .focus_visible(move |style| style.shadow(vec![ring]))
+                match focus {
+                    Some(handle) => this.track_focus(&handle),
+                    None => this.focusable(),
+                }
+                .tab_stop(true)
+                .focus_visible(move |style| style.shadow(vec![ring]))
             })
             .when(interactive, |this| {
                 this.when_some(on_click, |this, handler| {
