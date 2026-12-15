@@ -40,6 +40,17 @@ pub fn drop_into(bounds: Bounds<Pixels>, position: Point<Pixels>) -> bool {
         && position.y < bounds.bottom() - quarter
 }
 
+/// Whether the picked rows already sit in `gap`, where dropping them would change nothing. Only
+/// rows picked next to each other have such a place: every gap from the one before the first to
+/// the one after the last. Picked rows with others between them are pulled together by any drop.
+/// `picked` is in ascending order.
+pub fn picked_gap_sits(picked: &[usize], gap: usize) -> bool {
+    let (Some(&first), Some(&last)) = (picked.first(), picked.last()) else {
+        return false;
+    };
+    last >= first && picked.len() == last - first + 1 && (first..=last + 1).contains(&gap)
+}
+
 pub fn drop_marker(edge: Edge, cx: &App) -> Div {
     let line = div()
         .absolute()
@@ -175,5 +186,42 @@ impl RenderOnce for Ghost {
             .pl(self.position.x + NUDGE)
             .pt(self.position.y + NUDGE)
             .child(chip)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::picked_gap_sits;
+
+    #[test]
+    fn the_gaps_a_picked_run_already_sits_in_change_nothing() {
+        for gap in 1..=3 {
+            assert!(
+                picked_gap_sits(&[1, 2], gap),
+                "gap {gap} is where the run sits"
+            );
+        }
+        assert!(!picked_gap_sits(&[1, 2], 0));
+        assert!(!picked_gap_sits(&[1, 2], 4));
+        assert!(
+            picked_gap_sits(&[1], 1),
+            "a row dropped before itself stays"
+        );
+        assert!(picked_gap_sits(&[1], 2), "a row dropped after itself stays");
+    }
+
+    #[test]
+    fn picked_rows_apart_move_at_every_gap() {
+        for gap in 0..=4 {
+            assert!(
+                !picked_gap_sits(&[0, 2], gap),
+                "gap {gap} still pulls the picked rows together"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_picked_sits_nowhere() {
+        assert!(!picked_gap_sits(&[], 0));
     }
 }
