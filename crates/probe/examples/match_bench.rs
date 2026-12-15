@@ -198,10 +198,18 @@ async fn record(live: &Live, entries: &[Entry], answers: &PathBuf) -> Result<()>
 /// Asks every album track list in `answers` again and rewrites the file with the new answers in
 /// their places. The new answers are kept in `<ANSWERS>.albums` until the rewrite is done, so an
 /// interrupted run resumes, and the file is removed after it, so the next run asks again. The
-/// answers file is replaced whole, never left half written.
+/// answers file is replaced whole, never left half written, and a link to it is followed, so
+/// the file it names is the one replaced.
 async fn albums(live: &Live, answers: &PathBuf) -> Result<()> {
+    let answers = &fs::canonicalize(answers).context("cannot find the answers")?;
     let text = fs::read_to_string(answers).context("cannot read the answers")?;
-    let progress = answers.with_extension("albums");
+    // both are named by adding to the whole file name, so neither is ever the answers file
+    let beside = |suffix: &str| {
+        let mut name = answers.clone().into_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let progress = beside(".albums");
     let mut fresh_by_key: HashMap<RequestKey, String> = HashMap::new();
     if let Ok(done) = fs::read_to_string(&progress) {
         for line in done.lines().filter(|line| !line.trim().is_empty()) {
@@ -240,7 +248,7 @@ async fn albums(live: &Live, answers: &PathBuf) -> Result<()> {
         );
     }
     drop(file);
-    let written = answers.with_extension("jsonl.new");
+    let written = beside(".new");
     fs::write(&written, lines.join("\n") + "\n").context("cannot write the answers")?;
     fs::rename(&written, answers).context("cannot replace the answers")?;
     fs::remove_file(&progress).context("cannot remove the album progress file")
