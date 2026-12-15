@@ -159,6 +159,9 @@ trait Transport: Send + Sync {
     async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<serde_json::Value>;
     async fn expand_short_url(&self, url: Url) -> Result<Url>;
     fn remember_share_url(&self, key: ShareKey, url: String);
+    /// Waits for SoundCloud's spacing alone, before a request sent inside a turn its caller
+    /// already holds, which may not take a second slot.
+    async fn space(&self) {}
 }
 
 impl Client {
@@ -179,6 +182,10 @@ impl Transport for Client {
 
     async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<serde_json::Value> {
         self.get(path, query).await
+    }
+
+    async fn space(&self) {
+        music::pace::Host::SoundCloud.pace().space().await;
     }
 
     async fn expand_short_url(&self, url: Url) -> Result<Url> {
@@ -1072,6 +1079,8 @@ async fn hydrate_track_ids(
     }
     let probes = futures::stream::iter(missing)
         .map(|id| async move {
+            // the probes run inside a turn already held, so each is spaced without a slot
+            transport.space().await;
             let path = format!("/tracks/{id}");
             let track: WireTrack = match fetch(transport, &path, &[]).await {
                 Ok(track) => track,
@@ -1283,6 +1292,8 @@ mod tests {
         on_expand: Expander,
         requests: Mutex<Vec<String>>,
         links: Mutex<ShareUrls>,
+        /// How many requests waited for the spacing alone.
+        spaced: AtomicUsize,
     }
 
     impl StubTransport {
@@ -1294,6 +1305,7 @@ mod tests {
                 on_expand: Box::new(|url| Err(anyhow!("unexpected expand: {url}"))),
                 requests: Mutex::new(Vec::new()),
                 links: Mutex::new(ShareUrls::default()),
+                spaced: AtomicUsize::new(0),
             }
         }
 
@@ -1327,6 +1339,10 @@ mod tests {
 
         fn remember_share_url(&self, key: ShareKey, url: String) {
             self.links.lock().unwrap().insert(key, url);
+        }
+
+        async fn space(&self) {
+            self.spaced.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -2556,6 +2572,8 @@ mod tests {
                 "/tracks/13",
             ]
         );
+        // each probe of its own waits for SoundCloud's spacing
+        assert_eq!(transport.spaced.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

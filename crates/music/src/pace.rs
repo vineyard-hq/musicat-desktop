@@ -193,6 +193,14 @@ impl Pace {
         }
     }
 
+    /// Waits for the spacing alone and books the start, for a request sent inside a turn already
+    /// held, such as a lookup one request of that turn needs: it takes no slot, which the turn
+    /// may hold already, but still starts no closer than the spacing to any other.
+    pub async fn space(&self) {
+        let start = self.spacing().book(Instant::now());
+        tokio::time::sleep_until(tokio::time::Instant::from_std(start)).await;
+    }
+
     /// The spacing between request starts now.
     pub fn gap(&self) -> Duration {
         self.spacing().gap()
@@ -241,6 +249,31 @@ mod tests {
 
     fn ms(millis: u64) -> Duration {
         Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_request_inside_a_turn_is_spaced_without_a_slot_of_its_own() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let pace = Pace::new(Limits {
+                in_flight: 1,
+                per_second: 20.0,
+            });
+            // the turn books the first start, and each spacing one gap after the one before
+            let start = Instant::now();
+            let _turn = pace.turn().await;
+            // the only slot is held, so waiting for one would never end
+            tokio::time::timeout(Duration::from_secs(5), async {
+                pace.space().await;
+                pace.space().await;
+            })
+            .await
+            .expect("spacing alone never waits for a slot");
+            assert!(start.elapsed() >= ms(2 * 50 - 1));
+        });
     }
 
     #[test]
