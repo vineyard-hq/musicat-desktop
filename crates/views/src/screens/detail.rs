@@ -134,6 +134,8 @@ pub(crate) struct DetailView {
     /// across rebuilds.
     moved: Option<(usize, Vec<music::TrackId>)>,
     shown: Option<ItemId>,
+    /// An uncached page has no favorites filter until its first songs arrive.
+    filters_pending: bool,
     /// What the download button showed when the page last drew, so download progress redraws
     /// the page only when the button would change.
     download: Option<DownloadShown>,
@@ -228,6 +230,9 @@ impl DetailView {
                 this.table
                     .update(cx, |table, cx| table.delegate_mut().set_query("", cx));
                 this.toolbar.update(cx, |toolbar, cx| toolbar.clear(cx));
+                this.filters_pending = true;
+            }
+            if this.filters_pending && !detail.read(cx).tracks().is_empty() {
                 this.restore_filters(cx);
             }
             this.retune(cx);
@@ -349,6 +354,7 @@ impl DetailView {
             sorted: None,
             moved: None,
             shown: None,
+            filters_pending: false,
             download: None,
             context_menu: None,
             cover_viewer,
@@ -358,7 +364,10 @@ impl DetailView {
             sliders: Sliders::default(),
             me: me.downgrade(),
         };
-        view.restore_filters(cx);
+        view.filters_pending = view.detail.read(cx).tracks().is_empty();
+        if !view.filters_pending {
+            view.restore_filters(cx);
+        }
         view
     }
 
@@ -478,6 +487,7 @@ impl DetailView {
 
     /// Fills filter axes the storage names for the detail on show. See `LibraryView::restore`.
     fn restore_filters(&mut self, cx: &mut Context<Self>) {
+        self.filters_pending = false;
         let key = self.sort_key(cx);
         TableMemory::of(&key).restore(&self.settings, &self.table, cx);
     }
