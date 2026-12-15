@@ -59,6 +59,10 @@ pub struct Resume<O> {
     /// A queue saved without it rebuilds the order from the saved tracks.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub source: Vec<Mark>,
+    /// Where `source` starts in the collection when the collection is longer than the stretch
+    /// kept, so the saved tracks outside it can be put back where they stood.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<usize>,
     /// Legacy boundary, read only to migrate queues saved before per-song provenance.
     #[serde(skip_serializing)]
     pub manual: usize,
@@ -115,6 +119,10 @@ pub struct Stub {
     /// looked up again once restored.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub bare: bool,
+    /// Where the track stands in a collection longer than the resume's `source` keeps, for a
+    /// collection song saved outside that stretch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<usize>,
 }
 
 /// A track of a saved queue kept by its id alone, with where it came from, so a long queue stays
@@ -139,6 +147,10 @@ pub struct Mark {
     /// outside the music folder or another service's song, so it never comes back unnamed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Box<Stub>>,
+    /// Where the track stands in a collection longer than the resume's `source` keeps, as
+    /// [`Stub::ordinal`] is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<usize>,
 }
 
 impl<O> Resume<O> {
@@ -179,6 +191,7 @@ impl<O> Default for Resume<O> {
             upcoming: Vec::new(),
             later: Vec::new(),
             source: Vec::new(),
+            window: None,
             manual: 0,
         }
     }
@@ -403,6 +416,7 @@ fn stub(track: &Track) -> Option<Stub> {
         released: track.release_date,
         ai: track.meta.ai,
         bare: false,
+        ordinal: None,
     })
 }
 
@@ -439,6 +453,28 @@ fn record<'a, O: Clone + PartialEq + 'a>(
     upcoming: impl Iterator<Item = &'a Entry<O>>,
     source: &'a [Entry<O>],
 ) -> Resume<O> {
+    // the stretch of the collection around the song playing, which is what unshuffling resumes
+    let at = current
+        .and_then(|playing| {
+            source
+                .iter()
+                .position(|entry| entry.uid == playing.source_uid())
+        })
+        .unwrap_or(0);
+    let start = at
+        .saturating_sub(KEPT_LATER / 2)
+        .min(source.len().saturating_sub(KEPT_LATER));
+    let end = (start + KEPT_LATER).min(source.len());
+    // a collection song saved outside that stretch keeps where it stood
+    let outside: HashMap<&'a str, usize> = match source.len() > KEPT_LATER {
+        true => source
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index < start || *index >= end)
+            .map(|(index, entry)| (entry.uid.as_str(), index))
+            .collect(),
+        false => HashMap::new(),
+    };
     let mut origins: Vec<O> = Vec::new();
     let mut seen: HashMap<&'a str, usize> = HashMap::new();
     let mut mark = |entry: &'a Entry<O>| {
@@ -461,6 +497,7 @@ fn record<'a, O: Clone + PartialEq + 'a>(
             recommended: entry.recommended,
             occurrence,
             details: None,
+            ordinal: outside.get(entry.source_uid()).copied(),
         })
     };
     // a track no lookup can name keeps what it shows, unless it was never named itself
@@ -481,6 +518,7 @@ fn record<'a, O: Clone + PartialEq + 'a>(
         stub.occurrence = mark.occurrence;
         stub.from = mark.from;
         stub.bare = entry.bare;
+        stub.ordinal = mark.ordinal;
         Some(stub)
     };
     let past = past[past.len().saturating_sub(KEPT_PAST)..]
@@ -499,20 +537,9 @@ fn record<'a, O: Clone + PartialEq + 'a>(
         .take(KEPT_LATER)
         .filter_map(|entry| Some(marked(entry, mark(entry)?)))
         .collect();
-    // the stretch of the collection around the song playing, which is what unshuffling resumes
-    let at = current
-        .and_then(|playing| {
-            source
-                .iter()
-                .position(|entry| entry.uid == playing.source_uid())
-        })
-        .unwrap_or(0);
-    let start = at
-        .saturating_sub(KEPT_LATER / 2)
-        .min(source.len().saturating_sub(KEPT_LATER));
-    let source = source[start..]
+    let window = (source.len() > KEPT_LATER).then_some(start);
+    let source = source[start..end]
         .iter()
-        .take(KEPT_LATER)
         .filter_map(|entry| Some(marked(entry, mark(entry)?)))
         .collect();
     Resume {
@@ -526,6 +553,7 @@ fn record<'a, O: Clone + PartialEq + 'a>(
         upcoming: near,
         later,
         source,
+        window,
         manual: 0,
     }
 }
@@ -885,6 +913,8 @@ impl<O: Clone + PartialEq> Order<O> {
         let origins = resume.origins;
         // the first row of each saved occurrence, which its replays and the source point to
         let mut firsts: HashMap<usize, Entry<O>> = HashMap::new();
+        // where each saved collection song outside the kept stretch stood, by row
+        let mut ordinals: HashMap<String, usize> = HashMap::new();
         let mut place = |mut entry: Entry<O>, occurrence: Option<usize>| {
             if let Some(key) = occurrence {
                 let first = firsts.entry(key).or_insert_with(|| entry.clone());
@@ -901,12 +931,16 @@ impl<O: Clone + PartialEq> Order<O> {
             let origin = stub.from.and_then(|index| origins.get(index).cloned());
             let occurrence = stub.occurrence;
             let bare = stub.bare;
+            let ordinal = stub.ordinal;
             let entry = Entry {
                 manual,
                 recommended,
                 bare,
                 ..Entry::new(hydrate(stub), origin, kind)
             };
+            if let Some(ordinal) = ordinal {
+                ordinals.insert(entry.uid.clone(), ordinal);
+            }
             place(entry, occurrence)
         };
         self.past = resume.past.into_iter().map(&mut entry).collect();
@@ -932,7 +966,11 @@ impl<O: Clone + PartialEq> Order<O> {
         };
         for mark in resume.later {
             let occurrence = mark.occurrence;
+            let ordinal = mark.ordinal;
             let entry = place(bare(mark), occurrence);
+            if let Some(ordinal) = ordinal {
+                ordinals.insert(entry.uid.clone(), ordinal);
+            }
             self.upcoming.push_back(entry);
         }
         for entry in self.upcoming.iter_mut().take(resume.manual) {
@@ -950,8 +988,6 @@ impl<O: Clone + PartialEq> Order<O> {
                 .filter(|entry| entry.kind == QueueKind::Context)
                 .for_each(|entry| entry.origin = Some(origin.clone()));
         }
-        // a window as long as the cap may have left out collection songs the queue still holds
-        let windowed = resume.source.len() >= KEPT_LATER;
         self.source = match resume.source.is_empty() {
             // a song of the collection that was not saved on its own comes back bare
             false => resume
@@ -973,8 +1009,8 @@ impl<O: Clone + PartialEq> Order<O> {
                     .cloned(),
             ),
         };
-        if windowed {
-            self.widen_source();
+        if let Some(window) = resume.window {
+            self.widen_source(&ordinals, window);
         }
         self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
@@ -982,28 +1018,27 @@ impl<O: Clone + PartialEq> Order<O> {
         self.current().cloned()
     }
 
-    /// Puts back into `source` the collection songs the queue holds that a capped window of it
-    /// left out: the ones already heard before it, and the ones to come after it, so turning
-    /// shuffle off keeps them in the collection rather than queuing them by hand.
-    fn widen_source(&mut self) {
-        let known: HashSet<String> = self.source.iter().map(|entry| entry.uid.clone()).collect();
-        let missing = |entry: &&Entry<O>| {
-            entry.kind == QueueKind::Context
-                && !entry.recommended
-                && !entry.manual
-                && entry.replay_of.is_none()
-                && !known.contains(entry.source_uid())
-        };
-        let before: Vec<Entry<O>> = self
+    /// Puts back into `source` the collection songs the queue holds that the kept stretch of it,
+    /// starting at `window`, left out, each where it stood by `ordinals`, so turning shuffle off
+    /// keeps them in the collection rather than queuing them by hand. A row saved without its
+    /// place, as an older queue's is, stays out of the collection order rather than be guessed in.
+    fn widen_source(&mut self, ordinals: &HashMap<String, usize>, window: usize) {
+        let known: HashSet<&str> = self.source.iter().map(|entry| entry.uid.as_str()).collect();
+        let mut missing: Vec<(usize, Entry<O>)> = self
             .past
             .iter()
             .chain(self.current.as_ref())
-            .filter(missing)
-            .cloned()
+            .chain(self.upcoming.iter())
+            .filter(|entry| entry.replay_of.is_none() && !known.contains(entry.source_uid()))
+            .filter_map(|entry| Some((*ordinals.get(&entry.uid)?, entry.clone())))
             .collect();
-        let after: Vec<Entry<O>> = self.upcoming.iter().filter(missing).cloned().collect();
-        self.source.splice(0..0, before);
-        self.source.extend(after);
+        missing.sort_by_key(|(ordinal, _)| *ordinal);
+        let split = missing.partition_point(|(ordinal, _)| *ordinal < window);
+        let after = missing.split_off(split);
+        self.source
+            .splice(0..0, missing.into_iter().map(|(_, entry)| entry));
+        self.source
+            .extend(after.into_iter().map(|(_, entry)| entry));
     }
 
     /// The ids of up to `limit` tracks that came back bare from a saved queue and that `wanted`
@@ -1478,16 +1513,25 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Whether the play order differs from the collection's, which is what Reset undoes. A
     /// finished queue answers false, since nothing is playing that Reset could keep.
     pub fn reordered(&self) -> bool {
-        if self.current.is_none() {
+        if self.current.is_none() || self.source.is_empty() {
             return false;
         }
         let current = self.current.as_ref().filter(|_| self.place().is_some());
-        let sequence = self.past.iter().chain(current).chain(self.upcoming.iter());
-        // history kept short, by its cap or a restart, leaves the collection's start out
-        let shown = self.past.len() + usize::from(current.is_some()) + self.upcoming.len();
-        let start = self.source.len().saturating_sub(shown);
-
-        !self.source.is_empty() && !in_order(sequence, &self.source[start..])
+        let heard: Vec<&Entry<O>> = self.past.iter().chain(current).collect();
+        // what is still to come has to be the rest of the collection, exactly
+        let Some(end) = self.source.len().checked_sub(self.upcoming.len()) else {
+            return true;
+        };
+        let (before, tail) = self.source.split_at(end);
+        // history kept short, by its cap or a restart, may leave the collection's start out, but
+        // what was heard has to run up to where the rest begins
+        let Some(start) = before.len().checked_sub(heard.len()) else {
+            return true;
+        };
+        let leads_in = !heard.is_empty() || before.is_empty();
+        !(leads_in
+            && in_order(self.upcoming.iter(), tail)
+            && in_order(heard.into_iter(), &before[start..]))
     }
 
     /// Puts the collection back in its own order and drops what was queued by hand or
@@ -1517,6 +1561,8 @@ impl<O: Clone + PartialEq> Order<O> {
             .count();
         let tracks = tracks.into_iter().filter(included);
         self.consumed.clear();
+        // a new collection replaces the queue, where Reset and a repeat rebuild the same one
+        self.replaced = self.replaced.wrapping_add(1);
         self.fill(tagged(tracks, origin, QueueKind::Context).collect(), index)
     }
 
@@ -1542,7 +1588,6 @@ impl<O: Clone + PartialEq> Order<O> {
             past.clear();
         }
         self.past = past;
-        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
         self.current().cloned()
@@ -1568,7 +1613,6 @@ impl<O: Clone + PartialEq> Order<O> {
             past.clear();
         }
         self.past = past;
-        self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
         self.current().cloned()
@@ -3075,6 +3119,83 @@ mod tests {
         assert!(!revived.reordered());
         revived.move_upcoming_to_gap(0, 2);
         assert!(revived.reordered());
+    }
+
+    #[test]
+    fn a_deletion_ahead_of_a_hand_queued_song_is_a_reorder() {
+        let mut order = super::Order::new(false);
+        order.start(
+            vec![track("a"), track("b"), track("c")],
+            0,
+            Some("playlist"),
+        );
+        order.insert([track("manual")], None, super::QueuePlacement::Next);
+        order.advance();
+        assert!(!order.reordered());
+
+        order.remove(super::QueuePosition::Past(0));
+        order.remove(super::QueuePosition::Upcoming(0));
+
+        assert_eq!(order.current().map(|t| t.name.as_str()), Some("manual"));
+        assert!(order.upcoming().map(|t| t.name.as_str()).eq(["c"]));
+        assert!(order.reordered());
+    }
+
+    #[test]
+    fn a_reset_keeps_the_queue_it_rebuilds() {
+        let mut order = super::Order::new(false);
+        order.start(
+            vec![track("a"), track("b"), track("c")],
+            0,
+            Some("playlist"),
+        );
+        let replacements = order.replacements();
+        order.move_upcoming_to_gap(0, 2);
+        order.reset();
+        assert_eq!(order.replacements(), replacements);
+        order.start(vec![track("d")], 0, Some("other"));
+        assert_ne!(order.replacements(), replacements);
+    }
+
+    #[test]
+    fn songs_outside_a_saved_collection_stretch_unshuffle_where_they_stood() {
+        let count = super::KEPT_LATER + 10;
+        let tracks: Vec<Track> = (0..count).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        // the last song plays, so the kept stretch leaves the collection's start out
+        order.start(tracks, count - 1, Some("playlist"));
+        order.set_shuffle(true);
+
+        let mut revived = super::Order::new(true);
+        revived.revive(order.record("test").unwrap());
+
+        let ids: Vec<_> = revived.source.iter().map(|e| e.track.id.clone()).collect();
+        let expected: Vec<_> = (0..count)
+            .map(|index| Some(TrackId::from(index.to_string().as_str())))
+            .collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn songs_saved_without_their_place_stay_out_of_the_collection_order() {
+        let count = super::KEPT_LATER + 10;
+        let tracks: Vec<Track> = (0..count).map(|index| track(&index.to_string())).collect();
+        let mut order = super::Order::new(false);
+        order.start(tracks, count - 1, Some("playlist"));
+        order.set_shuffle(true);
+        let mut resume = order.record("test").unwrap();
+        // an older save kept no places
+        for stub in resume.past.iter_mut().chain(resume.upcoming.iter_mut()) {
+            stub.ordinal = None;
+        }
+        for mark in &mut resume.later {
+            mark.ordinal = None;
+        }
+
+        let mut revived = super::Order::new(true);
+        revived.revive(resume);
+
+        assert_eq!(revived.source.len(), super::KEPT_LATER);
     }
 
     #[test]

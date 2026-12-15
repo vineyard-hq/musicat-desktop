@@ -510,6 +510,7 @@ fn sync_stub(track: Track) -> Option<Stub> {
         released: track.release_date,
         ai: track.meta.ai,
         bare: false,
+        ordinal: None,
     })
 }
 
