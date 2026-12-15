@@ -1,25 +1,55 @@
 //! What the New playlist dialog draws of a list to import: its card, the card's stand-in while
 //! the list is looked up, and the notice that says why it cannot be imported.
 
+use std::rc::Rc;
+
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{App, Div, SharedString, StyleRefinement, Window, div};
+use gpui::{App, Div, FontWeight, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use music::import::{ListKind, SourceKind};
 use state::{Found, ImportFileFormat, ImportProblem};
-use ui::{ActiveTheme as _, Artwork, Label, Notice, PinKind, Skeleton, Text};
+use ui::{
+    ActiveTheme as _, Artwork, Button, ClippedText, InfoCard, Label, Notice, PinKind, Skeleton,
+    Spinner, Text,
+};
 
-/// The card of a list ready to import: its artwork, its name, where it comes from and how many
-/// songs it holds, with a line when it goes into more than one playlist or was imported before.
+/// What clearing a chosen file calls.
+type Clear = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The card of a list ready to import, framed as a quiet surface inside the dialog: its artwork,
+/// its name on one line, where it comes from and how many songs it holds, with a note when it goes
+/// into more than one playlist, leaves some of a file out or was imported before.
 #[derive(IntoElement)]
 pub(crate) struct ImportCard {
     base: Div,
     found: Found,
+    earlier_name: Option<String>,
+    clear: Option<Clear>,
 }
 
 impl ImportCard {
     pub fn new(found: Found) -> Self {
-        Self { base: div(), found }
+        Self {
+            base: div(),
+            found,
+            earlier_name: None,
+            clear: None,
+        }
+    }
+
+    /// The name of the playlist an earlier import of this list made, which the note about that
+    /// import names.
+    pub fn earlier_name(mut self, name: Option<String>) -> Self {
+        self.earlier_name = name;
+        self
+    }
+
+    /// Draws a button at the card's end that puts the chosen file away and calls `handler`, for
+    /// a card that shows a file rather than a link.
+    pub fn on_clear(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.clear = Some(Rc::new(handler));
+        self
     }
 }
 
@@ -31,8 +61,14 @@ impl Styled for ImportCard {
 
 impl RenderOnce for ImportCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { base, found } = self;
-        let theme = cx.theme();
+        let Self {
+            mut base,
+            found,
+            earlier_name,
+            clear,
+        } = self;
+        let theme = *cx.theme();
+        let overrides = std::mem::take(base.style());
         let preview = &found.preview;
         let service = service_name(preview.kind);
         let line = match (&found.file, preview.expected) {
@@ -62,7 +98,10 @@ impl RenderOnce for ImportCard {
             None => line,
         };
         let parts = (found.parts > 1).then(|| t!("playlist-import-parts", count = found.parts));
-        let earlier = found.earlier.map(|_| t!("playlist-import-earlier"));
+        let earlier = found.earlier.map(|_| match &earlier_name {
+            Some(name) => t!("playlist-import-earlier-named", name = name.as_str()),
+            None => t!("playlist-import-earlier"),
+        });
         let from = found
             .file
             .as_ref()
@@ -72,22 +111,42 @@ impl RenderOnce for ImportCard {
             .file
             .as_ref()
             .filter(|file| file.left_out > 0)
-            .map(|file| t!("playlist-import-left-out", count = file.left_out));
+            .map(|file| {
+                t!(
+                    "playlist-import-left-out",
+                    format = format_key(file.format),
+                    count = file.left_out
+                )
+            });
         let spoken = [
             Some(preview.name.clone().into()),
             Some(line.clone()),
             from.clone(),
-            parts.clone(),
-            left_out.clone(),
         ]
         .into_iter()
         .flatten()
         .collect::<Vec<SharedString>>()
         .join(", ");
-        let note = |text: SharedString| {
-            Label::new(text)
-                .text_size(theme.text(Text::Small))
+        let small = theme.text(Text::Small);
+        let detail = |text: SharedString| {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(small)
                 .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        // each note is read on its own, after the card it belongs to
+        let note = |id: &'static str, icon: &'static str, text: SharedString| {
+            Label::new(text)
+                .icon(icon)
+                .text_size(small)
+                .text_color(theme.muted_foreground)
+                .spoken(id)
+        };
+        let artwork = match found.file.is_some() {
+            true => "icons/file-music.svg",
+            false => PinKind::Playlist.icon(),
         };
 
         let card = div()
@@ -97,11 +156,12 @@ impl RenderOnce for ImportCard {
             .flex()
             .items_center()
             .gap(theme.metrics.pad)
+            .min_w_0()
             .child(
                 Artwork::new(preview.artwork.clone())
-                    .size(theme.metrics.cover)
+                    .size(theme.metrics.list_row)
                     .corner_radius(theme.radius)
-                    .fallback(PinKind::Playlist.icon())
+                    .fallback(artwork)
                     .flex_none(),
             )
             .child(
@@ -111,21 +171,51 @@ impl RenderOnce for ImportCard {
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .child(Label::new(preview.name.clone()).title())
-                    .child(note(line))
-                    .when_some(from, |column, from| column.child(note(from))),
-            );
-        base.flex()
-            .flex_col()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme.text(Text::Body))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(ClippedText::new("import-preview-name", preview.name.clone())),
+                    )
+                    .child(detail(line))
+                    .when_some(from, |column, from| column.child(detail(from))),
+            )
+            .when_some(clear, |row, clear| {
+                row.child(
+                    Button::new("import-clear-file")
+                        .ghost()
+                        .small()
+                        .reachable()
+                        .icon("icons/x.svg")
+                        .tooltip("playlist-import-clear-file")
+                        .flex_none()
+                        .on_click(move |_, window, cx| clear(window, cx)),
+                )
+            });
+        let mut framed = InfoCard::new(SharedString::default())
+            .untitled()
+            .p(theme.metrics.pad * 1.5)
             .gap_2()
             .child(card)
-            .when_some(left_out, |column, left_out| column.child(note(left_out)))
-            .when_some(parts, |column, parts| column.child(note(parts)))
-            .when_some(earlier, |column, earlier| column.child(note(earlier)))
+            .when_some(left_out, |column, left_out| {
+                column.child(note("import-left-out", "icons/triangle-alert.svg", left_out))
+            })
+            .when_some(parts, |column, parts| {
+                column.child(note("import-parts", "icons/info.svg", parts))
+            })
+            .when_some(earlier, |column, earlier| {
+                column.child(note("import-earlier", "icons/info.svg", earlier))
+            });
+        framed.style().refine(&overrides);
+        base.child(framed)
     }
 }
 
-/// The card's stand-in while the list is looked up.
+/// The card's stand-in while the list is looked up: the same frame with grey blocks where the
+/// artwork and the words will be, and the words "Reading the list…" beside a spinner.
 #[derive(IntoElement)]
 pub(crate) struct ImportCardLoading {
     base: Div,
@@ -145,30 +235,53 @@ impl Styled for ImportCardLoading {
 
 impl RenderOnce for ImportCardLoading {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.theme();
+        let theme = *cx.theme();
         let line = theme.text(Text::Small);
-        self.base
-            .id("import-reading")
-            .role(Role::Status)
-            .aria_label(t!("playlist-import-reading"))
-            .flex()
-            .items_center()
-            .gap(theme.metrics.pad)
-            .child(
-                Skeleton::new()
-                    .size(theme.metrics.cover)
-                    .rounded(theme.radius)
-                    .flex_none(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .gap_2()
-                    .child(Skeleton::new().h(line).w_2_3().rounded(theme.radius))
-                    .child(Skeleton::new().h(line).w_1_3().rounded(theme.radius)),
-            )
+        let reading = t!("playlist-import-reading");
+        self.base.child(
+            InfoCard::new(SharedString::default())
+                .untitled()
+                .p(theme.metrics.pad * 1.5)
+                .child(
+                    div()
+                        .id("import-reading")
+                        .role(Role::Status)
+                        .aria_label(reading.clone())
+                        .flex()
+                        .items_center()
+                        .gap(theme.metrics.pad)
+                        .child(
+                            Skeleton::new()
+                                .size(theme.metrics.list_row)
+                                .rounded(theme.radius)
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .child(Skeleton::new().h(line).w_2_3().rounded(theme.radius))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(Spinner::new("import-reading-spinner"))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(line)
+                                                .text_color(theme.muted_foreground)
+                                                .child(reading),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
     }
 }
 
