@@ -15,6 +15,10 @@ pub const AGENT: &str = concat!(
 );
 /// The least time between two MusicBrainz requests of this process.
 pub const SPACING: Duration = Duration::from_secs(1);
+/// The longest one busy answer holds the process back. A caller asked to wait longer gives up
+/// on its own request instead, so one `Retry-After: 3600` never stalls scrobbling, covers and
+/// imports for an hour.
+pub const LONGEST_HOLD: Duration = Duration::from_secs(20);
 
 /// When the next MusicBrainz request of this process may start.
 static NEXT: Mutex<Option<Instant>> = Mutex::const_new(None);
@@ -33,13 +37,18 @@ pub async fn turn() {
 }
 
 /// Holds every MusicBrainz request of this process back for `wait`, as a `Retry-After` or a 503
-/// asks. A hold never brings the next slot forward.
+/// asks, for [`LONGEST_HOLD`] at most. A hold never brings the next slot forward.
 pub async fn hold(wait: Duration) {
     let mut next = NEXT.lock().await;
-    let due = Instant::now() + wait.max(SPACING);
+    let due = Instant::now() + held(wait);
     if next.is_none_or(|booked| booked < due) {
         *next = Some(due);
     }
+}
+
+/// How long a hold asking for `wait` lasts: at least the spacing, at most [`LONGEST_HOLD`].
+fn held(wait: Duration) -> Duration {
+    wait.clamp(SPACING, LONGEST_HOLD)
 }
 
 #[cfg(test)]
@@ -50,6 +59,13 @@ mod tests {
     fn the_agent_names_the_app_and_its_site() {
         assert!(AGENT.starts_with("MusicatDesktop/"));
         assert!(AGENT.ends_with(" ( https://musicat.studio )"));
+    }
+
+    #[test]
+    fn a_hold_lasts_between_the_spacing_and_the_longest_hold() {
+        assert_eq!(held(Duration::ZERO), SPACING);
+        assert_eq!(held(Duration::from_secs(3)), Duration::from_secs(3));
+        assert_eq!(held(Duration::from_secs(3600)), LONGEST_HOLD);
     }
 
     #[tokio::test]
