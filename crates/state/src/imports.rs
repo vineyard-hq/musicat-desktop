@@ -965,6 +965,12 @@ impl Imports {
         self.jobs[index].stop_asked = true;
         let id = self.jobs[index].id.clone();
         self.keep_stop(id, cx);
+        // the saved jobs are being read, and may hold this one as it was before Stop, so it
+        // stays listed as stopped for the read to take in, and is settled once it is in
+        if self.load_task.is_some() {
+            cx.notify();
+            return;
+        }
         if index == 0 && self.run_task.is_some() {
             // the run ends itself: nothing more goes out, a request already out is let finish
             // and what it may have changed is read back, and only then does the next import
@@ -1183,12 +1189,7 @@ impl Imports {
                         if !jobs.is_empty() {
                             log::info!("imports: an earlier run left {} to finish", jobs.len());
                         }
-                        // an import accepted while the read went on may be in it or not yet
-                        for job in std::mem::take(&mut this.jobs) {
-                            if !jobs.iter().any(|kept| kept.id == job.id) {
-                                jobs.push(job);
-                            }
-                        }
+                        merge_loaded(&mut jobs, std::mem::take(&mut this.jobs));
                         this.jobs = jobs;
                         this.run(cx);
                     }
@@ -2773,6 +2774,18 @@ fn further_parts(
         .collect()
 }
 
+/// Takes the jobs accepted while the saved ones were read into `loaded`: each may be in the read
+/// or not yet, and one the listener stopped meanwhile stays stopped, even when the read holds it
+/// as it was before.
+fn merge_loaded(loaded: &mut Vec<Job>, held: Vec<Job>) {
+    for job in held {
+        match loaded.iter_mut().find(|kept| kept.id == job.id) {
+            Some(kept) => kept.stop_asked |= job.stop_asked,
+            None => loaded.push(job),
+        }
+    }
+}
+
 /// The playlist `earlier` names for `part`.
 fn earlier_playlist(earlier: &[(u32, String)], part: u32) -> Option<String> {
     earlier
@@ -3410,6 +3423,19 @@ mod tests {
         assert!(made_on_stop(Err(Halt::Wait)));
         assert!(made_on_stop(Err(Halt::Retry)));
         assert!(!made_on_stop(Err(Halt::Fail(Failure::Gone))));
+    }
+
+    #[test]
+    fn a_job_stopped_while_the_saved_ones_are_read_stays_stopped() {
+        let mut loaded = vec![job(1, "one"), job(2, "two")];
+        let mut stopped = job(2, "two");
+        stopped.stop_asked = true;
+        merge_loaded(&mut loaded, vec![stopped, job(3, "three")]);
+        let asked: Vec<(u32, bool)> = loaded
+            .iter()
+            .map(|job| (job.part, job.stop_asked))
+            .collect();
+        assert_eq!(asked, [(1, false), (2, true), (3, false)]);
     }
 
     #[test]
