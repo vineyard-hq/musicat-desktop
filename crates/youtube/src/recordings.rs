@@ -106,8 +106,10 @@ impl RecordingSearch for Recordings {
         for chunk in ids.chunks(QUEUE_IDS) {
             match self.queue(chunk).await {
                 Ok(listed) => tracks.extend(listed),
+                // a lone id YouTube no longer knows is left out, as it is from a batch
+                Err(error) if chunk.len() == 1 && unknown(&error) => {}
                 // one id YouTube no longer knows refuses the whole batch, so each is asked alone
-                Err(error) if chunk.len() > 1 && unknown(&error) => {
+                Err(error) if unknown(&error) => {
                     for id in chunk {
                         match self.queue(std::slice::from_ref(id)).await {
                             Ok(listed) => tracks.extend(listed),
