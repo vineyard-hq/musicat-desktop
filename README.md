@@ -19,7 +19,7 @@
 | macOS | Install Xcode and [Rust](https://rustup.rs/). |
 | Linux | Run `nix develop` in the repository root to load Rust and the native dependencies. |
 
-From the repository root, run
+Run Musicat from the repository root.
 
 ```sh
 cargo run --locked --release --package musicat-desktop
@@ -46,9 +46,7 @@ install WebKitGTK to use the in-app browser or paste cookies instead.
 
 ## Contributing
 
-Read the [contributing guide](.github/CONTRIBUTING.md), then see the
-[desktop architecture](docs/ARCHITECTURE.md) and [build and test commands](AGENTS.md#building-and-checks).
-For language support, see [translation coverage](docs/TRANSLATIONS.md).
+[Contributing guide](.github/CONTRIBUTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Build and test](AGENTS.md#building-and-checks) · [Translations](docs/TRANSLATIONS.md)
 
 ## License
 

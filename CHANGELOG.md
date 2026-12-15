@@ -46,8 +46,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With Apple Music, a Home shelf that has more to show, such as Recently Played, opens in full from its title.
 - Copy a cover's image address from the full-size cover view.
 - Rearrange the title bar, sidebar and player bar: right-click the title bar and pick Customize panels, then drag buttons between the bars, back onto the page to remove them, or in from the page to add new ones like Equalizer, Quick search and Members.
-- Turn on Open at login in Settings → General to have Sonora start when you log in to your computer.
-- Pick the small picture on your Discord status: the service the song came from, the artist's picture or Sonora's icon. Click the badge on the status preview under Settings → Discord to choose.
+- Start Musicat automatically from Settings → General → Open at login.
 - Long song lists mark the playing song on the scrollbar while it is off screen, and clicking the mark scrolls to it.
 - Turn off Show album under Settings → Discord to leave the album line out of your Discord status.
 - On Deezer artist pages, your favorite songs include the ones the artist features on, and an Appears on row shows the releases they guest on.
@@ -114,15 +113,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Settings group each section's options on a panel under its heading, with less empty space, and pages use more of the dialog's width.
 - Settings open over the current page. Press Escape to return. Account settings are separate from streaming services.
 - Open Profile, Settings or Log Out from the account menu.
-- Find group listening under Listen together in the player bar instead of Sessions. The button shows a group of people instead of a speaker, and still turns into the device playing while playback is on another one.
+- Find Listen together in the player bar when your account supports it.
 - Musicat no longer checks for Sonora updates or reports installations.
-- Listen together is unavailable in release builds, and its settings have been removed.
-- Your Discord status no longer carries a Get Sonora button, is named after the service you listen on, and leaves out a link that only Musicat can open.
-- Your Discord status finds a cover online or uploads one only when you turn on Find covers online or Upload covers, and uploads go to Musicat's cover server only if you turn that on.
+- For local music, choose whether Discord status can look up covers online or upload them for public display.
 - The window, taskbar, tray and system media controls say Musicat, and so do the app's messages.
 - Signing out of Musicat signs you out on this computer at once, even when Musicat is out of reach. Your browser and other devices stay signed in.
-- Musicat now requires browser sign-in. Invite codes, uploads and the old shared song library have been retired.
-- Musicat has a new account system. You need an invitation and a new online sign-in before you can use offline playback. Accounts, playlists, history and downloads from earlier previews do not carry over.
+- Musicat retired invite codes, song uploads and the old shared library.
+- Accounts, playlists, history and downloads from earlier previews do not carry over.
 - Throttle inactive window moved out of Settings into settings.json, where `battery_saver` now takes a frame rate, such as `"battery_saver": 30`.
 - Clearing the search in a song list scrolls back to the song you picked.
 - Local artist pages and the More by row of local albums list releases newest first instead of by name.
