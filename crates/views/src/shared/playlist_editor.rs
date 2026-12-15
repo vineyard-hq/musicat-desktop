@@ -567,6 +567,7 @@ impl PlaylistEditor {
         let link = self.link.clone();
         let choose = Button::new("import-choose-file")
             .outline()
+            .reachable()
             .icon("icons/file-music.svg")
             .label(t!("playlist-import-choose"))
             .disabled(offline)
