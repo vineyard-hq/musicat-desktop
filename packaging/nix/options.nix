@@ -21,7 +21,7 @@
         };
       };
       description = ''
-        Configuration written to {file}`$XDG_CONFIG_HOME/musicat-prototype/settings.json`.
+        Configuration written to {file}`$XDG_CONFIG_HOME/musicat/settings.json`.
         Same JSON keys as the app. Set keys are merged on switch and each launch;
         omitted keys, including resume and window bounds, are kept.
       '';

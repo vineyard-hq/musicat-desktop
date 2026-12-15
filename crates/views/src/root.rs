@@ -13,8 +13,8 @@ use music::features::Playcounts;
 use router::{Destination, LibraryTab, NavigationEvent, SettingsPage, back, forward, navigate};
 use state::{
     ArtistDetail, BrowsePage, Detail, FolderShuffle, GenreDetails, Genres, HistoryState, Home, Io,
-    Library, LibraryPart, LibraryState, Network, Playback, Profile, Queue, Reconnected,
-    SYSTEM_FONT, Scan, Search, Session, SessionState, Shelf, SideTab, SongDetail, Sonora,
+    Library, LibraryPart, LibraryState, Musicat, Network, Playback, Profile, Queue, Reconnected,
+    SYSTEM_FONT, Scan, Search, Session, SessionState, Shelf, SideTab, SongDetail,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ui::WindowFrame;
@@ -288,13 +288,13 @@ impl Root {
             cx.new(|cx| LibraryView::new(library.clone(), playback.clone(), window, cx));
 
         let io = Io::global(cx);
-        let newest = Sonora::global(cx).releases.clone();
+        let newest = Musicat::global(cx).releases.clone();
         let home_state =
             cx.new(|cx| Home::new(library.clone(), session.clone(), newest, io.clone(), cx));
         let home = cx.new(|cx| HomeView::new(home_state, playback.clone(), cx));
-        let history = Sonora::global(cx).history.clone();
+        let history = Musicat::global(cx).history.clone();
         let history = cx.new(|cx| HistoryView::new(history, playback.clone(), window, cx));
-        let releases = Sonora::global(cx).releases.clone();
+        let releases = Musicat::global(cx).releases.clone();
         let releases = cx.new(|cx| ReleasesView::new(releases, playback.clone(), cx));
         let customize = cx.new(CustomizeView::new);
 
@@ -318,7 +318,7 @@ impl Root {
             cx.new(|cx| SearchView::new(queries, field, genres.clone(), playback.clone(), cx));
 
         let settings = cx.new(|cx| SettingsView::new(session.clone(), playback.clone(), cx));
-        let equalizer = Sonora::global(cx).equalizer.clone();
+        let equalizer = Musicat::global(cx).equalizer.clone();
         let equalizer = cx.new(|cx| EqualizerView::new(equalizer, window, cx));
         let settings_modal =
             cx.new(|cx| SettingsModal::new(settings.clone(), equalizer.clone(), cx));
@@ -367,12 +367,12 @@ impl Root {
                 .update(cx, |view, cx| view.refresh_retired_player(cx));
             // Pick up plays made on other devices while Musicat was in the background, off the
             // window coming back to the foreground rather than a poll.
-            Sonora::global(cx)
+            Musicat::global(cx)
                 .history
                 .clone()
                 .update(cx, |history, cx| history.refresh(cx));
             ui::refresh_primary_paste(cx);
-            let settings = Sonora::global(cx).settings.clone();
+            let settings = Musicat::global(cx).settings.clone();
             let (stillness, pace) = {
                 let settings = settings.read(cx);
                 (settings.stillness(), settings.pace())
@@ -401,7 +401,7 @@ impl Root {
         window
             .observe_window_appearance(|window, cx| {
                 ui::WindowBlur::update(window, cx);
-                let settings = Sonora::global(cx).settings.clone();
+                let settings = Musicat::global(cx).settings.clone();
                 let reported = ThemeKind::reported(cx);
                 let changed = ThemeKind::assumed() != Some(reported);
                 if changed {
@@ -488,7 +488,7 @@ impl Root {
             #[cfg(target_os = "macos")]
             framed: None,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            decorations: Sonora::global(cx).settings.read(cx).window_decorations(),
+            decorations: Musicat::global(cx).settings.read(cx).window_decorations(),
         };
         root.show(start, true, cx);
         root
@@ -502,7 +502,7 @@ impl Root {
         let detail = cx.new(|cx| {
             ArtistDetail::new(
                 self.session.clone(),
-                Sonora::global(cx).library.clone(),
+                Musicat::global(cx).library.clone(),
                 self.io.clone(),
                 cx,
             )
@@ -527,7 +527,7 @@ impl Root {
         });
         let view = cx.new(|cx| {
             FolderView::new(
-                Sonora::global(cx).library.clone(),
+                Musicat::global(cx).library.clone(),
                 self.playback.clone(),
                 shuffle,
                 cx,
@@ -563,7 +563,7 @@ impl Root {
         let detail = cx.new(|cx| {
             Detail::new(
                 self.session.clone(),
-                Sonora::global(cx).library.clone(),
+                Musicat::global(cx).library.clone(),
                 self.io.clone(),
                 cx,
             )
@@ -591,7 +591,7 @@ impl Root {
         let detail = cx.new(|cx| {
             Detail::new(
                 self.session.clone(),
-                Sonora::global(cx).library.clone(),
+                Musicat::global(cx).library.clone(),
                 self.io.clone(),
                 cx,
             )
@@ -683,7 +683,7 @@ impl Root {
     fn announce_fullscreen(&self, fullscreen: bool, cx: &mut Context<Self>) {
         self.adaptive
             .update(cx, |adaptive, cx| adaptive.set_fullscreen(fullscreen, cx));
-        let wake = Sonora::global(cx).wake.clone();
+        let wake = Musicat::global(cx).wake.clone();
         wake.update(cx, |wake, cx| wake.set_fullscreen(fullscreen, cx));
     }
 
@@ -696,7 +696,8 @@ impl Root {
         };
         match opening {
             true => {
-                if Sonora::global(cx).settings.read(cx).os_fullscreen() && !window.is_fullscreen() {
+                if Musicat::global(cx).settings.read(cx).os_fullscreen() && !window.is_fullscreen()
+                {
                     window.toggle_fullscreen();
                     self.os_entered = true;
                 }
@@ -817,7 +818,7 @@ impl Root {
     /// How to tell whether `destination` is still loading, or `None` for a page with nothing
     /// to reload.
     fn loading(&self, destination: &Destination, cx: &App) -> Option<Busy> {
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         let shelf = |shelf: Shelf| -> Busy {
             let library = library.clone();
             Box::new(move |cx| matches!(library.read(cx).state(shelf), LibraryState::Loading))
@@ -828,13 +829,13 @@ impl Root {
                 Box::new(move |cx| home.read(cx).is_loading(cx))
             }
             Destination::History => {
-                let history = Sonora::global(cx).history.clone();
+                let history = Musicat::global(cx).history.clone();
                 Box::new(move |cx| matches!(history.read(cx).state(), HistoryState::Loading))
             }
             // the cards read the history and the library of the shelf the session leads with
             Destination::Profile => {
-                let history = Sonora::global(cx).history.clone();
-                let session = Sonora::global(cx).session.clone();
+                let history = Musicat::global(cx).history.clone();
+                let session = Musicat::global(cx).session.clone();
                 let library = library.clone();
                 Box::new(move |cx| {
                     let shelf = session.read(cx).primary_shelf();
@@ -847,11 +848,11 @@ impl Root {
                 })
             }
             Destination::Releases => {
-                let releases = Sonora::global(cx).releases.clone();
+                let releases = Musicat::global(cx).releases.clone();
                 Box::new(move |cx| releases.read(cx).is_loading())
             }
             Destination::Library(_) => {
-                let session = Sonora::global(cx).session.clone();
+                let session = Musicat::global(cx).session.clone();
                 let streaming = shelf(Shelf::Streaming);
                 let local = shelf(Shelf::Local);
                 Box::new(move |cx| session.read(cx).scanning() || streaming(cx) || local(cx))
@@ -895,15 +896,15 @@ impl Root {
 
     /// Drops what `destination` shows and asks its provider for it again, past the caches.
     fn reload_page(&mut self, destination: Destination, cx: &mut Context<Self>) {
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         match destination {
             Destination::Home => self.screens.home.update(cx, |home, cx| home.refresh(cx)),
             Destination::History => {
-                let history = Sonora::global(cx).history.clone();
+                let history = Musicat::global(cx).history.clone();
                 history.update(cx, |history, cx| history.reload(cx));
             }
             Destination::Releases => {
-                let releases = Sonora::global(cx).releases.clone();
+                let releases = Musicat::global(cx).releases.clone();
                 releases.update(cx, |releases, cx| releases.reload(cx));
             }
             Destination::Library(_) => {
@@ -951,9 +952,9 @@ impl Root {
                 .update(cx, |profile, cx| profile.refresh(cx)),
             Destination::Profile => {
                 // the cards read the history and the library of the shelf the session leads with
-                let history = Sonora::global(cx).history.clone();
+                let history = Musicat::global(cx).history.clone();
                 history.update(cx, |history, cx| history.reload(cx));
-                let shelf = Sonora::global(cx).session.read(cx).primary_shelf();
+                let shelf = Musicat::global(cx).session.read(cx).primary_shelf();
                 library.update(cx, |library, cx| library.refresh(shelf, cx));
             }
             Destination::Folder(id) => library.update(cx, |library, cx| {
@@ -1049,7 +1050,7 @@ impl Root {
     /// The font the window is set in, built again only once a different font is chosen or Persian
     /// is turned on or off, since Persian swaps the bundled interface font.
     fn font(&mut self, cx: &App) -> Font {
-        let chosen = Sonora::global(cx).settings.read(cx).font();
+        let chosen = Musicat::global(cx).settings.read(cx).font();
         let persian = i18n::language() == i18n::Language::Persian;
         let key = match persian {
             true => format!("{chosen}:fa"),
@@ -1439,7 +1440,7 @@ impl Root {
 const UI_FONT: &str = "Inter";
 /// The embedded Hangul-only font that draws Korean. It has no Latin, so it is never offered as
 /// the interface font.
-pub(crate) const HANGUL_FONT: &str = "Sonora Hangul";
+pub(crate) const HANGUL_FONT: &str = "Musicat Hangul";
 
 /// The embedded font that takes over from Inter while Persian is active. Persian text that falls
 /// back from Inter keeps Inter's line metrics and sits too low in buttons.
@@ -1470,7 +1471,7 @@ const SCRIPTS: [&str; 20] = [
 
 /// The font the window is set in, for a view drawn outside the root such as a dragged card.
 pub(crate) fn window_font(cx: &App) -> Font {
-    let chosen = Sonora::global(cx).settings.read(cx).font();
+    let chosen = Musicat::global(cx).settings.read(cx).font();
     ui_font(chosen, i18n::language() == i18n::Language::Persian)
 }
 
@@ -1505,7 +1506,7 @@ fn scripts(custom: bool) -> &'static FontFallbacks {
 /// Tells the wake lock whether the window has focus, which the display lock needs.
 fn update_focus_for_wake(window: &Window, cx: &mut App) {
     let focused = window.is_window_active();
-    let wake = Sonora::global(cx).wake.clone();
+    let wake = Musicat::global(cx).wake.clone();
     wake.update(cx, |wake, cx| wake.set_focused(focused, cx));
 }
 
@@ -1647,7 +1648,7 @@ impl Render for Root {
         {
             let rounding = match window.is_fullscreen() {
                 true => ui::Rounding::Square,
-                false => Sonora::global(cx).settings.read(cx).window_rounding(),
+                false => Musicat::global(cx).settings.read(cx).window_rounding(),
             };
             if self.rounded != Some(rounding) {
                 self.rounded = Some(rounding);
@@ -1669,7 +1670,7 @@ impl Render for Root {
                 }
             }
             false => {
-                let settings = Sonora::global(cx).settings.read(cx);
+                let settings = Musicat::global(cx).settings.read(cx);
                 let framed = (
                     settings.window_rounding(),
                     crate::chrome::traffic_lights(
@@ -1689,7 +1690,7 @@ impl Render for Root {
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
-            let decorations = Sonora::global(cx).settings.read(cx).window_decorations();
+            let decorations = Musicat::global(cx).settings.read(cx).window_decorations();
             if self.decorations != decorations {
                 self.decorations = decorations;
                 window.request_decorations(decorations);
@@ -1702,7 +1703,8 @@ impl Render for Root {
         // `PlayerBar` for the top and bottom edges. Rounding the root too keeps its own
         // background quad correct and costs nothing.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let radius = crate::chrome::window_radius(Sonora::global(cx).settings.read(cx), cx, window);
+        let radius =
+            crate::chrome::window_radius(Musicat::global(cx).settings.read(cx), cx, window);
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         window.set_client_corner_radii(gpui::Corners::all(radius.unwrap_or_default()));
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]

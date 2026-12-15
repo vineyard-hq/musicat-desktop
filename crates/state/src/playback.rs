@@ -120,8 +120,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::devices::{collection_of, lined_up};
 use crate::{
-    AppSettings, Devices, Elsewhere, Equalizer, Io, Library, LibraryEvent, Network, Outcome,
-    QueueKind, QueuePosition, Session, SessionEvent, SessionState, Shelf, Sonora, Target, Toast,
+    AppSettings, Devices, Elsewhere, Equalizer, Io, Library, LibraryEvent, Musicat, Network,
+    Outcome, QueueKind, QueuePosition, Session, SessionEvent, SessionState, Shelf, Target, Toast,
     Toasts,
 };
 
@@ -1340,10 +1340,10 @@ pub struct Playback {
     devices: Option<WeakEntity<Devices>>,
     /// Whether the call being carried out is this app's own doing, which never steers.
     local: bool,
-    /// How many seeks the listener asked for, which a Sonora Session watches to share them. Seeks
+    /// How many seeks the listener asked for, which a listen-together session watches to share them. Seeks
     /// made for the session itself, through `locally`, are not counted.
     seeks: u64,
-    /// How many tracks played out to their end, which a Sonora Session tells apart from the
+    /// How many tracks played out to their end, which a listen-together session tells apart from the
     /// listener moving on.
     ends: u64,
     /// How many times something was started or asked for, so work that gathers tracks for a
@@ -1595,8 +1595,8 @@ impl Playback {
         let playback_entity = cx.weak_entity();
         cx.defer(move |cx| {
             let Some((network, library)) = cx
-                .try_global::<Sonora>()
-                .map(|sonora| (sonora.network.clone(), sonora.library.clone()))
+                .try_global::<Musicat>()
+                .map(|musicat| (musicat.network.clone(), musicat.library.clone()))
             else {
                 return;
             };
@@ -3039,8 +3039,8 @@ impl Playback {
         }
 
         let completed = cx
-            .try_global::<Sonora>()
-            .map(|sonora| sonora.downloads.read(cx).completed_tracks())
+            .try_global::<Musicat>()
+            .map(|musicat| musicat.downloads.read(cx).completed_tracks())
             .unwrap_or_default();
         let mut items = Vec::with_capacity(pins.len());
         let mut needs_fetch = false;
@@ -3350,7 +3350,7 @@ impl Playback {
         self.playing_from(origin, cx) == Some(true) || self.awaits(origin)
     }
 
-    /// Subscribes to [`LibraryEvent`] once `Sonora` is installed, so confirmed playlist edits
+    /// Subscribes to [`LibraryEvent`] once `Musicat` is installed, so confirmed playlist edits
     /// invalidate warmed snapshots and in-flight reads for that playlist.
     fn watch_library(&mut self, library: &Entity<Library>, cx: &mut Context<Self>) {
         cx.subscribe(library, |this, _, event: &LibraryEvent, cx| {
@@ -5968,7 +5968,7 @@ impl Playback {
     }
 
     /// Sends the seek that queued up behind the one that just landed. It was counted in `seeks`
-    /// when it was asked for, so it goes out as this app's own doing, or a Sonora Session would
+    /// when it was asked for, so it goes out as this app's own doing, or a listen-together session would
     /// share a seek the session itself made as the listener's.
     fn follow_up_seek(&mut self, cx: &mut Context<Self>) {
         if let Some(next) = self.seek_next.take() {
@@ -8034,20 +8034,20 @@ fn resolve_collection_source<C>(
 /// Tracks of a streaming collection already kept on disk for offline playback, matching what
 /// `Detail` opens when the provider cannot be reached.
 fn offline_collection_tracks(origin: &Origin, cx: &App) -> Option<Vec<Track>> {
-    let sonora = cx.try_global::<Sonora>()?;
+    let musicat = cx.try_global::<Musicat>()?;
     match origin.whence {
-        Whence::Album => sonora
+        Whence::Album => musicat
             .downloads
             .read(cx)
             .album_detail(&origin.id)
             .map(|detail| detail.tracks),
-        Whence::Playlist => sonora
+        Whence::Playlist => musicat
             .downloads
             .read(cx)
             .playlist_detail(&origin.id)
             .map(|detail| detail.tracks),
         Whence::Saved => {
-            let tracks = sonora.library.read(cx).state(Shelf::Streaming).tracks();
+            let tracks = musicat.library.read(cx).state(Shelf::Streaming).tracks();
             (!tracks.is_empty()).then(|| tracks.to_vec())
         }
         Whence::Artist | Whence::Radio | Whence::CollectionRadio(_) | Whence::Local => None,
@@ -8085,11 +8085,11 @@ fn collection_opener(
     chosen.or_else(|| tracks.iter().position(|track| track.playable))
 }
 
-/// The playlist's committed-removal generation from `Library`, or `0` when no `Sonora` global is
+/// The playlist's committed-removal generation from `Library`, or `0` when no `Musicat` global is
 /// installed.
 fn playlist_removal_generation(playlist: &ItemId, cx: &App) -> u64 {
-    cx.try_global::<Sonora>()
-        .map(|sonora| sonora.library.read(cx).removal_generation(playlist))
+    cx.try_global::<Musicat>()
+        .map(|musicat| musicat.library.read(cx).removal_generation(playlist))
         .unwrap_or_default()
 }
 
@@ -8103,13 +8103,13 @@ fn playlist_enqueue_stale(
 }
 
 /// Tracks currently withheld from `origin` while their removal waits on an Undo toast.
-/// Empty for origins other than playlists and Liked Songs, or when no `Sonora` global is
+/// Empty for origins other than playlists and Liked Songs, or when no `Musicat` global is
 /// installed.
 fn withheld_for(origin: &Origin, cx: &App) -> HashSet<TrackId> {
-    let Some(sonora) = cx.try_global::<Sonora>() else {
+    let Some(musicat) = cx.try_global::<Musicat>() else {
         return HashSet::new();
     };
-    let library = sonora.library.read(cx);
+    let library = musicat.library.read(cx);
     match origin.whence {
         Whence::Playlist => library
             .withheld(&origin.id)

@@ -93,7 +93,7 @@ has_label 'needs triage' && remove+=(--remove-label 'needs triage')
 where=""
 if grep -qi 'log' <<<"$missing"; then
   where="
-The log is at \`~/.local/state/musicat-prototype/musicat.log\` on Linux, \`~/Library/Caches/musicat-prototype/musicat.log\` on macOS and \`%LOCALAPPDATA%\\musicat-prototype\\musicat.log\` on Windows. Reproduce the problem, then paste the tail of it. Starting Musicat with \`SONORA_LOG=debug\` makes it more detailed.
+The log is at \`~/.local/state/musicat/musicat.log\` on Linux, \`~/Library/Caches/musicat/musicat.log\` on macOS and \`%LOCALAPPDATA%\\musicat\\musicat.log\` on Windows. Reproduce the problem, then paste the tail of it. Starting Musicat with \`MUSICAT_LOG=debug\` makes it more detailed.
 "
 fi
 

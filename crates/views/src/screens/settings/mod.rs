@@ -13,8 +13,8 @@ use i18n::{Language, t};
 use input::SEARCH_CONTEXT;
 use router::{Destination, SettingsPage, SettingsTab, navigate};
 use state::{
-    AppSettings, DownloadsChanged, Equalizer, Io, Outputs, Playback, Scan, Scrobbling, Session,
-    Sleep, Sonora, Updates,
+    AppSettings, DownloadsChanged, Equalizer, Io, Musicat, Outputs, Playback, Scan, Scrobbling,
+    Session, Sleep, Updates,
 };
 use ui::FocusAfterFrame as _;
 use ui::{
@@ -340,11 +340,11 @@ impl SettingsView {
         playback: Entity<Playback>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings = Sonora::global(cx).settings.clone();
-        let scrobbling = Sonora::global(cx).scrobbling.clone();
-        let equalizer = Sonora::global(cx).equalizer.clone();
-        let outputs = Sonora::global(cx).outputs.clone();
-        let updates = Sonora::global(cx).updates.clone();
+        let settings = Musicat::global(cx).settings.clone();
+        let scrobbling = Musicat::global(cx).scrobbling.clone();
+        let equalizer = Musicat::global(cx).equalizer.clone();
+        let outputs = Musicat::global(cx).outputs.clone();
+        let updates = Musicat::global(cx).updates.clone();
         cx.observe(&updates, |this, _, cx| this.remeasure(cx))
             .detach();
         cx.observe(&equalizer, |this, _, cx| this.remeasure(cx))
@@ -361,14 +361,14 @@ impl SettingsView {
         })
         .detach();
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
-        let downloads = Sonora::global(cx).downloads.clone();
+        let downloads = Musicat::global(cx).downloads.clone();
         cx.subscribe(&downloads, |_, _, _: &DownloadsChanged, cx| cx.notify())
             .detach();
         playback.update(cx, |playback, cx| playback.measure_storage(cx));
         let trail = router::trail(cx);
         cx.observe(&trail, |this, _, cx| this.poll_storage(cx))
             .detach();
-        cx.observe(&Sonora::global(cx).uploads.clone(), |this, _, cx| {
+        cx.observe(&Musicat::global(cx).uploads.clone(), |this, _, cx| {
             this.remeasure(cx)
         })
         .detach();

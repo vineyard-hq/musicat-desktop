@@ -55,7 +55,7 @@ pub enum Value {
     Provider(Option<String>),
     /// What a search found, best first.
     Hits(Vec<Hit>),
-    /// The Sonora Session Sonora is in, `None` while it is in none.
+    /// The listen-together session Musicat is in, `None` while it is in none.
     Session(Option<SessionInfo>),
     /// A read-only snapshot of the queue, as `musicat queue` prints it.
     Queue(QueueSnapshot),
@@ -234,7 +234,7 @@ pub enum QueueEntryKind {
     Suggested,
 }
 
-/// A Sonora Session as `musicat session` prints it.
+/// A listen-together session as `musicat session` prints it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     /// The six digits friends join with.

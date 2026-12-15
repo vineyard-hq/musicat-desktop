@@ -11,7 +11,7 @@ use music::features::ArtistBios;
 use music::{ArtistProfile, Credit, CreditSection, ItemId, Lyrics, Track};
 use router::{Destination, Link as _};
 use state::{
-    LyricsState, Outcome, Peek, Playback, Shelf, SongDetail, SongPageChanged, Sonora, Spot, Toasts,
+    LyricsState, Musicat, Outcome, Peek, Playback, Shelf, SongDetail, SongPageChanged, Spot, Toasts,
 };
 use ui::{
     ActiveTheme as _, Avatar, Button, Fact, Glowing as _, InfoCard, Initials, InlineLink,
@@ -94,9 +94,9 @@ impl SongView {
         .detach();
         cx.observe(&detail, |_, _, cx| cx.notify()).detach();
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
-        let settings = Sonora::global(cx).settings.clone();
+        let settings = Musicat::global(cx).settings.clone();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         let chrome = crate::chrome::Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
@@ -184,7 +184,7 @@ impl SongView {
             ))
             .children(Self::reveal_button(track))
             .when(
-                Sonora::global(cx).settings.read(cx).lyrics_enabled(),
+                Musicat::global(cx).settings.read(cx).lyrics_enabled(),
                 |this| this.child(self.copy_lyrics_button(cx)),
             );
 
@@ -643,7 +643,7 @@ impl SongView {
         let detail = self.detail.read(cx);
         let artist = detail.artist()?;
         let has_bios = Shelf::of_track(detail.id()?).is_some_and(|shelf| {
-            Sonora::global(cx)
+            Musicat::global(cx)
                 .session
                 .read(cx)
                 .features_of(shelf)

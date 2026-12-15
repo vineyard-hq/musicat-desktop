@@ -11,7 +11,7 @@ use music::{ItemId, MediaKind};
 use tokio::task::AbortHandle;
 
 use crate::catalog::CatalogSource;
-use crate::{AppSettings, Io, Library, Network, Session, SessionEvent, Shelf, Sonora};
+use crate::{AppSettings, Io, Library, Musicat, Network, Session, SessionEvent, Shelf};
 
 /// How long the pointer rests on a link before its page is read. A pointer passing over a row of
 /// cards on its way somewhere else stays on each for less.
@@ -138,7 +138,7 @@ impl Ahead {
 
     /// The app's one reader ahead.
     pub fn global(cx: &App) -> Entity<Self> {
-        Sonora::global(cx).ahead.clone()
+        Musicat::global(cx).ahead.clone()
     }
 
     /// Tells it the pointer came to a `spot` leading to `peek`'s page, or left it when `resting`

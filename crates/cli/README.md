@@ -246,11 +246,11 @@ can reach it:
 
 | Platform | Socket |
 |---|---|
-| Linux | `$XDG_RUNTIME_DIR/musicat-prototype.sock` |
+| Linux | `$XDG_RUNTIME_DIR/musicat.sock` |
 | macOS | the per-user temporary folder |
-| Windows | the named pipe `musicat-prototype.sock`, open to your account only |
+| Windows | the named pipe `musicat.sock`, open to your account only |
 
-A debug build uses `musicat-prototype-dev.sock`, so it never talks to an installed Musicat.
+A debug build uses `musicat-dev.sock`, so it never talks to an installed Musicat.
 
 ### Protocol
 

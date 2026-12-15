@@ -13,8 +13,8 @@ use gpui::{Div, Window, div, px, rems};
 use i18n::t;
 use input::ToggleFullscreen;
 use state::{
-    AppSettings, Item, Playback, PlayerBarIsland, PlayerBarLayout, Queue, QueuePosition, Slot,
-    Sonora, Variant,
+    AppSettings, Item, Musicat, Playback, PlayerBarIsland, PlayerBarLayout, Queue, QueuePosition,
+    Slot, Variant,
 };
 use ui::{
     Artwork, Button, Flight, Glass as _, Pinnable, Popup, Room, Scrollbar, ScrubberState, Sprung,
@@ -168,9 +168,9 @@ impl VolumeHost for PlayerBar {
 
 impl PlayerBar {
     pub fn new(playback: Entity<Playback>, queue: Entity<Queue>, cx: &mut Context<Self>) -> Self {
-        let library = Sonora::global(cx).library.clone();
-        let settings = Sonora::global(cx).settings.clone();
-        let devices = Sonora::global(cx).devices.clone();
+        let library = Musicat::global(cx).library.clone();
+        let settings = Musicat::global(cx).settings.clone();
+        let devices = Musicat::global(cx).devices.clone();
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
         cx.observe(&devices, |_, _, cx| cx.notify()).detach();
         cx.observe(&queue, |_, _, cx| cx.notify()).detach();
@@ -181,8 +181,8 @@ impl PlayerBar {
         // shows or lights as sessions and listening along come and go.
         cx.observe(&router::trail(cx), |_, _, cx| cx.notify())
             .detach();
-        let sonora = Sonora::global(cx);
-        let (session, listening) = (sonora.session.clone(), sonora.listening.clone());
+        let musicat = Musicat::global(cx);
+        let (session, listening) = (musicat.session.clone(), musicat.listening.clone());
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.observe(&listening, |_, _, cx| cx.notify()).detach();
 
@@ -513,7 +513,7 @@ impl PlayerBar {
 
     /// The layout the settings pick for the bar.
     fn layout(cx: &App) -> PlayerBarLayout {
-        Sonora::global(cx).settings.read(cx).player_bar_layout()
+        Musicat::global(cx).settings.read(cx).player_bar_layout()
     }
 
     /// The narrowest window `layout` lays out in one row. Centered and minimal need room for all
@@ -641,7 +641,7 @@ impl PlayerBar {
     /// puts it, and lets the page run under it to the window's foot whatever the bar's
     /// transparency.
     pub(crate) fn floating(window: &Window, cx: &App) -> bool {
-        let settings = Sonora::global(cx).settings.read(cx);
+        let settings = Musicat::global(cx).settings.read(cx);
         let layout = settings.player_bar_layout();
         let wanted = match settings.player_bar_island() {
             PlayerBarIsland::Off => false,
@@ -729,9 +729,9 @@ impl PlayerBar {
 
     /// Whether the bar shows its Sessions picker.
     fn picker_shown(cx: &App) -> bool {
-        Sonora::global(cx).settings.read(cx).sessions_button()
-            && (Sonora::global(cx).devices.read(cx).available()
-                || Sonora::global(cx).listening.read(cx).available(cx))
+        Musicat::global(cx).settings.read(cx).sessions_button()
+            && (Musicat::global(cx).devices.read(cx).available()
+                || Musicat::global(cx).listening.read(cx).available(cx))
     }
 
     /// The tools for a view below `Room::Wide` that copies the bar's layout: `sessions` where the
@@ -820,13 +820,14 @@ impl PlayerBar {
     /// window's corners. Under square corners it keeps square corners too.
     pub(crate) fn surface(base: Stateful<Div>, window: &Window, cx: &App) -> Stateful<Div> {
         let theme = *cx.theme();
-        let transparent = Sonora::global(cx)
+        let transparent = Musicat::global(cx)
             .settings
             .read(cx)
             .player_bar_translucent();
         let island = Self::floating(window, cx);
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        let radius = crate::chrome::window_radius(Sonora::global(cx).settings.read(cx), cx, window);
+        let radius =
+            crate::chrome::window_radius(Musicat::global(cx).settings.read(cx), cx, window);
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let radius: Option<Pixels> = {
             let _ = window;

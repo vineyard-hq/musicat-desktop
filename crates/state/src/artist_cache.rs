@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn a_write_asked_for_before_forgetting_is_turned_away() {
         let path = std::env::temp_dir().join(format!(
-            "sonora-artist-cache-test-{}.sqlite",
+            "musicat-artist-cache-test-{}.sqlite",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);

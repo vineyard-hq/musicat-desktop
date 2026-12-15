@@ -60,7 +60,7 @@ pub const LINUX_ICONS: &[(u32, &[u8])] = &[
 
 /// Faces that only stand in for one script and are big enough to slow the first window, so they
 /// are added just after it opens rather than before.
-const LATE_FONTS: [&str; 1] = ["fonts/SonoraHangul.ttf"];
+const LATE_FONTS: [&str; 1] = ["fonts/MusicatHangul.ttf"];
 
 /// Embedded fonts and platform artwork exposed to GPUI alongside the active icon pack.
 pub struct Assets;

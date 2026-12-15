@@ -12,8 +12,8 @@ use music::{
 };
 use router::{Destination, navigate};
 use state::{
-    Addition, Collection, Detail, History, HistoryKey, Library, Origin, Playback, Progress,
-    QueuePlacement, Shelf, Sonora,
+    Addition, Collection, Detail, History, HistoryKey, Library, Musicat, Origin, Playback,
+    Progress, QueuePlacement, Shelf,
 };
 use ui::{
     ActiveTheme as _, ArrowRing, Button, Menu, MenuItem, MenuPress, MenuSearch, Pin, PinKind,
@@ -239,7 +239,7 @@ impl ItemMenu {
         lead: Vec<MenuItem>,
         cx: &App,
     ) -> Menu {
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         let playlists: Vec<Playlist> = library
             .read(cx)
             .state(shelf)
@@ -380,7 +380,7 @@ impl ItemMenu {
         let link = track.id.as_ref().and_then(|id| {
             Some(Shelved {
                 id: id.to_string(),
-                shelf: Sonora::global(cx).session.read(cx).catalog_shelf(id)?,
+                shelf: Musicat::global(cx).session.read(cx).catalog_shelf(id)?,
             })
         });
         let copy = (!many).then(|| copy_link_item("copy-track-link", MediaKind::Track, link, cx));
@@ -434,7 +434,7 @@ impl ItemMenu {
         });
         // A provider that lists no station tracks gets no station item at all, rather than one
         // that plays the seed and stops. The provider asked is the one holding the track.
-        let stations = Sonora::global(cx)
+        let stations = Musicat::global(cx)
             .session
             .read(cx)
             .features_of(shelf)
@@ -447,7 +447,7 @@ impl ItemMenu {
                     track.id.is_some() && track.playable,
                     |item| {
                         item.on_click(move |_, _, cx| {
-                            Sonora::global(cx)
+                            Musicat::global(cx)
                                 .playback
                                 .clone()
                                 .update(cx, |playback, cx| playback.play_radio(&track, cx));
@@ -460,7 +460,7 @@ impl ItemMenu {
         // come out of a playlist that holds them, and nothing else here can be asked of the
         // account.
         if !track.id.as_ref().is_some_and(|id| {
-            Sonora::global(cx)
+            Musicat::global(cx)
                 .session
                 .read(cx)
                 .catalog_shelf(id)
@@ -597,7 +597,7 @@ fn playlist_songs(tracks: &[Track], cx: &App) -> Option<Addition> {
     {
         return None;
     }
-    let outside = Sonora::global(cx)
+    let outside = Musicat::global(cx)
         .session
         .read(cx)
         .features_of(Shelf::Streaming)
@@ -627,13 +627,13 @@ fn queue_item(
     cx: &App,
 ) -> MenuItem {
     let item = MenuItem::new(id, label).icon(icon);
-    let playback = Sonora::global(cx).playback.read(cx);
+    let playback = Musicat::global(cx).playback.read(cx);
     if queued.is_empty() || playback.mixes(queued, cx) {
         return item.disabled();
     }
     let queued = queued.to_vec();
     item.on_click(move |_, _, cx| {
-        let playback = Sonora::global(cx).playback.clone();
+        let playback = Musicat::global(cx).playback.clone();
         playback.update(cx, |playback, cx| {
             playback.enqueue_tracks(queued.clone(), None, placement, cx);
         });
@@ -819,7 +819,7 @@ impl RenderOnce for Tiles {
 /// The pin tile, lit while the item is pinned. It is disabled for an item whose provider the
 /// app cannot name again after a restart.
 fn pin_tile(pin: Pin, cx: &App) -> Tile {
-    let pins = Sonora::global(cx).pins.clone();
+    let pins = Musicat::global(cx).pins.clone();
     let known = pins.read(cx).slug_of(&pin, cx).is_some();
     let pinned = pins.read(cx).holds(&pin, cx);
     Tile::new(
@@ -869,11 +869,11 @@ fn track_tiles(
     pin: Option<Pin>,
     cx: &App,
 ) -> Vec<Tile> {
-    let sonora = Sonora::global(cx);
-    let library = sonora.library.clone();
-    let editable = sonora.session.read(cx).shape_of(shelf).editable();
+    let musicat = Musicat::global(cx);
+    let library = musicat.library.clone();
+    let editable = musicat.session.read(cx).shape_of(shelf).editable();
     let state = library.read(cx);
-    let session = sonora.session.read(cx);
+    let session = musicat.session.read(cx);
     // only songs whose provider can favorite them take part in the heart
     let hearts = |id: &TrackId| {
         Shelf::of_track(id).is_some_and(|shelf| session.saves(shelf, MediaKind::Track))
@@ -1006,8 +1006,8 @@ fn track_download_tile(tracks: &[Track], ids: &[TrackId], cx: &App) -> Option<Ti
         return None;
     }
     let ids = ids.as_slice();
-    let sonora = Sonora::global(cx);
-    let downloads = sonora.downloads.clone();
+    let musicat = Musicat::global(cx);
+    let downloads = musicat.downloads.clone();
     let state = downloads.read(cx);
     // a song is offered on its own pin: one an album or playlist holds can still be downloaded
     // by itself, and removing it keeps the copy those hold
@@ -1022,7 +1022,7 @@ fn track_download_tile(tracks: &[Track], ids: &[TrackId], cx: &App) -> Option<Ti
         () if states.contains(&Some(Progress::Failed)) => Some(Progress::Failed),
         () => None,
     };
-    if progress.is_none() && !sonora.session.read(cx).downloads() {
+    if progress.is_none() && !musicat.session.read(cx).downloads() {
         return None;
     }
     let done = match ids {
@@ -1062,10 +1062,10 @@ fn set_download_tile(saved: Saved, cx: &App) -> Option<Tile> {
     if id.is_local() || id.soundcloud_id().is_some() {
         return None;
     }
-    let sonora = Sonora::global(cx);
-    let downloads = sonora.downloads.clone();
+    let musicat = Musicat::global(cx);
+    let downloads = musicat.downloads.clone();
     let progress = downloads.read(cx).set(kind, &id);
-    if progress.is_none() && !sonora.session.read(cx).downloads() {
+    if progress.is_none() && !musicat.session.read(cx).downloads() {
         return None;
     }
     let done = Some(downloads.read(cx).share(kind, &id));
@@ -1086,12 +1086,12 @@ fn set_download_tile(saved: Saved, cx: &App) -> Option<Tile> {
 /// The tiles of an album menu: the favorite, the library where it is apart from the favorites,
 /// the download and the pin.
 fn album_tiles(album: &Album, cx: &App) -> Vec<Tile> {
-    let sonora = Sonora::global(cx);
-    let library = sonora.library.clone();
+    let musicat = Musicat::global(cx);
+    let library = musicat.library.clone();
     let state = library.read(cx);
     let saved = state.saved_album(&album.id);
     let hearts = album.id.soundcloud_id().is_none()
-        && sonora
+        && musicat
             .session
             .read(cx)
             .saves(Shelf::of(&album.id), MediaKind::Album);
@@ -1099,13 +1099,13 @@ fn album_tiles(album: &Album, cx: &App) -> Vec<Tile> {
         heart_tile(saved).when(!state.pending_album(&album.id), |tile| {
             let album = album.clone();
             tile.on_click(move |_, cx| {
-                let library = Sonora::global(cx).library.clone();
+                let library = Musicat::global(cx).library.clone();
                 library.update(cx, |library, cx| library.toggle_album(album.clone(), cx));
             })
         })
     });
 
-    let editable = sonora
+    let editable = musicat
         .session
         .read(cx)
         .shape_of(Shelf::of(&album.id))
@@ -1191,18 +1191,18 @@ pub(crate) fn album_menu(
 /// The tiles of an artist menu: the follow heart where the provider holding the artist can follow
 /// artists, and the pin.
 fn artist_tiles(artist: &SavedArtist, cx: &App) -> Vec<Tile> {
-    let sonora = Sonora::global(cx);
-    let session = sonora.session.read(cx);
+    let musicat = Musicat::global(cx);
+    let session = musicat.session.read(cx);
     let follow = (artist.id.soundcloud_id().is_none()
         && session.client_of(Shelf::of(&artist.id)).is_some()
         && session.saves(Shelf::of(&artist.id), MediaKind::Artist))
     .then(|| {
-        let state = sonora.library.read(cx);
+        let state = musicat.library.read(cx);
         let saved = state.saved_artist(&artist.id);
         heart_tile(saved).when(!state.pending_artist(&artist.id), |tile| {
             let artist = artist.clone();
             tile.on_click(move |_, cx| {
-                let library = Sonora::global(cx).library.clone();
+                let library = Musicat::global(cx).library.clone();
                 library.update(cx, |library, cx| library.toggle_artist(artist.clone(), cx));
             })
         })
@@ -1284,12 +1284,12 @@ pub(crate) fn artist_menu(
 /// The tiles of a playlist menu: the heart that keeps someone else's playlist in the library,
 /// the download and the pin.
 fn playlist_tiles(playlist: &Playlist, cx: &App) -> Vec<Tile> {
-    let keeps = Sonora::global(cx)
+    let keeps = Musicat::global(cx)
         .session
         .read(cx)
         .saves(Shelf::of(&playlist.id), MediaKind::Playlist);
     let kept = (!playlist.owned && keeps).then(|| {
-        let saved = Sonora::global(cx)
+        let saved = Musicat::global(cx)
             .library
             .read(cx)
             .playlist(&playlist.id)
@@ -1303,7 +1303,7 @@ fn playlist_tiles(playlist: &Playlist, cx: &App) -> Vec<Tile> {
             },
         )
         .on_click(move |_, cx| {
-            let library = Sonora::global(cx).library.clone();
+            let library = Musicat::global(cx).library.clone();
             library.update(cx, |library, cx| match saved {
                 true => library.remove_playlist_from_library(playlist.id.clone(), cx),
                 false => library.add_playlist_to_library(playlist.clone(), cx),
@@ -1336,7 +1336,7 @@ fn playlist_menu(
     let public = playlist.public;
     let imported = playlist.id.is_local();
     let tiles = playlist_tiles(&playlist, cx);
-    let filing = Sonora::global(cx)
+    let filing = Musicat::global(cx)
         .library
         .read(cx)
         .playlist(&playlist.id)
@@ -1344,7 +1344,7 @@ fn playlist_menu(
             let entry = Filed::Playlist(kept.id.clone());
             move_to_folder_item(entry, menus, cx)
         });
-    let visibility_offered = Sonora::global(cx)
+    let visibility_offered = Musicat::global(cx)
         .session
         .read(cx)
         .features_of(Shelf::Streaming)
@@ -1361,7 +1361,7 @@ fn playlist_menu(
         .on_click({
             let id = playlist.id.clone();
             move |_, _, cx| {
-                let library = Sonora::global(cx).library.clone();
+                let library = Musicat::global(cx).library.clone();
                 library.update(cx, |library, cx| {
                     library.set_playlist_public(id.clone(), !public, cx)
                 });
@@ -1373,7 +1373,7 @@ fn playlist_menu(
     // playlist it already fills from rules, which is one no track can be added to.
     let smart_rules = (playlist.owned
         && !imported
-        && Sonora::global(cx)
+        && Musicat::global(cx)
             .session
             .read(cx)
             .features_of(Shelf::of(&playlist.id))
@@ -1396,7 +1396,7 @@ fn playlist_menu(
             })
     });
     // Details and delete only where the provider can edit and delete this playlist.
-    let edits = Sonora::global(cx)
+    let edits = Musicat::global(cx)
         .session
         .read(cx)
         .edits_playlist(&playlist);
@@ -1486,7 +1486,7 @@ pub(crate) fn item_menu(
     playback: Entity<Playback>,
     cx: &App,
 ) -> Menu {
-    let library = Sonora::global(cx).library.clone();
+    let library = Musicat::global(cx).library.clone();
     let item = match pin.kind {
         PinKind::Album => Some(Item::Album(
             library
@@ -1527,7 +1527,7 @@ pub(crate) fn item_menu(
 fn folder_menu(pin: &Pin, menus: &ItemMenu, cx: &App) -> Menu {
     let id = state::pinned_item(pin);
     let shelf = Shelf::of(&id);
-    let known = Sonora::global(cx)
+    let known = Musicat::global(cx)
         .library
         .read(cx)
         .outline(shelf)
@@ -1581,7 +1581,7 @@ fn move_to_folder_item(entry: Filed, menus: &ItemMenu, cx: &App) -> Option<MenuI
     if !folder_edits(shelf, cx)?.files(&entry) {
         return None;
     }
-    let library = Sonora::global(cx).library.clone();
+    let library = Musicat::global(cx).library.clone();
     let outline = library.read(cx).outline(shelf);
     let here = outline.parent(&entry).cloned();
     let targets: Vec<(ItemId, String)> = outline
@@ -1804,7 +1804,7 @@ fn radio_item(
     playback: &Entity<Playback>,
     cx: &App,
 ) -> Option<MenuItem> {
-    let stations = Sonora::global(cx)
+    let stations = Musicat::global(cx)
         .session
         .read(cx)
         .features_of(Shelf::of(id))
@@ -1834,7 +1834,7 @@ fn media_kind(kind: PinKind) -> MediaKind {
 }
 
 fn saved_track(id: &TrackId, cx: &App) -> Option<Track> {
-    Sonora::global(cx)
+    Musicat::global(cx)
         .library
         .read(cx)
         .state(Shelf::of_track(id)?)
@@ -1862,7 +1862,7 @@ fn copy_link_item(
             item.on_click(move |_, _, cx| copy_text(url.clone(), "toast-link-copied", cx))
         }
         (Err(_), Some(target)) => item.on_click(move |_, _, cx| {
-            let links = Sonora::global(cx).links.clone();
+            let links = Musicat::global(cx).links.clone();
             links.update(cx, |links, cx| links.share(kind, target.clone(), cx));
         }),
         (Err(reason), None) => item.disabled().tooltip(reason),
@@ -1872,7 +1872,7 @@ fn copy_link_item(
 /// Whether the signed-in provider's server makes a share link to `target` on request.
 fn server_shares(kind: MediaKind, target: &Shelved, cx: &App) -> bool {
     !target.shelf.local()
-        && Sonora::global(cx)
+        && Musicat::global(cx)
             .session
             .read(cx)
             .features_of(Shelf::Streaming)
@@ -1886,7 +1886,7 @@ fn share_link(kind: MediaKind, target: Option<&Shelved>, cx: &App) -> Result<Str
         return Err("menu-copy-link-none");
     };
     let local = target.shelf.local();
-    Sonora::global(cx)
+    Musicat::global(cx)
         .session
         .read(cx)
         .client_of(target.shelf)
@@ -1906,7 +1906,7 @@ pub(crate) fn new_playlist_menu(
 ) -> Menu {
     // A provider with smart playlists offers a rules-first playlist next to the plain one.
     let smart = !shelf.local()
-        && Sonora::global(cx)
+        && Musicat::global(cx)
             .session
             .read(cx)
             .features_of(shelf)
@@ -1930,7 +1930,7 @@ pub(crate) fn new_playlist_menu(
 
 /// How the provider of `shelf` changes playlist folders, or `None` where it cannot.
 fn folder_edits(shelf: Shelf, cx: &App) -> Option<Arc<dyn FolderEdits>> {
-    Sonora::global(cx)
+    Musicat::global(cx)
         .session
         .read(cx)
         .features_of(shelf)

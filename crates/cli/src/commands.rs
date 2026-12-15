@@ -23,13 +23,13 @@ pub enum Format {
     Json,
 }
 
-/// Local CLI commands that can be executed without `Sonora` running or requesting is's socket
+/// Local CLI commands that can be executed without `Musicat` running or requesting is's socket
 pub enum Local {
     /// Prints the completion script for a shell. Stands for `musicat completions <shell>`
     Completions(Shell),
 }
 
-/// CLI commands that need to sent request to the running `Sonora` application
+/// CLI commands that need to sent request to the running `Musicat` application
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Request {
@@ -44,7 +44,7 @@ pub enum Request {
     /// What plays, sent again every time it changes, until the command line hangs up. Stands
     /// for `musicat watch`
     Watch(Watch),
-    /// Commands serving Sonora Session, listening together with other Sonora apps
+    /// Commands serving listen-together session, listening together with other Musicat apps
     Session(SessionCommand),
     /// Commands serving the listener's playlists. Stands for `musicat playlist ...`
     Playlists(PlaylistCommand),
@@ -178,7 +178,7 @@ pub enum ProviderCommand {
     Current(Option<String>),
 }
 
-/// Commands serving Sonora Session
+/// Commands serving listen-together session
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionCommand {

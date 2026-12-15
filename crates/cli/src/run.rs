@@ -88,7 +88,7 @@ fn follow<S: Read + Write>(stream: &mut S, request: &Request) -> ExitCode {
     }
 }
 
-/// Says that no Sonora runs, for a command that has nowhere to go.
+/// Says that no Musicat runs, for a command that has nowhere to go.
 pub fn not_running() -> ExitCode {
     eprintln!("musicat: Musicat is not running");
     ExitCode::from(NOT_RUNNING)

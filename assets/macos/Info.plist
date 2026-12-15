@@ -9,9 +9,9 @@
 	<key>CFBundleIconFile</key>
 	<string>musicat</string>
 	<key>CFBundleIconName</key>
-	<string>sonora</string>
+	<string>musicat</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.nolight.sonora</string>
+	<string>network.vinn.musicat</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -31,7 +31,7 @@
 			<string>Musicat link</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>sonora</string>
+				<string>musicat</string>
 			</array>
 		</dict>
 	</array>

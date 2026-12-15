@@ -45,9 +45,9 @@ jobs:
             --arg repo "$REPO" \
             --arg notes "$notes" \
             '{
-              username: "Sonora Releases",
+              username: "Musicat Releases",
               embeds: [{
-                title: ("Sonora " + $tag),
+                title: ("Musicat " + $tag),
                 url: ("https://github.com/" + $repo + "/releases/tag/" + $tag),
                 description: (
                   if ($notes | length) > 4000 then

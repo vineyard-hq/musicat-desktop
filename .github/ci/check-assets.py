@@ -24,7 +24,7 @@ def required():
     for family in ("Inter", "Vazirmatn"):
         for face in ("Regular", "Medium", "SemiBold", "Bold"):
             yield ASSETS / "fonts" / f"{family}-{face}.ttf"
-    for face in ("Inter-Italic", "SonoraHangul"):
+    for face in ("Inter-Italic", "MusicatHangul"):
         yield ASSETS / "fonts" / f"{face}.ttf"
     for bundle in ("common", "equalizer", "menus", "pages", "player", "settings", "toasts"):
         yield ASSETS / "i18n/en-US" / f"{bundle}.ftl"

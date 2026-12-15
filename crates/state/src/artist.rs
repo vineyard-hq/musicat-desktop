@@ -13,7 +13,8 @@ use crate::artist_cache::{self, Entry, FRESH_SECS, Scope};
 use crate::catalog::album_release_ended;
 use crate::search::outside_song;
 use crate::{
-    Io, Library, LibraryEvent, Network, Outcome, Session, SessionEvent, Shelf, Sonora, Toasts, join,
+    Io, Library, LibraryEvent, Musicat, Network, Outcome, Session, SessionEvent, Shelf, Toasts,
+    join,
 };
 
 /// How many artists' profiles, and pages on their own services, are kept in memory for going
@@ -966,7 +967,7 @@ impl ArtistDetail {
         else {
             return;
         };
-        if !Sonora::global(cx).settings.read(cx).outside_search() || Network::lost(cx) {
+        if !Musicat::global(cx).settings.read(cx).outside_search() || Network::lost(cx) {
             self.stopped.outside = true;
             return;
         }
