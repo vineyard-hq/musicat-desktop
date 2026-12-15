@@ -32,6 +32,15 @@ const PAGE_TRIES: u32 = 3;
 const PAGE_RETRY: Duration = Duration::from_secs(1);
 /// The most continuation pages one list is read through, far past any list one import takes.
 const PAGES: usize = 2_000;
+/// The hosts Spotify, Apple Music, Deezer and TIDAL serve covers from, each with its
+/// subdomains. Artwork an outside service or a file names elsewhere is not shown.
+const ARTWORK_HOSTS: [&str; 5] = [
+    "scdn.co",
+    "spotifycdn.com",
+    "mzstatic.com",
+    "dzcdn.net",
+    "tidal.com",
+];
 
 /// Why a pasted link cannot be imported, in kinds the dialog explains in plain words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -588,13 +597,21 @@ fn outside(card: Preview) -> Preview {
     }
 }
 
-/// Artwork named by a service the app does not play, kept only when it is on the web, since
-/// the cover drawer reads a `file://` address from the disk.
-fn web(artwork: Option<String>) -> Option<String> {
+/// Artwork named by a service the app does not play or by a chosen file, kept only when it is
+/// an https address on a host those services serve covers from, since the cover drawer reads a
+/// `file://` address from the disk and any other host would be asked for it.
+pub(super) fn web(artwork: Option<String>) -> Option<String> {
     artwork.filter(|url| {
-        let scheme = url.split_once("://").map(|(scheme, _)| scheme);
-        scheme.is_some_and(|scheme| {
-            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+        link::address(url).is_some_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some_and(|host| {
+                    ARTWORK_HOSTS.iter().any(|allowed| {
+                        host == *allowed
+                            || host
+                                .strip_suffix(allowed)
+                                .is_some_and(|sub| sub.ends_with('.'))
+                    })
+                })
         })
     })
 }
@@ -613,7 +630,19 @@ mod tests {
     fn only_artwork_on_the_web_is_kept_from_an_outside_service() {
         let kept = |url: &str| web(Some(url.to_owned())).is_some();
         assert!(kept("https://i.scdn.co/image/ab67"));
-        assert!(kept("HTTP://example.com/a.jpg"));
+        assert!(kept("https://image-cdn-ak.spotifycdn.com/image/ab67"));
+        assert!(kept(
+            "https://is1-ssl.mzstatic.com/image/thumb/a/1000x1000bb.jpg"
+        ));
+        assert!(kept(
+            "https://cdn-images.dzcdn.net/images/cover/a/1000x1000.jpg"
+        ));
+        assert!(kept("HTTPS://I.SCDN.CO/image/ab67"));
+        // a host no service serves covers from, a lookalike of one, or plain http
+        assert!(!kept("https://example.com/a.jpg"));
+        assert!(!kept("https://scdn.co.example.com/a.jpg"));
+        assert!(!kept("https://notscdn.co/a.jpg"));
+        assert!(!kept("http://i.scdn.co/image/ab67"));
         assert!(!kept("file:///etc/passwd"));
         assert!(!kept("/home/someone/cover.png"));
         assert!(!kept("C:\\cover.png"));

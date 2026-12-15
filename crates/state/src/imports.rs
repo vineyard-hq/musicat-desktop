@@ -2249,6 +2249,7 @@ async fn matching(
         // the source's own fuller word on the song is kept with it for review
         if let Some(described) = described {
             entry.original = *described;
+            entry.original.artwork = read::web(entry.original.artwork.take());
         }
         if looked {
             entry.looked = Some(MATCHER);
@@ -2408,7 +2409,11 @@ fn looked_up(
 fn file_entries<'a>(originals: impl IntoIterator<Item = &'a SourceRecording>) -> Vec<Entry> {
     let mut entries: Vec<Entry> = originals
         .into_iter()
-        .map(|original| Entry::pending(original.clone(), None))
+        .map(|original| {
+            let mut original = original.clone();
+            original.artwork = read::web(original.artwork);
+            Entry::pending(original, None)
+        })
         .collect();
     let occurrences = plan::occurrences(entries.iter().map(|entry| {
         let song = entry.original.native.as_ref();
@@ -3376,6 +3381,22 @@ mod tests {
         looked_up(&mut gone, &HashMap::new(), TrackId::clone);
         assert_eq!(gone.outcome, EntryOutcome::Unavailable);
         assert!(gone.pick.is_none());
+    }
+
+    #[test]
+    fn a_files_artwork_is_kept_only_from_a_services_cover_host() {
+        let mut local = SourceRecording::new(0, "One");
+        local.artwork = Some("file:///home/someone/cover.png".to_owned());
+        let mut elsewhere = SourceRecording::new(1, "Two");
+        elsewhere.artwork = Some("https://example.com/cover.png".to_owned());
+        let mut cover = SourceRecording::new(2, "Three");
+        cover.artwork = Some("https://i.scdn.co/image/ab67".to_owned());
+        let entries = file_entries(&[local, elsewhere, cover]);
+        let kept: Vec<bool> = entries
+            .iter()
+            .map(|entry| entry.original.artwork.is_some())
+            .collect();
+        assert_eq!(kept, [false, false, true]);
     }
 
     #[test]
