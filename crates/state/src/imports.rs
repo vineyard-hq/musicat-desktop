@@ -1600,6 +1600,13 @@ impl Drop for Aborting {
 }
 
 impl Phase {
+    /// Whether an import that ended so can be reopened for Try again or a second look, as
+    /// `store::reopen` reads it: one that ended with songs left, never one the listener stopped
+    /// or one under way or failed.
+    fn reopens(self) -> bool {
+        matches!(self, Self::Done | Self::NeedsAttention)
+    }
+
     fn key(self) -> &'static str {
         match self {
             Self::Retrieving => "retrieving",
@@ -3863,6 +3870,23 @@ mod tests {
             None
         );
         assert!(holds.0.is_empty());
+    }
+
+    #[test]
+    fn only_an_import_that_ended_unstopped_offers_try_again() {
+        let reopens = |phase: Phase| phase.reopens();
+        assert!(reopens(Phase::Done));
+        assert!(reopens(Phase::NeedsAttention));
+        // a stopped import is never reopened, so its section offers no Try again
+        assert!(!reopens(Phase::Stopped));
+        for phase in [
+            Phase::Retrieving,
+            Phase::Matching,
+            Phase::Saving,
+            Phase::Failed,
+        ] {
+            assert!(!reopens(phase), "{phase:?}");
+        }
     }
 
     #[test]

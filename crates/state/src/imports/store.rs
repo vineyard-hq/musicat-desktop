@@ -624,8 +624,8 @@ pub(super) fn kept_before(database: &Database, playlist: &str, job: &str) -> Res
         .collect())
 }
 
-/// The latest import of `scope` into `playlist` that made it, with its source, as long as it is
-/// over, or `None` while it runs or when there is none. An update that failed or was stopped
+/// The latest import of `scope` into `playlist` that made it, with its source and how it ended,
+/// as long as it is over, or `None` while it runs or when there is none. An update that failed or was stopped
 /// before it saved any entries is passed over, so the import before it keeps its songs to
 /// review. Its entries
 /// are read with [`entries`].
@@ -633,7 +633,7 @@ pub(super) fn latest(
     database: &Database,
     scope: &str,
     playlist: &str,
-) -> Result<Option<(String, SourceRef)>> {
+) -> Result<Option<(String, SourceRef, Phase)>> {
     let connection = database.open()?;
     let latest = connection
         .query_row(
@@ -655,15 +655,13 @@ pub(super) fn latest(
     let Some((id, source, phase)) = latest else {
         return Ok(None);
     };
-    if !matches!(
-        Phase::read(&phase),
-        Some(Phase::Done | Phase::NeedsAttention | Phase::Stopped)
-    ) {
+    let Some(phase @ (Phase::Done | Phase::NeedsAttention | Phase::Stopped)) = Phase::read(&phase)
+    else {
         return Ok(None);
-    }
+    };
     let source: SourceRef =
         serde_json::from_str(&source).context("cannot read an import source")?;
-    Ok(Some((id, source)))
+    Ok(Some((id, source, phase)))
 }
 
 /// Saves what the listener chose for `entry` of `job` together with the decisions it teaches
@@ -1642,7 +1640,7 @@ mod tests {
         let found = |database: &Database| {
             latest(database, SCOPE, "playlist-of-a")
                 .unwrap()
-                .map(|(id, _)| id)
+                .map(|(id, _, _)| id)
         };
         assert_eq!(found(&database).as_deref(), Some("a"));
         // nor does one stopped before it read anything

@@ -127,6 +127,9 @@ pub(super) struct Review {
     repeats: usize,
     /// The import the section was read from, so an undone skip of another one stays out of it.
     job: Option<Arc<str>>,
+    /// Whether Try again can reopen the import the section was read from, which it cannot for
+    /// one the listener stopped.
+    retryable: bool,
     load_task: Option<Task<()>>,
     /// Whether the last read of the section failed, so the listener coming back to the page
     /// reads it again rather than finding it empty.
@@ -288,6 +291,7 @@ impl Imports {
         // playlist's write and the database's
         self.review.playlist = Some(playlist.clone());
         self.review.job = None;
+        self.review.retryable = false;
         self.review.failed = false;
         self.review.entries.clear();
         self.review.nameless = 0;
@@ -527,6 +531,12 @@ impl Imports {
             && !self.jobs.iter().any(|job| job.playlist == playlist)
     }
 
+    /// Whether the section of the page's playlist offers Try again: the import it was read from
+    /// ended with songs left and was not stopped, since a stopped import is never reopened.
+    pub fn retryable(&self) -> bool {
+        self.review.retryable
+    }
+
     /// Whether Try again is on its way for the page's playlist.
     pub fn retrying(&self) -> bool {
         self.review.retry_task.is_some()
@@ -592,8 +602,8 @@ impl Imports {
         let database = self.database.clone();
         let id = playlist.as_str().to_owned();
         let read = self.io.spawn_blocking(move || {
-            let Some((job, source)) = store::latest(&database, &scope, &id)? else {
-                return Ok((None, Vec::new(), 0, 0));
+            let Some((job, source, phase)) = store::latest(&database, &scope, &id)? else {
+                return Ok((None, false, Vec::new(), 0, 0));
             };
             let entries = store::entries(&database, &job)?;
             let job: Arc<str> = job.into();
@@ -620,7 +630,7 @@ impl Imports {
                     busy: false,
                 })
                 .collect::<Vec<_>>();
-            Ok((Some(job), rows, nameless, repeats))
+            Ok((Some(job), phase.reopens(), rows, nameless, repeats))
         });
         self.review.load_task = Some(cx.spawn(async move |this, cx| {
             let read = join(read).await;
@@ -630,9 +640,10 @@ impl Imports {
                     return;
                 }
                 match read {
-                    Ok((job, mut entries, nameless, repeats)) => {
+                    Ok((job, retryable, mut entries, nameless, repeats)) => {
                         this.review.failed = false;
                         this.review.job = job;
+                        this.review.retryable = retryable;
                         this.review.nameless = nameless;
                         this.review.repeats = repeats;
                         // a search the listener ran, and a choice on its way, stay with
