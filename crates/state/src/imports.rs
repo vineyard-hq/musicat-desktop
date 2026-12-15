@@ -68,6 +68,9 @@ const WAITS: usize = 8;
 
 /// How long typing in the link field has to pause before a whole link's card is asked for.
 const PAUSE: Duration = Duration::from_millis(400);
+/// The most songs a source's stated count plans playlists for before anything is read, so a card
+/// stating far more than any list holds never makes a job for each of thousands of parts.
+const PLANNED_SONGS: u32 = 20_000;
 
 /// Aborts a tokio task when dropped, so a card replaced by newer text stops its request.
 struct Aborting(tokio::task::AbortHandle);
@@ -632,9 +635,11 @@ impl Imports {
                         join(io.spawn_blocking(move || looked_back(&database, &scope, kind, &id)))
                             .await
                             .unwrap_or_default();
-                    let parts = preview
-                        .expected
-                        .map_or(1, |expected| plan::parts(expected, limit).len());
+                    // a stated count only plans the playlists made before the read; one past
+                    // this many songs gets the rest as its songs come in
+                    let parts = preview.expected.map_or(1, |expected| {
+                        plan::parts(expected.min(PLANNED_SONGS), limit).len()
+                    });
                     Ok((source, preview, parts, earlier, running))
                 }
                 Err(problem) => Err(problem),
