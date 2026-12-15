@@ -237,7 +237,7 @@ mod tests {
         plain.artists = vec![Credit::primary("Artist")];
         let mut memory = Memory::default();
         memory.confirm(plain.keys()[0].clone(), pick.clone());
-        let mut coded = plain.clone();
+        let mut coded = plain;
         coded.isrc = music::import::Isrc::new("USAAA0000003");
         assert_eq!(memory.confirmed(&coded), Some(&pick));
         // and a song confirmed later for the newer ISRC as well serves both

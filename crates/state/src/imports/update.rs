@@ -266,7 +266,7 @@ mod tests {
     fn a_row_under_the_same_id_with_another_isrc_is_matched_again() {
         let id = music::import::RecordingId::new(music::import::SourceKind::Spotify, "a");
         let mut old = row(5, "Viva La Vida", "Coldplay");
-        old.id = Some(id.clone());
+        old.id = Some(id);
         let mut swapped = old.clone();
         swapped.isrc = music::import::Isrc::new("GBAYE0800999");
         assert!(!same_row(&old, &swapped));
