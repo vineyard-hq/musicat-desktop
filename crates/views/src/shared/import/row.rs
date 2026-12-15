@@ -73,6 +73,13 @@ impl RenderOnce for ReviewRow {
         let wide = Chrome::room(window, cx).fits(Room::Wide);
         let open = window.use_keyed_state(named("open"), cx, |_, _| false);
         let opened = *open.read(cx);
+        // Find another keeps its own focus handle, so Escape in the part it opens returns there
+        let find_focus = window
+            .use_keyed_state(named("find-focus"), cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
         let spoken = entry.original.spoken();
         let busy = entry.busy;
 
@@ -135,6 +142,7 @@ impl RenderOnce for ReviewRow {
             .reachable()
             .label(t!("import-review-find"))
             .name(t!("import-review-find-named", song = spoken.as_ref()))
+            .focus(&find_focus)
             .expanded(opened)
             .disabled(busy)
             .on_click(toggle);
@@ -238,11 +246,12 @@ impl RenderOnce for ReviewRow {
             let open = open.clone();
             FindAnother::new(named("find-another"), entry.clone())
                 .handlers(handlers.clone())
-                .on_close(move |_, cx| {
+                .on_close(move |window, cx| {
                     open.update(cx, |open, cx| {
                         *open = false;
                         cx.notify();
                     });
+                    find_focus.focus(window, cx);
                 })
                 .when(wide, |this| {
                     this.ml(relative(ORIGINAL)).pl(theme.metrics.inset)

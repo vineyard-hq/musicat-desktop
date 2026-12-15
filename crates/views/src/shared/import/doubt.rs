@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use gpui::SharedString;
 use i18n::t;
+use logic::matching::Doubt as Reason;
 use music::Version;
 use ui::clock;
 
@@ -31,6 +32,18 @@ pub enum Doubt {
     SameSongTaken,
     /// The artists do not quite agree.
     Artists,
+    /// One side names a main artist the other does not.
+    ExtraArtists,
+    /// The original names no artist, so only the title could be compared.
+    NoArtist,
+    /// The titles are spelled a little differently.
+    NearTitle,
+    /// One title has words the other lacks, such as a version nobody named.
+    Qualifier,
+    /// The length of one of the two is unknown.
+    UnknownLength,
+    /// The two carry different recording codes, so they may be different recordings.
+    OtherRecording,
 }
 
 impl Doubt {
@@ -54,7 +67,70 @@ impl Doubt {
             Self::CloseSecond => t!("import-doubt-close-second"),
             Self::SameSongTaken => t!("import-doubt-same-song"),
             Self::Artists => t!("import-doubt-artists"),
+            Self::ExtraArtists => t!("import-doubt-extra-artists"),
+            Self::NoArtist => t!("import-doubt-no-artist"),
+            Self::NearTitle => t!("import-doubt-near-title"),
+            Self::Qualifier => t!("import-doubt-qualifier"),
+            Self::UnknownLength => t!("import-doubt-unknown-length"),
+            Self::OtherRecording => t!("import-doubt-other-recording"),
         }
+    }
+
+    /// The one doubt a row shows of all the matcher's reasons: the one that tells the listener
+    /// most about what they would get, such as another version, before the vaguer ones, such
+    /// as another close match. `None` when there is no reason to give.
+    pub fn shown(reasons: &[Reason]) -> Option<Self> {
+        reasons
+            .iter()
+            .min_by_key(|reason| rank(reason))
+            .map(|reason| Self::of(*reason))
+    }
+
+    /// The doubt in the listener's terms for one of the matcher's reasons.
+    fn of(reason: Reason) -> Self {
+        match reason {
+            Reason::Version(version) => Self::Version(version),
+            Reason::Length { source, found } => Self::Length {
+                original: source,
+                found,
+            },
+            Reason::UnknownLength => Self::UnknownLength,
+            Reason::CleanOnly => Self::CleanOnly,
+            Reason::NotClean => Self::ExplicitOnly,
+            Reason::NoArtist => Self::NoArtist,
+            Reason::Credits => Self::Artists,
+            Reason::ExtraArtists => Self::ExtraArtists,
+            Reason::NearTitle => Self::NearTitle,
+            Reason::Qualifier => Self::Qualifier,
+            Reason::VideoOnly => Self::VideoOnly,
+            Reason::SoundCloudOnly => Self::SoundCloudOnly,
+            Reason::CrossScript => Self::CrossScript,
+            Reason::CloseSecond => Self::CloseSecond,
+            Reason::SameSongTaken => Self::SameSongTaken,
+            Reason::OtherIsrc => Self::OtherRecording,
+        }
+    }
+}
+
+/// How much a reason tells the listener, lowest first: what the song is, then how it differs,
+/// then how sure the names are, then that something else came close.
+fn rank(reason: &Reason) -> u8 {
+    match reason {
+        Reason::SameSongTaken => 0,
+        Reason::Version(_) => 1,
+        Reason::OtherIsrc => 2,
+        Reason::CleanOnly | Reason::NotClean => 3,
+        Reason::VideoOnly => 4,
+        Reason::Length { .. } => 5,
+        Reason::Qualifier => 6,
+        Reason::ExtraArtists => 7,
+        Reason::Credits => 8,
+        Reason::NearTitle => 9,
+        Reason::CrossScript => 10,
+        Reason::SoundCloudOnly => 11,
+        Reason::NoArtist => 12,
+        Reason::UnknownLength => 13,
+        Reason::CloseSecond => 14,
     }
 }
 
@@ -85,5 +161,41 @@ fn selector(version: Version) -> &'static str {
         Version::Arranged => "arranged",
         Version::Reprise => "reprise",
         Version::Altered => "altered",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn the_doubt_that_says_most_about_the_song_is_shown() {
+        let length = Reason::Length {
+            source: Duration::from_secs(200),
+            found: Duration::from_secs(260),
+        };
+        assert_eq!(Doubt::shown(&[]), None);
+        assert_eq!(
+            Doubt::shown(&[Reason::CloseSecond, length, Reason::Version(Version::Live)]),
+            Some(Doubt::Version(Version::Live))
+        );
+        assert_eq!(
+            Doubt::shown(&[Reason::CloseSecond, length]),
+            Some(Doubt::Length {
+                original: Duration::from_secs(200),
+                found: Duration::from_secs(260)
+            })
+        );
+        assert_eq!(
+            Doubt::shown(&[Reason::UnknownLength, Reason::OtherIsrc, Reason::NearTitle]),
+            Some(Doubt::OtherRecording)
+        );
+        assert_eq!(
+            Doubt::shown(&[Reason::Credits, Reason::ExtraArtists]),
+            Some(Doubt::ExtraArtists)
+        );
+        assert_eq!(Doubt::shown(&[Reason::NotClean]), Some(Doubt::ExplicitOnly));
     }
 }

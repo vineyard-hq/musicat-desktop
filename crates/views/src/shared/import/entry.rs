@@ -19,6 +19,8 @@ type Act = Rc<dyn Fn(EntryId, &mut Window, &mut App)>;
 type Ask = Rc<dyn Fn(EntryId, &str, &mut Window, &mut App)>;
 /// What a preview button calls with the song to play or pause.
 type Listen = Rc<dyn Fn(&TrackId, &mut Window, &mut App)>;
+/// What Try again calls for the whole section.
+type Again = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Which entry of an import a row stands for. It stays the same across frames and while other
 /// entries come and go, so the row keeps its open search and its place for screen readers.
@@ -89,6 +91,7 @@ pub struct ReviewHandlers {
     pub(super) use_alternative: Option<Choose>,
     pub(super) skip: Option<Act>,
     pub(super) preview: Option<Listen>,
+    pub(super) retry: Option<Again>,
 }
 
 impl EntryId {
@@ -166,6 +169,12 @@ impl ReviewHandlers {
     /// Skip: leave the entry out of the playlist.
     pub fn on_skip(mut self, handler: impl Fn(EntryId, &mut Window, &mut App) + 'static) -> Self {
         self.skip = Some(Rc::new(handler));
+        self
+    }
+
+    /// Try again, under the section's heading: look for every song of the section once more.
+    pub fn on_retry(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.retry = Some(Rc::new(handler));
         self
     }
 

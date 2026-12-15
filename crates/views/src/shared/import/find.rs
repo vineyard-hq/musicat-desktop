@@ -218,6 +218,7 @@ impl RenderOnce for FindAnother {
                     .small()
                     .reachable()
                     .label(t!("import-review-search"))
+                    .name(t!("import-review-search-named", song = spoken.as_ref()))
                     .disabled(handlers.search.is_none())
                     .on_click(move |_, window, cx| ask(window, cx)),
             );

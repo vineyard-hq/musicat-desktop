@@ -6,20 +6,22 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{App, Div, ElementId, KeyDownEvent, StyleRefinement, Window, div};
 use i18n::t;
-use ui::{ActiveTheme as _, Label, Separator, Text};
+use ui::{ActiveTheme as _, Button, Label, Separator, Text};
 
 use super::entry::{ReviewEntry, ReviewHandlers};
 use super::row::ReviewRow;
 
 /// The recordings of an import that were not added, under a heading with their count and one
 /// quiet line saying why, each as a [`ReviewRow`] with a rule between them. With no entries it
-/// draws nothing at all. Tab and Shift-Tab walk its controls in reading order.
+/// draws nothing at all. Tab and Shift-Tab walk its controls in reading order. With a retry
+/// handler the heading offers Try again for the whole section.
 #[derive(IntoElement)]
 pub struct ImportReview {
     id: ElementId,
     base: Div,
     entries: Rc<Vec<ReviewEntry>>,
     handlers: ReviewHandlers,
+    retrying: bool,
 }
 
 impl ImportReview {
@@ -29,11 +31,18 @@ impl ImportReview {
             base: div(),
             entries,
             handlers: ReviewHandlers::default(),
+            retrying: false,
         }
     }
 
     pub fn handlers(mut self, handlers: ReviewHandlers) -> Self {
         self.handlers = handlers;
+        self
+    }
+
+    /// Holds Try again still while the songs are being looked for again.
+    pub fn retrying(mut self, retrying: bool) -> Self {
+        self.retrying = retrying;
         self
     }
 }
@@ -51,6 +60,7 @@ impl RenderOnce for ImportReview {
             mut base,
             entries,
             handlers,
+            retrying,
         } = self;
         if entries.is_empty() {
             return div().into_any_element();
@@ -74,7 +84,22 @@ impl RenderOnce for ImportReview {
                 Label::new(t!("import-review-count", count = total))
                     .text_size(theme.text(Text::Title))
                     .text_color(theme.muted_foreground),
-            );
+            )
+            .when_some(handlers.retry.clone(), |this, retry| {
+                this.child(div().flex_1()).child(
+                    Button::new("import-review-retry")
+                        .ghost()
+                        .small()
+                        .reachable()
+                        .label(match retrying {
+                            true => t!("import-review-retrying"),
+                            false => t!("import-review-retry"),
+                        })
+                        .name(t!("import-review-retry-named"))
+                        .disabled(retrying)
+                        .on_click(move |_, window, cx| retry(window, cx)),
+                )
+            });
         let explain = Label::new(t!("import-review-explain", count = total))
             .text_size(theme.text(Text::Label))
             .text_color(theme.muted_foreground);

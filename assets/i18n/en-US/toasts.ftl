@@ -314,8 +314,8 @@ toast-import-added-repeats = { $count ->
     [one] { $repeats } repeat kept once
    *[other] { $repeats } repeats kept once
 }
-toast-import-some = { $count } of { $total } songs added
-toast-import-some-repeats = { $count } of { $total } songs added · { $repeats ->
+toast-import-some = { $count } of { $total } songs matched
+toast-import-some-repeats = { $count } of { $total } songs matched · { $repeats ->
     [one] { $repeats } repeat kept once
    *[other] { $repeats } repeats kept once
 }
@@ -333,3 +333,13 @@ toast-import-failed-empty = There were no songs Musicat could bring over
 toast-import-failed-gone = The playlist was deleted while it was being filled
 toast-import-failed-refused = Your account wouldn't take the playlist
 toast-open-playlist = Open playlist
+toast-import-review = { $review ->
+    [one] Review 1 song
+   *[other] Review { $review } songs
+}
+toast-import-review-added = Added { $name } near its original place
+toast-import-review-refused = The playlist wouldn't take { $name }
+toast-import-review-failed = Couldn't add { $name }. Try again in a moment
+toast-import-review-skipped = Skipped { $name }
+toast-import-review-skip-failed = Couldn't skip { $name }
+toast-import-review-search-failed = Couldn't search right now. Try again in a moment
