@@ -834,6 +834,11 @@ impl Imports {
             })
             .collect();
         self.clear(cx);
+        // an update names the playlist it brings up to date, which the listener may have renamed
+        let name = match how {
+            Start::Update => found.earlier_name.clone().unwrap_or(name),
+            Start::New => name,
+        };
         // the toast stays up while the import runs and turns into how it ended
         let toast = match queued {
             true => Toast::new(Outcome::Loading, "toast-import-queued").name(name),
