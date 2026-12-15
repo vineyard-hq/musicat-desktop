@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use crate::button::Button;
-use crate::form::{FORM_CONTEXT, Submit};
+use crate::form::{FORM_CONTEXT, NextField, PreviousField, Submit, step_focus};
 use crate::input::FocusAfterFrame as _;
 use crate::linger::Linger;
 use crate::menu::{ESCAPE_KEY, menu_open};
@@ -202,6 +202,8 @@ pub struct Modal {
     actions: Vec<AnyElement>,
     aside: Option<AnyElement>,
     focus: Option<FocusHandle>,
+    /// The fields and answers Tab walks, in order, from wherever the focus is in the modal.
+    order: Vec<FocusHandle>,
     dismiss: Option<Dismiss>,
     escape: Option<Dismiss>,
     submit: Option<Dismiss>,
@@ -223,6 +225,7 @@ impl Modal {
             actions: Vec::new(),
             aside: None,
             focus: None,
+            order: Vec::new(),
             dismiss: None,
             escape: None,
             submit: None,
@@ -300,6 +303,15 @@ impl Modal {
         self
     }
 
+    /// The fields and answers Tab and Shift-Tab walk, in reading order, wrapping at either end.
+    /// A form inside that lists the same answers after its fields hands the focus on to them, and
+    /// from an answer the modal hands it on, since the answers sit outside any form. Needs
+    /// `focus`, which puts the modal in the form context Tab is bound in.
+    pub fn tab_order(mut self, order: impl IntoIterator<Item = FocusHandle>) -> Self {
+        self.order.extend(order);
+        self
+    }
+
     pub fn on_dismiss(mut self, handler: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
         self.dismiss = Some(Rc::new(handler));
         self
@@ -355,6 +367,7 @@ impl RenderOnce for Modal {
             actions,
             aside,
             focus,
+            order,
             dismiss,
             escape,
             submit,
@@ -612,6 +625,16 @@ impl RenderOnce for Modal {
                 .inset_0()
                 .key_context(FORM_CONTEXT)
                 .track_focus(&focus)
+                .when(!order.is_empty(), |this| {
+                    let order = Rc::new(order);
+                    let back = order.clone();
+                    this.on_action(move |_: &NextField, window, cx| {
+                        step_focus(&order, 1, window, cx)
+                    })
+                    .on_action(move |_: &PreviousField, window, cx| {
+                        step_focus(&back, -1, window, cx)
+                    })
+                })
                 .when_some(dismiss, |this, dismiss| {
                     this.on_action(move |_: &crate::Dismiss, window, cx| {
                         cx.stop_propagation();
