@@ -37,12 +37,20 @@ pub struct SongDetail {
     /// Whether going offline or hiding the page stopped the read of `similar`, so it is read
     /// again on the way back.
     similar_stopped: bool,
-    /// Whether going offline or hiding the page stopped the page's own load before it landed,
-    /// so it loads again once the page shows with the network there.
-    load_stopped: bool,
-    /// Whether the page is on show. A hidden page asks nothing of the network and picks up
-    /// what it stopped when it shows again.
+    /// Whether the page is on show, and whether its own load waits for the page to show or
+    /// the network to come back.
+    gate: LoadGate,
+}
+
+/// When the page's own load may go out. A hidden page and a lost network hold it back, and the
+/// gate remembers a load they held back or cut short, so showing the page again or the network
+/// coming back runs it once and a page that never stopped asks nothing again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LoadGate {
+    /// Whether the page is on show. A hidden page asks nothing of the network.
     shown: bool,
+    /// Whether a load was held back or cut short and has not run again since.
+    stopped: bool,
 }
 
 /// A read on tokio and the task that applies its answer. Dropping it aborts the work on tokio as
@@ -74,6 +82,52 @@ impl SimilarRules {
     }
 }
 
+impl LoadGate {
+    /// Whether a load of a song may ask for its page now. Offline one that needs the network is
+    /// held back until it returns, while a local file always loads.
+    fn admit(&mut self, local: bool, lost: bool) -> bool {
+        let admitted = local || !lost;
+        self.stopped = !admitted;
+        admitted
+    }
+
+    /// Whether a refresh may drop what the page shows and ask again. Offline it keeps the page,
+    /// and a page with nothing loaded or loading loads once the network is back.
+    fn refresh(&mut self, local: bool, lost: bool, empty: bool) -> bool {
+        if local || !lost {
+            return true;
+        }
+        if empty {
+            self.stopped = true;
+        }
+        false
+    }
+
+    /// Notes a load that hiding the page or going offline cut short, so it runs again later.
+    fn cut(&mut self) {
+        self.stopped = true;
+    }
+
+    /// Shows or hides the page and answers whether a load it held back runs now. Showing a page
+    /// already on show runs nothing, so closing settings over it asks nothing twice.
+    fn show(&mut self, shown: bool) -> bool {
+        let resumed = shown && !self.shown && self.stopped;
+        self.shown = shown;
+        resumed
+    }
+
+    /// Whether a load held back for the network runs now that it is back, which waits for the
+    /// page to show.
+    fn reconnected(&self) -> bool {
+        self.shown && self.stopped
+    }
+
+    /// Forgets a held load, as leaving the song or starting a new load does.
+    fn reset(&mut self) {
+        self.stopped = false;
+    }
+}
+
 impl EventEmitter<SongPageChanged> for SongDetail {}
 
 impl SongDetail {
@@ -84,7 +138,7 @@ impl SongDetail {
             SessionEvent::SignedIn => {
                 if let Some(id) = this.id.clone().filter(|id| !id.is_local()) {
                     this.clear();
-                    match this.shown {
+                    match this.gate.shown {
                         true => this.open(&id, cx),
                         false => Self::page_changed(cx),
                     }
@@ -97,7 +151,11 @@ impl SongDetail {
             SessionEvent::WentOffline => this.interrupt(cx),
             SessionEvent::Reconnected => {
                 // the account is back, so a page that gave up loads again once it shows
-                if let Some(id) = this.id.clone().filter(|id| !id.is_local() && this.shown) {
+                if let Some(id) = this
+                    .id
+                    .clone()
+                    .filter(|id| !id.is_local() && this.gate.shown)
+                {
                     this.open(&id, cx);
                     this.resume_similar(cx);
                 }
@@ -105,7 +163,7 @@ impl SongDetail {
             SessionEvent::LocalChanged => {
                 if let Some(id) = this.id.clone().filter(TrackId::is_local) {
                     this.clear();
-                    match this.shown {
+                    match this.gate.shown {
                         true => this.open(&id, cx),
                         false => Self::page_changed(cx),
                     }
@@ -130,7 +188,7 @@ impl SongDetail {
             let rules = SimilarRules::of(settings.read(cx));
             if this.page.is_some() && this.similar_rules.is_some_and(|read| read != rules) {
                 this.similar = Rc::default();
-                match this.shown {
+                match this.gate.shown {
                     true => this.read_similar(cx),
                     false => {
                         this.stop_similar();
@@ -156,8 +214,7 @@ impl SongDetail {
             similar_task: None,
             similar_rules: None,
             similar_stopped: false,
-            load_stopped: false,
-            shown: false,
+            gate: LoadGate::default(),
         }
     }
 
@@ -248,13 +305,18 @@ impl SongDetail {
     }
 
     /// Shows or hides the page. Hiding stops its load, its lyrics and the read of the songs like
-    /// it, network work on tokio included, and `open` picks them up again when it shows.
+    /// it, network work on tokio included. Showing it again, by this or by `open`, picks up what
+    /// hiding stopped and asks nothing again of a page that was never stopped.
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
-        if self.shown == shown {
+        if self.gate.shown == shown {
             return;
         }
-        self.shown = shown;
+        let resumed = self.gate.show(shown);
         if shown {
+            if let Some(id) = self.id.clone().filter(|_| resumed) {
+                self.open(&id, cx);
+            }
+            self.resume_similar(cx);
             return;
         }
         self.lyrics_task = None;
@@ -262,7 +324,7 @@ impl SongDetail {
     }
 
     pub fn open(&mut self, id: &TrackId, cx: &mut Context<Self>) {
-        self.shown = true;
+        self.gate.shown = true;
         if self.id.as_ref() == Some(id) && (self.loading || self.page.is_some()) {
             self.resume_similar(cx);
             return;
@@ -288,19 +350,28 @@ impl SongDetail {
     }
 
     /// Drops the page and fetches it again from the provider, past the catalog cache, so it
-    /// shows its loading state until the new one lands.
+    /// shows its loading state until the new one lands. Offline it keeps what it shows.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.id.clone() else {
             return;
         };
+        let empty = self.page.is_none() && !self.loading;
+        if !self.gate.refresh(id.is_local(), Network::lost(cx), empty) {
+            return;
+        }
         self.clear();
         self.id = Some(id.clone());
         self.load(id, true, cx);
     }
 
     /// Fetches the song page. A `fresh` load drops the cached page first, so the provider is
-    /// asked again.
+    /// asked again. Offline nothing is asked, and the load runs once the network is back while
+    /// the page shows.
     fn load(&mut self, id: TrackId, fresh: bool, cx: &mut Context<Self>) {
+        if !self.gate.admit(id.is_local(), Network::lost(cx)) {
+            Self::page_changed(cx);
+            return;
+        }
         let Some(catalog) = self
             .session
             .read(cx)
@@ -357,7 +428,7 @@ impl SongDetail {
         let settings = Musicat::global(cx).settings.read(cx);
         let rules = SimilarRules::of(settings);
         self.similar_rules = Some(rules);
-        if !self.shown || (!id.is_local() && Network::lost(cx)) {
+        if !self.gate.shown || (!id.is_local() && Network::lost(cx)) {
             self.similar_stopped = true;
             return;
         }
@@ -421,7 +492,10 @@ impl SongDetail {
     /// read short, once the page shows and the network is back. Until a read starts again it
     /// stays marked as stopped.
     fn resume_similar(&mut self, cx: &mut Context<Self>) {
-        if self.shown && self.page.is_some() && self.similar_stopped && self.similar_task.is_none()
+        if self.gate.shown
+            && self.page.is_some()
+            && self.similar_stopped
+            && self.similar_task.is_none()
         {
             self.read_similar(cx);
         }
@@ -443,21 +517,21 @@ impl SongDetail {
         }
         if self.loading {
             self.cancel_load();
-            self.load_stopped = true;
+            self.gate.cut();
             Self::page_changed(cx);
         }
     }
 
     /// Picks up what going offline stopped once the network is back, while the page shows. A
-    /// hidden page waits for `open`.
+    /// hidden page waits until it shows again.
     fn restore(&mut self, cx: &mut Context<Self>) {
-        if !self.shown || Network::lost(cx) {
+        if !self.gate.shown || Network::lost(cx) {
             return;
         }
         let Some(id) = self.id.clone().filter(|id| !id.is_local()) else {
             return;
         };
-        if self.load_stopped {
+        if self.gate.reconnected() {
             self.open(&id, cx);
         }
         self.resume_similar(cx);
@@ -488,7 +562,7 @@ impl SongDetail {
         self.stop_similar();
         self.similar_rules = None;
         self.similar_stopped = false;
-        self.load_stopped = false;
+        self.gate.reset();
         self.id = None;
         self.page = None;
         self.error = None;
@@ -506,7 +580,116 @@ mod tests {
 
     use gpui::Task;
 
-    use super::Reading;
+    use super::{LoadGate, Reading};
+
+    /// A song page opened offline asks nothing, even with a guest catalog to ask, and loads
+    /// once the network is back while it shows.
+    #[test]
+    fn an_offline_open_waits_for_the_network() {
+        let mut gate = LoadGate::default();
+        gate.show(true);
+
+        assert!(!gate.admit(false, true), "nothing is asked offline");
+        assert!(gate.reconnected(), "the network's return loads the page");
+        assert!(
+            gate.admit(false, false),
+            "the load goes out once it is back"
+        );
+        assert!(
+            !gate.reconnected(),
+            "a load that went out is not asked twice"
+        );
+    }
+
+    /// A local file needs no network, so it loads offline and leaves nothing to run later.
+    #[test]
+    fn a_local_song_loads_offline() {
+        let mut gate = LoadGate::default();
+        gate.show(true);
+
+        assert!(gate.admit(true, true));
+        assert!(!gate.reconnected());
+    }
+
+    /// A page held back offline while hidden waits for it to show rather than load unseen.
+    #[test]
+    fn a_hidden_page_waits_to_show_before_it_loads() {
+        let mut gate = LoadGate::default();
+        gate.show(true);
+        assert!(!gate.admit(false, true));
+        gate.show(false);
+
+        assert!(!gate.reconnected(), "a hidden page asks nothing");
+        assert!(gate.show(true), "showing it loads the page held back");
+    }
+
+    /// Offline a refresh keeps the page it shows rather than drop it for nothing, and a page
+    /// with nothing to show loads once the network is back.
+    #[test]
+    fn an_offline_refresh_keeps_the_page() {
+        let mut gate = LoadGate::default();
+        gate.show(true);
+
+        assert!(!gate.refresh(false, true, false), "the cached page stays");
+        assert!(
+            !gate.reconnected(),
+            "a page with something to show is not reloaded"
+        );
+        assert!(!gate.refresh(false, true, true));
+        assert!(
+            gate.reconnected(),
+            "an empty page loads once the network is back"
+        );
+        assert!(
+            gate.refresh(true, true, false),
+            "a local song refreshes offline"
+        );
+        assert!(
+            gate.refresh(false, false, false),
+            "online a refresh asks again"
+        );
+    }
+
+    /// Fullscreen hides the song page and cuts its load short. Settings opened from there and
+    /// closed again keep the page without opening it, so showing it must run the load again
+    /// rather than leave the page blank.
+    #[test]
+    fn settings_over_fullscreen_resume_a_load_cut_short() {
+        let mut gate = LoadGate::default();
+        gate.show(true);
+        assert!(gate.admit(false, false));
+        gate.show(false);
+        gate.cut();
+
+        assert!(gate.show(true), "the page under settings loads again");
+        assert!(gate.admit(false, false));
+        assert!(
+            !gate.show(true),
+            "closing settings over it asks nothing again"
+        );
+    }
+
+    /// Ordinary settings opened and closed over a song page on show ask nothing again.
+    #[test]
+    fn settings_over_a_shown_page_ask_nothing_again() {
+        let mut gate = LoadGate::default();
+        gate.show(true);
+        assert!(gate.admit(false, false));
+
+        assert!(!gate.show(true));
+        assert!(!gate.reconnected());
+    }
+
+    /// Leaving the song forgets a load held back for it.
+    #[test]
+    fn leaving_the_song_forgets_a_held_load() {
+        let mut gate = LoadGate::default();
+        gate.show(false);
+        gate.cut();
+        gate.reset();
+
+        assert!(!gate.show(true));
+    }
 
     /// Leaving a song, going offline or changing the radio's choices drops the read, and the
     /// request on tokio must end with it rather than run on and ask for more.

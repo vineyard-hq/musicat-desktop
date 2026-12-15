@@ -1325,6 +1325,13 @@ impl Root {
         // the page beneath keeps its listing claimed while settings stand over it, since the
         // workspace holds back the list keys while a dialog is up, so closing finds them working
         if kept {
+            // a song page kept under settings that opened over fullscreen was hidden there, so it
+            // picks up what hiding stopped, while one that stayed on show asks nothing again
+            if matches!(page, Destination::Song(_)) {
+                self.screens
+                    .song_detail
+                    .update(cx, |detail, cx| detail.set_shown(true, cx));
+            }
             cx.notify();
             return shell;
         }
