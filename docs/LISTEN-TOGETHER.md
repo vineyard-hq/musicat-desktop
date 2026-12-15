@@ -34,8 +34,8 @@ it. If the flag is missing or false, Desktop hides the control.
 
 For a [local test](ARCHITECTURE.md#local-development), sign in to the test API with a
 test account. Desktop normally connects to the address in the ticket response.
-Setting `MUSICAT_LISTEN_TOGETHER_URL` before launch changes only where Desktop
-sends the ticket. Use a trusted endpoint paired with the test API. Never send a
+Only debug builds honor `MUSICAT_LISTEN_TOGETHER_URL`. Set it before launch to
+change where Desktop sends the ticket. Use a trusted endpoint paired with the test API. Never send a
 production ticket to a test endpoint.
 
 ## Keeping in step
@@ -76,8 +76,9 @@ connected. The server refuses a second announcement of the same end as stale.
   song.
 - While in a session the listener's own queue and place are put aside, the queue is not saved for
   the next launch, and cross-device playback sync neither reads nor writes.
-- When you leave, are removed or the session ends, Desktop cancels pending session requests
-  and restores your queue, history and suggestions, paused at your previous position.
+- When you leave, are removed or the session ends, Desktop restores your queue, history
+  and suggestions, paused at your previous position. Desktop clears its pending session
+  state, but the connection can still send queued requests as it closes.
   Deleted local files stay out of the queue. If you deleted the current file, the next song
   waits at the beginning. If you switched providers, Desktop restores that provider’s queue.
 - Desktop resumes pending queue checks and looks up missing song details after leaving.
