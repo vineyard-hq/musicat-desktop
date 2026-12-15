@@ -33,6 +33,7 @@ pub struct ImportReview {
     retrying: bool,
     choosing: bool,
     exit: Option<FocusHandle>,
+    end: Option<FocusHandle>,
 }
 
 /// The row that held the focus last frame and where it stood, so the focus can move on to the
@@ -49,6 +50,17 @@ enum Landing {
     Edge,
     /// Somewhere outside the section, including a wrap round the window.
     Outside,
+}
+
+/// Where a step of Tab or Shift-Tab taken on the page around the section goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Around {
+    /// On to the next stop.
+    Next,
+    /// Back to the stop before.
+    Previous,
+    /// Into the section at its last control.
+    Last,
 }
 
 /// What the section does once a step has landed.
@@ -74,6 +86,7 @@ impl ImportReview {
             retrying: false,
             choosing: false,
             exit: None,
+            end: None,
         }
     }
 
@@ -115,6 +128,35 @@ impl ImportReview {
         self.exit = Some(exit);
         self
     }
+
+    /// The empty stop after the section's last control, held by the page so Shift-Tab from its
+    /// song list can enter the section from the end, see [`ImportReview::step_around`]. It has
+    /// to be a tab stop. Without one the section keeps a stop of its own.
+    pub fn end(mut self, end: FocusHandle) -> Self {
+        self.end = Some(end);
+        self
+    }
+
+    /// Takes one step of Tab, or of Shift-Tab when `back`, for the page around the section:
+    /// Shift-Tab from the page's song list `list` enters the section at its last control, the
+    /// one before its `end` stop, since the section follows the list, and any other step goes
+    /// on to the next stop or the one before.
+    pub fn step_around(
+        back: bool,
+        list: &FocusHandle,
+        end: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match around(back, list.is_focused(window)) {
+            Around::Next => window.focus_next(cx),
+            Around::Previous => window.focus_prev(cx),
+            Around::Last => {
+                window.focus(end, cx);
+                window.focus_prev(cx);
+            }
+        }
+    }
 }
 
 impl Styled for ImportReview {
@@ -135,6 +177,7 @@ impl RenderOnce for ImportReview {
             retrying,
             choosing,
             exit,
+            end,
         } = self;
         if entries.is_empty() && unavailable == 0 && repeats == 0 {
             return div().into_any_element();
@@ -298,10 +341,12 @@ impl RenderOnce for ImportReview {
         }
 
         // past the last control, Tab lands here for a moment and is sent on to the exit
-        let end = window
-            .use_keyed_state(named("end"), cx, |_, cx| cx.focus_handle().tab_stop(true))
-            .read(cx)
-            .clone();
+        let end = end.unwrap_or_else(|| {
+            window
+                .use_keyed_state(named("end"), cx, |_, cx| cx.focus_handle().tab_stop(true))
+                .read(cx)
+                .clone()
+        });
         // Tab and Shift-Tab arrive as actions, since the review's key context binds them, so the
         // section walks its controls here rather than on the key itself
         let walk = {
@@ -380,6 +425,18 @@ fn settle(landing: Landing, exit: bool) -> Settle {
     }
 }
 
+/// Where a step from the page around the section goes: Shift-Tab from the song list, which the
+/// section follows, enters the section at its last control, and Tab from it reaches the
+/// section's first control as the next stop. Every other step takes the next stop or the one
+/// before.
+fn around(back: bool, on_list: bool) -> Around {
+    match (back, on_list) {
+        (true, true) => Around::Last,
+        (true, false) => Around::Previous,
+        (false, _) => Around::Next,
+    }
+}
+
 /// Moves the focus on to the row that took the place of the row holding it, once that row was
 /// accepted or skipped and left, so the keyboard carries on from where it was. Notes which row
 /// holds the focus now for the next frame.
@@ -421,6 +478,18 @@ mod tests {
         // past the last control Tab meets the empty stop, before the first Shift-Tab leaves
         assert_eq!(settle(Landing::Edge, true), Settle::Exit);
         assert_eq!(settle(Landing::Outside, true), Settle::Exit);
+    }
+
+    #[test]
+    fn shift_tab_from_the_song_list_enters_the_section_at_its_end() {
+        assert_eq!(around(true, true), Around::Last);
+        assert_eq!(around(false, true), Around::Next);
+    }
+
+    #[test]
+    fn steps_elsewhere_on_the_page_walk_the_stops_in_order() {
+        assert_eq!(around(true, false), Around::Previous);
+        assert_eq!(around(false, false), Around::Next);
     }
 
     #[test]

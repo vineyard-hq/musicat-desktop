@@ -23,7 +23,7 @@ use ui::{
 };
 
 use crate::shared::artist_links::ArtistLinks as _;
-use crate::shared::import::{ImportLine, PlaylistReview};
+use crate::shared::import::{ImportLine, ImportReview, PlaylistReview};
 use crate::shared::menus::Item;
 use crate::shared::trouble;
 
@@ -150,6 +150,9 @@ pub(crate) struct DetailView {
     /// Followed over the import review, so the focus returns to the song list when the review's
     /// last song is accepted or skipped and the section goes away.
     review_focus: FocusHandle,
+    /// The empty stop after the import review's last control, which Shift-Tab from the song
+    /// list steps back from into the review.
+    review_end: FocusHandle,
     /// Whether the review held the focus when the page last drew.
     review_held: bool,
     /// Whether the page drew the import review last, so the preview it started ends as the
@@ -409,6 +412,7 @@ impl DetailView {
             sliders: Sliders::default(),
             me: me.downgrade(),
             review_focus: cx.focus_handle(),
+            review_end: cx.focus_handle().tab_stop(true),
             review_held: false,
             review_open: false,
         };
@@ -1094,9 +1098,20 @@ impl Render for DetailView {
         }
         // the section's last song was accepted or skipped from the keyboard: carry on in the list
         let held = review.is_some() && self.review_focus.contains_focused(window, cx);
+        let list = self.table.read(cx).focus_handle(cx);
         if self.review_held && review.is_none() {
-            let list = self.table.read(cx).focus_handle(cx);
-            window.on_next_frame(move |window, cx| window.focus(&list, cx));
+            let (list, table) = (list.clone(), self.table.clone());
+            window.on_next_frame(move |window, cx| {
+                window.focus(&list, cx);
+                table.update(cx, |table, cx| table.show_caret(window, cx));
+            });
+        }
+        // Tab or Shift-Tab left the section for the list: bring the list into view with it
+        if self.review_held && review.is_some() && list.is_focused(window) {
+            let table = self.table.clone();
+            window.on_next_frame(move |window, cx| {
+                table.update(cx, |table, cx| table.show_caret(window, cx))
+            });
         }
         self.review_held = held;
         // the section emptied, so the preview it started ends
@@ -1104,7 +1119,9 @@ impl Render for DetailView {
             cx.defer(PlaylistReview::release);
         }
         self.review_open = review.is_some();
-        let exit = self.table.read(cx).focus_handle(cx);
+        let exit = list.clone();
+        let end = self.review_end.clone();
+        let (back_list, back_end) = (list.clone(), end.clone());
         let bar = self.scrollbar.clone();
 
         div()
@@ -1112,8 +1129,12 @@ impl Render for DetailView {
             .size_full()
             .when(review.is_some(), |this| {
                 this.key_context(input::REVIEW_PAGE_CONTEXT)
-                    .on_action(|_: &NextField, window, cx| window.focus_next(cx))
-                    .on_action(|_: &PreviousField, window, cx| window.focus_prev(cx))
+                    .on_action(move |_: &NextField, window, cx| {
+                        ImportReview::step_around(false, &list, &end, window, cx)
+                    })
+                    .on_action(move |_: &PreviousField, window, cx| {
+                        ImportReview::step_around(true, &back_list, &back_end, window, cx)
+                    })
             })
             .child(
                 page
@@ -1127,6 +1148,7 @@ impl Render for DetailView {
                             .child(
                                 PlaylistReview::new("import-review", id)
                                     .exit(exit)
+                                    .end(self.review_end.clone())
                                     .on_reveal(move |area, window, cx| {
                                         keep_in_view(&bar, area, window, cx)
                                     }),

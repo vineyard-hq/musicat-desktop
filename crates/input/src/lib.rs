@@ -125,8 +125,8 @@ fn browsing() -> String {
     )
 }
 
-/// Where Tab hands the focus on from a page's song list to the import review under it: in the
-/// list's table, on a page that shows a review.
+/// Where Tab and Shift-Tab hand the focus on from a page's song list to the import review under
+/// it: in the list's table, on a page that shows a review.
 fn review_hand_off() -> String {
     format!("{REVIEW_PAGE_CONTEXT} > {TABLE_CONTEXT}")
 }
@@ -264,6 +264,7 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("tab", NextField, Some(REVIEW_CONTEXT)),
         KeyBinding::new("shift-tab", PreviousField, Some(REVIEW_CONTEXT)),
         KeyBinding::new("tab", NextField, Some(&review_hand_off())),
+        KeyBinding::new("shift-tab", PreviousField, Some(&review_hand_off())),
         KeyBinding::new("space", Activate, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("enter", Submit, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("+", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
@@ -349,5 +350,19 @@ mod tests {
             REVIEW_PAGE_CONTEXT,
             REVIEW_CONTEXT
         ])));
+    }
+
+    #[test]
+    fn shift_tab_hands_on_from_the_song_list_as_tab_does() {
+        let hand_off = KeyBindingContextPredicate::parse(&review_hand_off()).unwrap();
+        let bindings = shared();
+        let mut keys: Vec<(bool, &str)> = bindings
+            .iter()
+            .filter(|binding| binding.predicate().as_deref() == Some(&hand_off))
+            .flat_map(|binding| binding.keystrokes())
+            .map(|keystroke| (keystroke.modifiers().shift, keystroke.key()))
+            .collect();
+        keys.sort();
+        assert_eq!(keys, [(false, "tab"), (true, "tab")]);
     }
 }
