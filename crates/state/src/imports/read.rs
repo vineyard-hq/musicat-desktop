@@ -32,14 +32,19 @@ const PAGE_TRIES: u32 = 3;
 const PAGE_RETRY: Duration = Duration::from_secs(1);
 /// The most continuation pages one list is read through, far past any list one import takes.
 const PAGES: usize = 2_000;
-/// The hosts Spotify, Apple Music, Deezer and TIDAL serve covers from, each with its
+/// The hosts Spotify, Apple Music, Deezer and TIDAL serve covers from, and those YouTube,
+/// YouTube Music and SoundCloud serve them from for a file exported from them, each with its
 /// subdomains. Artwork an outside service or a file names elsewhere is not shown.
-const ARTWORK_HOSTS: [&str; 5] = [
+const ARTWORK_HOSTS: [&str; 9] = [
     "scdn.co",
     "spotifycdn.com",
     "mzstatic.com",
     "dzcdn.net",
     "tidal.com",
+    "ytimg.com",
+    "googleusercontent.com",
+    "ggpht.com",
+    "sndcdn.com",
 ];
 
 /// Why a pasted link cannot be imported, in kinds the dialog explains in plain words.
@@ -638,6 +643,14 @@ mod tests {
             "https://cdn-images.dzcdn.net/images/cover/a/1000x1000.jpg"
         ));
         assert!(kept("HTTPS://I.SCDN.CO/image/ab67"));
+        // a file exported from YouTube, YouTube Music or SoundCloud keeps their covers
+        assert!(kept("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
+        assert!(kept(
+            "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
+        ));
+        assert!(kept("https://yt3.ggpht.com/abc=s176"));
+        assert!(kept("https://i1.sndcdn.com/artworks-000-t500x500.jpg"));
+        assert!(!kept("https://sndcdn.com.example.net/a.jpg"));
         // a host no service serves covers from, a lookalike of one, or plain http
         assert!(!kept("https://example.com/a.jpg"));
         assert!(!kept("https://scdn.co.example.com/a.jpg"));
