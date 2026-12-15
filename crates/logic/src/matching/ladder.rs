@@ -13,7 +13,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use futures::future::{BoxFuture, FutureExt as _, Shared};
+use futures::channel::mpsc;
+use futures::future::{self, BoxFuture, FutureExt as _, Shared};
 use futures::{Stream, StreamExt as _, stream};
 use music::import::{Availability, SourceKey, SourceKind, SourceRecording};
 use music::{SOUNDCLOUD, Track, TrackId};
@@ -37,7 +38,8 @@ pub struct Import<'a> {
     memory: Memory,
     policy: Policy,
     /// Every answer of this import, asked or arrived, by endpoint and folded query, so a query
-    /// goes to the catalog once. A failure stays until [`Import::forget_failures`].
+    /// goes to the catalog once. A failure stays for the rest of the import: a recording it
+    /// deferred is matched again by the next import of the same list, which starts afresh.
     answers: Mutex<HashMap<RequestKey, Asked<'a>>>,
     /// What the recordings decided so far have settled.
     settled: Mutex<Settled>,
@@ -149,32 +151,36 @@ impl<'a> Import<'a> {
     /// Matches `sources` in their order, looking up to `in_flight` of them up at once, and
     /// yields each with its result in that same order. What is decided, and the requests each
     /// is charged, are the same as [`Import::recording`] one at a time would give.
+    ///
+    /// The looks run beside the decisions rather than in step with them, so a decision waiting
+    /// on a request of its own never holds up the lookups ahead of it. The decisions still take
+    /// the recordings one at a time, in order.
     pub fn matches<'s>(
         &'s self,
         sources: impl IntoIterator<Item = SourceRecording> + 's,
         in_flight: usize,
     ) -> impl Stream<Item = (SourceRecording, Matched)> + 's {
-        stream::iter(sources)
+        let (looked, ready) = mpsc::channel::<SourceRecording>(0);
+        let looks = stream::iter(sources)
             .map(move |source| async move {
                 self.climb(&source, Pass::Look).await;
-                source
+                Ok(source)
             })
             .buffered(in_flight.max(1))
-            .then(move |source| async move {
-                let matched = self.climb(&source, Pass::Decide).await;
-                (source, matched)
-            })
+            .forward(looked)
+            .map(|_| None)
+            .into_stream();
+        let decisions = ready.then(move |source| async move {
+            let matched = self.climb(&source, Pass::Decide).await;
+            Some((source, matched))
+        });
+        stream::select(looks, decisions).filter_map(future::ready)
     }
 
     /// Matches one recording, after every recording matched before it. A recording the source
     /// plays itself is decided without a search, as is one the listener confirmed before.
     pub async fn recording(&self, source: &SourceRecording) -> Matched {
         self.climb(source, Pass::Decide).await
-    }
-
-    /// Lets the lookups that failed be asked again, before a deferred recording is retried.
-    pub fn forget_failures(&self) {
-        lock(&self.answers).retain(|_, asked| !matches!(asked.peek(), Some(Err(_))));
     }
 
     /// Climbs the ladder for `source` once. A look's result is thrown away: only the answers it
