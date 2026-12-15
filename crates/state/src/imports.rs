@@ -2050,6 +2050,7 @@ async fn retrieve(
     let read = read.map_err(read_halt)?;
     let count = read.entries.len() as u32;
     let completeness = plan::completeness(read.expected, count, read.short);
+    unread(count, completeness)?;
     let ranges = plan::parts(count, run.feature.limit());
     let known = {
         let (database, scope, batch) = (run.database.clone(), run.scope.clone(), job.batch.clone());
@@ -2186,6 +2187,15 @@ async fn part_entries(
 /// What a read that failed means for the job: a lost connection or a pacing service waits, a
 /// list that is gone, private or too long fails, and anything else, a page Musicat could not
 /// read or an error it does not know, is tried again a few times.
+/// A read that came back partial with no rows is a read that failed, retried as one and in the
+/// end reported as a list that could not be read, never as a list with no songs.
+fn unread(count: u32, completeness: Completeness) -> std::result::Result<(), Halt> {
+    match (count, completeness) {
+        (0, Completeness::Partial { .. }) => Err(Halt::Retry),
+        _ => Ok(()),
+    }
+}
+
 fn read_halt(error: RetrieveError) -> Halt {
     match error {
         RetrieveError::Offline | RetrieveError::RateLimited { .. } => Halt::Wait,
@@ -2741,6 +2751,21 @@ mod tests {
             read_halt(RetrieveError::Private),
             Halt::Fail(Failure::Unavailable)
         );
+    }
+
+    #[test]
+    fn a_partial_read_with_no_rows_is_a_failed_read_and_not_an_empty_list() {
+        // an empty first page that names another: the reader says it stopped short
+        let cut = plan::completeness(None, 0, Some(Shortfall::PageFailed));
+        assert_eq!(unread(0, cut), Err(Halt::Retry));
+        // a list stated to hold songs of which none came back
+        let short = plan::completeness(Some(50), 0, None);
+        assert_eq!(unread(0, short), Err(Halt::Retry));
+        // a list that holds nothing, or a partial read with rows, goes on
+        assert_eq!(unread(0, plan::completeness(Some(0), 0, None)), Ok(()));
+        assert_eq!(unread(0, plan::completeness(None, 0, None)), Ok(()));
+        let some = plan::completeness(Some(50), 3, Some(Shortfall::PageFailed));
+        assert_eq!(unread(3, some), Ok(()));
     }
 
     #[test]
