@@ -83,6 +83,26 @@ impl Preview {
         Self { id, held }
     }
 
+    /// Keeps the held track paused once the preview is over, as a sleep timer running out asks:
+    /// what it stopped never starts again by itself.
+    pub(super) fn hush(&mut self) {
+        if let Held::Track { playing, .. } = &mut self.held {
+            *playing = false;
+        }
+    }
+
+    /// Lets go of the held track when it is one of `ids`, taken out of the queue meanwhile, as a
+    /// deletion does, so the preview's end never brings back a song that is gone.
+    pub(super) fn forget(&mut self, ids: &[TrackId]) {
+        let gone = match &self.held {
+            Held::Track { track, .. } => track.id.as_ref().is_some_and(|id| ids.contains(id)),
+            Held::Nothing => false,
+        };
+        if gone {
+            self.held = Held::Nothing;
+        }
+    }
+
     /// What to put back once the preview is over for `end`. Music that was playing plays on, as
     /// a listener who pressed preview in the middle of a song expects, and a paused track stays
     /// paused. A halted preview never starts anything, and one the listener ended by asking for
@@ -240,6 +260,24 @@ mod tests {
             };
             assert_eq!(back, taken());
         }
+    }
+
+    #[test]
+    fn a_sleep_timer_running_out_keeps_the_held_track_paused() {
+        let mut hushed = preview(held(true));
+        hushed.hush();
+        assert_eq!(hushed.clone().finish(End::Stopped), back(false));
+        // asking for it back still plays it
+        assert_eq!(hushed.finish(End::Resumed), back(true));
+    }
+
+    #[test]
+    fn a_held_track_taken_out_of_the_queue_never_comes_back() {
+        let mut held_back = preview(held(true));
+        held_back.forget(&[TrackId::from("another")]);
+        assert_eq!(held_back.clone().finish(End::Stopped), back(true));
+        held_back.forget(&[TrackId::from("own")]);
+        assert_eq!(held_back.finish(End::Stopped), PutBack::Empty);
     }
 
     #[test]

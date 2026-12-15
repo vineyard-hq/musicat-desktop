@@ -2741,8 +2741,9 @@ impl Playback {
     }
 
     /// Loads a track to play from `at`, after the debounce `start` asks for. Whatever a preview
-    /// put aside is let go, since what loads now is the listener's choice. Returns whether a
-    /// load was scheduled.
+    /// put aside is let go, since what loads now is the listener's choice, once that choice
+    /// passes the load's gates: one turned down ends the preview as failed instead, which gives
+    /// the listener's own track back. Returns whether a load was scheduled.
     fn load_from(
         &mut self,
         track: &Track,
@@ -2750,7 +2751,9 @@ impl Playback {
         start: Start,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.end_preview(End::Overridden, cx);
+        if self.check_load(track, cx).is_ok() {
+            self.end_preview(End::Overridden, cx);
+        }
         self.load_track(track, at, start, cx)
     }
 
@@ -4928,6 +4931,10 @@ impl Playback {
     /// Removes `ids` from the queue. When the current track goes, the next one takes its place,
     /// playing only if the removed one was meant to be.
     pub fn remove_from_queue(&mut self, ids: &[TrackId], cx: &mut Context<Self>) {
+        // a track a preview put aside and that is gone now is not brought back after it
+        if let Some(preview) = self.preview.as_mut() {
+            preview.forget(ids);
+        }
         let current_removed = self
             .queue
             .update(cx, |queue, cx| queue.remove_tracks(ids, cx));
@@ -6391,6 +6398,10 @@ impl Playback {
                     this.sleep = None;
                     if this.wants_playing() {
                         Toasts::show(Outcome::Info, "toast-sleep-ended", cx);
+                    }
+                    // the track a preview put aside stays paused once the preview is over
+                    if let Some(preview) = this.preview.as_mut() {
+                        preview.hush();
                     }
                     this.call_off_starts(cx);
                     this.pause(cx);
