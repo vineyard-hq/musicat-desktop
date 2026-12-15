@@ -1353,6 +1353,78 @@ mod tests {
         );
     }
 
+    /// A decoder a provider places itself drains what arrived before a failure and then reports
+    /// it, takes its error from the reader it kept rather than a probe it threw away, and a
+    /// blocked read gives way to an interrupt without reporting one.
+    #[test]
+    fn a_placed_decoder_reports_its_read_failure_and_gives_way_to_an_interrupt() {
+        use crate::decode::{Interrupter, Placed};
+
+        let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
+        frame.resize(417, 0);
+        let placed = |stream: Stream| {
+            Interrupter::Placed(Arc::new(Placed::new("test", stream, |stream, open, at| {
+                // a probe that is thrown away, as a reach does before the reader it keeps
+                drop(open(stream.spliced(0, 4096)));
+                open(stream.reader()).map(|decoder| (decoder, at, None))
+            })))
+        };
+
+        let download = stream(Plain, Some(200_000));
+        feed(&download, &frame.repeat(100));
+        let handle = placed(download.clone());
+        let mut decoder = handle.prepare_seek().open(Duration::ZERO).unwrap();
+        assert_eq!(decoder.take(4096, 1.0, Vec::new()).len(), 4096);
+        finish(&download, Some("connection reset by peer".to_owned()));
+        let mut drained = 4096;
+        loop {
+            let batch = decoder.take(4096, 1.0, Vec::new());
+            if batch.is_empty() {
+                break;
+            }
+            drained += batch.len();
+        }
+        assert!(drained > 180_000, "what arrived must drain: {drained}");
+        assert!(!decoder.is_interrupted());
+        assert!(
+            decoder
+                .error()
+                .is_some_and(|reason| reason.contains("connection reset by peer")),
+            "a failed read must not end like the track did: {:?}",
+            decoder.error()
+        );
+
+        let clean = stream(Plain, None);
+        feed(&clean, &frame.repeat(40));
+        finish(&clean, None);
+        let mut decoder = placed(clean).prepare_seek().open(Duration::ZERO).unwrap();
+        while !decoder.take(4096, 1.0, Vec::new()).is_empty() {}
+        assert!(decoder.error().is_none());
+        assert!(!decoder.is_interrupted());
+
+        let stalled = stream(Plain, None);
+        feed(&stalled, &frame.repeat(100));
+        let handle = placed(stalled);
+        let mut decoder = handle.prepare_seek().open(Duration::ZERO).unwrap();
+        let reader = std::thread::spawn(move || {
+            loop {
+                let batch = decoder.take(4096, 1.0, Vec::new());
+                if batch.is_empty() || decoder.is_interrupted() {
+                    return (decoder.is_interrupted(), decoder.error().map(str::to_owned));
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        handle.interrupt();
+        let (interrupted, error) = reader.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(interrupted);
+        assert!(error.is_none(), "an interrupt is no failure: {error:?}");
+        // the next open reads through a cancellation of its own
+        assert!(handle.prepare_seek().open(Duration::ZERO).is_ok());
+    }
+
     #[test]
     fn retiring_a_decoder_wakes_range_and_read_waits_but_keeps_the_download() {
         let download = stream(Plain, None);

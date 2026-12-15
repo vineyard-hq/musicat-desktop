@@ -25,12 +25,14 @@ use crate::{hls, ranged};
 pub enum Interrupter {
     Hls(hls::Interrupter),
     Progressive(Arc<Progressive>),
+    Placed(Arc<Placed>),
 }
 
 /// The generation captured while the engine still owns the seek command lock.
 pub enum PreparedSeek {
     Hls(hls::PreparedSeek),
     Progressive(Arc<Progressive>, Arc<ReadCancel>),
+    Placed(Arc<Placed>, Arc<ReadCancel>),
 }
 
 /// One plain file and its optional byte-range index. All reopens share the spool.
@@ -39,6 +41,30 @@ pub struct Progressive {
     duration: Duration,
     stream: Stream,
     file: Option<Arc<ranged::File>>,
+    cancel: Mutex<Arc<ReadCancel>>,
+}
+
+/// A provider's own way of placing a decoder in a stream, such as splicing the file's header
+/// onto the segment that holds the position. It is handed the stream to read, an `open` that
+/// builds the decoder over one reader, and where to start, and answers the decoder with what to
+/// trim from its front and how much to keep after that.
+type Place = dyn Fn(&Stream, &mut dyn FnMut(Reader) -> Option<Decoder>, Duration) -> Option<Placement>
+    + Send
+    + Sync;
+
+/// The decoder [`Place`] opened, what to skip from its front, and how much to keep after that.
+pub type Placement = (Decoder, Duration, Option<Duration>);
+
+/// The decoder every provider's reader ends up behind.
+pub type Decoder = rodio::Decoder<'static, Media>;
+
+/// A stream whose decoder the provider places itself. Every open reads through a cancellation
+/// of its own, so a stop, seek or load interrupts a read blocked on the network, and a read that
+/// fails ends the decoder with that error rather than as if the track were over.
+pub struct Placed {
+    name: &'static str,
+    stream: Stream,
+    place: Box<Place>,
     cancel: Mutex<Arc<ReadCancel>>,
 }
 
@@ -115,7 +141,7 @@ impl Progressive {
             return Ok(Decoded {
                 inner: Inner::Trimmed(Trimmed::new(decoder, Duration::ZERO, Some(Duration::ZERO))),
                 progressive: Some(ProgressiveState {
-                    file: self,
+                    handle: Interrupter::Progressive(self),
                     cancel,
                     reader_error: error,
                     error: None,
@@ -166,7 +192,63 @@ impl Progressive {
         Ok(Decoded {
             inner: Inner::Trimmed(trimmed),
             progressive: Some(ProgressiveState {
-                file: self,
+                handle: Interrupter::Progressive(self),
+                cancel,
+                reader_error: error,
+                error: None,
+            }),
+        })
+    }
+}
+
+impl Placed {
+    pub fn new(
+        name: &'static str,
+        stream: Stream,
+        place: impl Fn(
+            &Stream,
+            &mut dyn FnMut(Reader) -> Option<Decoder>,
+            Duration,
+        ) -> Option<Placement>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            name,
+            stream,
+            place: Box::new(place),
+            cancel: Mutex::default(),
+        }
+    }
+
+    fn open(self: Arc<Self>, at: Duration, cancel: Arc<ReadCancel>) -> Result<Decoded> {
+        ensure!(!cancel.cancelled(), "{} open interrupted", self.name);
+        let mut stream = self.stream.clone();
+        stream.cancel = Some(cancel.clone());
+        // As in Progressive::open, a discarded probe's reader must not own the decoder's error.
+        let mut error = ReadError::default();
+        let mut open = |reader| {
+            error = ReadError::default();
+            let tracked = TrackedReader {
+                reader,
+                cancel: cancel.clone(),
+                error: error.clone(),
+            };
+            ranged::forward(self.name, tracked)
+        };
+        let placed = (self.place)(&stream, &mut open, at);
+        ensure!(!cancel.cancelled(), "{} open interrupted", self.name);
+        let Some((decoder, skip, take)) = placed else {
+            match error.get() {
+                Some(reason) => bail!("{reason}"),
+                None => bail!("cannot open {} audio", self.name),
+            }
+        };
+        Ok(Decoded {
+            inner: Inner::Trimmed(Trimmed::new(decoder, skip, take)),
+            progressive: Some(ProgressiveState {
+                handle: Interrupter::Placed(self),
                 cancel,
                 reader_error: error,
                 error: None,
@@ -201,25 +283,18 @@ impl Interrupter {
     pub fn interrupt(&self) {
         match self {
             Self::Hls(handle) => handle.interrupt(),
-            Self::Progressive(file) => {
-                let previous = std::mem::take(
-                    &mut *file.cancel.lock().unwrap_or_else(PoisonError::into_inner),
-                );
-                previous.cancel();
-            }
+            Self::Progressive(file) => retire(&file.cancel),
+            Self::Placed(placed) => retire(&placed.cancel),
         }
     }
 
     pub fn prepare_seek(&self) -> PreparedSeek {
         match self {
             Self::Hls(handle) => PreparedSeek::Hls(handle.prepare_seek()),
-            Self::Progressive(file) => PreparedSeek::Progressive(
-                file.clone(),
-                file.cancel
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-            ),
+            Self::Progressive(file) => {
+                PreparedSeek::Progressive(file.clone(), current(&file.cancel))
+            }
+            Self::Placed(placed) => PreparedSeek::Placed(placed.clone(), current(&placed.cancel)),
         }
     }
 }
@@ -229,6 +304,7 @@ impl PreparedSeek {
         match self {
             Self::Hls(seek) => seek.open(at),
             Self::Progressive(file, cancel) => file.open(at, cancel),
+            Self::Placed(placed, cancel) => placed.open(at, cancel),
         }
     }
 }
@@ -291,24 +367,24 @@ pub struct Decoded {
     progressive: Option<ProgressiveState>,
 }
 
-/// Per-decoder state for a progressive stream: its reusable handle, cancellation token, active
-/// reader error slot, and latched terminal playback error.
+/// Per-decoder state for a progressive or placed stream: the handle that reopens it, its
+/// cancellation token, active reader error slot, and latched terminal playback error.
 struct ProgressiveState {
-    file: Arc<Progressive>,
+    handle: Interrupter,
     cancel: Arc<ReadCancel>,
     reader_error: ReadError,
     error: Option<String>,
 }
 
 enum Inner {
-    Whole(rodio::Decoder<'static, Media>),
-    Trimmed(Trimmed<rodio::Decoder<'static, Media>>),
+    Whole(Decoder),
+    Trimmed(Trimmed<Decoder>),
     Hls(Box<HlsDecoder>),
 }
 
 impl Decoded {
     /// Every sample `decoder` yields.
-    pub fn new(decoder: rodio::Decoder<'static, Media>) -> Self {
+    pub fn new(decoder: Decoder) -> Self {
         Self {
             inner: Inner::Whole(decoder),
             progressive: None,
@@ -317,11 +393,7 @@ impl Decoded {
 
     /// The samples of `decoder` from `skip` on, and only the `take` that follow when it is
     /// given, as [`Trimmed`] cuts them.
-    pub fn trimmed(
-        decoder: rodio::Decoder<'static, Media>,
-        skip: Duration,
-        take: Option<Duration>,
-    ) -> Self {
+    pub fn trimmed(decoder: Decoder, skip: Duration, take: Option<Duration>) -> Self {
         Self {
             inner: Inner::Trimmed(Trimmed::new(decoder, skip, take)),
             progressive: None,
@@ -364,10 +436,9 @@ impl Decoded {
     /// the decoder can block on incremental network fetches.
     pub fn interrupter(&self) -> Option<Interrupter> {
         match &self.inner {
-            Inner::Whole(_) | Inner::Trimmed(_) => self
-                .progressive
-                .as_ref()
-                .map(|state| Interrupter::Progressive(state.file.clone())),
+            Inner::Whole(_) | Inner::Trimmed(_) => {
+                self.progressive.as_ref().map(|state| state.handle.clone())
+            }
             Inner::Hls(hls) => Some(Interrupter::Hls(hls.interrupter())),
         }
     }
@@ -414,6 +485,16 @@ impl Decoded {
         }
         samples
     }
+}
+
+/// Cancels the reads of the decoder open on `slot` and leaves a fresh cancellation for the next.
+fn retire(slot: &Mutex<Arc<ReadCancel>>) {
+    std::mem::take(&mut *slot.lock().unwrap_or_else(PoisonError::into_inner)).cancel();
+}
+
+/// The cancellation the next open on `slot` reads through.
+fn current(slot: &Mutex<Arc<ReadCancel>>) -> Arc<ReadCancel> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// [`Decoded::take`] for one kind of source.
