@@ -23,6 +23,7 @@ use ui::{
 };
 
 use crate::shared::artist_links::ArtistLinks as _;
+use crate::shared::import::ImportLine;
 use crate::shared::menus::Item;
 use crate::shared::trouble;
 
@@ -288,6 +289,8 @@ impl DetailView {
             }
         })
         .detach();
+        cx.observe(&Musicat::global(cx).imports.clone(), |_, _, cx| cx.notify())
+            .detach();
         cx.subscribe(&downloads, |this, _, _: &DownloadsChanged, cx| {
             if this.table.narrowed(cx) {
                 this.rebuild(cx);
@@ -625,7 +628,14 @@ impl DetailView {
             .children(shuffle)
             .children(library)
             .children(download)
-            .children(overflow);
+            .children(overflow)
+            .when_some(
+                self.detail
+                    .read(cx)
+                    .id()
+                    .filter(|_| kind == Collection::Playlist),
+                |row, id| row.child(ImportLine::new(id.clone()).stoppable()),
+            );
 
         let cover = header.and_then(|header| header.cover.clone());
         let detail = self.detail.read(cx);

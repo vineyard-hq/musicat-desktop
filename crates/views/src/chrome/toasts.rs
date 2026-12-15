@@ -497,6 +497,9 @@ impl ToastStack {
         if let Some(count) = toast.count {
             args.set("count", i18n::Value::value(count));
         }
+        for (name, value) in &toast.numbers {
+            args.set(*name, i18n::Value::value(*value));
+        }
         let message = i18n::lookup(&toast.key, Some(&args));
         let swiped = self.swipe.as_ref().filter(|swipe| swipe.id == id);
         let (sway, drop) = match swiped {
@@ -524,10 +527,12 @@ impl ToastStack {
             .when_some(toast.name.clone(), Toast::strong)
             .when(toast.single_line, Toast::single_line)
             .when_some(
-                toast
-                    .detail
-                    .clone()
-                    .or_else(|| toast.note.as_ref().map(|key| i18n::lookup(key, None))),
+                toast.detail.clone().or_else(|| {
+                    toast
+                        .note
+                        .as_ref()
+                        .map(|key| i18n::lookup(key, Some(&args)))
+                }),
                 Toast::detail,
             )
             .when_some(toast.action.as_ref(), |card, action| {

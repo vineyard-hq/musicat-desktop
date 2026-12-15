@@ -18,6 +18,7 @@ use crate::shared::blend::{self, Joined, Reach};
 use crate::shared::cards::{folder_pin, holding};
 use crate::shared::cells::{ArtworkCell, DATE, IndexCell, LinkCell, NUMBER, TRAILING, TextCell};
 use crate::shared::format;
+use crate::shared::import::ImportLine;
 use crate::shared::menus::{Item, ItemMenu};
 use crate::shared::pins::Pinned as _;
 use crate::shared::text::{folded, holds};
@@ -480,6 +481,14 @@ impl TableSource for PlaylistSource {
                 .text_color(muted)
                 .into_any_element(),
             },
+            PlaylistField::TrackCount if importing(&playlist.id, cx) => cell
+                .frame()
+                .child(
+                    ImportLine::new(playlist.id.clone())
+                        .min_w_0()
+                        .overflow_hidden(),
+                )
+                .into_any_element(),
             PlaylistField::TrackCount => match playlist.track_count == 0 && !playlist.owned {
                 true => cell.frame().into_any_element(),
                 false => TextCell::new(&cell, format!("{}", playlist.track_count))
@@ -492,6 +501,11 @@ impl TableSource for PlaylistSource {
             PlaylistField::Index => cell.frame().into_any_element(),
         }
     }
+}
+
+/// Whether an import is filling the playlist now.
+fn importing(id: &ItemId, cx: &App) -> bool {
+    Musicat::global(cx).imports.read(cx).progress(id).is_some()
 }
 
 /// Whether a playlist was downloaded whole, or is on its way.
