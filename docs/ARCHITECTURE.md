@@ -134,9 +134,10 @@ same file, Musicat refuses to save rather than replace the only previous copy, a
 once one of them is a file of its own.
 [`file.rs`](../crates/state/src/settings/file.rs) maps each setting to its table.
 
-The Nix module's `programs.musicat.settings` merges into the same file on switch and on each
-launch, editing it in place so comments and settings it leaves out stay. If a running Musicat
-saves the file while the merge runs, the merge starts over from that save. A launch as another
+Home Manager merges `programs.musicat.settings` on activation. Both Home Manager and NixOS
+apply those settings at launch. If only `settings.json` exists, Musicat migrates it first and
+the declared settings take effect on the following launch. The merge keeps comments and
+undeclared preferences and retries if it detects a concurrent save. A launch as another
 instance through `MUSICAT_INSTANCE` leaves every settings file alone. It moves keys spelt the
 `settings.json` way to their tables with a warning, through
 [`legacy-keys.json`](../packaging/nix/legacy-keys.json), which mirrors `PLACES` in `file.rs`.

@@ -189,6 +189,48 @@ class Merge(unittest.TestCase):
         self.run_apply("[panels]\n")
         self.assertIn("[panels]", self.read(self.path))
 
+    def link(self, target, path):
+        try:
+            os.symlink(target, path)
+        except (NotImplementedError, PermissionError):
+            self.skipTest("needs symlinks")
+
+    def test_a_dangling_legacy_link_does_not_suppress_import(self):
+        os.makedirs(self.folder)
+        self.link("missing", os.path.join(self.folder, "settings.json"))
+        self.run_apply('[playback]\ngapless = true\n')
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_a_redirected_profile_does_not_receive_another_profiles_settings(self):
+        original = os.path.join(self.root, "original")
+        other = os.path.join(self.root, "other")
+        self.write(original, APP_FILE)
+        self.write(other, '[playback]\ngapless = false # other\n')
+        os.makedirs(self.folder)
+        self.link(original, self.path)
+        write = apply_settings.write
+
+        def redirect_before_write(path, text, replace=True):
+            if os.path.basename(path) != apply_settings.BACKUP:
+                os.unlink(self.path)
+                self.link(other, self.path)
+            write(path, text, replace)
+
+        apply_settings.write = redirect_before_write
+        try:
+            self.run_apply('[playback]\ngapless = true\n')
+        finally:
+            apply_settings.write = write
+        self.assertEqual(self.read(other), '[playback]\ngapless = false # other\n')
+        self.assertEqual(self.read(os.path.join(self.folder, apply_settings.BACKUP)), APP_FILE)
+
+    def test_a_backup_linked_to_the_live_profile_refuses_the_merge(self):
+        self.write(self.path, APP_FILE)
+        self.link(self.path, os.path.join(self.folder, apply_settings.BACKUP))
+        with self.assertRaisesRegex(ValueError, "same file"):
+            self.run_apply('[playback]\ngapless = true\n')
+        self.assertEqual(self.read(self.path), APP_FILE)
+
     def test_a_legacy_json_is_left_for_the_app_to_move(self):
         legacy = os.path.join(self.folder, "settings.json")
         self.write(legacy, '{"gapless": false}')

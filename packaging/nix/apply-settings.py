@@ -42,14 +42,13 @@ def named_instance():
 
 def resolve(path):
     """Where a write to `path` lands, so a linked file is edited where it points."""
-    return os.path.realpath(path) if os.path.islink(path) else path
+    return os.path.realpath(path)
 
 
-def write(path, text, replace=True):
-    """Replaces `path` with `text` through a synced file beside it, so an interrupted write
+def write(target, text, replace=True):
+    """Replaces the resolved `target` with `text` through a synced file beside it, so an interrupted write
     leaves the previous contents intact. Refuses a file made read-only on purpose. Without
     `replace`, a file that appeared meanwhile is kept and FileExistsError raised."""
-    target = resolve(path)
     if os.path.exists(target) and not os.access(target, os.W_OK):
         raise PermissionError(f"{target} is read-only")
     folder = os.path.dirname(target) or "."
@@ -156,7 +155,7 @@ def merged(wanted, folder, path):
     target = resolve(path)
     raw = snapshot(target)
     if raw is None:
-        if os.path.isfile(os.path.join(folder, LEGACY)):
+        if os.path.lexists(os.path.join(folder, LEGACY)):
             print(
                 f"musicat: {LEGACY} has not moved over to {SETTINGS} yet, "
                 "so the Nix settings apply from the launch after Musicat moves it",
@@ -164,7 +163,7 @@ def merged(wanted, folder, path):
             )
             return True
         try:
-            write(path, tomlkit.dumps(wanted), replace=False)
+            write(target, tomlkit.dumps(wanted), replace=False)
         except FileExistsError:
             return False
         return True
@@ -181,12 +180,17 @@ def merged(wanted, folder, path):
         return True
     if not os.access(target, os.W_OK):
         raise PermissionError(f"{target} is read-only")
-    if snapshot(target) != raw:
+    backup = resolve(os.path.join(folder, BACKUP))
+    if backup == target or (os.path.exists(backup) and os.path.samefile(backup, target)):
+        raise ValueError("settings and backup lead to the same file")
+    if resolve(path) != target or snapshot(target) != raw:
         return False
-    write(os.path.join(folder, BACKUP), current)
-    if snapshot(target) != raw:
+    write(backup, current)
+    if resolve(path) != target or snapshot(target) != raw:
         return False
-    write(path, text)
+    # Never resolve the profile link again during publication. A replacement link
+    # must not redirect this snapshot into a different profile.
+    write(target, text)
     return True
 
 
