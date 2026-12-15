@@ -8,6 +8,7 @@ use gpui::prelude::*;
 use gpui::{App, Div, ElementId, FocusHandle, StyleRefinement, Window, div, relative};
 use i18n::t;
 use music::import::SourceKind;
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Label, Room, Spinner, Text};
 
 use super::candidate::{CandidateLine, SongLine};
@@ -29,8 +30,8 @@ pub struct ReviewRow {
     base: Div,
     entry: ReviewEntry,
     handlers: ReviewHandlers,
-    /// The row's place in the section and how many rows there are, from 0.
-    place: (usize, usize),
+    /// The row's place in the section, from 0. The section's list carries the count.
+    place: usize,
     find_focus: Option<FocusHandle>,
     row_focus: Option<FocusHandle>,
     labelled: bool,
@@ -70,7 +71,7 @@ impl ReviewRow {
             base: div(),
             entry,
             handlers: ReviewHandlers::default(),
-            place: (0, 1),
+            place: 0,
             find_focus: None,
             row_focus: None,
             labelled: true,
@@ -82,9 +83,9 @@ impl ReviewRow {
         self
     }
 
-    /// Where the row stands among `total` rows, from 0, which screen readers announce.
-    pub fn place(mut self, place: usize, total: usize) -> Self {
-        self.place = (place, total);
+    /// Where the row stands among the section's rows, from 0, which screen readers announce.
+    pub fn place(mut self, place: usize) -> Self {
+        self.place = place;
         self
     }
 
@@ -122,7 +123,7 @@ impl RenderOnce for ReviewRow {
             mut base,
             entry,
             handlers,
-            place: (place, total),
+            place,
             find_focus,
             row_focus,
             labelled,
@@ -377,8 +378,7 @@ impl RenderOnce for ReviewRow {
             .id(id.clone())
             .role(Role::ListItem)
             .aria_label(t!("import-review-entry", song = spoken.as_ref()))
-            .aria_position_in_set(place + 1)
-            .aria_size_of_set(total)
+            .set_index(place)
             .flex()
             .flex_col()
             .gap(theme.metrics.pad)

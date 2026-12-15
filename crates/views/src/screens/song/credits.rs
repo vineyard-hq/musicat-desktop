@@ -7,6 +7,7 @@ use i18n::t;
 use music::{ArtistRef, Credit, CreditSection, ItemId};
 use router::Destination;
 use state::{Peek, SongDetail};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Avatar, Initials, SMALL_INSET, Tails as _, Text};
 
 use super::rail::Rail;
@@ -169,8 +170,9 @@ impl RenderOnce for Credits {
                 .text_color(theme.muted_foreground)
                 .child(ui::ClippedText::new("roles", roles.clone()));
             let rows = group.people.into_iter().take(shown).map(|person| {
+                let row = credit_row(index, person, &roles, cx);
                 index += 1;
-                credit_row(index, size, person, &roles, cx)
+                row
             });
             groups.push(
                 div()
@@ -185,6 +187,7 @@ impl RenderOnce for Credits {
             .id("song-credits")
             .role(Role::Group)
             .aria_label(t!("song-credits"))
+            .set_size(size)
             .flex()
             .flex_col()
             .min_w_0()
@@ -216,14 +219,8 @@ impl RenderOnce for Credits {
 
 /// The row of `person`, credited with `roles`, which opens their page when they have one. The
 /// row is keyed by who it credits, so it keeps its id when another song lists people in another
-/// order, and `index` of `size` only tells screen readers where it stands.
-fn credit_row(
-    index: usize,
-    size: usize,
-    person: Person,
-    roles: &SharedString,
-    cx: &App,
-) -> AnyElement {
+/// order, and `index`, counted from 0, only tells screen readers where it stands.
+fn credit_row(index: usize, person: Person, roles: &SharedString, cx: &App) -> AnyElement {
     let thumb = cx.theme().metrics.thumb;
     let Person { name, id, portrait } = person;
     let avatar = match portrait {
@@ -231,8 +228,7 @@ fn credit_row(
         None => Initials::new(name.clone(), thumb).into_any_element(),
     };
     let row = person_row(credit_key(id.as_ref(), &name), cx)
-        .aria_position_in_set(index)
-        .aria_size_of_set(size)
+        .set_index(index)
         // A row with a page takes the link role from `Link` and is named by its label. One
         // without stays a label, which AccessKit names by its value. The roles follow as the
         // description.

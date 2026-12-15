@@ -16,6 +16,7 @@ use music::features::{ArtistBios, ArtistDossier, Attributed, Playcounts};
 use music::{Artist, ItemId, MediaKind, SavedArtist, Track};
 use state::{AppSettings, ArtistDetail, Musicat, Network, Origin, Playback, ProfileCheck, Shelf};
 use ui::ActiveTheme as _;
+use ui::InSet as _;
 use ui::Listing as _;
 use ui::{
     Button, Card, Deck, Label, MIN_CONTENT, Modal, Mode, Pending, Picker, Pin, PinKind, Popovers,
@@ -739,7 +740,6 @@ impl ArtistView {
                     })
                     .collect();
                 let rows = shown.len().div_ceil(columns);
-                let total = shown.len();
                 let height = Card::tile_height(grid.card, window, cx);
                 let card = grid.card;
                 let opened = cx.entity().downgrade();
@@ -769,8 +769,7 @@ impl ArtistView {
                                 cards::album_card(id, album, &held.playback, cx)
                                     .tile(card)
                                     .flat()
-                                    .aria_position_in_set(seat + 1)
-                                    .aria_size_of_set(total)
+                                    .set_index(seat)
                                     .into_any_element(),
                             )
                         });
@@ -1567,6 +1566,7 @@ fn profile_details(
                     .id("artist-about-links")
                     .role(Role::List)
                     .aria_label(t!("artist-about-links"))
+                    .set_size(count)
                     .flex()
                     .flex_wrap()
                     .gap_1()
@@ -1577,8 +1577,7 @@ fn profile_details(
                         div()
                             .id(SharedString::from(format!("artist-about-link-item-{url}")))
                             .role(Role::ListItem)
-                            .aria_position_in_set(at + 1)
-                            .aria_size_of_set(count)
+                            .set_index(at)
                             .child(
                                 Button::new(SharedString::from(format!("artist-about-link-{url}")))
                                     .label(link_label(&link.kind, &link.url))

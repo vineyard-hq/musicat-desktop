@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use crate::Artwork;
+use crate::InSet as _;
 use crate::form::Submit;
 use crate::glass::{Glass as _, blurring, popover_fill};
 use crate::input::{FocusAfterFrame as _, FocusFallback, Input};
@@ -1046,8 +1047,7 @@ impl RenderOnce for Menu {
                 .role(gpui::accesskit::Role::MenuItem)
                 .aria_label(label.clone())
                 .when_some(positions[place], |this, position| {
-                    this.aria_position_in_set(position)
-                        .aria_size_of_set(choices)
+                    this.set_index(position - 1)
                 })
                 .when(selected, |this| this.aria_selected(true))
                 .when(checked, |this| {
@@ -1379,6 +1379,7 @@ impl RenderOnce for Menu {
             })
             .id("menu-panel")
             .role(gpui::accesskit::Role::Menu)
+            .set_size(choices)
             .when_some(name, |this, name| this.aria_label(name))
             .flex()
             .flex_col()

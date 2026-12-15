@@ -4,6 +4,7 @@ use gpui::prelude::*;
 use gpui::{App, ClickEvent, Entity, MouseDownEvent, Pixels, SharedString, Window, div};
 use music::{GenreItem, Track};
 use state::Playback;
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Card, Label, snapped};
 
 use crate::shared::cards;
@@ -290,8 +291,7 @@ impl RenderOnce for Picks {
                                                         &self.playback,
                                                         cx,
                                                     )
-                                                    .aria_position_in_set(place + 1)
-                                                    .aria_size_of_set(items.len())
+                                                    .set_index(place)
                                                     .when_some(context, |card, handler| {
                                                         card.menu(move |event, window, cx| {
                                                             handler(place, event, window, cx)

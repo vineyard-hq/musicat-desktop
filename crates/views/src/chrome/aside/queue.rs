@@ -19,6 +19,7 @@ use state::{
     ListenMode, Musicat, Playback, Queue, QueuePosition, QueueSections as Sections,
     QueueSlot as Slot, QueueView, Shelf, Whence,
 };
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Avatar, Button, Card, ClippedText, Deselect, Dismiss, DraggedPin, Edge,
     Glowing as _, Initials, Label, PREFETCH_REACH, Perch, Pin, PinKind, Pinnable as _, Popup,
@@ -570,7 +571,7 @@ impl QueuePanel {
         position: QueuePosition,
         queue_revision: u64,
         (look, listing, group): (RowLook, &state::QueueView, &Rc<[Pin]>),
-        (place, total): (usize, usize),
+        place: usize,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let remote = look.remote;
@@ -772,8 +773,7 @@ impl QueuePanel {
         div()
             .id(SharedString::from(format!("queue-track-container-{key}")))
             .role(Role::ListItem)
-            .aria_position_in_set(place)
-            .aria_size_of_set(total)
+            .set_index(place)
             .relative()
             .min_w_0()
             .child(card)
@@ -1202,16 +1202,15 @@ fn adder(added: &Contributor, theme: &ui::Theme) -> Div {
         .child(t!("queue-added-by", name = added.name.as_str()))
 }
 
-/// Where the song at `position` stands among every song the queue lists, counted from one and
-/// leaving out the section headings, and how many songs that is.
-fn track_place(sections: &Sections, position: QueuePosition) -> (usize, usize) {
+/// Where the song at `position` stands among every song the queue lists, counted from 0 and
+/// leaving out the section headings.
+fn track_place(sections: &Sections, position: QueuePosition) -> usize {
     let current = usize::from(sections.current);
-    let before = match position {
+    match position {
         QueuePosition::Past(at) => at,
         QueuePosition::Current => sections.past,
         QueuePosition::Upcoming(at) => sections.past + current + at,
-    };
-    (before + 1, sections.past + current + sections.upcoming)
+    }
 }
 
 /// The song pins of the `tracks` whose row identities `picked` holds, in their order. Fewer

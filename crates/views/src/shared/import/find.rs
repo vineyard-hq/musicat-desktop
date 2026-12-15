@@ -8,6 +8,7 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{App, Div, ElementId, Focusable as _, SharedString, StyleRefinement, Window, div};
 use i18n::t;
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Button, Dismiss, FORM_CONTEXT, InfoCard, Input, Label, Spinner, Submit, Text,
     single_line,
@@ -159,8 +160,7 @@ impl RenderOnce for FindAnother {
                 .id(item)
                 .role(Role::ListItem)
                 .aria_label(name.clone())
-                .aria_position_in_set(place + 1)
-                .aria_size_of_set(total)
+                .set_index(place)
                 .child(
                     CandidateLine::new(line, candidate)
                         .preview(handlers.preview.clone())
@@ -193,6 +193,7 @@ impl RenderOnce for FindAnother {
                     div()
                         .id(named("list"))
                         .role(Role::List)
+                        .set_size(total)
                         .aria_label(eyebrow)
                         .flex()
                         .flex_col()

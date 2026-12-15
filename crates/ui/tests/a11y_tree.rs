@@ -48,9 +48,9 @@ use gpui::{
     prelude::FluentBuilder as _,
 };
 use ui::{
-    Button, Card, Checkbox, DraggedPin, Expands as _, Field, Form, Glowing as _, Hint, Input,
-    Label, OptionCard, OtpInput, Pin, PinKind, Pinnable as _, Radio, RangeScrubber, RangeState,
-    Scrubber, ScrubberState, Spot, Theme, Toast,
+    Button, Card, Checkbox, DraggedPin, Expands as _, Field, Form, Glowing as _, Hint, InSet as _,
+    Input, Label, OptionCard, OtpInput, Pin, PinKind, Pinnable as _, Radio, RangeScrubber,
+    RangeState, Scrubber, ScrubberState, Spot, Theme, Toast,
 };
 
 /// Formats what the frame builder would put in the tree for `element`.
@@ -967,8 +967,7 @@ async fn grid_tile_under_the_keyboard_keeps_its_name_and_place(cx: &mut TestAppC
             .said("Importing, 25 of 150 songs added")
             .tile(gpui::px(160.))
             .caret(true)
-            .aria_position_in_set(4)
-            .aria_size_of_set(12)
+            .set_index(3)
             .press(|_, _, _| {})
             .render(window, cx)
             .into_element();
@@ -996,7 +995,9 @@ async fn grid_tile_under_the_keyboard_keeps_its_name_and_place(cx: &mut TestAppC
         card.contains("name=Some(\"Road trip, Importing, 25 of 150 songs added\")"),
         "a grid tile does not read what is said after its title: {card}"
     );
-    assert_eq!(place, "position=Some(4) size=Some(12)");
+    // AccessKit counts from 0 and reads the size off the grid around the tile, so the fourth
+    // tile carries 3 and no size of its own
+    assert_eq!(place, "position=Some(3) size=None");
 }
 
 #[gpui::test]
@@ -1394,8 +1395,7 @@ async fn movable_row_keeps_its_role_name_and_place(cx: &mut TestAppContext) {
             .id(("row", 2_usize))
             .role(Role::Row)
             .aria_label("Ada")
-            .aria_position_in_set(3)
-            .aria_size_of_set(5)
+            .set_index(2)
             .pin_from(Pin::new(PinKind::Song, "ada", "Ada"), Spot::new("rows", 2))
             .on_drag_move(|_: &gpui::DragMoveEvent<DraggedPin>, _, _| {})
             .on_drop(|_: &DraggedPin, _, _| {});
@@ -1420,7 +1420,7 @@ async fn movable_row_keeps_its_role_name_and_place(cx: &mut TestAppContext) {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("place=Some(3) of=Some(5)")),
+            .any(|line| line.contains("place=Some(2) of=None")),
         "a row that can be dragged into a new order loses its place in the list: {lines:?}"
     );
 }
@@ -1445,5 +1445,42 @@ async fn disabled_button_reads_its_reason_as_description(cx: &mut TestAppContext
             .iter()
             .any(|line| line.contains("description=Some(\"Turn off repeat all first\")")),
         "a button turned off drops its reason, so why it is off goes unheard: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn a_list_carries_its_count_and_each_item_its_index_from_zero(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |_, _| {
+        // AccessKit numbers an item from 0, and Windows and Linux add one and read the count off
+        // the nearest node above the item, so twelve tiles read 1 to 12 of 12 only this way
+        let list = div()
+            .id("tiles")
+            .role(Role::List)
+            .aria_label("Playlists")
+            .set_size(12);
+        let place = |index: usize| {
+            let item = div()
+                .id(("tile", index))
+                .role(Role::ListItem)
+                .aria_label("Road trip")
+                .set_index(index);
+            let mut node = Node::new(Role::ListItem);
+            item.write_a11y_info(&mut node);
+            format!("{:?}/{:?}", node.position_in_set(), node.size_of_set())
+        };
+        let mut node = Node::new(Role::List);
+        list.write_a11y_info(&mut node);
+        format!(
+            "list={:?} first={} last={}",
+            node.size_of_set(),
+            place(0),
+            place(11)
+        )
+    });
+    let lines = rendered(&lines, "set");
+    assert_eq!(
+        lines,
+        ["list=Some(12) first=Some(0)/None last=Some(11)/None"],
+        "a list and its items no longer place the items the way AccessKit counts them"
     );
 }

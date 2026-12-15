@@ -16,6 +16,7 @@ use state::{
     PlaylistHit, Search, Section,
 };
 use ui::ActiveTheme as _;
+use ui::InSet as _;
 use ui::{
     Activate, Button, Card, ClippedText, Deck, Deselect, InlineLinks, Label, Pinnable, Popup, Room,
     Scrollbar, Scroller, SelectLeft, SelectNext, SelectPrevious, SelectRight, TabBar, Text, clock,
@@ -128,17 +129,12 @@ impl HitMenu {
 #[derive(Clone, Copy)]
 struct ListSeat {
     index: usize,
-    total: usize,
     chosen: bool,
 }
 
 impl ListSeat {
-    fn new(index: usize, total: usize, chosen: bool) -> Self {
-        Self {
-            index,
-            total,
-            chosen,
-        }
+    fn new(index: usize, chosen: bool) -> Self {
+        Self { index, chosen }
     }
 }
 
@@ -746,11 +742,7 @@ impl SearchView {
         me: &WeakEntity<Self>,
         cx: &App,
     ) -> Card {
-        let ListSeat {
-            index,
-            total,
-            chosen,
-        } = seat;
+        let ListSeat { index, chosen } = seat;
         let current = self.current(hit);
 
         hit.card(index, false, current, cx)
@@ -763,8 +755,7 @@ impl SearchView {
             })
             .when_some(HitMenu::of(hit), |card, target| card.menu(menu(target, me)))
             .chosen(chosen)
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(total)
+            .set_index(index)
             .when(chosen, |card| card.aria_active_descendant())
     }
 
@@ -977,13 +968,14 @@ impl SearchView {
         let list = div()
             .id("search-all-songs")
             .role(Role::ListBox)
+            .set_size(total)
             .aria_label(title.clone())
             .flex()
             .flex_col()
             .gap(cx.theme().font_size * ROW_GAP)
             .children(songs.iter().enumerate().map(|(index, hit)| {
                 let chosen = cursor == Some(start + index);
-                self.hit_card(hit, None, ListSeat::new(index, total, chosen), &me, cx)
+                self.hit_card(hit, None, ListSeat::new(index, chosen), &me, cx)
             }));
 
         div()
@@ -1048,7 +1040,7 @@ impl SearchView {
                 self.hit_card(
                     hit,
                     Some(layout.card),
-                    ListSeat::new(index, total, chosen),
+                    ListSeat::new(index, chosen),
                     &me,
                     cx,
                 )
@@ -1067,6 +1059,7 @@ impl SearchView {
                     div()
                         .id(list_id)
                         .role(Role::ListBox)
+                        .set_size(total)
                         .aria_label(title)
                         .child(CardGrid::new(layout).children(cards)),
                 )
@@ -1203,7 +1196,7 @@ impl SearchView {
                 this.hit_card(
                     hit,
                     None,
-                    ListSeat::new(index, total, cursor == Some(index)),
+                    ListSeat::new(index, cursor == Some(index)),
                     &view.downgrade(),
                     cx,
                 )
@@ -1213,6 +1206,7 @@ impl SearchView {
         div()
             .id("search-songs-results")
             .role(Role::ListBox)
+            .set_size(total)
             .aria_label(label)
             .flex_1()
             .min_h_0()
@@ -1274,7 +1268,7 @@ impl SearchView {
                         this.hit_card(
                             hit,
                             Some(layout.card),
-                            ListSeat::new(seat, total, cursor == Some(seat)),
+                            ListSeat::new(seat, cursor == Some(seat)),
                             &holder,
                             cx,
                         )
@@ -1287,6 +1281,7 @@ impl SearchView {
         div()
             .id(SharedString::from(format!("{id}-results")))
             .role(Role::ListBox)
+            .set_size(total)
             .aria_label(filter.label())
             .flex_1()
             .min_h_0()
@@ -1378,13 +1373,17 @@ impl SearchView {
                     outside.kind
                 )))
                 .role(Role::ListBox)
+                .set_size(tracks.len())
                 .aria_label(label)
                 .flex()
                 .flex_col()
                 .gap_1()
-                .children(tracks.iter().enumerate().map(|(place, track)| {
-                    self.outside_card(outside, track, place, tracks.len(), cx)
-                }))
+                .children(
+                    tracks
+                        .iter()
+                        .enumerate()
+                        .map(|(place, track)| self.outside_card(outside, track, place, cx)),
+                )
                 .into_any_element(),
         };
         div()
@@ -1404,7 +1403,6 @@ impl SearchView {
         outside: Outside,
         track: &Track,
         place: usize,
-        total: usize,
         cx: &Context<Self>,
     ) -> Card {
         let theme = cx.theme();
@@ -1449,8 +1447,7 @@ impl SearchView {
                     .press(move |event, window, cx| press(event, window, cx))
             })
             .menu(menu(HitMenu::Song(Box::new(track.clone())), &me))
-            .aria_position_in_set(place + 1)
-            .aria_size_of_set(total)
+            .set_index(place)
             .aria_description(t!("search-outside-plays", source = outside.name))
     }
 

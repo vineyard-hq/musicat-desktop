@@ -17,6 +17,7 @@ use state::{
     Session, Sleep, Updates,
 };
 use ui::FocusAfterFrame as _;
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Button, Card, Cascade, Deck, Dismiss, Dropdown, Input, Label, Lazy, Popovers,
     Scrollbar, ScrubberState, SelectNext, SelectPrevious, Spin, Submit, Unfold, Vacancy,
@@ -1616,7 +1617,6 @@ impl SettingsView {
             );
         }
         let row = snapped(theme.metrics.list_row, window);
-        let count = hits.len();
 
         // the cards pad their art in from their own edge, so the list reaches out by as much to
         // put the art in line with the column
@@ -1626,9 +1626,9 @@ impl SettingsView {
                     .rows(hits.iter().map(|_| row))
                     .draw(cx.processor(move |this: &mut Self, index: usize, _, cx| {
                         match hits.get(index) {
-                            Some((page, slot)) => this
-                                .result((index, count), *page, *slot, cx)
-                                .into_any_element(),
+                            Some((page, slot)) => {
+                                this.result(index, *page, *slot, cx).into_any_element()
+                            }
                             None => div().into_any_element(),
                         }
                     })),
@@ -1660,7 +1660,7 @@ impl SettingsView {
                 let level = self.cascade.level(&result_key(*page, *slot), window, cx);
                 let chosen = self.pick == Some(at);
                 let row = self
-                    .result((at, count), *page, *slot, cx)
+                    .result(at, *page, *slot, cx)
                     .tucked()
                     .chosen(chosen)
                     // The keyboard stays in the field, so the chosen card claims the active
@@ -1675,6 +1675,7 @@ impl SettingsView {
         let list = div()
             .id("settings-search-offers")
             .role(Role::ListBox)
+            .set_size(count)
             .aria_label(heading)
             .flex()
             .flex_col()
@@ -1687,15 +1688,8 @@ impl SettingsView {
         self.unfold.wrap(list, false, window, cx).into_any_element()
     }
 
-    /// One search result, placed by its rank and the number of results: the setting's name over
-    /// the page it lives on.
-    fn result(
-        &self,
-        (index, count): (usize, usize),
-        page: SettingsPage,
-        slot: Slot,
-        cx: &mut Context<Self>,
-    ) -> Card {
+    /// One search result, placed by its rank: the setting's name over the page it lives on.
+    fn result(&self, index: usize, page: SettingsPage, slot: Slot, cx: &mut Context<Self>) -> Card {
         let title = self
             .slot_meta(slot, cx)
             .map(|(title, _)| title)
@@ -1717,8 +1711,7 @@ impl SettingsView {
 
         Card::new(SharedString::from(result_key(page, slot)), title)
             .aria_description(place.clone())
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(count)
+            .set_index(index)
             .fallback(tab.icon())
             .meta(place)
             .press(cx.listener(move |this, _, window, cx| this.open_result(page, slot, window, cx)))

@@ -7,7 +7,9 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{App, Div, ElementId, FocusHandle, FontWeight, StyleRefinement, Window, div, relative};
 use i18n::t;
-use ui::{ActiveTheme as _, Button, Label, NextField, PreviousField, Room, Separator, Text};
+use ui::{
+    ActiveTheme as _, Button, InSet as _, Label, NextField, PreviousField, Room, Separator, Text,
+};
 
 use super::entry::{EntryId, ReviewEntry, ReviewHandlers};
 use super::reveal::KeepsInView as _;
@@ -341,7 +343,7 @@ impl RenderOnce for ImportReview {
             rows.push(
                 ReviewRow::new(entry.clone())
                     .handlers(handlers.clone())
-                    .place(place, total)
+                    .place(place)
                     .find_focus(find)
                     .row_focus(rows_held[place].clone())
                     .labelled(!wide)
@@ -409,6 +411,7 @@ impl RenderOnce for ImportReview {
                         .id(named("list"))
                         .role(Role::List)
                         .aria_label(title)
+                        .set_size(total)
                         .flex()
                         .flex_col()
                         .when(!wide, |list| list.pt_3())

@@ -4,6 +4,7 @@ use gpui::{AnyElement, App, Context, SharedString, div};
 use i18n::t;
 use music::output::{self, DeviceOption, OutputId, Sink};
 use state::{DeviceRule, RuleDevice};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, MenuItem, Picker, Text};
 
 use super::{EqualizerView, heading};
@@ -46,7 +47,7 @@ impl EqualizerView {
                 let playing = governing
                     .as_ref()
                     .is_some_and(|device| device.id() == rule.device.id());
-                self.rule_row(index, count, rule, playing, connected, cx)
+                self.rule_row(index, rule, playing, connected, cx)
             })
             .collect();
 
@@ -60,6 +61,7 @@ impl EqualizerView {
                         .id("equalizer-rule-list")
                         .role(Role::List)
                         .aria_label(t!("equalizer-rules"))
+                        .set_size(count)
                         .flex()
                         .flex_col()
                         .children(rows),
@@ -70,12 +72,11 @@ impl EqualizerView {
     }
 
     /// One rule: its device, marked when it is playing now or not connected, the sound it
-    /// plays, and a button that removes it. Screen readers hear it as item `index` of `count`,
+    /// plays, and a button that removes it. Screen readers hear it as item `index` of the list,
     /// named by its device with the sound and the mark after it.
     fn rule_row(
         &self,
         index: usize,
-        count: usize,
         rule: &DeviceRule,
         playing: bool,
         connected: bool,
@@ -117,8 +118,7 @@ impl EqualizerView {
             .role(Role::ListItem)
             .aria_label(label.clone())
             .aria_description(about)
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(count)
+            .set_index(index)
             .flex()
             .items_center()
             .gap_3()

@@ -11,6 +11,7 @@ use state::Playback;
 
 use crate::shared::cards;
 use crate::shared::page::Span;
+use ui::InSet as _;
 
 pub(crate) const CARD_MIN: Pixels = px(130.);
 pub(crate) const CARD_MAX: Pixels = px(190.);
@@ -144,9 +145,8 @@ pub(crate) struct TileLook {
     /// Whether the card carries the local file badge.
     pub(crate) local: bool,
     pub(crate) width: Pixels,
-    /// Where the card sits in its list, from 0, and how many the list holds, for screen readers.
+    /// Where the card sits in its list, from 0, for screen readers. The list carries the count.
     pub(crate) position: usize,
-    pub(crate) count: usize,
     /// Whether the keys reached this tile in a grid that holds the focus, see `Card::caret`.
     pub(crate) caret: bool,
 }
@@ -182,8 +182,7 @@ impl Render for AlbumTile {
         let id = SharedString::from(format!("{}-{}", self.prefix, look.album.id));
 
         cards::told_album_card(id, &look.album, look.playing, &self.playback, cx)
-            .aria_position_in_set(look.position + 1)
-            .aria_size_of_set(look.count)
+            .set_index(look.position)
             .caret(look.caret)
             .tile(look.width)
             .flat()

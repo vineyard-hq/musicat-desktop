@@ -11,6 +11,7 @@ use i18n::t;
 use music::ScanDepth;
 use router::{Destination, SettingsPage, navigate};
 use state::{Failure, Musicat, Scan, SessionState};
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Avatar, Button, ClippedText, HoverFade, Initials, LEADING, Label, Skeleton,
     Switch, Text, mix,
@@ -230,13 +231,14 @@ impl SettingsView {
         let items = paths
             .into_iter()
             .enumerate()
-            .map(|(index, path)| Self::local_folder_item((index, count), path, cx))
+            .map(|(index, path)| Self::local_folder_item(index, path, cx))
             .collect::<Vec<_>>();
         let list = (!items.is_empty()).then(|| {
             div()
                 .id("local-folders")
                 .role(Role::List)
                 .aria_label(t!("settings-local-music-folders"))
+                .set_size(count)
                 .flex()
                 .flex_col()
                 .children(items)
@@ -276,21 +278,16 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// One watched folder, placed by its index and the list's length: its path with a button that
-    /// opens it in the file manager, and the button that stops watching it.
-    fn local_folder_item(
-        (index, count): (usize, usize),
-        path: String,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// One watched folder, placed by its index in the list: its path with a button that opens it
+    /// in the file manager, and the button that stops watching it.
+    fn local_folder_item(index: usize, path: String, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
 
         div()
             .id(SharedString::from(format!("local-folder-item-{path}")))
             .role(Role::ListItem)
             .aria_label(path.clone())
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(count)
+            .set_index(index)
             .flex()
             .items_center()
             .justify_between()
@@ -404,8 +401,8 @@ pub(super) struct ProviderCard {
     /// Whether the service is picked as a source, for a card that toggles its pick. Such a card
     /// is announced as a checkbox rather than by its offer.
     pub(super) pick: Option<bool>,
-    /// The card's index in the list and the list's length.
-    pub(super) place: (usize, usize),
+    /// The card's index in its list, from 0.
+    pub(super) place: usize,
 }
 
 impl RenderOnce for ProviderCard {
@@ -423,7 +420,7 @@ impl RenderOnce for ProviderCard {
             press,
             error,
             pick,
-            place: (position, count),
+            place: position,
         } = self;
         let theme = *cx.theme();
         let role = match (pick, &offer) {
@@ -486,8 +483,7 @@ impl RenderOnce for ProviderCard {
             .when(!description.is_empty(), |this| {
                 this.aria_description(description)
             })
-            .aria_position_in_set(position + 1)
-            .aria_size_of_set(count)
+            .set_index(position)
             .flex()
             .flex_col()
             .justify_center()

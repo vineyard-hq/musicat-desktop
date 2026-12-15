@@ -24,6 +24,7 @@ use gpui::{
 use i18n::t;
 use router::Destination;
 use state::{Item, Musicat, Slot, Variant};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Flight, Springs, Sprung, Text};
 
 use self::tools::tool;
@@ -1177,7 +1178,8 @@ pub(crate) fn lay_out(
 pub(crate) fn frame(slot: Slot, base: Stateful<Div>, window: &Window, cx: &App) -> Stateful<Div> {
     let theme = *cx.theme();
     let open = Arranging::held(cx).is_none_or(|(item, _)| item.fits(slot));
-    let end = spots(slot, cx)
+    let spots = spots(slot, cx);
+    let end = spots
         .iter()
         .filter(|spot| matches!(spot, Spot::Item { .. }))
         .count();
@@ -1243,6 +1245,7 @@ pub(crate) fn frame(slot: Slot, base: Stateful<Div>, window: &Window, cx: &App) 
 
     base.role(Role::List)
         .aria_label(i18n::lookup(slot.key(), None))
+        .set_size(spots.len())
         .relative()
         .flex()
         .map(|this| match slot.stacks() {
@@ -1438,14 +1441,7 @@ pub(crate) fn tiles(slot: Slot, variant: Variant, window: &Window, cx: &App) -> 
             }
             Spot::Item { item, index, rest } => {
                 let is_opening = opening.is_some_and(|(at, _, _)| at == place);
-                let element = tile(
-                    item,
-                    (slot, variant),
-                    (index, rest),
-                    (place, count),
-                    window,
-                    cx,
-                );
+                let element = tile(item, (slot, variant), (index, rest), place, window, cx);
                 if is_opening {
                     let (_, whole, full) = active_span.expect("opening step exists");
                     let (size_along, margin) = match place {
@@ -1489,12 +1485,12 @@ pub(crate) fn tiles(slot: Slot, variant: Variant, window: &Window, cx: &App) -> 
 /// One item drawn as a tile: draggable, sliding to its new place as the items around it move,
 /// and with the badge that takes it out of its slot under the pointer. `at` is its index in the
 /// slot and among the items left once the held one is out, `place` its place among what the
-/// slot draws and how many that is.
+/// slot draws.
 fn tile(
     item: Item,
     (slot, variant): (Slot, Variant),
     (index, rest): (usize, usize),
-    (place, count): (usize, usize),
+    place: usize,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
@@ -1643,8 +1639,7 @@ fn tile(
         .group(TILE_GROUP)
         .role(Role::ListItem)
         .aria_label(name)
-        .aria_position_in_set(place + 1)
-        .aria_size_of_set(count)
+        .set_index(place)
         .relative()
         .flex()
         .items_center()

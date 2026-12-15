@@ -28,6 +28,7 @@ use state::{
     Addition, AppSettings, DownloadsChanged, Library, LibraryPart, LibraryState, Musicat, Network,
     Origin, Playback, Scan, Shelf, Whence,
 };
+use ui::InSet as _;
 use ui::{
     Activate, ActiveTheme as _, Button, Card, Deck, FilterChange, LEADING, Label, Mode, PageDown,
     PageUp, Pin, Pinnable, Playing, Popovers, Popup, Scrollbar, SelectFirst, SelectLast,
@@ -683,6 +684,16 @@ impl LibraryView {
 
     fn tracks(&self) -> &Entity<TableState<TrackSource>> {
         &self.songs
+    }
+
+    /// How many tiles the grid of the current section holds, as screen readers count them.
+    fn tile_count(&self, cx: &App) -> usize {
+        match self.section {
+            Section::Songs => self.songs.read(cx).delegate().row_count(),
+            Section::Albums => self.albums.read(cx).delegate().row_count(),
+            Section::Playlists => self.playlists.read(cx).delegate().row_count(),
+            Section::Artists => self.artists.read(cx).delegate().row_count(),
+        }
     }
 
     /// The shelf a new playlist goes to and whose words an empty page uses: the streaming
@@ -1375,7 +1386,6 @@ impl LibraryView {
         let pin = track.pin();
         let context = track.clone();
         let view = self.me.clone();
-        let total = listing.read(cx).delegate().row_count();
         let local = listing.read(cx).delegate().source().marks_local(cx)
             && track.id.as_ref().is_some_and(TrackId::is_local);
         let id: ElementId = match &track.id {
@@ -1385,8 +1395,7 @@ impl LibraryView {
 
         Some(
             Card::new(id, SharedString::from(track.name))
-                .aria_position_in_set(display + 1)
-                .aria_size_of_set(total)
+                .set_index(display)
                 .tile(card)
                 .cover(track.cover.as_deref().map(str::to_owned))
                 .when_some(pin, Pinnable::pin)
@@ -1431,7 +1440,6 @@ impl LibraryView {
         let delegate = self.albums.read(cx).delegate();
         let source = delegate.source();
         let marks = source.marks_local(cx);
-        let count = delegate.row_count();
 
         cards
             .iter()
@@ -1442,7 +1450,6 @@ impl LibraryView {
                     local: marks && Shelf::of(&album.id).local(),
                     width,
                     position: display,
-                    count,
                     caret: caret == Some(display),
                     album,
                 })
@@ -1451,7 +1458,6 @@ impl LibraryView {
     }
 
     fn playlist_card(&self, display: usize, row: usize, card: Pixels, cx: &App) -> Option<Card> {
-        let total = self.playlists.read(cx).delegate().row_count();
         if let Some(folder) = self
             .playlists
             .read(cx)
@@ -1464,8 +1470,7 @@ impl LibraryView {
                 cards::folder_card(id, &folder, &self.playback, cx)
                     .tile(card)
                     .flat()
-                    .aria_position_in_set(display + 1)
-                    .aria_size_of_set(total),
+                    .set_index(display),
             );
         }
         if let Some(arriving) = self
@@ -1485,8 +1490,7 @@ impl LibraryView {
                     })
                     .tile(card)
                     .flat()
-                    .aria_position_in_set(display + 1)
-                    .aria_size_of_set(total),
+                    .set_index(display),
             );
         }
         let playlist = self.playlists.read(cx).delegate().source().at(row, cx)?;
@@ -1504,14 +1508,12 @@ impl LibraryView {
                 .map(|card| cards::importing_playlist(card, &playlist, cx))
                 .tile(card)
                 .flat()
-                .aria_position_in_set(display + 1)
-                .aria_size_of_set(total),
+                .set_index(display),
         )
     }
 
     fn artist_card(&self, display: usize, row: usize, card: Pixels, cx: &App) -> Option<Card> {
         let artist = self.artists.read(cx).delegate().source().at(row, cx)?;
-        let total = self.artists.read(cx).delegate().row_count();
         let local = self.artists.read(cx).delegate().source().marks_local(cx)
             && Shelf::of(&artist.id).local();
         let id = SharedString::from(format!("library-artist-{}", artist.id));
@@ -1521,8 +1523,7 @@ impl LibraryView {
                 .map(|card| cards::marked_local(card, local))
                 .tile(card)
                 .flat()
-                .aria_position_in_set(display + 1)
-                .aria_size_of_set(total),
+                .set_index(display),
         )
     }
 }
@@ -1537,6 +1538,7 @@ impl LibraryView {
             .id("library-grid")
             .role(Role::Group)
             .aria_label(i18n::lookup(self.section.label(), None))
+            .set_size(self.tile_count(cx))
             .key_context(input::GRID_CONTEXT)
             .track_focus(&self.grid_focus)
             .size_full()

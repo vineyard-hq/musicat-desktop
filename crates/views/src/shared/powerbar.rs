@@ -8,6 +8,7 @@ use gpui::{
 use i18n::t;
 use input::{POWERBAR_CONTEXT, PowerbarDetails, PowerbarQueue};
 use state::{Hit, Musicat, Playback, Search, SessionEvent};
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Button, Card, Cascade, Dismiss, Dropdown, Input, Kbd, Label, Scrollbar,
     Scroller, SelectNext, SelectPrevious, Spinner, Submit, Text, snapped,
@@ -468,7 +469,6 @@ impl Powerbar {
         &self,
         hit: &Hit,
         item_idx: usize,
-        total: usize,
         on_open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         on_play: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &App,
@@ -478,8 +478,7 @@ impl Powerbar {
 
         hit.card(item_idx, true, current, cx)
             .chosen(chosen)
-            .aria_position_in_set(item_idx + 1)
-            .aria_size_of_set(total)
+            .set_index(item_idx)
             .when(chosen, |card| {
                 card.aria_selected(true).aria_active_descendant()
             })
@@ -490,7 +489,6 @@ impl Powerbar {
     /// One row per result in the order the search ranked them, each wrapped in its entrance.
     /// A row of the search history has a button that drops it.
     fn results(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let total = self.hits.len();
         let recalling = self.recalling(cx);
         let muted = cx.theme().muted_foreground;
         self.hits
@@ -507,7 +505,6 @@ impl Powerbar {
                 let card = self.hit_row(
                     hit,
                     item_idx,
-                    total,
                     move |_, window, cx| {
                         opened.enter(&entered, cx);
                         open_entity.update(cx, |this, cx| this.close(window, cx));
@@ -686,6 +683,7 @@ impl Powerbar {
                     div()
                         .id("powerbar-results")
                         .role(Role::ListBox)
+                        .set_size(self.hits.len())
                         .aria_label(match self.recalling(cx) {
                             true => t!("search-recent"),
                             false => t!("search-results"),

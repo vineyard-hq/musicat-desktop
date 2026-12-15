@@ -360,7 +360,7 @@ impl SettingsView {
         grid(count as u16, window, cx)
             .children(packs.into_iter().enumerate().map(|(place, pack)| {
                 OptionCard::new(pack.id)
-                    .choice(pack.title(), pack.id == current.id, place, count)
+                    .choice(pack.title(), pack.id == current.id, place)
                     .thumb_height(theme.metrics.list_row * 1.1)
                     .thumb(centred(samples(pack, theme.foreground)))
                     .label(pack.title())
@@ -387,12 +387,7 @@ impl SettingsView {
                     .map(|(place, rounding)| {
                         let overrides = overrides.clone();
                         OptionCard::new(rounding.id())
-                            .choice(
-                                rounding.label(),
-                                look.rounding == rounding,
-                                place,
-                                Rounding::ALL.len(),
-                            )
+                            .choice(rounding.label(), look.rounding == rounding, place)
                             .thumb(corner(rounding, cx))
                             .label(rounding.label())
                             .selected(look.rounding == rounding)

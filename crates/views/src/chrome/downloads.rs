@@ -11,6 +11,7 @@ use i18n::t;
 use music::ItemId;
 use router::{Destination, navigate};
 use state::{Active, Collection, Downloads, Musicat, Pending, Subject};
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, ArrowRing, Artwork, Button, Faint as _, Glowing as _, Label, Menu, Picker,
     Popovers, Scrollbar, Scroller, Text, Theme,
@@ -184,8 +185,7 @@ impl DownloadsButton {
                 base(format!("download-song-{key}"))
                     .role(Role::MenuItem)
                     .aria_label(pending.name.clone())
-                    .aria_position_in_set(*place)
-                    .aria_size_of_set(self.songs)
+                    .set_index(*place - 1)
                     .rounded(theme.radius)
                     .cursor_pointer()
                     .child(div().flex_none().child(ring(&key, pending, &theme)))
