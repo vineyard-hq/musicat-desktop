@@ -85,8 +85,6 @@ sonora → views → state → logic → lyrics → music → sound
 - **Reuse before you build.** Check `crates/ui/src/lib.rs`, `crates/views/src/shared/` and
   `crates/views/src/chrome/` first, and extend an element with a builder method rather than
   writing a sibling.
-- **Never call the Spotify Web API.** No `reqwest` to `api.spotify.com`, no client secret, no
-  `rspotify`. Musicat has no Spotify provider, so nothing needs one.
 - **Preserve lyrics timing and credits.** Verify each source’s endpoint and access terms before
   relying on it. Match the exact recording and preserve native timing, source attribution and
   owner corrections. Never commit credentials or raw copyrighted lyrics.

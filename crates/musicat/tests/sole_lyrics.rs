@@ -49,6 +49,7 @@ fn outside_calls(provider: &'static str) -> usize {
     let only = sole(&every, query.track.as_ref());
     let asked = allowed(every.clone(), only.as_deref(), |source| source.name());
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .expect("a runtime");
     runtime.block_on(async {

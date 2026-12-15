@@ -9,3 +9,13 @@ pub fn attach() {
         AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
+
+/// Gives back the console [`attach`] borrowed, for a command line that goes on to start the app,
+/// so the app's own lines never land in the terminal that started it.
+pub fn detach() {
+    #[cfg(windows)]
+    // SAFETY: FreeConsole takes no arguments and only reports whether a console was freed.
+    unsafe {
+        windows_sys::Win32::System::Console::FreeConsole();
+    }
+}

@@ -369,7 +369,7 @@ fn file(service: &str) -> PathBuf {
 fn http() -> &'static reqwest::Client {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
     HTTP.get_or_init(|| {
-        reqwest::Client::builder()
+        music::tls::preconfigure(reqwest::Client::builder())
             .timeout(REQUEST_WAIT)
             .build()
             .unwrap_or_default()

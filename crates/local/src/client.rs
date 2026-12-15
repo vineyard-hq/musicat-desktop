@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -148,6 +148,9 @@ pub struct LocalClient {
     pending_tracks: PendingSaves,
     pending_albums: PendingSaves,
     pending_artists: PendingSaves,
+    /// How many playlist and favorite songs point to files this scan did not find, counted once
+    /// the scan's moves are applied and told in the scan report.
+    missing: AtomicUsize,
 }
 
 /// Non-blocking view of committed playlist migrations for UI-thread metadata reads.
@@ -239,6 +242,7 @@ impl LocalClient {
             pending_tracks: PendingSaves::default(),
             pending_albums: PendingSaves::default(),
             pending_artists: PendingSaves::default(),
+            missing: AtomicUsize::new(0),
         }
     }
 
@@ -317,13 +321,11 @@ impl LocalClient {
         published.reconciled_scan = state.reconciled_scan;
     }
 
-    /// Report broken references only after applying the scan's exact moves.
+    /// Counts broken references only after applying the scan's exact moves, for the scan
+    /// report. The rows stay listed as they were.
     pub(super) fn check_missing(&self, roots: &[PathBuf]) {
         match self.store.missing_tracks(&self.scanned.tracks, roots) {
-            Ok(0) => {}
-            Ok(missing) => {
-                log::info!("local: {missing} playlist or favorite songs point to missing files")
-            }
+            Ok(missing) => self.missing.store(missing, Ordering::Relaxed),
             Err(error) => log::warn!("local: cannot check missing music references: {error:#}"),
         }
     }
@@ -632,7 +634,9 @@ fn playlist_from(stored: Stored, tracks: &[impl Borrow<Track>]) -> Playlist {
 #[async_trait]
 impl MusicApi for LocalClient {
     fn scan_report(&self) -> ScanReport {
-        self.scanned.report.clone()
+        let mut report = self.scanned.report.clone();
+        report.missing = self.missing.load(Ordering::Relaxed);
+        report
     }
 
     fn share_url(&self, kind: MediaKind, id: &str) -> Option<String> {
@@ -1162,15 +1166,20 @@ impl MusicApi for LocalClient {
         })
     }
 
+    /// Each shelf is sampled from the library by reference, so only the rows it shows are
+    /// copied, however large the library is.
     async fn home(&self) -> Result<HomeFeed> {
-        let (tracks, albums) = (self.scanned.tracks.clone(), self.scanned.albums.clone());
-        if tracks.is_empty() && albums.is_empty() {
+        let albums = &self.scanned.albums;
+        if self.scanned.tracks.is_empty() && albums.is_empty() {
             return Ok(HomeFeed::default());
         }
 
-        let playable: Vec<Track> = tracks
-            .into_iter()
-            .filter(|t| t.playable && t.id.is_some())
+        let is_playable = |track: &Track| track.playable && track.id.is_some();
+        let playable: Vec<&Track> = self
+            .scanned
+            .tracks
+            .iter()
+            .filter(|track| is_playable(track))
             .collect();
 
         const PICKS_TARGET: usize = 30;
@@ -1196,7 +1205,8 @@ impl MusicApi for LocalClient {
 
         let mut familiar_tracks: Vec<Track> = familiar_candidates
             .into_iter()
-            .filter_map(|id| playable.iter().find(|t| t.has_id(&id)).cloned())
+            .filter_map(|id| self.track_by_id(&id).filter(|track| is_playable(track)))
+            .cloned()
             .collect();
 
         if familiar_tracks.len() > familiar_target {
@@ -1209,27 +1219,26 @@ impl MusicApi for LocalClient {
             .filter_map(|t| t.id.as_ref())
             .collect();
 
-        let mut random_pool: Vec<Track> = playable
-            .iter()
-            .filter(|t| t.id.as_ref().is_none_or(|id| !familiar_set.contains(id)))
-            .cloned()
-            .collect();
-        fastrand::shuffle(&mut random_pool);
-
         let random_count = total.saturating_sub(familiar_tracks.len());
-        let random_tracks: Vec<Track> = random_pool.into_iter().take(random_count).collect();
+        let random_tracks = fastrand::choose_multiple(
+            playable
+                .iter()
+                .filter(|t| t.id.as_ref().is_none_or(|id| !familiar_set.contains(id))),
+            random_count,
+        );
 
         let mut quick_tracks = familiar_tracks;
-        quick_tracks.extend(random_tracks);
+        quick_tracks.extend(random_tracks.into_iter().map(|track| (*track).clone()));
         fastrand::shuffle(&mut quick_tracks);
 
         let mut sections = Vec::new();
 
-        let mut recent_albums = albums.clone();
+        let mut recent_albums: Vec<&Album> = albums.iter().collect();
         recent_albums.sort_by_key(|album| std::cmp::Reverse(album.added_at.unwrap_or(i64::MIN)));
         let recent_items: Vec<GenreItem> = recent_albums
             .into_iter()
             .take(15)
+            .cloned()
             .map(GenreItem::Album)
             .collect();
         if !recent_items.is_empty() {
@@ -1266,14 +1275,14 @@ impl MusicApi for LocalClient {
             });
         }
 
-        let mut artists = self.scanned.artists.clone();
+        let mut artists = fastrand::choose_multiple(&self.scanned.artists, 15);
         if !artists.is_empty() {
             fastrand::shuffle(&mut artists);
             sections.push(GenreSection {
                 title: "home-artists".to_owned(),
                 items: artists
                     .into_iter()
-                    .take(15)
+                    .cloned()
                     .map(GenreItem::Artist)
                     .collect(),
                 more: None,
@@ -1281,13 +1290,13 @@ impl MusicApi for LocalClient {
         }
 
         if albums.len() > 15 {
-            let mut explore_albums = albums.clone();
+            let mut explore_albums = fastrand::choose_multiple(albums, 15);
             fastrand::shuffle(&mut explore_albums);
             sections.push(GenreSection {
                 title: "home-collection-albums".to_owned(),
                 items: explore_albums
                     .into_iter()
-                    .take(15)
+                    .cloned()
                     .map(GenreItem::Album)
                     .collect(),
                 more: None,
@@ -1538,6 +1547,7 @@ impl FileDeletion for LocalClient {
         tokio::task::spawn_blocking(move || {
             let _saving = saving;
             // a file that cannot be found may sit on an unplugged drive, so its references stay
+            crate::watch::own_write(&path);
             std::fs::remove_file(&path)
                 .with_context(|| format!("cannot delete {}", path.display()))?;
             store.forget_track(&aliases)
