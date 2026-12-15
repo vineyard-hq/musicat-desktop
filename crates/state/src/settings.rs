@@ -849,6 +849,12 @@ struct Appearance {
     font_size: f32,
     transparent: bool,
     transparency: f32,
+    /// The image laid behind the whole window, by its path. None leaves the window plain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background_image: Option<PathBuf>,
+    /// How see-through the window is over `background_image`. It is kept apart from
+    /// `transparency`, so taking the image away leaves the window as it was before.
+    background_image_transparency: f32,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     server_side_decorations: bool,
     /// The window's own corner rounding, independent of `rounding` (the UI element radius).
@@ -1366,6 +1372,8 @@ impl Default for Appearance {
             font_size: DEFAULT_FONT_SIZE,
             transparent: false,
             transparency: ui::BACKDROP_TRANSPARENCY,
+            background_image: None,
+            background_image_transparency: ui::WALLPAPER_TRANSPARENCY,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             server_side_decorations: true,
             #[cfg(target_os = "windows")]
@@ -2183,15 +2191,29 @@ impl AppSettings {
             .clamp(ui::MIN_FONT, ui::MAX_FONT)
     }
 
+    /// Whether the window's fills are thinned to show what is behind them: the background
+    /// image when there is one, the desktop otherwise.
     pub fn transparent(&self) -> bool {
-        self.values.appearance.transparent
+        match self.background_image() {
+            Some(_) => self.transparency() > 0.,
+            None => self.values.appearance.transparent,
+        }
     }
 
+    /// How see-through the window is over the background image when there is one, and over
+    /// the desktop otherwise.
     pub fn transparency(&self) -> f32 {
-        self.values
-            .appearance
-            .transparency
-            .clamp(0., ui::MAX_TRANSPARENCY)
+        let appearance = &self.values.appearance;
+        match appearance.background_image {
+            Some(_) => appearance.background_image_transparency,
+            None => appearance.transparency,
+        }
+        .clamp(0., ui::MAX_TRANSPARENCY)
+    }
+
+    /// The image laid behind the whole window, when the listener chose one.
+    pub fn background_image(&self) -> Option<&Path> {
+        self.values.appearance.background_image.as_deref()
     }
 
     /// Combines the selected theme file with overrides from `settings.toml`.
@@ -3279,13 +3301,36 @@ impl AppSettings {
         self.set_font_size(DEFAULT_FONT_SIZE, cx);
     }
 
+    /// Makes the window see-through to the desktop or opaque. A window with a background
+    /// image shows that instead, at its own transparency, so this waits until the image goes.
     pub fn set_transparent(&mut self, transparent: bool, cx: &mut Context<Self>) {
-        self.values.appearance.transparent = transparent;
+        if self.background_image().is_none() {
+            self.values.appearance.transparent = transparent;
+        }
         self.schedule_save(cx);
     }
 
+    /// Sets how see-through the window is over what `transparency` reads: the background
+    /// image when there is one, the desktop otherwise.
     pub fn set_transparency(&mut self, transparency: f32, cx: &mut Context<Self>) {
-        self.values.appearance.transparency = transparency.clamp(0., ui::MAX_TRANSPARENCY);
+        let transparency = transparency.clamp(0., ui::MAX_TRANSPARENCY);
+        let appearance = &mut self.values.appearance;
+        match appearance.background_image {
+            Some(_) => appearance.background_image_transparency = transparency,
+            None => appearance.transparency = transparency,
+        }
+        self.schedule_save(cx);
+    }
+
+    /// Lays `image` behind the whole window, or takes the image away with none. A window that
+    /// had no image starts at `ui::WALLPAPER_TRANSPARENCY`, wherever the slider was left the last
+    /// time one was shown. Swapping one image for another keeps the slider where it is.
+    pub fn set_background_image(&mut self, image: Option<PathBuf>, cx: &mut Context<Self>) {
+        let appearance = &mut self.values.appearance;
+        if image.is_some() && appearance.background_image.is_none() {
+            appearance.background_image_transparency = ui::WALLPAPER_TRANSPARENCY;
+        }
+        appearance.background_image = image;
         self.schedule_save(cx);
     }
 
@@ -4967,6 +5012,60 @@ server_side_decorations = true
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let after = AppSettings::load_from(path, store);
         assert_eq!(after.page_width(), PageWidth::Wide);
+    }
+
+    #[test]
+    fn a_background_image_keeps_its_own_transparency_apart_from_the_desktops() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"appearance": {"transparent": false, "transparency": 0.15,
+                "background_image": "picture.png", "background_image_transparency": 0.4}}"#,
+        )
+        .unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let backed = AppSettings::load_from(path.clone(), store);
+        assert_eq!(backed.background_image(), Some(Path::new("picture.png")));
+        assert!(backed.transparent());
+        assert_eq!(backed.transparency(), 0.4);
+
+        // Write what a save would write, then load again as a fresh launch does.
+        let mut values = backed.values;
+        values.appearance.background_image = None;
+        fs::write(&path, serde_json::to_vec(&values).unwrap()).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let plain = AppSettings::load_from(path, store);
+        assert_eq!(plain.background_image(), None);
+        assert!(!plain.transparent());
+        assert_eq!(plain.transparency(), 0.15);
+    }
+
+    #[test]
+    fn a_fully_opaque_background_image_leaves_the_window_fills_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"appearance": {"transparent": true, "background_image": "picture.gif",
+                "background_image_transparency": 0}}"#,
+        )
+        .unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(path, store);
+        assert!(!settings.transparent());
+    }
+
+    #[test]
+    fn settings_without_a_background_image_do_not_save_one() {
+        let values: Values = serde_json::from_str("{}").unwrap();
+        assert_eq!(values.appearance.background_image, None);
+        assert_eq!(
+            values.appearance.background_image_transparency,
+            ui::WALLPAPER_TRANSPARENCY
+        );
+        let saved = serde_json::to_value(&values).unwrap();
+        assert!(saved["appearance"].get("background_image").is_none());
     }
 
     #[test]
