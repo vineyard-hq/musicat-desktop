@@ -18,6 +18,11 @@ const JOINERS: &[&str] = &[
     "versus",
 ];
 
+/// The most consecutive credits [`reunite`] reads as one act. An act whose name holds commas has
+/// a few of them, as `Crosby, Stills, Nash & Young` does, so a row of hundreds of credits costs
+/// as little as a row of a few.
+const REUNITE_RUN: usize = 6;
+
 /// Characters that separate names in one credit. A comma before `the` is part of a name, as in
 /// `Tyler, The Creator` or `Beatles, The`.
 const SEPARATORS: &[char] = &[',', ';', '/', '|'];
@@ -142,26 +147,31 @@ impl Name {
     }
 
     /// Whether this joined credit is made entirely of names in `names` and the words that join
-    /// them, as `Lil Nas X feat. Billy Ray Cyrus` is of `[Lil Nas X, Billy Ray Cyrus]`.
+    /// them, as `Lil Nas X feat. Billy Ray Cyrus` is of `[Lil Nas X, Billy Ray Cyrus]`. A joining
+    /// word counts only after a name, so the band `X` is never made of nothing but its joiner.
     pub fn made_of(&self, names: &[Self]) -> bool {
         let len = self.words.len();
-        let mut reached = vec![false; len + 1];
-        reached[0] = true;
+        // whether each word position is reached, and whether a name was matched on the way
+        let mut reached: Vec<Option<bool>> = vec![None; len + 1];
+        reached[0] = Some(false);
         for at in 0..len {
-            if !reached[at] || !self.edges.contains(&at) {
+            let Some(named) = reached[at] else {
+                continue;
+            };
+            if !self.edges.contains(&at) {
                 continue;
             }
-            if JOINERS.contains(&self.words[at].as_str()) {
-                reached[at + 1] = true;
+            if named && JOINERS.contains(&self.words[at].as_str()) {
+                reached[at + 1] = Some(true);
             }
             for name in names.iter().filter(|name| !name.is_empty()) {
                 let end = at + name.words.len();
                 if self.edges.contains(&end) && self.words.get(at..end) == Some(&name.words[..]) {
-                    reached[end] = true;
+                    reached[end] = Some(true);
                 }
             }
         }
-        len > 0 && reached[len]
+        len > 0 && reached[len] == Some(true)
     }
 
     /// The words without spaces.
@@ -241,11 +251,13 @@ pub(crate) fn covered(name: &Name, others: &[(String, Name)], listed: &[Name]) -
 /// `Tyler, The Creator`. An export that splits artists at every comma splits such an act, and
 /// this reads it whole again at comparison time. One name alone is never joined, so "Earth"
 /// stays apart from "Earth, Wind & Fire", and two acts the other side credits apart stay apart.
+/// A run is at most [`REUNITE_RUN`] credits long.
 pub(crate) fn reunite(names: &[(String, Name)], others: &[(String, Name)]) -> Vec<(String, Name)> {
     let mut out = Vec::with_capacity(names.len());
     let mut at = 0;
     while at < names.len() {
-        let joined = (at + 2..=names.len()).rev().find_map(|end| {
+        let last = names.len().min(at + REUNITE_RUN);
+        let joined = (at + 2..=last).rev().find_map(|end| {
             let text = names[at..end]
                 .iter()
                 .map(|(text, _)| text.as_str())
@@ -271,10 +283,13 @@ pub(crate) fn reunite(names: &[(String, Name)], others: &[(String, Name)]) -> Ve
     out
 }
 
-/// Whether `text` and `other` are written in different scripts and agree once romanised.
+/// Whether `text` and `other` are written in different scripts and name the same act once
+/// romanised. A name inside a joined credit does not agree with it this way, since the rest of
+/// the credit cannot be told apart from another act once romanised: `Кино` is `Kino`, but not
+/// `Kino and Muse`.
 pub(crate) fn romanised(text: &str, other: &str) -> bool {
     script::crosses(text, other)
-        && Name::new(&script::latin(text)).meets(&Name::new(&script::latin(other)))
+        && Name::new(&script::latin(text)).same(&Name::new(&script::latin(other)))
 }
 
 /// Whether `text` marks an imitating act or recording, such as a karaoke or tribute act, by
@@ -412,6 +427,32 @@ mod tests {
     }
 
     #[test]
+    fn a_joined_credit_needs_a_name_and_not_only_its_joiners() {
+        assert!(!Name::new("X").made_of(&[Name::new("Muse")]));
+        assert!(!Name::new("X Muse").made_of(&[Name::new("Muse")]));
+        assert!(Name::new("A x B").made_of(&[Name::new("A"), Name::new("B")]));
+        assert_eq!(
+            agree(&names(&["X"]), &names(&["Muse"]), &[]),
+            Agreement::None
+        );
+        assert_eq!(
+            agree(&names(&["X"]), &names(&["X"]), &[]),
+            Agreement::Native
+        );
+    }
+
+    #[test]
+    fn hundreds_of_credits_are_reunited_in_bounded_work() {
+        let many: Vec<String> = (0..500).map(|at| format!("Name {at}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        assert_eq!(reunite(&names(&many), &names(&["Someone Else"])).len(), 500);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let tyler = names(&["Tyler, The Creator"]);
+        assert_eq!(reunite(&names(&["Tyler", "The Creator"]), &tyler).len(), 1);
+    }
+
+    #[test]
     fn a_name_in_another_script_agrees_only_romanised() {
         assert_eq!(
             agree(&names(&["Кино"]), &names(&["Kino"]), &[]),
@@ -419,6 +460,10 @@ mod tests {
         );
         assert_eq!(
             agree(&names(&["Кино"]), &names(&["Kina"]), &[]),
+            Agreement::None
+        );
+        assert_eq!(
+            agree(&names(&["Кино"]), &names(&["Kino and Muse"]), &[]),
             Agreement::None
         );
         assert_eq!(
