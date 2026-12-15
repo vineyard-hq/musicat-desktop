@@ -872,6 +872,7 @@ impl Render for PlaylistEditor {
         let invalid = validation.is_some_and(DetailsValidation::has_error);
         let width = editor_width(
             matches!(&edit, Edit::Details(_)),
+            self.links(cx),
             theme.metrics.cover,
             theme.metrics.pad,
         );
@@ -988,9 +989,13 @@ fn offers_cover_controls(
 
 /// The preferred width of the playlist editor dialog. When the cover preview sits beside the form,
 /// the dialog widens by the preview and its gap so the form keeps the create dialog's width while
-/// [`Modal`] clamps it to the viewport.
-fn editor_width(shows_preview: bool, cover: Pixels, pad: Pixels) -> Pixels {
-    let base = cover * 2.8;
+/// [`Modal`] clamps it to the viewport. A dialog that offers a link to import is wider too, so the
+/// link field, Choose file, the list's card and three answers have room side by side.
+fn editor_width(shows_preview: bool, links: bool, cover: Pixels, pad: Pixels) -> Pixels {
+    let base = match links {
+        true => cover * 3.3,
+        false => cover * 2.8,
+    };
     match shows_preview {
         true => base + cover + pad,
         false => base,
@@ -1188,11 +1193,13 @@ mod tests {
     #[test]
     fn editor_width_adds_preview_and_gap_for_details_at_any_scale() {
         for (cover, pad) in [(px(110.), px(12.)), (px(160.), px(18.))] {
-            let create = editor_width(false, cover, pad);
-            let details = editor_width(true, cover, pad);
+            let create = editor_width(false, false, cover, pad);
+            let details = editor_width(true, false, cover, pad);
+            let import = editor_width(false, true, cover, pad);
             assert_eq!(create, cover * 2.8);
             assert_eq!(details, create + cover + pad);
             assert!(details > cover * 3.4);
+            assert!(import > create);
         }
     }
 

@@ -186,7 +186,7 @@ playlist-import-sign-in = Sign in to import playlists
 playlist-import-offline = You're offline
 playlist-import-reading = Reading the list…
 playlist-import-start = Import
-playlist-import-update = Update that playlist
+playlist-import-update = Update playlist
 playlist-import-new = Import as new
 playlist-import-card = { $list ->
     [album] { $service } album
