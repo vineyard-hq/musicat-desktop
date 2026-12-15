@@ -179,7 +179,8 @@ confirm-open-website = This opens { $url } in your browser.
 confirm-continue = Continue
 
 # playlist import
-playlist-import-label = Or import from a link
+playlist-import-label = Or import from a link or a file
+playlist-import-choose = Choose file
 playlist-import-placeholder = Paste a link to a playlist
 playlist-import-sign-in = Sign in to import playlists
 playlist-import-offline = You're offline
@@ -219,6 +220,33 @@ playlist-import-changed-hint = Try again later, or export the playlist as a file
 playlist-import-empty = This playlist has no songs
 playlist-import-empty-hint = Paste a link to a list with songs in it.
 playlist-import-offline-hint = Connect to the internet to import a playlist.
+playlist-import-file-card = { $format ->
+    [exportify] Exportify file
+    [soundiiz] Soundiiz file
+    [tunemymusic] TuneMyMusic file
+    [takeout] Google Takeout file
+    [apple] Apple Music file
+    [m3u] M3U file
+   *[sheet] Spreadsheet
+} · { $count ->
+    [one] { $count } song
+   *[other] { $count } songs
+}
+playlist-import-file-name = From { $file }
+playlist-import-left-out = { $count ->
+    [one] 1 song in this file couldn't be read, so it will be left out.
+   *[other] { $count } songs in this file couldn't be read, so they will be left out.
+}
+playlist-import-file-kind = Musicat can't read this kind of file
+playlist-import-file-kind-hint = Choose a CSV, TSV, TXT, M3U or M3U8 file.
+playlist-import-file-large = This file is too large
+playlist-import-file-large-hint = Files up to 20 MB can be imported. Split the playlist into smaller files and import each one.
+playlist-import-file-unreadable = Musicat couldn't open this file
+playlist-import-file-unreadable-hint = Check that the file is still there, then choose it again.
+playlist-import-no-titles = This file has no song titles Musicat can read
+playlist-import-no-titles-hint = Export the playlist again with its song titles and artists, then choose that file.
+playlist-import-local-only = This playlist only lists files on your computer
+playlist-import-local-only-hint = Switch to your local library and use Import playlist there instead.
 import-service = { $service ->
     [youtube-music] YouTube Music
     [youtube] YouTube

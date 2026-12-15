@@ -362,9 +362,12 @@ impl PlaylistEditor {
         addition.is_empty() && !shelf.local() && Musicat::global(cx).imports.read(cx).available(cx)
     }
 
-    /// Whether the link field holds anything, which turns the dialog's button into Import.
+    /// Whether the link field holds anything or a file was chosen, which turns the dialog's
+    /// button into Import.
     fn importing(&self, cx: &App) -> bool {
-        self.links(cx) && !self.link.read(cx).text().trim().is_empty()
+        self.links(cx)
+            && (!self.link.read(cx).text().trim().is_empty()
+                || Musicat::global(cx).imports.read(cx).file_chosen())
     }
 
     /// Fills a blank name with the name of the list the link names, once it is found.
@@ -528,8 +531,9 @@ impl PlaylistEditor {
         Form::new("playlist-name-form").field(Field::new(&self.name, cx))
     }
 
-    /// The link field of a blank streaming playlist, with the card of the list it names or the
-    /// reason it cannot be imported. A guest is told to sign in instead.
+    /// The link field of a blank streaming playlist and Choose file beside it, with the card of
+    /// the list the link or file names or the reason it cannot be imported. A guest is told to
+    /// sign in instead.
     fn link_section(&self, edit: &Edit, cx: &App) -> Option<Div> {
         let Edit::Create { addition, shelf } = edit else {
             return None;
@@ -555,16 +559,48 @@ impl PlaylistEditor {
         let field = Field::new(&self.link, cx)
             .label(t!("playlist-import-label"))
             .error(offline.then(|| t!("playlist-import-offline")));
-        let shown = match self.link.read(cx).text().trim().is_empty() || offline {
-            true => None,
-            false => Musicat::global(cx).imports.read(cx).recognition().cloned(),
+        let imports = Musicat::global(cx).imports.clone();
+        let shown = match self.importing(cx) && !offline {
+            true => imports.read(cx).recognition().cloned(),
+            false => None,
         };
+        let link = self.link.clone();
+        let choose = Button::new("import-choose-file")
+            .outline()
+            .icon("icons/file-music.svg")
+            .label(t!("playlist-import-choose"))
+            .disabled(offline)
+            .on_click(move |_, _, cx| {
+                let (link, imports) = (link.clone(), imports.clone());
+                crate::shared::local::pick_path(
+                    false,
+                    "imports",
+                    move |path, cx| {
+                        // the file takes the place of any link typed before it
+                        link.update(cx, |input, cx| input.set_text("", cx));
+                        imports.update(cx, |imports, cx| imports.choose_file(path, cx));
+                    },
+                    cx,
+                );
+            });
         Some(
             div()
                 .flex()
                 .flex_col()
                 .gap(theme.metrics.pad)
-                .child(Form::new("playlist-import-form").field(field))
+                .child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap(theme.metrics.pad)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Form::new("playlist-import-form").field(field)),
+                        )
+                        .child(choose.flex_none()),
+                )
                 .when_some(shown, |column, shown| match shown {
                     Recognition::Reading => column.child(ImportCardLoading::new()),
                     Recognition::Found(found) => column.child(ImportCard::new(found)),

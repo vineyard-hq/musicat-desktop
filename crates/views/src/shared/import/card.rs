@@ -6,7 +6,7 @@ use gpui::prelude::*;
 use gpui::{App, Div, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use music::import::{ListKind, SourceKind};
-use state::{Found, ImportProblem};
+use state::{Found, ImportFileFormat, ImportProblem};
 use ui::{ActiveTheme as _, Artwork, Label, Notice, PinKind, Skeleton, Text};
 
 /// The card of a list ready to import: its artwork, its name, where it comes from and how many
@@ -35,14 +35,19 @@ impl RenderOnce for ImportCard {
         let theme = cx.theme();
         let preview = &found.preview;
         let service = service_name(preview.kind);
-        let line = match preview.expected {
-            Some(count) => t!(
+        let line = match (&found.file, preview.expected) {
+            (Some(file), count) => t!(
+                "playlist-import-file-card",
+                format = format_key(file.format),
+                count = count.unwrap_or_default()
+            ),
+            (None, Some(count)) => t!(
                 "playlist-import-card",
                 list = list_key(preview.list),
                 service = service.as_ref(),
                 count = count
             ),
-            None => t!(
+            (None, None) => t!(
                 "playlist-import-card-uncounted",
                 list = list_key(preview.list),
                 service = service.as_ref()
@@ -54,10 +59,22 @@ impl RenderOnce for ImportCard {
         };
         let parts = (found.parts > 1).then(|| t!("playlist-import-parts", count = found.parts));
         let earlier = found.earlier.map(|_| t!("playlist-import-earlier"));
+        let from = found
+            .file
+            .as_ref()
+            .map(|file| t!("playlist-import-file-name", file = file.name.as_str()));
+        // a file's rows that cannot come in are said plainly before anything is imported
+        let left_out = found
+            .file
+            .as_ref()
+            .filter(|file| file.left_out > 0)
+            .map(|file| t!("playlist-import-left-out", count = file.left_out));
         let spoken = [
             Some(preview.name.clone().into()),
             Some(line.clone()),
+            from.clone(),
             parts.clone(),
+            left_out.clone(),
         ]
         .into_iter()
         .flatten()
@@ -91,12 +108,14 @@ impl RenderOnce for ImportCard {
                     .min_w_0()
                     .gap_1()
                     .child(Label::new(preview.name.clone()).title())
-                    .child(note(line)),
+                    .child(note(line))
+                    .when_some(from, |column, from| column.child(note(from))),
             );
         base.flex()
             .flex_col()
             .gap_2()
             .child(card)
+            .when_some(left_out, |column, left_out| column.child(note(left_out)))
             .when_some(parts, |column, parts| column.child(note(parts)))
             .when_some(earlier, |column, earlier| column.child(note(earlier)))
     }
@@ -195,6 +214,26 @@ impl RenderOnce for ImportTrouble {
                 t!("playlist-import-offline"),
                 t!("playlist-import-offline-hint"),
             ),
+            ImportProblem::FileKind => (
+                t!("playlist-import-file-kind"),
+                t!("playlist-import-file-kind-hint"),
+            ),
+            ImportProblem::FileTooLarge => (
+                t!("playlist-import-file-large"),
+                t!("playlist-import-file-large-hint"),
+            ),
+            ImportProblem::FileUnreadable => (
+                t!("playlist-import-file-unreadable"),
+                t!("playlist-import-file-unreadable-hint"),
+            ),
+            ImportProblem::NoTitles => (
+                t!("playlist-import-no-titles"),
+                t!("playlist-import-no-titles-hint"),
+            ),
+            ImportProblem::LocalOnly => (
+                t!("playlist-import-local-only"),
+                t!("playlist-import-local-only-hint"),
+            ),
         };
         Notice::new(title, message).spoken("import-trouble")
     }
@@ -203,6 +242,19 @@ impl RenderOnce for ImportTrouble {
 /// The name of the service a list comes from.
 fn service_name(kind: SourceKind) -> SharedString {
     t!("import-service", service = kind.key())
+}
+
+/// The Fluent selector value for the kind of file.
+fn format_key(format: ImportFileFormat) -> &'static str {
+    match format {
+        ImportFileFormat::Exportify => "exportify",
+        ImportFileFormat::Soundiiz => "soundiiz",
+        ImportFileFormat::TuneMyMusic => "tunemymusic",
+        ImportFileFormat::Takeout => "takeout",
+        ImportFileFormat::AppleText => "apple",
+        ImportFileFormat::M3u => "m3u",
+        ImportFileFormat::Spreadsheet => "sheet",
+    }
 }
 
 /// The Fluent selector value for the kind of list.
