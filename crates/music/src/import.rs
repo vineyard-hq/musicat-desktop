@@ -222,6 +222,11 @@ impl SourceKind {
         matches!(self, Self::Csv | Self::M3u)
     }
 
+    /// Whether Musicat plays this service itself, so its lists come in without a search.
+    pub fn is_played(self) -> bool {
+        matches!(self, Self::YouTubeMusic | Self::YouTube | Self::SoundCloud)
+    }
+
     /// The playable song this service's own `id` names, when Musicat plays this service itself
     /// and `id` has the shape of one of its song ids: an 11-character YouTube video id, or a
     /// SoundCloud track number or URN.

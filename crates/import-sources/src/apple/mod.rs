@@ -32,6 +32,9 @@ const STOREFRONT: &str = "us";
 const GAP: Duration = Duration::from_millis(250);
 /// A token this close to running out is read again.
 const TOKEN_MARGIN: u64 = 600;
+/// The fewest characters after `pl.` a playlist id has: a user's `u-` and twelve more, an
+/// editorial one 32. A shorter one is still being typed and is not asked about.
+const PLAYLIST_ID: usize = 12;
 /// Hosts whose links name Apple Music lists.
 const HOSTS: [&str; 4] = [
     "music.apple.com",
@@ -335,7 +338,7 @@ fn recognise(url: &Url) -> Option<Recognised> {
     let id = id.strip_prefix("id").unwrap_or(id);
     let number = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
     let (list, id) = match kind {
-        "playlist" if id.starts_with("pl.") && id.len() > 3 => (ListKind::Playlist, id.to_owned()),
+        "playlist" if playlist_id(id) => (ListKind::Playlist, id.to_owned()),
         "album" => match link::query(url, "i") {
             Some(song) if number(&song) => (ListKind::Track, song),
             _ if number(id) => (ListKind::Album, id.to_owned()),
@@ -350,6 +353,17 @@ fn recognise(url: &Url) -> Option<Recognised> {
         id,
         region,
     }))
+}
+
+/// Whether `id` has the shape of a whole playlist id: `pl.` and at least [`PLAYLIST_ID`]
+/// letters, digits or dashes.
+fn playlist_id(id: &str) -> bool {
+    id.strip_prefix("pl.").is_some_and(|rest| {
+        rest.len() >= PLAYLIST_ID
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
 }
 
 /// The page address word for a kind of list.
@@ -462,7 +476,7 @@ mod tests {
             named("https://music.apple.com/album/abbey-road/1441164426"),
             reference(ListKind::Album, "1441164426", None)
         );
-        assert_eq!(named("https://apple.co/3xYz"), Some(Recognised::Follow));
+        assert_eq!(named("https://apple.co/3xYzAbC"), Some(Recognised::Follow));
     }
 
     #[test]
@@ -472,6 +486,8 @@ mod tests {
             None
         );
         assert_eq!(named("https://music.apple.com/us/browse"), None);
+        // a playlist id still being typed names nothing yet
+        assert_eq!(named("https://music.apple.com/gb/playlist/pl.u-AkAm"), None);
         assert_eq!(
             named("https://music.apple.com/us/playlist/name/notanid"),
             None

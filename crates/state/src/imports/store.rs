@@ -782,9 +782,9 @@ fn write_entries(transaction: &rusqlite::Transaction, job: &str, entries: &[Entr
             "INSERT INTO import_entries (job, position, original, outcome, pick, doubts, written,
                  matcher)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT (job, position) DO UPDATE SET outcome = excluded.outcome,
-                 pick = excluded.pick, doubts = excluded.doubts, written = excluded.written,
-                 matcher = excluded.matcher",
+             ON CONFLICT (job, position) DO UPDATE SET original = excluded.original,
+                 outcome = excluded.outcome, pick = excluded.pick, doubts = excluded.doubts,
+                 written = excluded.written, matcher = excluded.matcher",
             params![
                 job,
                 entry.position,

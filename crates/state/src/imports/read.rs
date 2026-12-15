@@ -6,8 +6,12 @@
 //! playlist, album or song costs one request for its header, and never a song search, since
 //! [`ListCards`] reads no rows; a SoundCloud address costs one resolve request (a short link one
 //! more to follow it, and the catalogue's first request of a session one to read its client id);
-//! a short link of another service one request to follow it, then what its `Source::preview`
-//! states. The look at an earlier import of the same list reads the app's database only.
+//! a short link of another service one request to follow it, then what its reader's preview
+//! costs: a Spotify playlist or album two (its oEmbed card and its page), a Spotify song one; a
+//! Deezer playlist, album or song one; an Apple Music playlist or album one (its page), an Apple
+//! Music song three (its page, the web player's script for a catalog token unless one is held,
+//! and the catalog). A Tidal link costs nothing, since it is answered with a file import at once.
+//! The look at an earlier import of the same list reads the app's database only.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +19,8 @@ use std::time::Duration;
 use music::features::{GuestCatalog, ListCards};
 use music::import::links::{self as import_links, Pasted};
 use music::import::{
-    Availability, Completeness, Credit, Explicit, Isrc, ListKind, Preview, Recognised, RecordingId,
-    RetrieveError, Shortfall, Source, SourceKind, SourceRecording, SourceRef,
+    Availability, Completeness, Credit, Explicit, FileOnly, Isrc, ListKind, Preview, Recognised,
+    RecordingId, RetrieveError, Shortfall, Source, SourceKind, SourceRecording, SourceRef,
 };
 use music::link;
 use music::{Gone, MusicApi, Throttled, Track, TrackId, trouble};
@@ -35,7 +39,7 @@ pub enum Problem {
     Unrecognised,
     /// A mix YouTube makes up each time it is opened.
     Mix,
-    /// A service with no reader yet, whose lists come in through an exported file.
+    /// A service Musicat reads no lists from, whose lists come in through an exported file.
     Elsewhere(SourceKind),
     /// The list is private, or does not exist.
     Unavailable,
@@ -47,6 +51,10 @@ pub enum Problem {
     Empty,
     /// The service could not be reached.
     Offline,
+    /// The service is turning requests away for now. Trying again in a few minutes works.
+    Busy,
+    /// The list holds more songs than one import takes.
+    TooLarge,
     /// A chosen file is not a kind an import reads.
     FileKind,
     /// A chosen file is larger than an import reads.
@@ -105,9 +113,13 @@ pub(super) struct Reach {
     pub sources: Arc<[Arc<dyn Source>]>,
 }
 
-/// Reads pasted text into what it names, asking each source first, then the services Musicat
-/// plays itself.
-pub(super) fn recognise(text: &str, sources: &[Arc<dyn Source>]) -> Result<Named, Problem> {
+/// Reads pasted text into what it names, asking each source first, then the services whose
+/// lists come in as files, then the services Musicat plays itself.
+pub(super) fn recognise(
+    text: &str,
+    sources: &[Arc<dyn Source>],
+    file_only: &[FileOnly],
+) -> Result<Named, Problem> {
     let url = link::pasted(text).ok_or(Problem::Unrecognised)?;
     for source in sources {
         match source.recognise(&url) {
@@ -126,6 +138,14 @@ pub(super) fn recognise(text: &str, sources: &[Arc<dyn Source>]) -> Result<Named
             None => {}
         }
     }
+    // a short link of such a service is answered without following it: it leads to a list
+    // that is not read either way
+    if let Some(service) = file_only
+        .iter()
+        .find(|service| (service.recognise)(&url).is_some())
+    {
+        return Err(Problem::Elsewhere(service.kind));
+    }
     match import_links::read(&url) {
         Some(Pasted::Native(named)) => Ok(Named::Ref {
             source: None,
@@ -133,6 +153,10 @@ pub(super) fn recognise(text: &str, sources: &[Arc<dyn Source>]) -> Result<Named
         }),
         Some(Pasted::SoundCloud(address)) => Ok(Named::SoundCloud(address)),
         Some(Pasted::Mix) => Err(Problem::Mix),
+        // a page of a service with a reader that names no list, such as an artist's
+        Some(Pasted::Elsewhere(kind)) if sources.iter().any(|source| source.kind() == kind) => {
+            Err(Problem::Unrecognised)
+        }
         Some(Pasted::Elsewhere(kind)) => Err(Problem::Elsewhere(kind)),
         None => Err(Problem::Unrecognised),
     }
@@ -140,22 +164,27 @@ pub(super) fn recognise(text: &str, sources: &[Arc<dyn Source>]) -> Result<Named
 
 /// Whether `text` names a list worth one request now. Only a whole link passes: a link whose id
 /// is still being typed waits, so typing a link never asks the network for every partial id.
-pub(super) fn gate(text: &str, sources: &[Arc<dyn Source>]) -> Gate {
-    match recognise(text, sources) {
+/// Spotify, Deezer and Apple Music links pass the same way: their readers name a list only for
+/// an id of their own shape (a Spotify id of 22 characters, an Apple Music playlist id past
+/// `pl.` and its first twelve), a short link passes only once it carries a code, and a number
+/// that could still grow, a Deezer or Apple Music one, waits for typing to pause like any other.
+pub(super) fn gate(text: &str, sources: &[Arc<dyn Source>], file_only: &[FileOnly]) -> Gate {
+    match recognise(text, sources, file_only) {
         Ok(named) if worth_reading(&named) => Gate::Read(named),
         Ok(_) => Gate::Partial,
         Err(problem) => Gate::Problem(problem),
     }
 }
 
-/// Whether what `named` points at is whole enough to ask about. Another service's source and a
-/// short link are asked as they are, since their readers know their own shapes.
+/// Whether what `named` points at is whole enough to ask about. A list another service's reader
+/// named is, since a reader names only ids of its service's shape; a short link is once its
+/// code is there, and it is followed only then.
 fn worth_reading(named: &Named) -> bool {
     match named {
         Named::Ref {
             source: Some(_), ..
-        }
-        | Named::Follow { .. } => true,
+        } => true,
+        Named::Follow { link, .. } => import_links::short_complete(link),
         Named::Ref {
             source: None,
             named,
@@ -175,7 +204,9 @@ pub(super) async fn preview(named: Named, reach: &Reach) -> Result<(SourceRef, P
             Ok((named, card))
         }
         Named::Follow { source, link } => {
-            let followed = link::follow(&link).await.ok_or(Problem::LinkDead)?;
+            // a link that could not be fetched at all says nothing about where it leads; one that
+            // lands on a page naming no list of the source leads nowhere
+            let followed = link::follow(&link).await.ok_or(Problem::Offline)?;
             let named = std::iter::once(followed.address.as_str())
                 .chain(link::addresses(&followed.page))
                 .filter_map(link::address)
@@ -467,12 +498,15 @@ fn read_problem(error: anyhow::Error) -> Problem {
     problem(retrieve_error(error))
 }
 
+/// What a source's refusal means for the dialog, each kind with its own plain words.
 fn problem(error: RetrieveError) -> Problem {
     match error {
         RetrieveError::Private | RetrieveError::NotFound => Problem::Unavailable,
         RetrieveError::LinkDead => Problem::LinkDead,
-        RetrieveError::Changed | RetrieveError::TooLarge { .. } => Problem::Changed,
-        RetrieveError::RateLimited { .. } | RetrieveError::Offline => Problem::Offline,
+        RetrieveError::Changed => Problem::Changed,
+        RetrieveError::RateLimited { .. } => Problem::Busy,
+        RetrieveError::Offline => Problem::Offline,
+        RetrieveError::TooLarge { .. } => Problem::TooLarge,
     }
 }
 
@@ -506,6 +540,12 @@ pub(super) fn retrieve_error(error: anyhow::Error) -> RetrieveError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use music::import::Retrieved;
+    use reqwest::Url;
+
     use super::*;
 
     #[test]
@@ -525,7 +565,7 @@ mod tests {
     }
 
     fn gated(text: &str) -> &'static str {
-        match gate(text, &[]) {
+        match gate(text, &[], &[]) {
             Gate::Read(_) => "read",
             Gate::Partial => "partial",
             Gate::Problem(_) => "problem",
@@ -563,5 +603,117 @@ mod tests {
         );
         assert!(page_stop(RetrieveError::RateLimited { retry_after: None }).is_err());
         assert_eq!(page_stop(RetrieveError::Changed), Ok(Shortfall::PageFailed));
+    }
+
+    /// A reader of `kind` that names nothing, as a reader does for a page of its service that
+    /// is not a list.
+    struct Silent(SourceKind);
+
+    #[async_trait]
+    impl Source for Silent {
+        fn kind(&self) -> SourceKind {
+            self.0
+        }
+
+        fn recognise(&self, _url: &Url) -> Option<Recognised> {
+            None
+        }
+
+        async fn preview(&self, _source: &SourceRef) -> Result<Preview, RetrieveError> {
+            Err(RetrieveError::NotFound)
+        }
+
+        async fn retrieve(&self, _source: &SourceRef) -> Result<Retrieved, RetrieveError> {
+            Err(RetrieveError::NotFound)
+        }
+    }
+
+    /// A reader whose short links are `spotify.link` addresses, followed before they are read.
+    struct Shortened;
+
+    #[async_trait]
+    impl Source for Shortened {
+        fn kind(&self) -> SourceKind {
+            SourceKind::Spotify
+        }
+
+        fn recognise(&self, url: &Url) -> Option<Recognised> {
+            (url.host_str() == Some("spotify.link")).then_some(Recognised::Follow)
+        }
+
+        async fn preview(&self, _source: &SourceRef) -> Result<Preview, RetrieveError> {
+            Err(RetrieveError::NotFound)
+        }
+
+        async fn retrieve(&self, _source: &SourceRef) -> Result<Retrieved, RetrieveError> {
+            Err(RetrieveError::NotFound)
+        }
+    }
+
+    #[test]
+    fn a_readers_short_link_is_followed_only_once_its_code_is_whole() {
+        let sources: [Arc<dyn Source>; 1] = [Arc::new(Shortened)];
+        let file_only = [FileOnly {
+            kind: SourceKind::Tidal,
+            recognise: tidal,
+        }];
+        let gated = |text: &str| match gate(text, &sources, &file_only) {
+            Gate::Read(_) => "read",
+            Gate::Partial => "partial",
+            Gate::Problem(_) => "problem",
+        };
+        assert_eq!(gated("https://spotify.link/AbCdEfGh12"), "read");
+        assert_eq!(gated("https://spotify.link/AbC"), "partial");
+        assert_eq!(gated("https://spotify.link/"), "partial");
+        // a service read only from files is answered without a request
+        assert_eq!(gated("https://tidal.link/AbCdEfGh12"), "problem");
+    }
+
+    fn tidal(url: &Url) -> Option<Recognised> {
+        (url.host_str() == Some("tidal.link")).then_some(Recognised::Follow)
+    }
+
+    fn problem_of(text: &str, sources: &[Arc<dyn Source>]) -> Option<Problem> {
+        let file_only = [FileOnly {
+            kind: SourceKind::Tidal,
+            recognise: tidal,
+        }];
+        recognise(text, sources, &file_only).err()
+    }
+
+    #[test]
+    fn a_service_read_only_from_files_says_so_and_a_page_of_a_read_service_is_unrecognised() {
+        assert_eq!(
+            problem_of("https://tidal.link/abc", &[]),
+            Some(Problem::Elsewhere(SourceKind::Tidal))
+        );
+        let artist = "https://open.spotify.com/artist/0OdUWJ0sBjDrqHygGUXeCF";
+        assert_eq!(
+            problem_of(artist, &[]),
+            Some(Problem::Elsewhere(SourceKind::Spotify))
+        );
+        let spotify: Arc<dyn Source> = Arc::new(Silent(SourceKind::Spotify));
+        assert_eq!(problem_of(artist, &[spotify]), Some(Problem::Unrecognised));
+    }
+
+    #[test]
+    fn every_refusal_has_its_own_words() {
+        let cases = [
+            (RetrieveError::Private, Problem::Unavailable),
+            (RetrieveError::NotFound, Problem::Unavailable),
+            (RetrieveError::LinkDead, Problem::LinkDead),
+            (RetrieveError::Changed, Problem::Changed),
+            (
+                RetrieveError::RateLimited {
+                    retry_after: Some(Duration::from_secs(30)),
+                },
+                Problem::Busy,
+            ),
+            (RetrieveError::Offline, Problem::Offline),
+            (RetrieveError::TooLarge { songs: 30_000 }, Problem::TooLarge),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(problem(error), expected, "{error}");
+        }
     }
 }

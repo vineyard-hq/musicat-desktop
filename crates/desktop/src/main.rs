@@ -196,7 +196,7 @@ fn main() -> ExitCode {
             providers,
             local_provider,
             lyrics,
-            Vec::new(),
+            import_sources::all(music::tls::client()),
         );
         let settings = Musicat::global(cx).settings.clone();
         soundcloud_search.store(settings.read(cx).include_soundcloud(), Ordering::Relaxed);

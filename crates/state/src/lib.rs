@@ -665,7 +665,7 @@ pub fn init(
     providers: Vec<Arc<dyn MusicProvider>>,
     local_provider: Arc<dyn MusicProvider>,
     lyrics_providers: Vec<Arc<dyn LyricsProvider>>,
-    import_sources: Vec<Arc<dyn music::import::Source>>,
+    import_readers: music::import::Readers,
 ) {
     cx.set_global(io.clone());
     forget_retired(&io, database.clone());
@@ -815,7 +815,7 @@ pub fn init(
             &network,
             database.clone(),
             io.clone(),
-            import_sources,
+            import_readers,
             cx,
         )
     });

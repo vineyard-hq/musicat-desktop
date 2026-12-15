@@ -350,6 +350,11 @@ impl RenderOnce for ImportTrouble {
                 t!("playlist-import-offline"),
                 t!("playlist-import-offline-hint"),
             ),
+            ImportProblem::Busy => (t!("playlist-import-busy"), t!("playlist-import-busy-hint")),
+            ImportProblem::TooLarge => (
+                t!("playlist-import-too-large"),
+                t!("playlist-import-too-large-hint"),
+            ),
             ImportProblem::FileKind => (
                 t!("playlist-import-file-kind"),
                 t!("playlist-import-file-kind-hint"),

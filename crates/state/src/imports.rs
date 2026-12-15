@@ -7,6 +7,7 @@
 mod file;
 mod read;
 mod review;
+mod second_look;
 mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -23,9 +24,10 @@ use logic::matching::{
     held_back_by_length,
 };
 use music::features::{GuestCatalog, ListCards, Placed, PlaylistImport, SongIdentity};
+use music::import::enrich::Enricher;
 use music::import::{
-    Availability, Completeness, Preview, RetrieveError, Shortfall, Source, SourceRecording,
-    SourceRef, plan,
+    Availability, Completeness, FileOnly, Preview, Readers, RetrieveError, Shortfall, Source,
+    SourceRecording, SourceRef, plan,
 };
 use music::{Gone, ItemId, RefusedWrite, SignInFailure, Track, TrackId, trouble};
 use serde::{Deserialize, Serialize};
@@ -312,6 +314,8 @@ struct Run {
     identity: Option<Arc<dyn SongIdentity>>,
     /// The catalogs the matcher searches, when the session has any.
     catalog: Option<Arc<MatchCatalog>>,
+    /// The catalogs asked about an entry the matcher could not decide, in their order.
+    enrichers: Arc<[Arc<dyn Enricher>]>,
     database: Database,
     io: Io,
     scope: store::Admitted,
@@ -327,6 +331,9 @@ pub struct Imports {
     database: Database,
     io: Io,
     sources: Arc<[Arc<dyn Source>]>,
+    enrichers: Arc<[Arc<dyn Enricher>]>,
+    /// Services whose links are told apart only to say their lists come in as files.
+    file_only: Arc<[FileOnly]>,
     /// The account the jobs belong to, as it was let in, while one that imports is signed in.
     scope: Option<store::Admitted>,
     /// The jobs under way, oldest first. The first is the one running.
@@ -366,7 +373,7 @@ impl Imports {
         network: &Entity<Network>,
         database: Database,
         io: Io,
-        sources: Vec<Arc<dyn Source>>,
+        readers: Readers,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.subscribe(&session, |this, _, event, cx| match event {
@@ -382,7 +389,9 @@ impl Imports {
             library,
             database,
             io,
-            sources: sources.into(),
+            sources: readers.sources.into(),
+            enrichers: readers.enrichers.into(),
+            file_only: readers.file_only.into(),
             scope: None,
             jobs: Vec::new(),
             recognition: None,
@@ -415,6 +424,13 @@ impl Imports {
     /// What the dialog shows for the text in its link field.
     pub fn recognition(&self) -> Option<&Recognition> {
         self.recognition.as_ref()
+    }
+
+    /// Whether importing `found` may look up song titles and artists on the enrichment
+    /// catalogs: a list whose songs are searched for rather than played from their own
+    /// service, with catalogs to ask. The dialog says so in a line of its own.
+    pub fn looks_up(&self, found: &Found) -> bool {
+        !self.enrichers.is_empty() && !found.source.kind.is_played()
     }
 
     /// Whether an import is under way, so a new one waits for it.
@@ -490,7 +506,7 @@ impl Imports {
             cx.notify();
             return;
         }
-        let gate = read::gate(text, &self.sources);
+        let gate = read::gate(text, &self.sources, &self.file_only);
         self.recognition = match gate {
             read::Gate::Read(_) => Some(Recognition::Reading),
             read::Gate::Problem(_) | read::Gate::Partial => None,
@@ -1039,6 +1055,7 @@ impl Imports {
                 .get::<dyn SongIdentity>(),
             catalog: MatchCatalog::of(self.session.read(cx).features_of(Shelf::Streaming))
                 .map(Arc::new),
+            enrichers: self.enrichers.clone(),
             database: self.database.clone(),
             io: self.io.clone(),
             scope,
@@ -1608,7 +1625,9 @@ impl Writer {
 
 /// Decides every pending entry: a song of a service Musicat plays passes straight through, one
 /// its source cannot play has nothing to bring over, and every other goes to the matcher, which
-/// looks a few up at once and hands back their outcomes in source order. Each outcome is on
+/// looks a few up at once and hands back their outcomes in source order. An entry it could not
+/// decide from the list alone waits for a second look once the rest are through, with the
+/// source's own details of the song and what the enrichment catalogs add. Each outcome is on
 /// disk before the next is taken, and songs are written as they are decided. A recording whose
 /// lookups failed stays pending and the job goes again later. Answers whether the listener
 /// stopped the job.
@@ -1667,31 +1686,60 @@ async fn matching(
     // the songs already going in, so a later entry landing on one is a repeat
     let mut taken = taken_by(entries, |id| key(run, id));
 
-    // the matcher runs on tokio and hands each outcome over in order, at most a few ahead
-    let (mut sender, mut outcomes) = futures::channel::mpsc::channel::<(u32, Verdict)>(IN_FLIGHT);
+    // the matcher runs on tokio and hands each outcome over in order, at most a few ahead, with
+    // the source's fuller description of the song when a second look read one
+    let (mut sender, mut outcomes) =
+        futures::channel::mpsc::channel::<(u32, Verdict, Option<SourceRecording>)>(IN_FLIGHT);
     let stop = run.stop.clone();
+    let (sources, enrichers) = (run.reach.sources.clone(), run.enrichers.clone());
     let matcher = run.io.spawn(async move {
         let mut memory = memory;
         memory.check_playable(catalog.as_ref()).await?;
         let import = Import::new(catalog.as_ref(), memory, Policy::default());
-        let mut matches = std::pin::pin!(import.matches(wanted, IN_FLIGHT));
-        while let Some((source, matched)) = matches.next().await {
-            if stop.load(Ordering::Relaxed)
-                || sender
-                    .send((source.position, matched.verdict))
-                    .await
-                    .is_err()
-            {
+        let mut undecided = Vec::new();
+        {
+            let mut matches = std::pin::pin!(import.matches(wanted, IN_FLIGHT));
+            while let Some((source, matched)) = matches.next().await {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let details = second_look::details_of(&sources, &source).is_some();
+                if let Verdict::Decided(outcome) = &matched.verdict
+                    && second_look::wanted(&source, outcome, details, !enrichers.is_empty())
+                {
+                    undecided.push((source, matched.verdict));
+                    continue;
+                }
+                let outcome = (source.position, matched.verdict, None);
+                if sender.send(outcome).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        // each entry is looked at once, one at a time, since the catalogs allow few requests
+        for (source, first) in undecided {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let position = source.position;
+            let details = second_look::details_of(&sources, &source);
+            let (described, verdict) =
+                second_look::look(&import, source, first, details, &enrichers).await;
+            if sender.send((position, verdict, described)).await.is_err() {
                 break;
             }
         }
         Ok::<(), Lookup>(())
     });
     let mut deferred: Option<Lookup> = None;
-    while let Some((position, verdict)) = outcomes.next().await {
+    while let Some((position, verdict, described)) = outcomes.next().await {
         let Some(entry) = entries.iter_mut().find(|entry| entry.position == position) else {
             continue;
         };
+        // the source's own fuller word on the song is kept with it for review
+        if let Some(described) = described {
+            entry.original = described;
+        }
         let outcome = match verdict {
             Verdict::Decided(outcome) => *outcome,
             Verdict::Deferred(why) => {

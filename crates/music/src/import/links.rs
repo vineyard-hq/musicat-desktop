@@ -6,6 +6,10 @@ use reqwest::Url;
 use super::{ListKind, SourceKind, SourceRef};
 use crate::link;
 
+/// The fewest characters a short link's code is taken to have. A shorter one is still being
+/// typed, and following it would only lead nowhere.
+const SHORT_CODE: usize = 6;
+
 /// What an import makes of a link before asking anything over the network.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pasted {
@@ -112,6 +116,21 @@ pub fn soundcloud_complete(address: &str) -> bool {
     }
 }
 
+/// Whether a short link of a service with a reader carries its whole code, such as
+/// `spotify.link/{code}`, `link.deezer.com/s/{code}` or `apple.co/{code}`, so following it is
+/// worth one request. A code is at least [`SHORT_CODE`] letters, digits, dashes or underscores.
+pub fn short_complete(address: &str) -> bool {
+    let Some(url) = link::address(address) else {
+        return false;
+    };
+    link::segments(&url).last().is_some_and(|code| {
+        code.len() >= SHORT_CODE
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    })
+}
+
 /// Whether a YouTube playlist id has the length its prefix takes.
 fn whole_list_id(id: &str) -> bool {
     let after = |prefix: &str| {
@@ -153,6 +172,19 @@ fn elsewhere(host: &str) -> Option<SourceKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_link_is_whole_only_with_its_code() {
+        assert!(short_complete("https://spotify.link/AbCdEf"));
+        assert!(short_complete(
+            "https://link.deezer.com/s/30Gq2bvCJv8xdHzSGn6Xa"
+        ));
+        assert!(short_complete("https://apple.co/3xYzAbC"));
+        assert!(!short_complete("https://spotify.link/"));
+        assert!(!short_complete("https://spotify.link/AbC"));
+        assert!(!short_complete("https://link.deezer.com/s"));
+        assert!(!short_complete("https://apple.co"));
+    }
 
     fn read_text(text: &str) -> Option<Pasted> {
         read(&link::pasted(text)?)
