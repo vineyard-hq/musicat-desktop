@@ -610,6 +610,15 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_length_a_cell_holds_still_makes_a_key() {
+        let text = "Title,Artist,Length\nSong,Band,5124095576030431:00:15\n";
+        let sheet = read(text.as_bytes()).unwrap();
+        let entry = &sheet.entries[0];
+        assert_eq!(entry.duration, secs(u64::MAX));
+        assert!(!entry.keys().is_empty());
+    }
+
+    #[test]
     fn a_file_without_titles_is_refused() {
         assert_eq!(read(b""), Err(CsvError::Empty));
         assert_eq!(read(b"\n\n"), Err(CsvError::Empty));

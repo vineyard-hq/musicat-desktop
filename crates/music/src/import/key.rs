@@ -50,7 +50,8 @@ impl SourceKey {
         (!title.is_empty() && !primary.is_empty()).then(|| Self::Text {
             title,
             primary,
-            seconds: duration.map(|length| (length.as_secs() + BUCKET / 2) / BUCKET * BUCKET),
+            seconds: duration
+                .map(|length| length.as_secs().saturating_add(BUCKET / 2) / BUCKET * BUCKET),
             explicit: match explicit {
                 Explicit::Yes => Some(true),
                 Explicit::No => Some(false),
@@ -113,6 +114,20 @@ mod tests {
         );
         assert_eq!(one, other);
         assert!(SourceKey::text("!!!", "Bad Bunny", None, Explicit::Unknown).is_none());
+    }
+
+    #[test]
+    fn the_longest_length_rounds_without_overflowing() {
+        let key = SourceKey::text(
+            "Song",
+            "Band",
+            Some(Duration::from_secs(u64::MAX)),
+            Explicit::Unknown,
+        );
+        let Some(SourceKey::Text { seconds, .. }) = key else {
+            panic!("{key:?}");
+        };
+        assert_eq!(seconds, Some(u64::MAX / BUCKET * BUCKET));
     }
 
     #[test]
