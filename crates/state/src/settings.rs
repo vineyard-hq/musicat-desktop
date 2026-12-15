@@ -990,9 +990,23 @@ impl SettingsWrite {
                 .is_some_and(|current| overrides(current, &self.bytes));
             return Written::Changed { overridden };
         }
-        if let Err(error) = save_settings(&self.path, &self.bytes, current.as_deref()) {
-            log::error!("settings: cannot write {}: {error:#}", self.path.display());
-            return Written::Retry(format!("{error:#}"));
+        match save_settings(&self.path, &self.bytes, current.as_deref()) {
+            Ok(true) => {}
+            // another program wrote the file while this one was being written, which the
+            // reload that follows takes up
+            Ok(false) => {
+                log::warn!(
+                    "settings: not saving {}, file changed on disk",
+                    self.path.display()
+                );
+                let overridden =
+                    fs::read(&self.path).is_ok_and(|current| overrides(&current, &self.bytes));
+                return Written::Changed { overridden };
+            }
+            Err(error) => {
+                log::error!("settings: cannot write {}: {error:#}", self.path.display());
+                return Written::Retry(format!("{error:#}"));
+            }
         }
         disk.bytes = Some(self.bytes);
         disk.written = self.sequence;
@@ -3854,23 +3868,25 @@ fn absolute_path(path: &Path) -> PathBuf {
 /// Keeps the previous valid settings in `musicat.backup.json` before saving a new version.
 /// Unchanged saves and empty or broken previous files leave the backup alone. The caller must
 /// check that `previous` still matches the last contents it accepted from disk.
-fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<()> {
+fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<bool> {
     if previous == Some(bytes) {
-        return Ok(());
+        return Ok(true);
     }
     if let Some(previous) =
         previous.filter(|previous| serde_json::from_slice::<Values>(json(previous)).is_ok())
     {
-        write_settings(&path.with_file_name("musicat.backup.json"), previous)
+        write_settings(&path.with_file_name("musicat.backup.json"), previous, None)
             .context("cannot back up settings")?;
     }
-    write_settings(path, bytes)
+    write_settings(path, bytes, Some(previous))
 }
 
 /// Replaces settings with a synced file beside the destination, so an interrupted save leaves
 /// the previous contents intact. Symlinks keep pointing to their target. On unix only the owner
-/// may read it, since an older Musicat kept scrobbling keys in it.
-fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
+/// may read it, since an older Musicat kept scrobbling keys in it. With `holds`, the destination
+/// is read again just before it is replaced, and left alone, answering false, when it no longer
+/// holds those bytes (`None` for no file), so an edit made meanwhile is not written over.
+fn write_settings(path: &Path, bytes: &[u8], holds: Option<Option<&[u8]>>) -> Result<bool> {
     let path = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             fs::canonicalize(path).context("cannot resolve settings symlink")?
@@ -3907,6 +3923,16 @@ fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
         .as_file()
         .sync_all()
         .context("cannot sync temporary settings file")?;
+    if let Some(expected) = holds {
+        let current = match fs::read(&path) {
+            Ok(current) => Some(current),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("cannot read settings file"),
+        };
+        if current.as_deref() != expected {
+            return Ok(false);
+        }
+    }
     temporary
         .persist(&path)
         .map_err(|error| error.error)
@@ -3915,7 +3941,7 @@ fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Err(error) = fs::File::open(parent).and_then(|folder| folder.sync_all()) {
         log::debug!("settings: cannot sync {}: {error}", parent.display());
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Writes the staged runtime state and position in one transaction. The runtime state carries
@@ -4386,6 +4412,23 @@ mod tests {
         let saved = serde_json::to_vec(&updated).unwrap();
         let reloaded: Values = serde_json::from_slice(&saved).unwrap();
         assert!(!reloaded.include_soundcloud);
+    }
+
+    #[test]
+    fn a_save_leaves_a_file_edited_since_it_was_read_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        fs::write(&path, br#"{"gapless": false}"#).unwrap();
+
+        // the file the save read held something else than it holds now
+        let read = br#"{"gapless": true}"#.as_slice();
+        let saved = save_settings(&path, br#"{"sponsorblock": true}"#, Some(read)).unwrap();
+        assert!(!saved);
+        assert_eq!(fs::read(&path).unwrap(), br#"{"gapless": false}"#);
+
+        let read = fs::read(&path).unwrap();
+        assert!(save_settings(&path, br#"{"sponsorblock": true}"#, Some(&read)).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), br#"{"sponsorblock": true}"#);
     }
 
     #[test]

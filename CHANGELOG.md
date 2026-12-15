@@ -142,6 +142,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Password fields no longer copy or cut their text to the clipboard.
 - A restored queue shows right away when Musicat starts signed in, and comes back even if the first check of its songs fails.
+- Songs of a restored queue, its history included, get their names once the connection comes back.
+- History no longer counts time a song spends buffering toward a play.
+- Saving settings no longer overwrites an edit made to the settings file at the same moment.
 - Restarting partway through a long playlist keeps the whole queue, and turning shuffle off afterwards returns to the playlist's own order.
 - Lyrics, covers and Discord cover lookups no longer wait forever on a source that stops answering.
 - `sonora play <files>` starts Musicat with local files when it is not running, as `sonora <files>` does.

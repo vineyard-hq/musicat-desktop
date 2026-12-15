@@ -121,8 +121,8 @@ use serde::{Deserialize, Serialize};
 use crate::devices::{collection_of, lined_up};
 use crate::{
     AppSettings, Devices, Elsewhere, Equalizer, Io, Library, LibraryEvent, Musicat, Network,
-    Outcome, QueueKind, QueuePosition, Session, SessionEvent, SessionState, Shelf, Target, Toast,
-    Toasts,
+    Outcome, QueueKind, QueuePosition, Reconnected, Session, SessionEvent, SessionState, Shelf,
+    Target, Toast, Toasts,
 };
 
 mod classification;
@@ -1329,6 +1329,9 @@ pub struct Playback {
     /// Tracks kept by id alone that the account did not answer for in this pass, left out of the
     /// lookups until the next sign-in or reconnect asks about them again.
     missed: HashSet<TrackId>,
+    /// The missed track a pick asked about once more, so the answer, whatever it is, lets it
+    /// play rather than ask again, until the next sign-in, reconnect or return of the network.
+    asked_again: Option<TrackId>,
     /// Set while the queue on show was restored before the account said which of its songs it
     /// may still play, so it is checked once the account is signed in and reachable.
     unvetted: bool,
@@ -1611,6 +1614,10 @@ impl Playback {
             playback_entity
                 .update(cx, |this, cx| {
                     this.watch_sync_network(&network, cx);
+                    // a lookup the outage failed, or a check it held up, is asked again once
+                    // the network is back, whether or not the session had to reconnect
+                    cx.subscribe(&network, |this, _, _: &Reconnected, cx| this.vet(cx))
+                        .detach();
                     cx.observe(&network, |this, _, cx| {
                         if Network::lost(cx) {
                             this.stop_online.send_replace(());
@@ -1709,6 +1716,7 @@ impl Playback {
             vetting: None,
             looking_up: None,
             missed: HashSet::new(),
+            asked_again: None,
             unvetted: false,
             sleep: None,
             sleep_task: None,
@@ -2401,7 +2409,15 @@ impl Playback {
             }
             return false;
         }
-        // a track a restored queue kept by id alone is looked up before an engine gets it
+        // a track a restored queue kept by id alone is looked up before an engine gets it; one
+        // the last lookup missed is asked about once more when it is picked
+        if self.missed.contains(&id) && self.asked_again.as_ref() != Some(&id) {
+            self.missed.remove(&id);
+            self.asked_again = self.awaits_details(track, cx).then(|| id.clone());
+            if self.asked_again.is_none() {
+                self.missed.insert(id.clone());
+            }
+        }
         if self.awaits_details(track, cx) {
             // what played before stops, so the one picked is the one paused or played
             self.halt();
@@ -5568,6 +5584,7 @@ impl Playback {
         // a sign-in or reconnect asks again about the tracks the last lookups missed, and a
         // lookup still out with the client it replaced is asked again of the new one
         self.missed.clear();
+        self.asked_again = None;
         self.looking_up = None;
         if !self.unvetted {
             return self.look_up_bare(cx);
@@ -6127,7 +6144,7 @@ impl Playback {
     /// The queue occurrence the current track plays as, which tells two plays of the same song
     /// apart.
     pub fn occurrence<'a>(&self, cx: &'a App) -> Option<&'a str> {
-        self.queue.read(cx).current_uid()
+        self.queue.read(cx).play_uid()
     }
 
     /// How many seeks the listener asked for since launch.

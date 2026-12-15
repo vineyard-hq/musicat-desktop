@@ -21,6 +21,9 @@ pub(crate) struct Hold {
     position: Duration,
     /// The provider and account the queue belongs to. It comes back only to them.
     owner: Owner,
+    /// Whether the account had yet to vouch for the queue when it was put aside, so it is
+    /// checked before its song is prepared once it comes back.
+    unvetted: bool,
 }
 
 /// The provider and account playback here belongs to.
@@ -61,6 +64,7 @@ impl Playback {
             order,
             position,
             owner: self.owner(cx),
+            unvetted,
         }
     }
 
@@ -83,7 +87,11 @@ impl Playback {
             // a queue that never showed, as when its songs could not be checked, stays saved
             // for the account to pick up again rather than be saved over as empty
             Some(hold) if hold.order.is_empty() && hold.order.past().len() == 0 => self.adopt(cx),
-            Some(hold) => self.take_back(hold, &deleted, cx),
+            Some(hold) => {
+                // the stop above forgot the check still owed, which the queue brings back
+                self.unvetted = hold.unvetted;
+                self.take_back(hold, &deleted, cx);
+            }
             // after a switch, the provider signed in now picks up its own saved queue
             None if owner.1.is_some() => self.adopt(cx),
             None => {}
