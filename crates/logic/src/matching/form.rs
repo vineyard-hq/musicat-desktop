@@ -25,6 +25,31 @@ const EDITIONS: &[&str] = &[
     "version",
 ];
 
+/// Words of a concert key that say only that a record is live or a session, and so name no
+/// concert of their own: `Live`, `Live in Concert` and `Unplugged` could be any show.
+const UNNAMED_CONCERT: &[&str] = &[
+    "live",
+    "unplugged",
+    "session",
+    "sessions",
+    "concert",
+    "in",
+    "at",
+    "the",
+    "en",
+    "ao",
+    "al",
+    "dal",
+    "vivo",
+    "directo",
+    "concierto",
+    "ライブ",
+    "ライヴ",
+    "라이브",
+    "现场",
+    "現場",
+];
+
 /// Word runs that mark a compilation rather than an artist's own release.
 const COMPILATIONS: &[&[&str]] = &[
     &["greatest", "hits"],
@@ -218,6 +243,16 @@ impl Form {
         Some(self.concert.as_ref()? == other.concert.as_ref()?)
     }
 
+    /// Whether the album names one concert or session in particular, by more than the words for
+    /// live or a session and an edition, so two records sharing it were made at one show.
+    pub fn names_concert(&self) -> bool {
+        self.concert.as_deref().is_some_and(|key| {
+            key.split(' ').any(|word| {
+                !word.is_empty() && !UNNAMED_CONCERT.contains(&word) && !EDITIONS.contains(&word)
+            })
+        })
+    }
+
     /// The artists the catalog itself lists, without one read from an upload's title.
     pub fn listed(&self) -> &[(String, Name)] {
         &self.artists[..self.own]
@@ -378,6 +413,32 @@ mod tests {
             concert_key("MTV Unplugged In New York (25th Anniversary)")
         );
         assert_ne!(concert_key("Live (1999)"), concert_key("Live (2001)"));
+    }
+
+    #[test]
+    fn an_album_named_only_live_names_no_concert() {
+        let named = |album: &str| {
+            let mut row = SourceRecording::new(0, "Song (Live)");
+            row.album = Some(album.to_owned());
+            Form::source(&row).names_concert()
+        };
+        for album in [
+            "Live",
+            "Live in Concert",
+            "Unplugged",
+            "Live [Deluxe Edition]",
+            "En Vivo",
+        ] {
+            assert!(!named(album), "{album}");
+        }
+        for album in [
+            "Live at Wembley",
+            "MTV Unplugged",
+            "Live (1999)",
+            "BBC Sessions",
+        ] {
+            assert!(named(album), "{album}");
+        }
     }
 
     #[test]

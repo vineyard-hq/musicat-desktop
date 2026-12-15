@@ -256,12 +256,15 @@ fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
 /// Whether two candidates are one recording on two releases, such as a single and its album
 /// copy, so they do not compete in the gap test: the same title, versions, qualifiers and
 /// artists, no two different ISRCs, and lengths known and tight. Two live or session cuts are
-/// one recording only when they share an ISRC or name the same concert or session. Their
+/// one recording only when they share an ISRC or name the same concert or session, by more than
+/// a generic `Live`. Their
 /// explicit flags may differ, since the explicit rule chooses between those.
 fn same_recording(one: &Judged, other: &Judged, policy: &Policy) -> bool {
     let (one, other) = (&one.form, &other.form);
     let shared = one.isrc.is_some() && one.isrc == other.isrc;
-    let concert = !one.performed() || shared || one.same_concert(other) == Some(true);
+    let concert = !one.performed()
+        || shared
+        || (one.same_concert(other) == Some(true) && one.names_concert());
     let lengths = one
         .duration
         .zip(other.duration)
@@ -724,6 +727,43 @@ mod tests {
             200,
         );
         assert_eq!(picked(&decided(&live, &[same])), Some("same"));
+    }
+
+    #[test]
+    fn two_live_albums_named_only_live_are_not_one_concert() {
+        let live = source("Song (Live)", "Artist", 200);
+        let outcome = decided(
+            &live,
+            &[
+                song("one", "Song (Live)", "Artist", "Live", 200),
+                song("two", "Song (Live)", "Artist", "Live", 201),
+            ],
+        );
+        assert!(doubts_of(&outcome).contains(&Doubt::CloseSecond));
+        let outcome = decided(
+            &live,
+            &[
+                song("one", "Song (Live)", "Artist", "Live in Concert", 200),
+                song(
+                    "two",
+                    "Song (Live)",
+                    "Artist",
+                    "Live in Concert (Deluxe)",
+                    201,
+                ),
+            ],
+        );
+        assert!(doubts_of(&outcome).contains(&Doubt::CloseSecond));
+        // a shared code still makes them one recording
+        let mut one = song("one", "Song (Live)", "Artist", "Live", 200);
+        let mut two = song("two", "Song (Live)", "Artist", "Live", 201);
+        for candidate in [&mut one, &mut two] {
+            candidate
+                .track
+                .meta
+                .edit(|meta| meta.isrc = Some("USAAA0000001".to_owned()));
+        }
+        assert_eq!(picked(&decided(&live, &[one, two])), Some("one"));
     }
 
     #[test]
