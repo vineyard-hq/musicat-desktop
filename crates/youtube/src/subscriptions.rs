@@ -6,7 +6,7 @@ use ytmusic::nav::Nav as _;
 use ytmusic::{Client, YtMusic};
 
 const LIBRARY_SUBSCRIPTIONS: &str = "FEmusic_library_corpus_artists";
-/// The most library pages read before the list is taken as whole.
+/// The most library pages read. A longer list is cut short, which is logged.
 const MAX_PAGES: usize = 50;
 
 /// Every artist the account subscribes to. The library sends a couple dozen a page, so later
@@ -28,9 +28,17 @@ pub async fn saved(api: &YtMusic) -> Result<Vec<SavedArtist>> {
                 .flat_map(|kind| ytmusic::parse::find_renderers(&response, kind))
                 .filter_map(saved_artist),
         );
-        let Some(token) = next_page(&response).filter(|_| page < MAX_PAGES) else {
+        let Some(token) = next_page(&response) else {
             break;
         };
+        if page == MAX_PAGES {
+            log::warn!(
+                "youtube: stopped reading saved artists after {} pages and {} artists",
+                MAX_PAGES,
+                artists.len()
+            );
+            break;
+        }
         response = api
             .execute("browse", Client::Music, json!({ "continuation": token }))
             .await
