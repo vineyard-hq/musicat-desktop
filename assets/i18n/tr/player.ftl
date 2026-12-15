@@ -25,6 +25,8 @@ player-mute = Sesi kapat
 player-unmute = Sesi aç
 player-previous = Önceki parça
 player-next = Sonraki parça
+player-previous-station = Önceki istasyon
+player-next-station = Sonraki istasyon
 player-fullscreen = Şimdi çalıyor
 player-fullscreen-leave = Şimdi çalıyor ekranından çık
 player-time-left = -{ $time }
@@ -59,6 +61,7 @@ fullscreen-panels = Şimdi çalıyor görünümleri
 
 # play button
 play-pause = Duraklat
+play-stop = Durdur
 play-resume = Sürdür
 signal-path-codec-alac = ALAC
 signal-path-codec-pcm = PCM

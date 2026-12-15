@@ -1,9 +1,11 @@
 # track menu
 menu-new-playlist = Nueva lista de reproducción
+menu-new-folder = Nueva carpeta
 menu-import-playlist = Importar lista…
 menu-playlist-from-folder = Crear lista desde una carpeta…
 menu-no-playlists = Sin listas de reproducción
 menu-search-playlists = Buscar una lista
+menu-search-folders = Buscar una carpeta
 menu-save-library = Biblioteca
 menu-add-to-library = Añadir a Favoritos
 menu-remove-from-library = Quitar de Favoritos
@@ -22,6 +24,9 @@ menu-start-radio = Iniciar radio
 menu-go-to-album = Ir al álbum
 menu-go-to-artist = Ir al artista
 menu-go-to-playlist = Ir a la lista
+menu-go-to-folder = Ir a la carpeta
+menu-move-to-folder = Mover a una carpeta
+menu-folder-top = Sin carpeta
 menu-view-details = Ver detalles
 menu-copy-link = Copiar enlace
 menu-select-all = Seleccionar todo
@@ -32,6 +37,8 @@ menu-remove-playlist-from-library = Quitar de la biblioteca
 menu-make-playlist-public = Hacer pública
 menu-make-playlist-private = Hacer privada
 menu-play-artist = Reproducir artista
+menu-play-album = Reproducir álbum
+menu-play-playlist = Reproducir lista
 
 # playlist editor
 menu-copy-link-none = No tiene ningún enlace para compartir
@@ -77,6 +84,9 @@ smart-rules-remove-group = Quitar este grupo
 smart-rules-remove-condition = Quitar esta regla
 smart-rules-empty-group = Todavía no hay reglas aquí
 smart-rules-field = Campo
+smart-rules-custom-field = Campo personalizado
+smart-rules-custom-field-pick = Campo personalizado…
+smart-rules-custom-field-placeholder = Nombre de la etiqueta
 smart-rules-operator = Operador
 smart-rules-value-placeholder = Valor
 smart-rules-range-and = y
@@ -116,6 +126,11 @@ playlist-cover-not-a-picture = Este archivo no es una imagen JPEG, PNG ni WebP
 
 # cover viewer
 playlist-delete-title = Eliminar lista de reproducción
+folder-name-placeholder = Nombre de la carpeta
+folder-create-title = Crear carpeta
+folder-rename-title = Cambiar nombre de la carpeta
+folder-delete-title = Eliminar carpeta
+folder-delete-confirm = ¿Eliminar “{ $name }”? Las listas que contiene se quedan en tu biblioteca.
 playlist-again-title = ¿Añadirla otra vez?
 playlist-again-confirm = Esta pista ya está en “{ $name }”. ¿Quieres añadir otra copia?
 playlist-again-add = Añadir otra vez
@@ -127,6 +142,7 @@ cover-view = Ver portada
 cover-zoom-in = Acercar
 cover-zoom-out = Alejar
 cover-zoom-fit = Ajustar a la ventana
+cover-copy-address = Copiar dirección de la imagen
 
 # confirm
 confirm-delete-track-files-title = ¿Eliminar los archivos de las pistas?

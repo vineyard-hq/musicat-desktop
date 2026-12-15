@@ -22,6 +22,8 @@ common-copy = کپی
 common-paste = جای‌گذاری
 common-show-all = نمایش همه
 common-show-less = نمایش کمتر
+common-open-named = باز کردن { $name }
+shelf-earlier = پیش‌تر
 common-local-files = فایل‌های محلی
 common-server-address = آدرس سرور
 common-api-key = کلید API
@@ -56,6 +58,7 @@ runtime-hours = { $hours }س { $minutes }د
 nav-history = اخیر
 nav-releases = انتشارهای تازه
 nav-home = خانه
+nav-new = انتخاب سردبیرها
 nav-search = جست‌وجو
 nav-library = کتابخانه شما
 sidebar-library = کتابخانه
@@ -74,6 +77,21 @@ nav-sidebar-right = نمایش یا پنهان کردن متن ترانه و ص�
 nav-pinned = سنجاق‌شده
 nav-unpin = برداشتن سنجاق
 nav-pin-hint = برای سنجاق کردن اینجا رها کنید
+panels-customize = سفارشی‌کردن پنل‌ها
+panels-title = سفارشی‌کردن پنل‌ها
+panels-offers = مواردی برای افزودن
+panels-remove = حذف { $name }
+panels-restore = بازنشانی
+panels-done = تمام شد
+panels-separator = جداکننده
+toolbar-menu = نوار ابزار
+toolbar-sidebar = نوار کناری
+toolbar-sidebar-right = متن ترانه و صف پخش
+panels-slot-title-start = نوار عنوان، ابتدا
+panels-slot-title-end = نوار عنوان، انتها
+panels-slot-sidebar = نوار کناری
+panels-slot-library = کتابخانهٔ نوار کناری
+panels-slot-player = نوار پخش
 library-liked-songs = علاقه‌مندی‌ها
 library-no-songs = هنوز آهنگی به علاقه‌مندی‌ها اضافه نشده است
 library-no-albums = هنوز آلبومی ذخیره نشده است
@@ -186,6 +204,7 @@ kind-song = آهنگ
 kind-artist = هنرمند
 kind-album = آلبوم
 kind-playlist = لیست پخش
+kind-folder = پوشه
 kind-station = ایستگاه رادیویی
 
 # song languages
@@ -221,6 +240,16 @@ count-tracks =
         [one] { $count } قطعه
        *[other] { $count } قطعه
     }
+count-playlists =
+    { $count ->
+        [one] { $count } لیست پخش
+       *[other] { $count } لیست پخش
+    }
+count-folders =
+    { $count ->
+        [one] { $count } پوشه
+       *[other] { $count } پوشه
+    }
 
 # dates
 date-just-now = همین حالا
@@ -253,3 +282,4 @@ nav-return-top = بازگشت به بالا
 
 # power
 wake-reason = موسیقی در حال پخش است
+autostart-reason = باز شدن Musicat هنگام ورود

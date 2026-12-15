@@ -29,6 +29,8 @@ menu-remove-playlist-from-library = Hapus dari Koleksi
 menu-make-playlist-public = Jadikan publik
 menu-make-playlist-private = Jadikan privat
 menu-play-artist = Putar artis
+menu-play-album = Putar album
+menu-play-playlist = Putar daftar putar
 
 # playlist editor
 menu-copy-link-none = Item ini tidak memiliki tautan untuk dibagikan

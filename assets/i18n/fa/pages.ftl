@@ -51,6 +51,8 @@ login-welcome-detail = می‌توانید بعداً در تنظیمات سرو
 login-or = یا
 login-offline-title = آفلاین
 login-offline-use = ادامه به‌صورت آفلاین
+folder-empty = این پوشه خالی است
+folder-missing = این پوشه دیگر در کتابخانهٔ شما نیست
 
 # album and playlist pages
 
@@ -114,6 +116,8 @@ album-more-by = بیشتر از ⁨{ $artist }⁩
 album-similar-artists = هنرمندان مشابه
 album-label = ℗ ⁨{ $label }⁩
 album-disc = دیسک { $number }
+album-disc-work = دیسک { $number } · { $work }
+album-other-tracks = آهنگ‌های دیگر
 
 # user profile page
 user-eyebrow = پروفایل
@@ -152,6 +156,7 @@ search-open-link = باز کردن پیوند در Musicat
 search-recent = جست‌وجوهای اخیر
 search-forget = حذف از تاریخچه
 genre-empty = هنوز چیزی اینجا نیست
+genre-featured = ویژه
 search-best-match = بهترین نتیجه
 search-no-matches = نتیجه‌ای نیست
 search-results = نتایج
@@ -167,6 +172,7 @@ search-saved =
 # song page
 song-eyebrow = آهنگ
 song-view-album = مشاهده آلبوم
+song-show-in-folder = نمایش در پوشه
 song-about = درباره این آهنگ
 song-album = آلبوم
 song-album-artist = هنرمند آلبوم
@@ -179,6 +185,36 @@ song-disc-track = دیسک { $disc }، قطعه { $track }
 song-track = قطعه { $track }
 song-credits = عوامل
 song-performed-by = اجرا توسط
+song-credits-performance = اجرا‌کنندگان
+song-credits-writing = آهنگسازی و متن ترانه
+song-credits-production = تهیه‌کنندگی و مهندسی صدا
+song-credits-sources = منابع
+song-role-main-artist = هنرمند اصلی
+song-role-featured-artist = هنرمند مهمان
+song-role-performer = اجرا‌کننده
+song-role-remixer = ریمیکس‌کننده
+song-role-actor = بازیگر
+song-role-conductor = رهبر ارکستر
+song-role-orchestra = ارکستر
+song-role-composer = آهنگساز
+song-role-writer = نویسنده
+song-role-arranger = تنظیم‌کننده
+song-role-producer = تهیه‌کننده
+song-role-co-producer = تهیه‌کنندهٔ مشترک
+song-role-mixing-engineer = مهندس میکس
+song-role-mastering-engineer = مهندس مسترینگ
+song-role-recording-engineer = مهندس ضبط
+song-role-engineer = مهندس
+song-role-publisher = ناشر
+song-role-assistant-engineer = دستیار مهندس
+song-role-executive-producer = تهیه‌کنندهٔ اجرایی
+song-role-vocalist = آواز
+song-role-background-vocalist = آواز پس‌زمینه
+song-role-programmer = برنامه‌نویسی
+song-role-soloist = تک‌نواز
+song-role-choir = گروه کر
+song-role-chorus-master = رهبر گروه کر
+song-role-concertmaster = کنسرت‌مایستر
 song-details = ژانرها و جزئیات
 song-genres = ژانرها
 song-tempo = تمپو
@@ -233,6 +269,23 @@ releases-no-artists = هنرمندان را دنبال کنید تا انتشا�
 releases-filtered = انتشاری از این نوع‌ها نیست.
 releases-not-loaded = انتشارهای تازه بارگذاری نشدند.
 releases-load-more = بارگذاری بیشتر
+releases-this-week = این هفته
+releases-last-week = هفتهٔ گذشته
+releases-month = { $month ->
+    [1] ژانویه
+    [2] فوریه
+    [3] مارس
+    [4] آوریل
+    [5] مه
+    [6] ژوئن
+    [7] ژوئیه
+    [8] اوت
+    [9] سپتامبر
+    [10] اکتبر
+    [11] نوامبر
+   *[12] دسامبر
+}
+releases-month-year = { releases-month } { $year }
 releases-unsupported = این سرویس هنوز از انتشارهای تازه پشتیبانی نمی‌کند.
 releases-guest = انتشارهای تازه در حالت مهمان در دسترس نیست. بدون ورود به حساب، Musicat نمی‌داند کدام هنرمندان را دنبال می‌کنید.
 releases-offline = برای کامل شدن بارگذاری انتشارهای تازه، دوباره وصل شوید.

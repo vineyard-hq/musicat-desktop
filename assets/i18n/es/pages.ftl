@@ -51,6 +51,8 @@ login-welcome-detail = Puedes añadir más servicios más tarde en Ajustes.
 login-or = o
 login-offline-title = Sin conexión
 login-offline-use = Continuar sin conexión
+folder-empty = Esta carpeta está vacía
+folder-missing = Esta carpeta ya no está en tu biblioteca
 
 # album and playlist pages
 
@@ -108,8 +110,12 @@ artist-filter-singles = Sencillos
 artist-filter-eps = EP
 artist-appears-on = Aparece en
 album-also-like = También te puede gustar
+album-more-by = Más de { $artist }
+album-similar-artists = Artistas similares
 album-label = ℗ { $label }
 album-disc = Disco { $number }
+album-disc-work = Disco { $number } · { $work }
+album-other-tracks = Otras pistas
 
 # user profile page
 user-eyebrow = Perfil
@@ -148,6 +154,7 @@ search-open-link = Abrir el enlace en Musicat
 search-recent = Búsquedas recientes
 search-forget = Quitar del historial
 genre-empty = Todavía no hay nada que mostrar aquí
+genre-featured = Destacados
 search-best-match = Mejor coincidencia
 search-no-matches = Sin coincidencias
 search-results = Resultados
@@ -163,6 +170,7 @@ search-saved =
 # song page
 song-eyebrow = Canción
 song-view-album = Ver álbum
+song-show-in-folder = Mostrar en la carpeta
 song-about = Sobre esta canción
 song-album = Álbum
 song-album-artist = Artista del álbum
@@ -260,6 +268,23 @@ releases-no-artists = Sigue a artistas para ver aquí sus nuevos lanzamientos.
 releases-filtered = No hay lanzamientos de estos tipos.
 releases-not-loaded = No se pudieron cargar los nuevos lanzamientos.
 releases-load-more = Cargar más
+releases-this-week = Esta semana
+releases-last-week = La semana pasada
+releases-month = { $month ->
+    [1] enero
+    [2] febrero
+    [3] marzo
+    [4] abril
+    [5] mayo
+    [6] junio
+    [7] julio
+    [8] agosto
+    [9] septiembre
+    [10] octubre
+    [11] noviembre
+   *[12] diciembre
+}
+releases-month-year = { releases-month } de { $year }
 releases-unsupported = Este servicio aún no admite los nuevos lanzamientos.
 releases-guest = Nuevos lanzamientos no está disponible en modo invitado. Como no has iniciado sesión, Musicat no puede saber qué artistas sigues.
 releases-offline = Vuelve a conectarte para terminar de cargar los lanzamientos.
