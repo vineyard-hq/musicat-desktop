@@ -6460,7 +6460,8 @@ impl Playback {
     /// audio from it. An engine whose seeks interrupt one another takes a newer one at once. A restored track
     /// not yet held by the engine only moves its resume point.
     pub fn seek(&mut self, position: Duration, cx: &mut Context<Self>) {
-        self.seeks.record(self.local);
+        self.seeks
+            .record(local_seek(self.local, self.preview.is_some()));
         if self.steer_shown(
             |devices, remote, cx| devices.seek_device(&remote.device.id, position, cx),
             cx,
@@ -8896,6 +8897,12 @@ fn handed_history(before: &[Track]) -> Vec<connect::QueuedTrack> {
         .collect()
 }
 
+/// Whether a seek stays out of what a listen together session hears as the listener's own: one
+/// an incoming command made, and one within a preview, which the listener hears alone.
+fn local_seek(commanded: bool, previewing: bool) -> bool {
+    commanded || previewing
+}
+
 /// The occurrence a track `taking` is taken up as: the queue cursor's, a song and its
 /// occurrence, when the cursor is on it. A reload of the song already held, `had`, while the
 /// cursor sits on another song, as after a refused skip, keeps the occurrence it `kept`.
@@ -8920,7 +8927,6 @@ mod tests {
     use logic::queue::Order;
     use music::{ItemId, Track, TrackId};
 
-    use super::taken_up;
     use super::{
         AdvanceStep, AfterFailure, BeginAction, CollectionSource, DEFAULT_UNMUTE_VOLUME,
         DeferredAdvance, DeletionOwner, GivenUp, Intent, Lane, LibraryEvent, LiveClock,
@@ -8934,6 +8940,7 @@ mod tests {
         request_pending_play, resolve_collection_source, seek_target, switched_off,
         unavailable_toast, volume_after,
     };
+    use super::{local_seek, taken_up};
 
     #[test]
     fn incoming_seek_invalidates_previews_without_echoing_to_listeners() {
@@ -8942,6 +8949,18 @@ mod tests {
         let preview = seeks.revision;
         seeks.record(true);
         assert_ne!(seeks.revision, preview);
+        assert_eq!(seeks.listener, 1);
+    }
+
+    #[test]
+    fn a_seek_within_a_preview_is_never_the_listeners_to_share() {
+        let mut seeks = super::SeekHistory::default();
+        seeks.record(local_seek(false, true));
+        assert_eq!(seeks.revision, 1);
+        assert_eq!(seeks.listener, 0);
+        seeks.record(local_seek(false, false));
+        assert_eq!(seeks.listener, 1);
+        seeks.record(local_seek(true, false));
         assert_eq!(seeks.listener, 1);
     }
 

@@ -1854,7 +1854,10 @@ impl Listening {
     /// the queue. Nothing goes out while earlier commands wait for their answer, so each one
     /// names entries the app already heard of.
     fn publish(&mut self, cx: &mut Context<Self>) {
+        // a preview is heard here alone, so nothing derived from it reaches the room, whichever
+        // change asked for a publish
         if self.room.is_none()
+            || self.playback.read(cx).previewing().is_some()
             || self.asking
             || self.resyncing.is_some()
             || self.waiting.is_some()
