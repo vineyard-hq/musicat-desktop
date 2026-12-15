@@ -1219,6 +1219,51 @@ mod tests {
         );
     }
 
+    /// The third reviewer's case: a source saying only `Live`, with no album of its own, and a
+    /// catalog's text search naming the album `Live at Wembley`. That album may be any concert's,
+    /// so it never reconciles the source's `Live` with a candidate's `Live at Wembley`, even with
+    /// the source's own tight length and an equal artist.
+    #[test]
+    fn an_album_a_catalog_gave_never_settles_which_concert() {
+        use music::import::enrich::{Catalog, Fact, How, Origin};
+        let catalog = Scripted {
+            songs: vec![by(
+                song("wembley", "Song - Live at Wembley"),
+                "Artist",
+                "Live at Wembley",
+            )],
+            ..Scripted::default()
+        };
+        let source = recording("Song (Live)", "s1");
+        let import = import(&catalog, Memory::default());
+        let first = block_on(import.recording(&source));
+        assert!(
+            !matches!(first.outcome(), Some(Outcome::Confident { .. })),
+            "{first:?}"
+        );
+        let enriched = Enriched {
+            album: Some(Fact {
+                value: "Live at Wembley".to_owned(),
+                from: Origin::Catalog {
+                    catalog: Catalog::Deezer,
+                    how: How::Search,
+                },
+            }),
+            ..Enriched::default()
+        };
+        let again = block_on(import.again(&source, &enriched));
+        match again.outcome() {
+            Some(Outcome::Ambiguous { best, doubts, .. }) => {
+                assert_eq!(best.track.id, Some(TrackId::Provider("wembley".to_owned())));
+                assert!(
+                    doubts.contains(&Doubt::Version(music::Version::Live)),
+                    "{doubts:?}"
+                );
+            }
+            other => panic!("a catalog's album named the concert: {other:?}"),
+        }
+    }
+
     #[test]
     fn enrichment_never_replaces_what_the_source_said_nor_trusts_a_found_isrc() {
         use music::import::Isrc;

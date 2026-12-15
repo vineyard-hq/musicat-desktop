@@ -230,10 +230,16 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
         (Some(_), Some(_)) => YearMatch::Differ,
         _ => YearMatch::Unknown,
     };
+    // an album only a catalog gave may be another concert's or mix's, so it ranks and is
+    // searched for but never says two versions are one
+    let stated = match source.catalog_album {
+        true => AlbumMatch::Unknown,
+        false => album,
+    };
     Evidence {
         title,
         title_romanised,
-        versions: versions(source, found, album),
+        versions: versions(source, found, stated),
         qualifiers: match source.title.unread == found.title.unread {
             true => QualifierMatch::Equal,
             false => QualifierMatch::Differ,
@@ -295,7 +301,8 @@ fn compare(one: &str, other: &str, policy: &Policy) -> TitleMatch {
 /// How the recording-changing versions compare. The same kinds agree when they are named in the
 /// same words, or come from the same album in words that do not conflict. Two live or session
 /// recordings on two different albums are told apart by the album, venue and date included,
-/// since each names its own concert.
+/// since each names its own concert. `album` is how the albums compare where the source stated
+/// its own, and unknown where only a catalog gave it.
 fn versions(source: &Form, found: &Form, album: AlbumMatch) -> VersionMatch {
     if source.versions() != found.versions() {
         return VersionMatch::Differ;
@@ -325,12 +332,13 @@ fn conflict(one: &Form, other: &Form) -> bool {
 }
 
 /// Whether `more` holds every word of `fewer`, and each word it adds is in the album of the side
-/// that said `fewer`, `form`.
+/// that said `fewer`, `form`. An album only a catalog gave says nothing here.
 fn says_more(more: &[String], fewer: &[String], form: &Form) -> bool {
     let album: Vec<&str> = form
         .concert
         .iter()
         .chain(&form.album)
+        .filter(|_| !form.catalog_album)
         .flat_map(|key| key.split(' '))
         .collect();
     fewer.iter().all(|word| more.contains(word))
