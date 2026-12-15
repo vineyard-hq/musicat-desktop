@@ -68,7 +68,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
-- Musicat opens its window sooner, loading the Korean font and trimming old logs after it appears.
 - Musicat opens its window sooner, loading the Korean font after it appears.
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
