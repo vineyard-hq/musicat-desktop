@@ -257,7 +257,9 @@ fn compare(one: &str, other: &str, policy: &Policy) -> TitleMatch {
     if one.is_empty() || other.is_empty() {
         return TitleMatch::Different;
     }
-    if one == other || one.replace(' ', "") == other.replace(' ', "") {
+    // spacing is forgiven only where it moves no number: `episode 1 23` is not `episode 12 3`
+    let spaced = numbers(one) == numbers(other) && one.replace(' ', "") == other.replace(' ', "");
+    if one == other || spaced {
         return TitleMatch::Equal;
     }
     let longer = one.chars().count().max(other.chars().count());
@@ -435,5 +437,13 @@ mod tests {
             TitleMatch::Different
         );
         assert_eq!(edits("kitten", "sitting"), 3);
+        assert_eq!(
+            compare("ac dc song", "acdc song", &policy),
+            TitleMatch::Equal
+        );
+        assert_eq!(
+            compare("episode 1 23", "episode 12 3", &policy),
+            TitleMatch::Different
+        );
     }
 }

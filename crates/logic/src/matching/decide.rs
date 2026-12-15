@@ -1198,4 +1198,78 @@ mod tests {
         let outcome = decided(&bare, &[song("song", "Song", "Artist", "", 200)]);
         assert_eq!(doubts_of(&outcome), [Doubt::NoArtist]);
     }
+
+    #[test]
+    fn a_joining_word_alone_is_no_artist_of_a_credit() {
+        // the band X against Muse: "x" joins names, but no name was matched
+        let mut x = source("Song", "X", 200);
+        x.album = Some("Album".to_owned());
+        let muse = song("muse", "Song", "Muse", "Album", 200);
+        assert!(!confident(&decided(&x, &[muse])));
+        let joined = credited("Song", &["A", "B"], &[], 200);
+        assert!(confident(&decided(
+            &joined,
+            &[Candidate::song(track("ab", "Song", &["A x B"], "", 200))]
+        )));
+        let same = song("x", "Song", "X", "Album", 200);
+        assert_eq!(picked(&decided(&x, &[same])), Some("x"));
+    }
+
+    #[test]
+    fn a_romanised_name_inside_a_joined_credit_needs_the_other_names() {
+        let mut kino = source("Song", "Кино", 200);
+        kino.album = Some("Album".to_owned());
+        let joined = song("joined", "Song", "Kino and Muse", "Album", 200);
+        assert!(!confident(&decided(&kino, &[joined])));
+        let whole = song("whole", "Song", "Kino", "Album", 200);
+        assert_eq!(picked(&decided(&kino, &[whole])), Some("whole"));
+    }
+
+    #[test]
+    fn spacing_never_joins_two_numbers() {
+        let episode = source("Episode 1 23", "Artist", 200);
+        let other = song("other", "Episode 12 3", "Artist", "", 200);
+        assert!(!confident(&decided(&episode, &[other])));
+        let spaced = song("spaced", "Episode 1 23", "Artist", "", 200);
+        assert_eq!(picked(&decided(&episode, &[spaced])), Some("spaced"));
+    }
+
+    #[test]
+    fn an_explicit_version_label_marks_the_source_explicit() {
+        for title in ["Song (Explicit Version)", "Song (Explicit)"] {
+            let explicit = source(title, "Artist", 200);
+            let clean = song("clean", "Song", "Artist", "", 200);
+            assert!(
+                doubts_of(&decided(&explicit, &[clean])).contains(&Doubt::CleanOnly),
+                "{title}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clean_title_keeps_an_explicit_copy_in_review() {
+        // the title's own clean mark counts, whether the flag is unknown or says clean
+        for flag in [Explicit::Unknown, Explicit::No] {
+            let mut clean = source("Song [Clean]", "Artist", 200);
+            clean.explicit = flag;
+            let mut explicit = track("explicit", "Song", &["Artist"], "", 200);
+            explicit.explicit = true;
+            let outcome = decided(&clean, &[Candidate::song(explicit)]);
+            assert!(doubts_of(&outcome).contains(&Doubt::NotClean), "{flag:?}");
+        }
+    }
+
+    #[test]
+    fn an_artist_before_any_dash_is_read_from_the_title() {
+        for title in [
+            "Oasis - Wonderwall",
+            "Oasis – Wonderwall",
+            "Oasis — Wonderwall",
+        ] {
+            let bare = SourceRecording::new(0, title);
+            let form = Form::source(&bare);
+            assert_eq!(form.title.core, "wonderwall", "{title}");
+            assert_eq!(form.primary.as_deref(), Some("Oasis"), "{title}");
+        }
+    }
 }

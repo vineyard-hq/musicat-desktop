@@ -120,11 +120,12 @@ impl Title {
                 continue;
             }
             let key = text::key(&qualifier);
-            if noise(&key) {
-                read.explicit |= key.split(' ').any(|word| word == "explicit");
+            if producer(&key) {
                 continue;
             }
-            if producer(&key) {
+            // `(Explicit)`, `(Explicit Version)`: whatever else the qualifier says
+            read.explicit |= key.split(' ').any(|word| word == "explicit");
+            if noise(&key) {
                 continue;
             }
             let mut named = version::named_by(&qualifier);
@@ -205,15 +206,22 @@ pub(crate) fn numbers(key: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The text before the first ` - ` outside brackets, and the rest after it.
+/// The text before the first ` - ` outside brackets, and the rest after it. An en or em dash
+/// between spaces counts as the same, as [`Title::read`] reads it.
 pub(crate) fn artist_prefix(title: &str) -> Option<(&str, &str)> {
     let mut depth = 0usize;
     for (at, c) in title.char_indices() {
         match c {
             '(' | '[' => depth += 1,
             ')' | ']' => depth = depth.saturating_sub(1),
-            ' ' if depth == 0 && title[at..].starts_with(" - ") => {
-                let rest = title[at + 3..].trim();
+            ' ' if depth == 0 => {
+                let Some(dash) = [" - ", " – ", " — "]
+                    .into_iter()
+                    .find(|dash| title[at..].starts_with(dash))
+                else {
+                    continue;
+                };
+                let rest = title[at + dash.len()..].trim();
                 return (!rest.is_empty()).then(|| (title[..at].trim(), rest));
             }
             _ => {}
