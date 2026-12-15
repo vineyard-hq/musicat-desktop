@@ -25,7 +25,11 @@ pub enum Room {
 /// A width that follows the page but ignores moves under half a pixel, so layout measured from
 /// it holds still while the window's float maths jitters from frame to frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Steady(Pixels);
+pub struct Steady {
+    width: Pixels,
+    /// Whether the width was gliding on the last frame.
+    gliding: bool,
+}
 
 impl Room {
     pub fn of(width: Pixels) -> Self {
@@ -59,19 +63,67 @@ impl Room {
 
 impl Steady {
     pub fn new(width: Pixels) -> Self {
-        Self(width)
+        Self {
+            width,
+            gliding: false,
+        }
     }
 
     /// Follows `width` when it moved by half a pixel or more, and says whether it did.
     pub fn follow(&mut self, width: Pixels) -> bool {
-        let moved = (width - self.0).abs() >= STEADY;
+        self.gliding = false;
+        let moved = (width - self.width).abs() >= STEADY;
         if moved {
-            self.0 = width;
+            self.width = width;
         }
         moved
     }
 
+    /// Follows `width` exactly while `gliding` and on the first frame after, so a width a
+    /// sidebar slides comes to rest exactly where the slide lands; otherwise as
+    /// [`follow`](Self::follow). Says whether the width moved.
+    pub fn glide(&mut self, width: Pixels, gliding: bool) -> bool {
+        if !gliding && !self.gliding {
+            return self.follow(width);
+        }
+        self.gliding = gliding;
+        let moved = width != self.width;
+        self.width = width;
+        moved
+    }
+
     pub fn get(self) -> Pixels {
-        self.0
+        self.width
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::px;
+
+    use super::Steady;
+
+    #[test]
+    fn a_steady_width_ignores_jitter_at_rest() {
+        let mut steady = Steady::new(px(800.));
+        assert!(!steady.follow(px(800.3)));
+        assert!(!steady.glide(px(799.8), false));
+        assert_eq!(steady.get(), px(800.));
+        assert!(steady.glide(px(801.), false));
+        assert_eq!(steady.get(), px(801.));
+    }
+
+    #[test]
+    fn a_gliding_width_lands_exactly_where_the_slide_ends() {
+        let mut steady = Steady::new(px(800.));
+        for width in [810., 810.2, 810.35] {
+            steady.glide(px(width), true);
+            assert_eq!(steady.get(), px(width));
+        }
+        // The frame the slide lands on is the first at rest, and still taken exactly.
+        assert!(steady.glide(px(810.4), false));
+        assert_eq!(steady.get(), px(810.4));
+        assert!(!steady.glide(px(810.6), false));
+        assert_eq!(steady.get(), px(810.4));
     }
 }

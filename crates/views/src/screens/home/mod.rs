@@ -13,7 +13,7 @@ use music::GenreItem;
 use state::{Home, Musicat, Network, Playback};
 use ui::{ActiveTheme as _, Lazy, Mode, Popup, Scrollbar, Steady};
 
-use crate::shared::page::Page;
+use crate::shared::page::{Page, Span};
 use crate::shared::picks::{Picks, Shape};
 use crate::shared::shelves::Shelves;
 use crate::shared::tracks::{PlaybackStatus, playback_status};
@@ -202,10 +202,12 @@ impl Render for HomeView {
         let inset = cx.theme().metrics.inset;
         // The side padding sits on whole pixels, so Quick picks and the shelves under it are
         // laid out from one width and end on the same pixel at either side.
-        let sides = Chrome::snapped_sides(inset, window, cx);
-        let available =
-            (Chrome::content(window, cx) - (sides.left + sides.right)).max(ui::MIN_CONTENT);
-        self.width.follow(available);
+        let span = Span::of(window, cx, |pane| {
+            let side = window.pixel_snap(inset + pane.margin());
+            (pane.content - side * 2.).max(ui::MIN_CONTENT)
+        });
+        let available = span.now();
+        self.width.glide(available, span.sliding());
         let context_menu = self.context_menu.clone().map(|(item, position)| {
             let menu = item.menu(&self.menus, self.playback.clone(), false, cx);
             Popup::new(position, menu).on_close(cx.listener(|this, _, _, cx| {
@@ -220,7 +222,7 @@ impl Render for HomeView {
         });
         let sections = self.home.read(cx).sections();
         let feeding = self.home.read(cx).is_feeding();
-        let width = self.width.get();
+        let width = span.held(self.width.get());
         let shelves = self
             .shelves
             .update(cx, |shelves, cx| match sections.is_empty() && feeding {

@@ -18,7 +18,7 @@ use crate::chrome::Chrome;
 use crate::shared::album_grid::CardGrid;
 use crate::shared::cards;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
-use crate::shared::page::Page;
+use crate::shared::page::{Page, Span};
 use crate::shared::stage::Stage;
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
@@ -203,9 +203,14 @@ impl ReleasesView {
         )
     }
 
+    /// The width the cards span, held steady at rest.
+    fn span(&self, window: &Window, cx: &App) -> Span {
+        Page::span(window, cx.theme().metrics.inset * 2., cx).held(self.width.get())
+    }
+
     /// Placeholder cards for a feed that has nothing to show yet.
-    fn pending(&self, window: &Window) -> AnyElement {
-        let grid = CardGrid::layout(self.width.get(), window);
+    fn pending(&self, window: &Window, cx: &App) -> AnyElement {
+        let grid = CardGrid::layout(self.span(window, cx), window);
         div()
             .flex()
             .flex_col()
@@ -230,7 +235,7 @@ impl ReleasesView {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let grid = CardGrid::layout(self.width.get(), window);
+        let grid = CardGrid::layout(self.span(window, cx), window);
         let columns = grid.columns.max(1);
         let card = grid.card;
         let tile = Card::tile_height(card, window, cx);
@@ -297,8 +302,8 @@ impl ReleasesView {
 impl Render for ReleasesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pad = cx.theme().metrics.inset;
-        let room = Page::content_width(window, pad * 2., cx);
-        self.width.follow(room);
+        let span = Page::span(window, pad * 2., cx);
+        self.width.glide(span.now(), span.sliding());
 
         let feed = self.releases.read(cx);
         let releases = feed.releases();
@@ -309,7 +314,7 @@ impl Render for ReleasesView {
         let shown = groups.len();
         let count = groups.iter().map(|group| group.releases.len()).sum();
         let body = match (shown, loading) {
-            (0, true) => Some(self.pending(window)),
+            (0, true) => Some(self.pending(window, cx)),
             (0, false) => None,
             _ => Some(self.feed(releases, groups, window, cx)),
         };

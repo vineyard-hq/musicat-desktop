@@ -851,7 +851,7 @@ impl Render for SongView {
                         // A song on no album leaves the leading column short beside a tall
                         // narrow one, so the songs like it join that column. Under an album's
                         // songs they take the page's whole width instead.
-                        let full = Page::framed_width(window, cx);
+                        let full = Page::framed_span(window, cx).landing();
                         let beside = wide && place.is_none() && !side.is_empty();
                         let similar = self.similar(
                             &track,
