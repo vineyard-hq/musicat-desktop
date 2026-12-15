@@ -3892,24 +3892,68 @@ fn absolute_path(path: &Path) -> PathBuf {
 
 /// Keeps the previous valid settings in `settings.backup.toml` before saving a new version.
 /// Unchanged saves and previous files that do not read leave the backup alone. The caller must
-/// check that `previous` still matches the last contents it accepted from disk.
+/// check that `previous` still matches the last contents it accepted from disk. When links lead
+/// the backup and the settings file to one file, the save is refused before anything is
+/// written, since the new version would replace the only previous one.
 fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<()> {
     if previous == Some(bytes) {
         return Ok(());
     }
     if let Some(previous) = previous.filter(|previous| file::read_bytes(previous).is_ok()) {
-        write_settings(
-            &path.with_file_name(BACKUP_FILE),
-            previous,
-            Publish::Replace,
-        )
-        .context("cannot back up settings")?;
+        let backup = path.with_file_name(BACKUP_FILE);
+        // both are resolved once, so the check and the writes see the same files
+        let (settings, kept) = (
+            write_target(path).context("cannot resolve settings file")?,
+            write_target(&backup).context("cannot back up settings")?,
+        );
+        anyhow::ensure!(
+            !same_entry(&settings, &kept),
+            "cannot back up settings, {} and {} lead to the same file",
+            backup.display(),
+            path.display()
+        );
+        write_settings(&kept, previous, Publish::Replace).context("cannot back up settings")?;
+        return write_settings(&settings, bytes, Publish::Replace);
     }
     let publish = match previous {
         Some(_) => Publish::Replace,
         None => Publish::New,
     };
     write_settings(path, bytes, publish)
+}
+
+/// The path a [`Publish::Replace`] write of `path` lands on: where a link leads, through every
+/// link on the way, or `path` itself.
+fn write_target(path: &Path) -> Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            fs::canonicalize(path).context("cannot resolve settings symlink")
+        }
+        Ok(_) => Ok(path.to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path.to_owned()),
+        Err(error) => Err(error).context("cannot inspect settings file"),
+    }
+}
+
+/// Whether two write targets name one entry in one folder, so writing one replaces the other.
+/// Folders are compared through their links, and names as the file system compares them. Hard
+/// links count as apart, since a write moves a new file over the name and leaves the other be.
+fn same_entry(left: &Path, right: &Path) -> bool {
+    let entry = |path: &Path| {
+        let folder = path
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty());
+        let folder = fs::canonicalize(folder.unwrap_or_else(|| Path::new(".")));
+        folder
+            .ok()
+            .zip(path.file_name())
+            .map(|(folder, name)| folder.join(name))
+    };
+    match (entry(left), entry(right)) {
+        (Some(left), Some(right)) => same_path(&left, &right, filesystem_ignores_case(&left)),
+        // a folder that cannot be resolved cannot be told apart, so it is taken as one
+        _ => true,
+    }
 }
 
 /// Whether a settings write may replace a file already at its path.
@@ -3931,14 +3975,7 @@ fn write_settings(path: &Path, bytes: &[u8], publish: Publish) -> Result<()> {
         return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
             .context("cannot create settings file, one appeared meanwhile");
     }
-    let path = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            fs::canonicalize(path).context("cannot resolve settings symlink")?
-        }
-        Ok(_) => path.to_owned(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
-        Err(error) => return Err(error).context("cannot inspect settings file"),
-    };
+    let path = write_target(path)?;
     let parent = path.parent().context("cannot find settings directory")?;
     match fs::metadata(&path) {
         Ok(metadata) => anyhow::ensure!(
@@ -4613,6 +4650,121 @@ mod tests {
                 .is_symlink()
         );
         assert!(!target.exists());
+    }
+
+    /// Links `link` to `target`, or `false` where this account may not make links.
+    fn file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(target, link);
+        match linked {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("skipped, cannot create a link: {error}");
+                false
+            }
+        }
+    }
+
+    /// Saves over `previous` where links lead the backup and the settings file to one file, and
+    /// checks that the save is refused with every file as it was.
+    fn refused_over_one_file(root: &tempfile::TempDir, files: &[(&Path, &str)]) {
+        let path = settings_file(root);
+        let previous = "[playback]\ngapless = false\n";
+        let error = save_settings(
+            &path,
+            b"[playback]\nnormalisation = true\n",
+            Some(previous.as_bytes()),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("same file"), "{error:#}");
+        for (file, text) in files {
+            assert_eq!(
+                fs::read_to_string(file).unwrap(),
+                *text,
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_backup_linked_to_the_settings_file_refuses_the_save() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let previous = "[playback]\ngapless = false\n";
+        fs::write(&path, previous).unwrap();
+        if !file_link(&path, &root.path().join(BACKUP_FILE)) {
+            return;
+        }
+        refused_over_one_file(&root, &[(&path, previous)]);
+    }
+
+    #[test]
+    fn a_settings_file_linked_to_the_backup_refuses_the_save() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join(BACKUP_FILE);
+        let previous = "[playback]\ngapless = false\n";
+        fs::write(&backup, previous).unwrap();
+        if !file_link(&backup, &settings_file(&root)) {
+            return;
+        }
+        refused_over_one_file(&root, &[(&backup, previous)]);
+    }
+
+    #[test]
+    fn links_leading_both_files_to_one_target_refuse_the_save() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("managed.toml");
+        let middle = root.path().join("middle.toml");
+        let previous = "[playback]\ngapless = false\n";
+        fs::write(&target, previous).unwrap();
+        if !file_link(&target, &settings_file(&root))
+            || !file_link(&target, &middle)
+            || !file_link(&middle, &root.path().join(BACKUP_FILE))
+        {
+            return;
+        }
+        refused_over_one_file(&root, &[(&target, previous)]);
+    }
+
+    #[test]
+    fn a_backup_linked_elsewhere_still_takes_the_previous_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let elsewhere = root.path().join("elsewhere.toml");
+        let previous = "[playback]\ngapless = false\n";
+        fs::write(&path, previous).unwrap();
+        fs::write(&elsewhere, "").unwrap();
+        let backup = root.path().join(BACKUP_FILE);
+        if !file_link(&elsewhere, &backup) {
+            return;
+        }
+        let bytes = b"[playback]\nnormalisation = true\n";
+        save_settings(&path, bytes, Some(previous.as_bytes())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), previous);
+        assert!(
+            fs::symlink_metadata(&backup)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn one_entry_spelt_two_ways_is_the_same_entry() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("sub")).unwrap();
+        let path = settings_file(&root);
+        let spelt = root.path().join("sub").join("..").join(SETTINGS_FILE);
+        assert!(same_entry(&path, &spelt));
+        assert!(!same_entry(&path, &root.path().join(BACKUP_FILE)));
+        // a hard link is a name of its own, which a save replaces without touching the other
+        fs::write(&path, "").unwrap();
+        fs::hard_link(&path, root.path().join(BACKUP_FILE)).unwrap();
+        assert!(!same_entry(&path, &root.path().join(BACKUP_FILE)));
     }
 
     #[test]

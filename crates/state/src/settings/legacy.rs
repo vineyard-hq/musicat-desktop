@@ -1,7 +1,8 @@
-//! The `settings.json` an older Musicat kept, moved once into `settings.toml`. The old file is
-//! kept, byte for byte, as `settings.json.old` before `settings.toml` is written, so it is never
-//! read again and stays as a backup of what was moved. A link is kept as a file holding what it
-//! pointed at.
+//! The `settings.json` an older Musicat kept, moved once into `settings.toml`. The bytes read are
+//! kept as a new private file, `settings.json.old`, before `settings.toml` is written, so they
+//! stay as a backup of what was moved even when the legacy file changes afterwards. The legacy
+//! file is then taken away only when it is still what was read; anything that replaced it
+//! meanwhile stays where it is.
 
 use std::fs;
 use std::io::Write as _;
@@ -28,6 +29,24 @@ pub(super) struct Imported {
     pub disk: Option<Vec<u8>>,
 }
 
+/// The legacy file as it was read: its bytes, and where it pointed when it was a link.
+struct Legacy {
+    bytes: Vec<u8>,
+    link: Option<PathBuf>,
+}
+
+/// What became of the legacy file once `settings.toml` was written.
+#[derive(Debug, PartialEq, Eq)]
+enum Retired {
+    /// It was still what was read, and is gone.
+    Removed,
+    /// Something replaced it after it was read, so that is back under its own name, untouched.
+    Replaced,
+    /// Something replaced it after it was read and could not be put back without replacing
+    /// something newer still, so it waits under this name.
+    Aside(PathBuf),
+}
+
 /// Moves the `settings.json` beside `path`, the settings file, over into it. `None` when there is
 /// no legacy file. A legacy file that cannot be read, a link to a file that is gone included, or
 /// that does not parse, stays where it is, nothing is written, and the error says why, so the
@@ -36,6 +55,8 @@ pub(super) struct Imported {
 /// legacy file then stays in place and nothing is left beside it.
 pub(super) fn import(path: &Path) -> Result<Option<Imported>> {
     let old = path.with_file_name(LEGACY_FILE);
+    // the link is noted before the read, so a link swapped in between is never taken for ours
+    let link = fs::read_link(&old).ok();
     let bytes = match fs::read(&old) {
         Ok(bytes) => bytes,
         // a link whose target is missing, such as a store path not built yet, still names
@@ -48,7 +69,13 @@ pub(super) fn import(path: &Path) -> Result<Option<Imported>> {
         }
         Err(error) => return Err(error).with_context(|| format!("cannot read {}", old.display())),
     };
-    let values = read(&bytes)
+    move_over(path, &old, &Legacy { bytes, link }).map(Some)
+}
+
+/// Moves `legacy`, read from `old`, over into `path`. What is kept and removed is decided by what
+/// was read, never by what `old` holds by now, since another program may have replaced it.
+fn move_over(path: &Path, old: &Path, legacy: &Legacy) -> Result<Imported> {
+    let values = read(&legacy.bytes)
         .with_context(|| format!("cannot read {}", old.display()))?
         .settled();
     let text = file::write(&values, "").context("cannot lay the settings out")?;
@@ -63,14 +90,14 @@ pub(super) fn import(path: &Path) -> Result<Option<Imported>> {
 
     // the backup is durable before settings.toml exists, since from then on the legacy file is
     // never read again and a link may lose what it points at
-    let backup = match keep(&old, &bytes) {
+    let backup = match keep(old, legacy) {
         Ok(backup) => backup,
         Err(error) => {
             log::error!(
                 "settings: cannot back up {}, keeping it until a later launch: {error}",
                 old.display()
             );
-            return Ok(Some(Imported { values, disk: None }));
+            return Ok(Imported { values, disk: None });
         }
     };
     if let Err(error) = write_settings(path, text.as_bytes(), Publish::New) {
@@ -85,15 +112,28 @@ pub(super) fn import(path: &Path) -> Result<Option<Imported>> {
         {
             log::warn!("settings: cannot remove {}: {error}", backup.display());
         }
-        return Ok(Some(Imported { values, disk: None }));
+        return Ok(Imported { values, disk: None });
     }
     match backup {
-        Some(backup) => match fs::remove_file(&old) {
-            Ok(()) => log::info!(
+        Some(backup) => match retire(old, legacy) {
+            Ok(Retired::Removed) => log::info!(
                 "settings: moved {} over to {}, keeping the original as {}",
                 old.display(),
                 path.display(),
                 backup.display()
+            ),
+            Ok(Retired::Replaced) => log::warn!(
+                "settings: moved {} over to {}, kept as {}, and left the newer file in its place",
+                old.display(),
+                path.display(),
+                backup.display()
+            ),
+            Ok(Retired::Aside(aside)) => log::warn!(
+                "settings: moved {} over to {}, kept as {}, and left the newer file as {}",
+                old.display(),
+                path.display(),
+                backup.display(),
+                aside.display()
             ),
             Err(error) => log::warn!(
                 "settings: moved {} over to {}, kept as {}, but cannot remove it: {error}",
@@ -108,10 +148,10 @@ pub(super) fn import(path: &Path) -> Result<Option<Imported>> {
             path.display()
         ),
     }
-    Ok(Some(Imported {
+    Ok(Imported {
         values,
         disk: Some(text.into_bytes()),
-    }))
+    })
 }
 
 /// Logs a legacy file found beside a settings file that already reads, such as one an older
@@ -148,26 +188,15 @@ fn kept(values: &Values) -> Option<serde_json::Value> {
     Some(json)
 }
 
-/// Keeps the legacy file under the first free backup name, beside where it stays until the
-/// caller removes it, and hands back that name. A file is linked there; a link, such as one into
-/// the Nix store, is kept as a file holding `bytes`, the text that was moved over, since what it
-/// points at can change or disappear. A name taken meanwhile is skipped, never replaced. `None`
-/// when every name is taken by a plain file's earlier backups, which leaves the file itself as
-/// the backup; a link then fails, since it holds nothing that lasts.
-fn keep(old: &Path, bytes: &[u8]) -> std::io::Result<Option<PathBuf>> {
-    let linked = fs::symlink_metadata(old)?.file_type().is_symlink();
+/// Keeps `legacy.bytes`, the text that was moved over, as a new private file under the first
+/// free backup name beside `old`, and hands back that name. It is always a copy of what was read,
+/// never a link to `old`, so whatever `old` holds or becomes later cannot change it. A name taken
+/// meanwhile is skipped, never replaced. `None` when every name is taken by earlier backups,
+/// which leaves a plain file itself as the backup; a link then fails, since it holds nothing that
+/// lasts.
+fn keep(old: &Path, legacy: &Legacy) -> std::io::Result<Option<PathBuf>> {
     for backup in backup_paths(old) {
-        let made = match linked {
-            true => copy(&backup, bytes),
-            false => match fs::hard_link(old, &backup) {
-                // a file system without hard links gets a copy
-                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
-                    copy(&backup, bytes)
-                }
-                made => made,
-            },
-        };
-        match made {
+        match copy(&backup, &legacy.bytes) {
             Ok(()) => {
                 sync_folder(&backup);
                 return Ok(Some(backup));
@@ -176,9 +205,52 @@ fn keep(old: &Path, bytes: &[u8]) -> std::io::Result<Option<PathBuf>> {
             Err(error) => return Err(error),
         }
     }
-    match linked {
-        true => Err(std::io::Error::other("every backup name is taken")),
-        false => Ok(None),
+    match legacy.link {
+        Some(_) => Err(std::io::Error::other("every backup name is taken")),
+        None => Ok(None),
+    }
+}
+
+/// Takes `old` away once its backup and `settings.toml` are written, but only while it is still
+/// what was read: the same link, or a file holding the same bytes. It is first moved under a
+/// fresh hidden name in the same folder, so nothing can replace it between the check and the
+/// removal and a relative link still points where it did. Anything else found there was put
+/// there after the read, and goes back under its own name without replacing a file newer still.
+fn retire(old: &Path, legacy: &Legacy) -> std::io::Result<Retired> {
+    let folder = old.parent().unwrap_or_else(|| Path::new("."));
+    // the placeholder reserves a name no other program writes to, and the move replaces it
+    let aside = tempfile::Builder::new()
+        .prefix(".settings.json.")
+        .tempfile_in(folder)?
+        .into_temp_path();
+    fs::rename(old, &aside)?;
+    let same = match &legacy.link {
+        Some(link) => fs::read_link(&aside).is_ok_and(|now| &now == link),
+        None => {
+            !fs::symlink_metadata(&aside).is_ok_and(|now| now.file_type().is_symlink())
+                && fs::read(&aside).is_ok_and(|now| now == legacy.bytes)
+        }
+    };
+    if same {
+        aside.close()?;
+        sync_folder(old);
+        return Ok(Retired::Removed);
+    }
+    // a hard link puts it back only where nothing is, unlike a move, which replaces
+    match fs::hard_link(&aside, old) {
+        Ok(()) => {
+            if let Err(error) = aside.close() {
+                log::debug!("settings: cannot remove a moved settings.json: {error}");
+            }
+            sync_folder(old);
+            Ok(Retired::Replaced)
+        }
+        Err(error) => {
+            log::debug!("settings: cannot put a newer settings.json back: {error}");
+            let aside = aside.keep().map_err(|error| error.error)?;
+            sync_folder(old);
+            Ok(Retired::Aside(aside))
+        }
     }
 }
 
@@ -250,6 +322,18 @@ mod tests {
         fs::write(directory.join(LEGACY_FILE), text).unwrap();
     }
 
+    /// The hidden names a move left behind in `directory`.
+    fn set_aside(directory: &Path) -> Vec<PathBuf> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".settings.json."))
+            })
+            .collect()
+    }
+
     /// Links `link` to `target`, or `false` where this account may not make links.
     fn link(target: &Path, link: &Path) -> bool {
         #[cfg(unix)]
@@ -299,7 +383,79 @@ mod tests {
         assert!(!directory.path().join(LEGACY_FILE).exists());
         let backup = fs::read_to_string(directory.path().join(IMPORTED_FILE)).unwrap();
         assert_eq!(backup, original);
+        assert_eq!(set_aside(directory.path()), Vec::<PathBuf>::new());
         assert!(import(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_settings_json_replaced_after_it_was_read_is_backed_up_as_read_and_left_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(SETTINGS);
+        let old = directory.path().join(LEGACY_FILE);
+        let read = r#"{"gapless": false}"#;
+        // another program replaced the file between the read and the move
+        fs::write(&old, r#"{"gapless": true, "stay_awake": true}"#).unwrap();
+        let legacy = Legacy {
+            bytes: read.as_bytes().to_vec(),
+            link: None,
+        };
+
+        let imported = move_over(&path, &old, &legacy).unwrap();
+        assert!(!imported.values.gapless);
+        assert!(imported.disk.is_some());
+        let backup = directory.path().join(IMPORTED_FILE);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), read);
+        assert_eq!(
+            fs::read_to_string(&old).unwrap(),
+            r#"{"gapless": true, "stay_awake": true}"#
+        );
+        assert_eq!(set_aside(directory.path()), Vec::<PathBuf>::new());
+
+        // the backup shares nothing with the file left in place
+        fs::write(&old, "changed again").unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), read);
+    }
+
+    #[test]
+    fn a_settings_json_still_as_read_is_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = directory.path().join(LEGACY_FILE);
+        fs::write(&old, "read").unwrap();
+        let legacy = Legacy {
+            bytes: b"read".to_vec(),
+            link: None,
+        };
+
+        assert_eq!(retire(&old, &legacy).unwrap(), Retired::Removed);
+        assert!(fs::symlink_metadata(&old).is_err());
+        assert_eq!(set_aside(directory.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_link_swapped_after_it_was_read_is_put_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = directory.path().join(LEGACY_FILE);
+        let first = directory.path().join("first.json");
+        let second = directory.path().join("second.json");
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        if !link(&second, &old) {
+            return;
+        }
+        let legacy = Legacy {
+            bytes: b"first".to_vec(),
+            link: Some(first.clone()),
+        };
+
+        let retired = retire(&old, &legacy).unwrap();
+        match retired {
+            Retired::Replaced => assert_eq!(fs::read_link(&old).unwrap(), second),
+            // a platform that cannot hard link a link keeps it aside instead
+            Retired::Aside(aside) => assert_eq!(fs::read_link(aside).unwrap(), second),
+            Retired::Removed => panic!("removed a link it never read"),
+        }
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "second");
     }
 
     #[test]
@@ -404,6 +560,7 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(&backup).unwrap(), original);
         assert!(fs::symlink_metadata(directory.path().join(LEGACY_FILE)).is_err());
+        assert_eq!(set_aside(directory.path()), Vec::<PathBuf>::new());
     }
 
     #[test]

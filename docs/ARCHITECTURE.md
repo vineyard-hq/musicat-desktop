@@ -117,17 +117,23 @@ comments, any default you wrote out and settings this build does not have, such 
 another platform reads. Deleting a line restores that default. A file that does not read, or
 writes a table such as `[playback]` as anything but a table, is left as it is and nothing saves
 until it is fixed. Before each save, the previous valid file is copied to
-`settings.backup.toml`.
+`settings.backup.toml`. A link at either name is followed, but if links lead both names to the
+same file, Musicat refuses to save rather than replace the only previous copy, and saves again
+once one of them is a file of its own.
 [`file.rs`](../crates/state/src/settings/file.rs) maps each setting to its table.
 
 The first launch that finds an older `settings.json` and no `settings.toml` moves the settings
-over once and renames the old file, byte for byte, to `settings.json.old`. If that name is
-taken, Musicat adds a number. A `settings.json` that is a link, such as one into the Nix store,
-becomes a file holding what it pointed at. If `settings.json` cannot be read or parsed, Musicat leaves it in
+over once and keeps the bytes it read as a new file, `settings.json.old`, which on Linux and
+macOS only you can read. If that name is taken, Musicat adds a number. A `settings.json` that is a link, such as one into
+the Nix store, is kept the same way, as a file holding what it pointed at. Once `settings.toml`
+is written, Musicat removes `settings.json` only if it is still the file or link it read. If
+another program replaced it in the meantime, that newer file stays as `settings.json`, or, where
+putting it back would replace something newer still, under a hidden `.settings.json.` name the
+log gives. If `settings.json` cannot be read or parsed, Musicat leaves it in
 place, writes nothing and keeps settings from saving, even if `settings.toml` is deleted. Fix
 the file and restart to try again. If `settings.toml` cannot be written, Musicat uses the
 settings it read and leaves `settings.json` where it is. A later save then writes
-`settings.toml` but does not rename `settings.json`. Once `settings.toml` exists, Musicat
+`settings.toml` but leaves `settings.json` alone. Once `settings.toml` exists, Musicat
 ignores `settings.json`. Older builds read only `settings.json`, so to go back to one, copy the
 backup this move made back to `settings.json` first. That is `settings.json.old`, or the
 numbered name the log gives when an earlier backup took it. If the move left `settings.json` in
