@@ -73,7 +73,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
     let connection = database.open()?;
     let mut statement = connection.prepare(&format!(
         "SELECT id, source, name, artwork, expected, completeness, part, playlist_id, created,
-                phase, halt, started_at, COALESCE(batch, id), refresh, revisit
+                phase, halt, started_at, COALESCE(batch, id), refresh, revisit, stop_asked
          FROM import_jobs WHERE scope = ?1 AND phase IN {UNDER_WAY}
          ORDER BY started_at, rowid"
     ))?;
@@ -96,6 +96,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                     row.get::<_, String>(12)?,
                     row.get::<_, bool>(13)?,
                     row.get::<_, bool>(14)?,
+                    row.get::<_, bool>(15)?,
                 ),
             ))
         })?
@@ -116,7 +117,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                 phase,
                 halt,
                 started_at,
-                (batch, refresh, revisit),
+                (batch, refresh, revisit, stop_asked),
             )| {
                 let source: SourceRef = serde_json::from_str(&source)
                     .inspect_err(|error| log::warn!("imports: a saved job cannot be read: {error}"))
@@ -139,6 +140,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                     started_at,
                     counts: Default::default(),
                     revisit,
+                    stop_asked,
                 })
             },
         )
@@ -157,13 +159,14 @@ fn write_job(connection: &rusqlite::Connection, scope: &str, job: &Job) -> Resul
     connection.execute(
         "INSERT INTO import_jobs (id, scope, source_kind, source_id, list_kind, source, name,
              artwork, expected, completeness, part, playlist_id, created, phase, halt, matcher,
-             started_at, updated_at, batch, refresh, revisit)
+             started_at, updated_at, batch, refresh, revisit, stop_asked)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17,
-             ?18, ?19, ?20)
+             ?18, ?19, ?20, ?21)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, artwork = excluded.artwork,
              expected = excluded.expected, completeness = excluded.completeness,
              created = excluded.created, phase = excluded.phase, halt = excluded.halt,
-             updated_at = excluded.updated_at, revisit = excluded.revisit",
+             updated_at = excluded.updated_at, revisit = excluded.revisit,
+             stop_asked = MAX(stop_asked, excluded.stop_asked)",
         params![
             job.id,
             scope,
@@ -185,9 +188,22 @@ fn write_job(connection: &rusqlite::Connection, scope: &str, job: &Job) -> Resul
             job.batch,
             job.refresh,
             job.revisit,
+            job.stop_asked,
         ],
     )?;
     Ok(())
+}
+
+/// Keeps that the listener pressed Stop on the job `id`, which no later save of the job takes
+/// back, so the job is settled as stopped when it is read back rather than carried on.
+pub(super) fn ask_stop(database: &Database, scope: &Admitted, id: &str) -> Result<()> {
+    guarded(scope, || {
+        database.open()?.execute(
+            "UPDATE import_jobs SET stop_asked = 1 WHERE id = ?1 AND scope = ?2",
+            params![id, &**scope],
+        )?;
+        Ok(())
+    })
 }
 
 /// Saves each job of one import with the entries a read of its list gave it, replacing any it
@@ -427,7 +443,8 @@ fn reopen_in(
             params![job, matcher],
         )?;
         transaction.execute(
-            "UPDATE import_jobs SET phase = 'matching', halt = NULL, revisit = 1, updated_at = ?2
+            "UPDATE import_jobs SET phase = 'matching', halt = NULL, revisit = 1, stop_asked = 0,
+                 updated_at = ?2
              WHERE id = ?1",
             params![job, super::now()],
         )?;
@@ -949,6 +966,7 @@ mod tests {
             started_at: 1,
             counts: Counts::default(),
             revisit: false,
+            stop_asked: false,
         }
     }
 
@@ -1260,6 +1278,37 @@ mod tests {
                 (3, "three".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn a_stop_kept_as_it_is_pressed_outlasts_the_runs_own_saves_until_a_second_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        save_job(&database, &admit(SCOPE), &job("s", Phase::Saving, true)).unwrap();
+        ask_stop(&database, &admit(SCOPE), "s").unwrap();
+        // the run, let go of by a sign-out, saves the job as it last held it
+        save_job(&database, &admit(SCOPE), &job("s", Phase::Saving, true)).unwrap();
+        let loaded = jobs(&database, SCOPE).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(
+            loaded[0].stop_asked,
+            "signing back in must settle the job as stopped"
+        );
+        let mut ended = job("s", Phase::Done, true);
+        ended.stop_asked = true;
+        save_job(&database, &admit(SCOPE), &ended).unwrap();
+        assert!(jobs(&database, SCOPE).unwrap().is_empty());
+        // a second look the listener's page opens later is not stopped by the old Stop
+        let mut doubt = entry(0, "one", false);
+        doubt.outcome = EntryOutcome::Ambiguous;
+        save_entries(&database, &admit(SCOPE), "s", &[doubt]).unwrap();
+        assert_eq!(
+            reopen(&database, &admit(SCOPE), 1, "playlist-of-s").unwrap(),
+            ["s"]
+        );
+        let reopened = jobs(&database, SCOPE).unwrap();
+        assert_eq!(reopened.len(), 1);
+        assert!(!reopened[0].stop_asked);
     }
 
     #[test]

@@ -167,7 +167,8 @@ const SCHEMA: &str = "
         updated_at INTEGER NOT NULL,
         batch TEXT,
         refresh INTEGER NOT NULL DEFAULT 0,
-        revisit INTEGER NOT NULL DEFAULT 0
+        revisit INTEGER NOT NULL DEFAULT 0,
+        stop_asked INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS import_jobs_scope
         ON import_jobs (scope, started_at);
@@ -402,6 +403,7 @@ fn migrate(connection: &Connection) -> Result<()> {
         ("batch", "TEXT"),
         ("refresh", "INTEGER NOT NULL DEFAULT 0"),
         ("revisit", "INTEGER NOT NULL DEFAULT 0"),
+        ("stop_asked", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let has: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('import_jobs') WHERE name = ?1)",

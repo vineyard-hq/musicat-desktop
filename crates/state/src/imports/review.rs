@@ -1066,6 +1066,7 @@ mod tests {
             started_at: 1,
             counts: Default::default(),
             revisit: false,
+            stop_asked: false,
         };
         store::save_job(&database, &scope, &job).unwrap();
         let mut first = entry(0, EntryOutcome::Confident, "s0");

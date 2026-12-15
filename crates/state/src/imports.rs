@@ -308,6 +308,10 @@ struct Job {
     /// Whether the job was reopened for a second look at entries the listener had left, which
     /// ends without a toast of its own.
     revisit: bool,
+    /// Whether the listener pressed Stop on it. Saved the moment Stop is pressed, so a job whose
+    /// run was let go of before it ended as stopped is settled as stopped when it is read back,
+    /// never carried on.
+    stop_asked: bool,
 }
 
 /// How a job's run ended.
@@ -816,6 +820,7 @@ impl Imports {
                     started_at: started_at + i64::from(part) - 1,
                     counts: Counts::default(),
                     revisit: false,
+                    stop_asked: false,
                 }
             })
             .collect();
@@ -904,6 +909,10 @@ impl Imports {
         else {
             return;
         };
+        // kept before anything can let go of the run, so a sign-out never loses the stop
+        self.jobs[index].stop_asked = true;
+        let id = self.jobs[index].id.clone();
+        self.keep_stop(id, cx);
         if index == 0 && self.run_task.is_some() {
             // the run ends itself: nothing more goes out, a request already out is let finish
             // and what it may have changed is read back, and only then does the next import
@@ -1092,13 +1101,20 @@ impl Imports {
         self.close(cx);
         let scope = store::admit(&scope);
         self.scope = Some(scope.clone());
-        let database = self.database.clone();
+        let (database, io) = (self.database.clone(), self.io.clone());
+        // the jobs are read once every save asked for before is on disk, a Stop among them
+        let (kept, saved) = futures::channel::oneshot::channel::<()>();
+        let before = self.keep_task.take();
+        self.keep_task = Some(cx.spawn(async move |_, _| {
+            if let Some(before) = before {
+                before.await;
+            }
+            kept.send(()).ok();
+        }));
         // an older matcher's doubts are asked again only as their playlist's page opens
-        let read = self
-            .io
-            .spawn_blocking(move || store::jobs(&database, &scope));
         self.load_task = Some(cx.spawn(async move |this, cx| {
-            let loaded = join(read).await;
+            saved.await.ok();
+            let loaded = join(io.spawn_blocking(move || store::jobs(&database, &scope))).await;
             this.update(cx, |this, cx| {
                 this.load_task = None;
                 match loaded {
@@ -1173,7 +1189,8 @@ impl Imports {
         else {
             return;
         };
-        self.stop = Arc::new(AtomicBool::new(false));
+        // a job the listener stopped before its run was let go of runs only to be settled
+        self.stop = Arc::new(AtomicBool::new(job.stop_asked));
         let run = Run {
             reach,
             feature,
@@ -1350,6 +1367,25 @@ impl Imports {
         self.library.update(cx, |library, cx| {
             library.changed_elsewhere([(id, None)].into(), false, listed, cx)
         });
+    }
+
+    /// Saves off the app thread that the listener pressed Stop on the job `id`, after every save
+    /// asked for before it. It outlives a sign-out, as every such save does.
+    fn keep_stop(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        let (database, io) = (self.database.clone(), self.io.clone());
+        let before = self.keep_task.take();
+        self.keep_task = Some(cx.spawn(async move |_, _| {
+            if let Some(before) = before {
+                before.await;
+            }
+            let saved = join(io.spawn_blocking(move || store::ask_stop(&database, &scope, &id)));
+            if let Err(error) = saved.await {
+                log::warn!("imports: cannot keep that an import was stopped: {error:#}");
+            }
+        }));
     }
 
     /// Saves a job off the app thread, for a change nothing waits on, after every save asked
@@ -1616,6 +1652,9 @@ async fn carry(
     this: &WeakEntity<Imports>,
     cx: &mut AsyncApp,
 ) -> std::result::Result<(), Halt> {
+    if job.stop_asked {
+        return settle_stopped(job, run, this, cx).await;
+    }
     let mut entries = match job.phase {
         Phase::Retrieving if job.source.kind.is_file() => {
             // a file is read once, when it is chosen; its entries are saved before the job is
@@ -1664,6 +1703,34 @@ async fn stopped(
     log_left_out(job, entries);
     save_job(run, job).await?;
     publish(job, entries, this, cx)
+}
+
+/// Ends a job whose Stop was kept before its run was let go of, as the job is read back. Nothing
+/// is written: whether its playlist was made and which of its songs are in it are read back
+/// from the account, so what its last writes put in counts as written.
+async fn settle_stopped(
+    job: &mut Job,
+    run: &Run,
+    this: &WeakEntity<Imports>,
+    cx: &mut AsyncApp,
+) -> std::result::Result<(), Halt> {
+    if job.phase == Phase::Retrieving {
+        return stopped(job, run, &[], this, cx).await;
+    }
+    let mut entries = {
+        let (database, id) = (run.database.clone(), job.id.clone());
+        blocking(run, move || store::entries(&database, &id)).await?
+    };
+    if !job.created {
+        let (feature, id) = (run.feature.clone(), job.playlist.clone());
+        if run.io.spawn(send::made(feature, id)).await.ok().flatten() == Some(true) {
+            job.created = true;
+        }
+    }
+    if job.created {
+        Writer::new().reconcile(job, run, &mut entries).await?;
+    }
+    stopped(job, run, &entries, this, cx).await
 }
 
 /// Writes a job's decided songs into its playlist in growing batches, making the playlist
@@ -2575,6 +2642,7 @@ fn further_parts(
                 started_at: first.started_at - i64::from(first.part) + i64::from(part),
                 counts: Counts::default(),
                 revisit: false,
+                stop_asked: false,
                 ..first.clone()
             }
         })
@@ -3135,6 +3203,7 @@ mod tests {
             started_at: 100 + i64::from(part) - 1,
             counts: Counts::default(),
             revisit: false,
+            stop_asked: false,
         }
     }
 
