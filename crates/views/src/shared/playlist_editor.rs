@@ -180,6 +180,12 @@ impl PlaylistEditor {
                 });
                 // every edit goes through the rule, and the field says which ones were pastes
                 cx.observe(&name, |this: &mut Self, name, cx| {
+                    // a name changed from the one the dialog filled in is the listener's, even
+                    // once retyped to the same words
+                    let typed = name.read(cx).text().trim().to_owned();
+                    if !filled_by_dialog(&typed, this.filled_name.as_deref()) {
+                        this.filled_name = None;
+                    }
                     this.link_from_name(&name, NameEdit::Typed, cx);
                     this.sync_validity(cx);
                     cx.notify();
@@ -496,6 +502,18 @@ impl PlaylistEditor {
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.importing(cx) {
+            // Enter starts nothing while the button stands disabled: offline, with a field
+            // wrong, or with no list ready to import
+            let ready = matches!(
+                Musicat::global(cx).imports.read(cx).recognition(),
+                Some(Recognition::Found(_))
+            );
+            let invalid = self
+                .details_validation(cx)
+                .is_some_and(DetailsValidation::has_error);
+            if !ready || invalid || Network::lost(cx) {
+                return;
+            }
             if self.open_running(window, cx) {
                 return;
             }
@@ -725,7 +743,13 @@ impl PlaylistEditor {
                     })
                 })
                 .into_any_element(),
-            Recognition::Problem(problem) => ImportTrouble::new(problem).into_any_element(),
+            Recognition::Problem(problem) => ImportTrouble::new(problem)
+                .when(chosen, |trouble| {
+                    trouble.on_clear(move |_, cx| {
+                        editor.update(cx, |this, cx| this.clear_file(cx)).ok();
+                    })
+                })
+                .into_any_element(),
         };
         Some(div().child(card))
     }
