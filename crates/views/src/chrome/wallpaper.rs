@@ -175,6 +175,12 @@ fn read(path: &Path, room: (u32, u32)) -> Result<RenderImage, ImageCacheError> {
 /// such as a folder, a pipe or a device, is refused before it is read. On Windows a network or
 /// device path is refused before the file system is touched at all.
 fn bytes(path: &Path, limit: u64) -> Result<Vec<u8>, ImageCacheError> {
+    // The picker can return a native path that the settings file cannot represent.
+    if path.to_str().is_none() {
+        return Err(ImageCacheError::Asset(
+            "the image path cannot be saved as text".into(),
+        ));
+    }
     let file = open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -326,6 +332,19 @@ mod tests {
         fs::write(&path, [7; 16]).unwrap();
         assert_eq!(bytes(&path, 16).unwrap(), [7; 16]);
         assert!(bytes(&path, 15).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_readable_image_with_a_non_utf8_path_is_refused_before_decode() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"sky\xff.png"));
+        fs::write(&path, [7; 16]).unwrap();
+        assert!(bytes(&path, 16).is_err());
     }
 
     #[test]

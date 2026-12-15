@@ -3335,6 +3335,10 @@ impl AppSettings {
     /// had no image starts at `ui::WALLPAPER_TRANSPARENCY`, wherever the slider was left the last
     /// time one was shown. Swapping one image for another keeps the slider where it is.
     pub fn set_background_image(&mut self, image: Option<PathBuf>, cx: &mut Context<Self>) {
+        // An unrepresentable path would also prevent unrelated preferences from saving.
+        if image.as_ref().is_some_and(|path| path.to_str().is_none()) {
+            return;
+        }
         let appearance = &mut self.values.appearance;
         if image.is_some() && appearance.background_image.is_none() {
             appearance.background_image_transparency = ui::WALLPAPER_TRANSPARENCY;
@@ -5043,6 +5047,40 @@ server_side_decorations = true
         let disk = settings.disk.clone();
         settings.took_up_change(&mut lock(&disk));
         assert_ne!(started, settings.background_selection());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[gpui::test]
+    fn an_unrepresentable_background_path_does_not_block_later_saves(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        #[cfg(unix)]
+        let invalid = {
+            use std::os::unix::ffi::OsStrExt as _;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"sky\xff.png"))
+        };
+        #[cfg(windows)]
+        let invalid = {
+            use std::os::windows::ffi::OsStringExt as _;
+            PathBuf::from(std::ffi::OsString::from_wide(&[0xd800]))
+        };
+        assert!(invalid.to_str().is_none());
+        let root = tempfile::tempdir().unwrap();
+        let settings = cx.new(|_| first_launch(&root));
+        let gapless = settings.update(cx, |settings, cx| {
+            settings.set_background_image(Some(PathBuf::from("prior.png")), cx);
+            settings.set_background_image(Some(invalid), cx);
+            assert_eq!(settings.background_image(), Some(Path::new("prior.png")));
+            let next = !settings.gapless();
+            settings.set_gapless(next, cx);
+            assert!(matches!(settings.save_now(cx), SettingsSave::Complete));
+            next
+        });
+        let restored = first_launch(&root);
+        assert_eq!(restored.background_image(), Some(Path::new("prior.png")));
+        assert_eq!(restored.gapless(), gapless);
     }
 
     #[gpui::test]
