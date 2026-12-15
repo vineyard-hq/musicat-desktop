@@ -316,7 +316,8 @@ impl Render for SettingsModal {
                     )
                     .child(body),
             )
-            .on_dismiss(cx.listener(|this, _, window, cx| {
+            .on_dismiss(cx.listener(|this, _, _, cx| dismiss(&this.view, &this.equalizer, cx)))
+            .on_escape(cx.listener(|this, _, window, cx| {
                 // The modal intercepts Escape before the field's own form can handle it.
                 // Leave the keyboard in Settings when cancelling a numeric or address edit.
                 match router::trail(cx).read(cx).current() {
