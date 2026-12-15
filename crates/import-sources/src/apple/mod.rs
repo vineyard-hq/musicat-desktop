@@ -303,14 +303,15 @@ impl AppleMusic {
                     true => (read, Some(why)),
                     false => (page.rows, None),
                 };
+                // a throttle is waited out unless the page shows it holds the whole list
+                if let Some(limited @ RetrieveError::RateLimited { .. }) = refused
+                    && page.total.is_none_or(|total| rows.len() < total as usize)
+                {
+                    return Err(limited);
+                }
                 // a page that states no count cannot show whether its rows are all of them
                 if page.total.is_none() {
                     return Err(RetrieveError::Changed);
-                }
-                if let Some(limited @ RetrieveError::RateLimited { .. }) = refused
-                    && page.total.is_some_and(|total| rows.len() < total as usize)
-                {
-                    return Err(limited);
                 }
                 Ok(retrieved(
                     page.name,
@@ -606,34 +607,39 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_throttled_replacement_token_is_waited_out() {
         // the cached token is turned away, and the request for another is throttled, while the
-        // public page lists 3 of 4
-        let scripts = Arc::new(Mutex::new(0));
-        let apple = AppleMusic {
-            http: Http::fake(move |request| {
-                let url = request.url.as_str();
-                if url.starts_with(SITE) && url.ends_with(".js") {
-                    let mut asked = scripts.lock().unwrap();
-                    *asked += 1;
-                    return match *asked {
-                        1 => reply(200, &fixture("script.js")),
-                        _ => reply(429, ""),
-                    };
-                }
-                if url.starts_with(SITE) {
-                    return reply(200, &fixture("page_playlist.html"));
-                }
-                reply(401, "")
-            }),
-            token: Mutex::new(None),
-        };
-        let read = apple
-            .retrieve(&playlist(), &AtomicBool::new(false))
-            .await
-            .err();
-        assert!(
-            matches!(read, Some(RetrieveError::RateLimited { .. })),
-            "{read:?}"
-        );
+        // public page lists 3 of 4, or 3 with no count at all
+        let page = fixture("page_playlist.html");
+        let uncounted = page.replace(", \"trackCount\": 4", "");
+        assert_ne!(page, uncounted);
+        for page in [page, uncounted] {
+            let scripts = Arc::new(Mutex::new(0));
+            let apple = AppleMusic {
+                http: Http::fake(move |request| {
+                    let url = request.url.as_str();
+                    if url.starts_with(SITE) && url.ends_with(".js") {
+                        let mut asked = scripts.lock().unwrap();
+                        *asked += 1;
+                        return match *asked {
+                            1 => reply(200, &fixture("script.js")),
+                            _ => reply(429, ""),
+                        };
+                    }
+                    if url.starts_with(SITE) {
+                        return reply(200, &page);
+                    }
+                    reply(401, "")
+                }),
+                token: Mutex::new(None),
+            };
+            let read = apple
+                .retrieve(&playlist(), &AtomicBool::new(false))
+                .await
+                .err();
+            assert!(
+                matches!(read, Some(RetrieveError::RateLimited { .. })),
+                "{read:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
