@@ -45,6 +45,9 @@ pub struct ToastAction {
     pub target: Option<Target>,
     /// The web page the button opens in the browser after the handler has run.
     pub url: Option<SharedString>,
+    /// Whether the button does nothing but open `target`, so it can be left out while that page
+    /// is the one on screen.
+    pub only_opens: bool,
     run: Run,
 }
 
@@ -54,6 +57,7 @@ impl ToastAction {
             key: key.into(),
             target: None,
             url: None,
+            only_opens: false,
             run: Rc::new(run),
         }
     }
@@ -194,6 +198,7 @@ impl Toast {
     pub fn open(mut self, key: impl Into<SharedString>, target: Target) -> Self {
         let mut action = ToastAction::new(key, |_| {});
         action.target = Some(target);
+        action.only_opens = true;
         self.action = Some(action);
         self
     }
@@ -203,6 +208,7 @@ impl Toast {
     pub fn open_beside(mut self, key: impl Into<SharedString>, target: Target) -> Self {
         let mut cancel = ToastAction::new(key, |_| {});
         cancel.target = Some(target);
+        cancel.only_opens = true;
         self.cancel = Some(cancel);
         self
     }

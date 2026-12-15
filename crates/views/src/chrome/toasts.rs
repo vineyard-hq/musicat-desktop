@@ -11,7 +11,7 @@ use gpui::{
     px,
 };
 use router::{Destination, SettingsPage, navigate};
-use state::{Outcome, Target, Toasts};
+use state::{Outcome, Target, ToastAction, Toasts};
 use ui::{ActiveTheme as _, Springs, Sprung, Toast};
 
 /// The toast width in multiples of the font size.
@@ -219,6 +219,9 @@ impl ToastStack {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let toasts = Toasts::entity(cx);
         cx.observe(&toasts, |_, _, cx| cx.notify()).detach();
+        // a button that opens a page comes and goes as that page is left or reached
+        cx.observe(&router::trail(cx), |_, _, cx| cx.notify())
+            .detach();
         if cx.try_global::<Raised>().is_none() {
             cx.set_global(Raised::default());
         }
@@ -501,6 +504,16 @@ impl ToastStack {
             args.set(*name, i18n::Value::value(*value));
         }
         let message = i18n::lookup(&toast.key, Some(&args));
+        // a button that only opens the page on screen has nowhere to go, so it is left out
+        let here = router::trail(cx).read(cx).current();
+        let action = toast
+            .action
+            .clone()
+            .filter(|action| !leads_here(action, &here));
+        let cancel = toast
+            .cancel
+            .clone()
+            .filter(|cancel| !leads_here(cancel, &here));
         let swiped = self.swipe.as_ref().filter(|swipe| swipe.id == id);
         let (sway, drop) = match swiped {
             Some(swipe) => (swipe.offset.x / px(1.), swipe.offset.y / px(1.)),
@@ -538,7 +551,7 @@ impl ToastStack {
             // only an action that opens a web page wears the arrow out; one that goes somewhere
             // in the app reads as a plain button
             .when_some(
-                toast.action.as_ref().filter(|action| action.url.is_some()),
+                action.as_ref().filter(|action| action.url.is_some()),
                 |card, _| card.action_icon("icons/square-arrow-out-up-right.svg"),
             )
             .map(|card| match toast.outcome {
@@ -576,10 +589,10 @@ impl ToastStack {
             return card
                 .inert()
                 .on_dismiss(|_, _, _| {})
-                .when_some(toast.cancel.clone(), |card, cancel| {
+                .when_some(cancel, |card, cancel| {
                     card.cancel(i18n::lookup(&cancel.key, Some(&args)), |_, _, _| {})
                 })
-                .when_some(toast.action.clone(), |card, action| {
+                .when_some(action, |card, action| {
                     card.action(i18n::lookup(&action.key, Some(&args)), |_, _, _| {})
                 });
         }
@@ -597,7 +610,7 @@ impl ToastStack {
             .when_some(toast.target.clone().map(destination), |card, dest| {
                 card.on_open(move |_, cx| navigate(dest.clone(), cx))
             });
-        let card = match toast.cancel.clone() {
+        let card = match cancel {
             Some(cancel) => {
                 let toasts = toasts.clone();
                 card.cancel(i18n::lookup(&cancel.key, Some(&args)), move |_, _, cx| {
@@ -610,7 +623,7 @@ impl ToastStack {
             }
             None => card,
         };
-        match toast.action.clone() {
+        match action {
             Some(action) => card.action(i18n::lookup(&action.key, Some(&args)), move |_, _, cx| {
                 action.run(cx);
                 match action.target.clone() {
@@ -892,6 +905,15 @@ fn thrown(trail: &[(Instant, Point<Pixels>)], now: Instant) -> Point<f32> {
 fn damped(moved: Pixels) -> Pixels {
     let distance = moved / px(1.);
     px(distance / (1.5 + distance.abs() / 20.))
+}
+
+/// Whether `action` does nothing but open `here`, the page already on screen.
+fn leads_here(action: &ToastAction, here: &Destination) -> bool {
+    action.only_opens
+        && match action.target.clone() {
+            None | Some(Target::Search(_)) => false,
+            Some(target) => destination(target) == *here,
+        }
 }
 
 fn destination(target: Target) -> Destination {
