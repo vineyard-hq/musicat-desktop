@@ -22,10 +22,11 @@
 pub mod mp3;
 pub mod ogg;
 
+use std::cell::Cell;
 use std::io::{Read, Seek};
 use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
@@ -44,6 +45,10 @@ use crate::stream::{self, Body, Plain, Reader, Spool, Stream};
 const RETRY_WINDOW: Duration = Duration::from_secs(45);
 const FIRST_WAIT: Duration = Duration::from_millis(500);
 const LONGEST_WAIT: Duration = Duration::from_secs(8);
+/// How many bytes a download has to bring after a failure before the next failure gets a fresh
+/// [`RETRY_WINDOW`], so a server that answers every request with a byte or two cannot keep a
+/// download asking for ever.
+const PROGRESS: u64 = 64 * 1024;
 
 /// How long a media request may take to connect, and how long it may wait between two reads.
 /// Both sit well under the patience of a reader waiting at the end of the download, so a stalled
@@ -123,8 +128,14 @@ pub struct Resuming {
     until: Option<u64>,
     /// How many bytes this download carries, when the server said.
     total: Option<u64>,
-    /// The whole file's length, which every answer has to match once it is known.
+    /// The whole file's length, which every answer has to match once it is known. A ranged
+    /// answer that does not say it never unsets it.
     size: Option<u64>,
+    /// The waits since the last failure that was followed by [`PROGRESS`], shared by every
+    /// request and response until then.
+    retry: Option<Backoff>,
+    /// How many bytes have arrived since the last failure.
+    progress: u64,
 }
 
 /// What a loaded track keeps so a seek past its download can start another download of the
@@ -196,7 +207,8 @@ pub struct Span {
 pub struct Backoff {
     /// The subsystem the waits log as.
     name: &'static str,
-    since: Instant,
+    /// The first ask, on tokio's clock so a test can run the window out.
+    since: tokio::time::Instant,
     wait: Duration,
 }
 
@@ -256,6 +268,8 @@ impl Resuming {
             until: None,
             total: None,
             size: None,
+            retry: None,
+            progress: 0,
         }
     }
 
@@ -281,22 +295,21 @@ impl Resuming {
     /// says how long the download and the file are.
     async fn connect(&mut self) -> Result<()> {
         let name = self.address.name;
-        let mut backoff = Backoff::new(name);
         loop {
             match self.request().await {
                 Ok((response, ranged, until)) => {
                     if self.received == 0 {
-                        self.size = match ranged {
+                        let answered = match ranged {
                             true => content_range(&response).and_then(|(_, size)| size),
                             false => response.content_length(),
                         };
+                        self.size = answered.or(self.size);
                         // A server may answer a range with less than the rest of the file, which
                         // is then asked for again from where it stopped rather than taken as the
-                        // end of the track.
-                        self.total = match (ranged, self.size) {
-                            (true, Some(size)) => Some(size.saturating_sub(self.from)),
-                            (true, None) if self.address.cap.is_some() => None,
-                            _ => response.content_length(),
+                        // end of the track. `request` takes a range only once the size is known.
+                        self.total = match ranged {
+                            true => self.size.map(|size| size.saturating_sub(self.from)),
+                            false => response.content_length(),
                         };
                     }
                     self.until = until;
@@ -316,10 +329,21 @@ impl Resuming {
                     self.address.url = url;
                     self.address.headers.extend(headers);
                 }
-                Err(Failure::Passing(error)) => backoff.wait(error).await?,
+                Err(Failure::Passing(error)) => self.failed(error).await?,
                 Err(Failure::Final(error)) => return Err(error),
             }
         }
+    }
+
+    /// Waits before asking again after `error`, or hands it back once the asks since the last
+    /// real progress have used up their [`RETRY_WINDOW`].
+    async fn failed(&mut self, error: anyhow::Error) -> Result<()> {
+        self.progress = 0;
+        let name = self.address.name;
+        self.retry
+            .get_or_insert_with(|| Backoff::new(name))
+            .wait(error)
+            .await
     }
 
     /// One request from the first byte not yet received. It answers the response, whether it
@@ -353,15 +377,17 @@ impl Resuming {
                 _ => anyhow!("the {name} file server cannot start a download part way"),
             }));
         }
+        // A range whose end nobody knows cannot be told from one cut short, so the file's size
+        // has to come from this answer or one before it, and an answer that names another size
+        // is another file.
         let answered = content_range(&response);
-        if self.address.cap.is_some() && answered.is_none_or(|(_, size)| size.is_none()) {
+        if answered.is_some_and(|(_, size)| size.is_none()) && self.size.is_none() {
             return Err(Failure::Final(anyhow!(
                 "the {name} file server does not say how long the file is"
             )));
         }
         let lines_up = answered.is_some_and(|(start, size)| {
-            let unsaid = self.received == 0 && size.is_none();
-            start == at && (unsaid || self.size.is_none() || size == self.size)
+            start == at && (size.is_none() || self.size.is_none() || size == self.size)
         });
         match lines_up {
             true => Ok((response, true, until)),
@@ -375,8 +401,11 @@ impl Resuming {
 impl stream::Source for Resuming {
     async fn chunk(&mut self) -> Result<Option<Bytes>> {
         let name = self.address.name;
-        let mut backoff = Backoff::new(name);
         loop {
+            if self.total.is_some_and(|total| self.received >= total) {
+                self.response = None;
+                return Ok(None);
+            }
             let Some(response) = &mut self.response else {
                 self.connect()
                     .await
@@ -384,15 +413,23 @@ impl stream::Source for Resuming {
                 continue;
             };
             let error = match response.chunk().await {
-                Ok(Some(chunk)) => {
+                Ok(Some(mut chunk)) => {
+                    // Bytes past the end of the file are no part of it.
+                    if let Some(total) = self.total {
+                        chunk.truncate(chunk.len().min((total - self.received) as usize));
+                    }
                     self.received += chunk.len() as u64;
+                    self.progress += chunk.len() as u64;
+                    if self.progress >= PROGRESS {
+                        self.retry = None;
+                    }
                     return Ok(Some(chunk));
                 }
+                // A response the server ends is the end of the download only once the bytes
+                // reach the known total. Short of it, or of the capped range, it is asked again.
                 Ok(None) => match (self.total, self.until) {
-                    (Some(total), _) if self.received >= total => return Ok(None),
-                    (_, Some(until)) if self.from + self.received == until => {
+                    (_, Some(until)) if self.from + self.received >= until => {
                         self.response = None;
-                        backoff = Backoff::new(name);
                         continue;
                     }
                     (Some(total), _) => {
@@ -401,13 +438,13 @@ impl stream::Source for Resuming {
                             total - self.received
                         )
                     }
+                    // Only a whole-file response that never said its length gets here.
                     (None, _) => return Ok(None),
                 },
                 Err(error) => error.without_url().into(),
             };
             self.response = None;
-            backoff
-                .wait(error)
+            self.failed(error)
                 .await
                 .with_context(|| format!("cannot stream the {name} track"))?;
         }
@@ -684,25 +721,35 @@ impl<B: Body> File<B> {
             // a seek into a track already downloaded is entered as well.
             Kind::Mp3(layout) => {
                 let frame = layout.entry(at)?;
-                // The walk reads on to the target, so the lead frames are checked too.
+                // The frames from the entry to the target feed the decoder's reservoir, so the
+                // walk and the landing check both read on to the target.
                 let through = frame + layout.lead();
-                let decoder = match self.place(main, &layout, frame, through) {
-                    mp3::Place::Found { mark, hops, until } => {
-                        let window = usize::try_from(until - mark).ok()?;
-                        let hop = |bytes: &[u8]| mp3::hop(bytes, hops);
-                        self.reach
-                            .synced(main, layout.head, mark, window, hop, open)?
+                if !self.trusts(main, &layout, frame, through) {
+                    return None;
+                }
+                let contradicted = Cell::new(false);
+                let land = |bytes: &[u8]| match layout.land(bytes, frame, through) {
+                    mp3::Landing::At(at) => Some(at),
+                    mp3::Landing::Contradicts => {
+                        contradicted.set(true);
+                        None
                     }
-                    mp3::Place::Expected => {
-                        let from = layout.byte(frame) - 1;
-                        let sync = |bytes: &[u8]| layout.sync(bytes);
-                        self.reach
-                            .synced(main, layout.head, from, layout.window(), sync, open)?
-                    }
-                    mp3::Place::Unknown => return None,
+                    mp3::Landing::Short => None,
                 };
+                let from = layout.byte(frame) - 1;
+                let window = layout.window(frame, through);
+                let decoder = self
+                    .reach
+                    .synced(main, layout.head, from, window, land, open);
+                if contradicted.get() {
+                    log::info!(
+                        "playback: the {} track is not constant bitrate, so seeks decode from the top",
+                        self.reach.name
+                    );
+                    lock(&self.frames).contradict();
+                }
                 return Some(Entry {
-                    decoder,
+                    decoder: decoder?,
                     start: layout.time(frame),
                     end: layout.end(),
                 });
@@ -722,16 +769,10 @@ impl<B: Body> File<B> {
 }
 
 impl<B: Body> File<B> {
-    /// Where frame `frame` of the MP3 laid out as `layout` is, after walking the frames the main
-    /// download holds as far as frame `through`, a chunk at a time so the download is never held
-    /// up for long.
-    fn place(
-        &self,
-        main: &Stream<B>,
-        layout: &mp3::Layout,
-        frame: u64,
-        through: u64,
-    ) -> mp3::Place {
+    /// Whether a seek may enter frame `frame` of the MP3 laid out as `layout` by its arithmetic,
+    /// after walking the frames the main download holds as far as frame `through`, a chunk at a
+    /// time so the download is never held up for long.
+    fn trusts(&self, main: &Stream<B>, layout: &mp3::Layout, frame: u64, through: u64) -> bool {
         let mut index = lock(&self.frames);
         while let Some(start) = index.resume(through) {
             // A newer seek has taken over; the walk so far is kept for the next one.
@@ -754,7 +795,7 @@ impl<B: Body> File<B> {
                 break;
             }
         }
-        index.place(layout, frame)
+        index.trusts(layout, frame)
     }
 }
 
@@ -783,7 +824,7 @@ impl Backoff {
     pub fn new(name: &'static str) -> Self {
         Self {
             name,
-            since: Instant::now(),
+            since: tokio::time::Instant::now(),
             wait: FIRST_WAIT,
         }
     }
@@ -947,6 +988,7 @@ fn spool(bytes: &[u8]) -> Spool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::Instant;
 
     /// A FLAC header with one 34-byte STREAMINFO block and a last 4-byte padding block.
     fn flac() -> Vec<u8> {
@@ -2020,17 +2062,88 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_short_range_is_asked_again_for_the_rest() {
+    #[test]
+    fn a_frame_a_seek_lands_on_that_is_not_the_layouts_stops_every_later_seek() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // At 48 kHz, 128 kbit/s with one frame at 256 at frame 1200, which pushes every frame
+        // after it a frame along, and two at 64 at frame 1500, which bring them back.
+        let count = 1800;
+        let mut file = vec![0xff, 0xfb, 0x94, 0x00];
+        file.resize(4 + 32, 0);
+        file.extend(b"Info");
+        file.extend(0x03u32.to_be_bytes());
+        file.extend((count as u32).to_be_bytes());
+        file.extend(((count + 1) as u32 * 384).to_be_bytes());
+        file.resize(384, 0);
+        file.extend(mp3_frames([0xff, 0xfb, 0x94, 0x00], 384, 1200));
+        file.extend(mp3_frames([0xff, 0xfb, 0xd4, 0x00], 768, 1));
+        file.extend(mp3_frames([0xff, 0xfb, 0x94, 0x00], 384, 299));
+        file.extend(mp3_frames([0xff, 0xfb, 0x54, 0x00], 192, 2));
+        file.extend(mp3_frames([0xff, 0xfb, 0x94, 0x00], 384, 298));
+        assert_eq!(file.len(), (count + 1) * 384);
+        let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 48_000.0);
+        let Some(Kind::Mp3(layout)) = Kind::detect(&spool(&file)) else {
+            panic!("the file passes for constant");
+        };
+        let open = |reader| forward("test", reader);
+        let swapped = layout.time(1203) + Duration::from_millis(10);
+        assert_eq!(layout.entry(swapped), Some(1200));
+        let shifted = layout.time(1450) + Duration::from_millis(10);
+
+        // The main download holds the first 700 frames, and one range runs from the swapped
+        // frame to the end. A frame a frame along looks like the layout's, so the second seek
+        // alone would enter a frame early.
+        let main = Stream::manual(Plain, Some(file.len() as u64));
+        main.push(&file[..701 * 384]);
+        let from = layout.byte(1200) - 1;
+        let seeded = |reach: &Reach<Plain>| {
+            *lock(&reach.ahead) = Some(Ahead {
+                stream: seeded_ahead(&file, layout.head, from),
+                head: layout.head,
+                from,
+            });
+        };
+
+        let (reach, _) = counting_reach(&runtime);
+        seeded(&reach);
+        let alone = File::detect(&main, reach).unwrap();
+        assert!(
+            alone.enter(&main, duration, shifted, open).is_some(),
+            "nothing it reads shows the shift"
+        );
+
+        let (reach, _) = counting_reach(&runtime);
+        seeded(&reach);
+        let landed = File::detect(&main, reach).unwrap();
+        assert!(landed.enter(&main, duration, swapped, open).is_none());
+        assert!(
+            landed.enter(&main, duration, shifted, open).is_none(),
+            "the swapped frame shows the file is not constant"
+        );
+        assert!(
+            landed
+                .enter(&main, duration, layout.time(300), open)
+                .is_none(),
+            "not even where the main download walked"
+        );
+    }
+
+    /// How a test server answers a range request for byte `start` of a file of `size` bytes:
+    /// the `Content-Range` it names, and the bytes it sends from `start`.
+    type Answer = fn(usize, usize) -> (String, std::ops::Range<usize>);
+
+    /// Serves `file` on a local port, answering every range request as `answer` says, and
+    /// counts the requests.
+    async fn serve(file: Vec<u8>, answer: Answer) -> (String, Arc<AtomicUsize>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        use crate::stream::Source as _;
-
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let file: Vec<u8> = (0..5000u32).map(|byte| (byte % 251) as u8).collect();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/track", listener.local_addr().unwrap());
-        let served = file.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
@@ -2045,6 +2158,7 @@ mod tests {
                     }
                     request.extend_from_slice(&buffer[..read]);
                 }
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
                 let request = String::from_utf8_lossy(&request).to_lowercase();
                 let start: usize = request
                     .split("range: bytes=")
@@ -2052,31 +2166,100 @@ mod tests {
                     .and_then(|range| range.split('-').next())
                     .and_then(|start| start.parse().ok())
                     .unwrap();
-                // The first answer stops 100 bytes in, as a short 206 does.
-                let end = match start {
-                    1000 => 1100,
-                    _ => served.len(),
-                };
+                let (range, sent) = answer(start, file.len());
                 let head = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\n\
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: {range}\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    end - 1,
-                    served.len(),
-                    end - start
+                    sent.len(),
                 );
                 socket.write_all(head.as_bytes()).await.unwrap();
-                socket.write_all(&served[start..end]).await.unwrap();
+                socket.write_all(&file[sent]).await.unwrap();
                 socket.shutdown().await.ok();
             }
         });
+        (url, requests)
+    }
 
-        let address = Address::new("test", reqwest::Client::new(), url);
-        let mut download = Resuming::new(address, 1000);
+    /// Every byte `download` brings, or the error it ends with.
+    async fn download_all(download: &mut Resuming) -> Result<Vec<u8>> {
+        use crate::stream::Source as _;
+
         let mut received = Vec::new();
-        while let Some(chunk) = download.chunk().await.unwrap() {
+        while let Some(chunk) = download.chunk().await? {
             received.extend_from_slice(&chunk);
         }
-        assert_eq!(received, file[1000..]);
+        Ok(received)
+    }
+
+    /// A file whose bytes each say where they are, nearly.
+    fn numbered(size: u32) -> Vec<u8> {
+        (0..size).map(|byte| (byte % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn a_short_range_is_asked_again_for_the_rest() {
+        let file = numbered(5000);
+        // The first answer stops 100 bytes in, as a short 206 does.
+        let (url, _) = serve(file.clone(), |start, size| {
+            let end = match start {
+                1000 => 1100,
+                _ => size,
+            };
+            (format!("bytes {start}-{}/{size}", end - 1), start..end)
+        })
+        .await;
+        let address = Address::new("test", reqwest::Client::new(), url);
+        let mut download = Resuming::new(address, 1000);
+        assert_eq!(download_all(&mut download).await.unwrap(), file[1000..]);
+    }
+
+    #[tokio::test]
+    async fn a_range_that_hides_the_size_never_unsets_it_or_ends_the_file_early() {
+        let file = numbered(5000);
+        // The first answer names no size and stops 100 bytes in.
+        let (url, _) = serve(file.clone(), |start, size| match start {
+            1000 => ("bytes 1000-1099/*".into(), 1000..1100),
+            _ => (format!("bytes {start}-{}/{size}", size - 1), start..size),
+        })
+        .await;
+        let address = Address::new("test", reqwest::Client::new(), url.clone());
+        let mut download = Resuming::new(address, 1000);
+        download.size = Some(5000);
+        assert_eq!(download_all(&mut download).await.unwrap(), file[1000..]);
+
+        // With no size known from before, there is no telling where the file ends.
+        let address = Address::new("test", reqwest::Client::new(), url);
+        let mut download = Resuming::new(address, 1000);
+        assert!(download_all(&mut download).await.is_err());
+
+        // Bytes sent past the size the server named are not taken as the file's.
+        let (url, _) = serve(numbered(5200), |start, _| {
+            (format!("bytes {start}-4999/5000"), start..5200)
+        })
+        .await;
+        let address = Address::new("test", reqwest::Client::new(), url);
+        let mut download = Resuming::new(address, 1000);
+        assert_eq!(download_all(&mut download).await.unwrap(), file[1000..]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_range_answered_a_byte_at_a_time_runs_out_its_retries() {
+        // Every answer names the rest of the file and sends one byte of it.
+        let (url, requests) = serve(numbered(5000), |start, size| {
+            (
+                format!("bytes {start}-{}/{size}", size - 1),
+                start..start + 1,
+            )
+        })
+        .await;
+        let address = Address::new("test", reqwest::Client::new(), url);
+        let mut download = Resuming::new(address, 1000);
+        let ended = tokio::time::timeout(Duration::from_secs(600), download_all(&mut download))
+            .await
+            .expect("the download gives up within its retry window");
+        assert!(ended.is_err());
+        let asked = requests.load(AtomicOrdering::SeqCst);
+        assert!(asked <= 12, "asked {asked} times");
     }
 
     #[tokio::test]

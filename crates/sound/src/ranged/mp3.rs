@@ -41,10 +41,6 @@ const RESERVOIR: [usize; 2] = [511, 255];
 /// of the polyphase filterbank.
 const SETTLING: u64 = 2;
 
-/// Every how many frames an [`Index`] keeps where a frame starts. Finding any other frame
-/// reads the headers from the mark before it on.
-const STRIDE: u64 = 64;
-
 /// Where in a frame Symphonia looks for a VBRI tag, and the end of its id.
 const VBRI: std::ops::Range<usize> = 36..40;
 
@@ -97,41 +93,35 @@ pub struct Layout {
     samples: Option<u64>,
 }
 
-/// The frames a walk from the first audio frame has found, one header after another, which
-/// places each of them exactly. It grows as the download does, and stops for good at anything
-/// that is not a frame of the stream. A frame that is not the layout's, by its bitrate or its
-/// framing or where it starts, shows the file is not constant after all: the bit reservoir and
-/// the arithmetic both rest on that, so from then on no seek in the file is entered part way.
+/// What a walk of the main download's frame headers from the first audio frame has found, and
+/// whether the file has shown it is not constant. The walk grows as the download does and stops
+/// for good at anything that is not a frame of the stream. A frame that is not the layout's, by
+/// its bitrate or its framing or where it starts, seen by the walk or where a seek lands,
+/// contradicts the layout: the bit reservoir and the arithmetic both rest on it, so from then on
+/// no seek in the file is entered part way.
 #[derive(Debug, Default)]
 pub struct Index {
-    /// Where every [`STRIDE`]th frame starts, from the first.
-    marks: Vec<u64>,
     /// The first frame whose header the walk has not read.
     next: u64,
     /// Where frame `next` starts.
     at: u64,
-    /// The end of the last header the walk read.
-    read: u64,
     /// Whether the walk met something other than a frame of the stream, past which it never
     /// goes.
     stopped: bool,
-    /// Whether the walk met a frame that contradicts the layout.
+    /// Whether any frame seen of the file contradicts the layout.
     contradicted: bool,
 }
 
-/// Where an [`Index`] puts a frame.
+/// What a seek finds where the arithmetic puts the frame it enters on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Place {
-    /// Found by the walk: `hops` frames on from the frame starting at byte `mark`, with every
-    /// header on the way ending by byte `until`, which has arrived and is no further than those
-    /// hops can take. Every frame the walk read up to the target was the layout's; the lead
-    /// frames past the download are taken to be, as the Info tag says.
-    Found { mark: u64, hops: u64, until: u64 },
-    /// Past where the download has got to, along a walk that so far starts every frame where the
-    /// arithmetic puts it, so the arithmetic is taken for it.
-    Expected,
-    /// Past where the walk stopped, or anywhere in a file the walk has found not constant.
-    Unknown,
+pub enum Landing {
+    /// The entry frame starts this many bytes in, and it and every frame up to the target are
+    /// the layout's, each where the arithmetic puts it.
+    At(usize),
+    /// A frame there is not the layout's, or no frame is where one has to be.
+    Contradicts,
+    /// The bytes end before the frames the seek needs, as at the end of the file.
+    Short,
 }
 
 impl Header {
@@ -204,16 +194,6 @@ impl Header {
             MPEG1 => 1152,
             _ => 576,
         }
-    }
-
-    /// How long a frame of this stream can be at most: at the top bitrate of its version, padded.
-    fn longest(&self) -> u64 {
-        let top = u64::from(BITRATES[usize::from(self.version != MPEG1)][14]) * 1000;
-        let per_frame = match self.version {
-            MPEG1 => 144,
-            _ => 72,
-        };
-        per_frame * top / u64::from(self.rate) + 1
     }
 
     /// Whether the side information of the frame at the start of `frame` is all zeros, which
@@ -362,28 +342,52 @@ impl Layout {
         reservoir.div_ceil(main_data) as u64 + SETTLING.div_ceil(granules)
     }
 
-    /// How many bytes from one before a frame's arithmetic start [`Layout::sync`] needs: the
-    /// frame wherever its padding put it, and the header of the one after.
-    pub(crate) fn window(&self) -> usize {
-        self.frame.length + 8
+    /// How many bytes from one before frame `frame`'s arithmetic start [`Layout::land`] needs:
+    /// the frames up to `through`, each at most a padding byte longer than the layout's, and the
+    /// header of the one after.
+    pub(crate) fn window(&self, frame: u64, through: u64) -> usize {
+        (through - frame + 1) as usize * (self.frame.length + 1) + 8
     }
 
-    /// Where the frame is in `bytes`, which start one byte before where the arithmetic puts it:
-    /// at offset 0, 1 or 2, with this layout's header, and followed straight away by another.
-    /// `None` when no such frame is there, which means the file is not as constant as its Info
-    /// tag said and the seek has to count from the top.
-    pub(crate) fn sync(&self, bytes: &[u8]) -> Option<usize> {
-        (0..=2).find(|&at| {
-            let Some(frame) = bytes.get(at..).and_then(Header::parse) else {
-                return false;
+    /// Checks where a seek entering on frame `frame` for the target `through` lands, in `bytes`
+    /// that start one byte before where the arithmetic puts `frame`. Every frame from the entry
+    /// to the target has to be the layout's, untagged and within a byte of the arithmetic, and
+    /// the header after them too, since the decoder relies on the lead frames for its reservoir.
+    pub(crate) fn land(&self, bytes: &[u8], frame: u64, through: u64) -> Landing {
+        let base = self.byte(frame) - 1;
+        let first = (0..=2).find(|&at| {
+            bytes
+                .get(at..)
+                .and_then(Header::parse)
+                .is_some_and(|found| found.same(&self.frame))
+        });
+        let Some(first) = first else {
+            return match bytes.len() >= 2 + 4 {
+                true => Landing::Contradicts,
+                false => Landing::Short,
             };
-            frame.same(&self.frame)
-                && frame.tagged(&bytes[at..]) == Some(false)
-                && bytes
-                    .get(at + frame.length..)
-                    .and_then(Header::parse)
-                    .is_some_and(|next| next.same(&self.frame))
-        })
+        };
+        let mut at = first;
+        for index in frame..=through + 1 {
+            let Some(rest) = bytes.get(at..).filter(|rest| rest.len() >= 4) else {
+                return Landing::Short;
+            };
+            let Some(found) = Header::parse(rest) else {
+                return Landing::Contradicts;
+            };
+            if !found.same(&self.frame) || (base + at as u64).abs_diff(self.byte(index)) > 1 {
+                return Landing::Contradicts;
+            }
+            if index > through {
+                break;
+            }
+            match found.tagged(rest) {
+                None => return Landing::Short,
+                Some(true) => return Landing::Contradicts,
+                Some(false) => at += found.length,
+            }
+        }
+        Landing::At(first)
     }
 }
 
@@ -391,10 +395,8 @@ impl Index {
     /// A walk that has yet to start, at the first audio frame of `layout`.
     pub fn new(layout: &Layout) -> Self {
         Self {
-            marks: vec![layout.head as u64],
             next: 0,
             at: layout.head as u64,
-            read: layout.head as u64,
             stopped: false,
             contradicted: false,
         }
@@ -434,49 +436,28 @@ impl Index {
                 None => return,
                 Some(true) => self.stopped = true,
                 Some(false) => {
-                    self.read = self.at + 4;
                     self.at += found.length as u64;
                     self.next += 1;
-                    if self.next.is_multiple_of(STRIDE) {
-                        self.marks.push(self.at);
-                    }
                 }
             }
         }
     }
 
-    /// Where frame `frame` is, as far as the walk can tell. The arithmetic of `layout` is taken
-    /// past the walk only while every frame the walk found sits within a byte of it; the walk
-    /// cannot vouch for what has not arrived, so that rests on the Info tag being honest.
-    pub(crate) fn place(&self, layout: &Layout, frame: u64) -> Place {
-        if self.contradicted {
-            return Place::Unknown;
-        }
-        if frame < self.next {
-            let (mark, hops) = (self.marks[(frame / STRIDE) as usize], frame % STRIDE);
-            // The hops read at most this far, however far later seeks have walked the index.
-            let reach = mark + hops * layout.frame.longest() + 4;
-            return Place::Found {
-                mark,
-                hops,
-                until: self.read.min(reach),
-            };
-        }
-        match self.stopped || self.at.abs_diff(layout.byte(self.next)) > 1 {
-            true => Place::Unknown,
-            false => Place::Expected,
-        }
+    /// Whether a seek may enter on frame `frame` by the arithmetic of `layout`. Every frame the
+    /// walk found sits within a byte of it, so it holds for frames the walk passed. Past the walk
+    /// it is taken while the walk was not stopped, since the walk cannot vouch for what has not
+    /// arrived: that rests on the Info tag being honest, and on the check where the seek lands.
+    pub(crate) fn trusts(&self, layout: &Layout, frame: u64) -> bool {
+        !self.contradicted
+            && (frame < self.next
+                || (!self.stopped && self.at.abs_diff(layout.byte(self.next)) <= 1))
     }
-}
 
-/// Where the frame `hops` frames on from the one at the start of `bytes` starts, reading each
-/// header on the way. `None` when one of them is not there.
-pub(crate) fn hop(bytes: &[u8], hops: u64) -> Option<usize> {
-    let mut at = 0;
-    for _ in 0..hops {
-        at += Header::parse(bytes.get(at..)?)?.length;
+    /// Records a frame seen outside the walk that is not the layout's, which rules out every
+    /// later seek entering the file part way.
+    pub(crate) fn contradict(&mut self) {
+        self.contradicted = true;
     }
-    Some(at)
 }
 
 /// How long the ID3v2 tag at the start of `bytes` is, footer included, or zero when there is
@@ -703,9 +684,10 @@ pub(crate) mod tests {
         for (frame, &start) in starts.iter().enumerate().take(599).skip(1) {
             let byte = layout.byte(frame as u64) as usize;
             assert!(byte.abs_diff(start) <= 1, "frame {frame}");
+            let through = (frame as u64 + 3).min(597);
             assert_eq!(
-                layout.sync(&file[byte - 1..]),
-                Some(start + 1 - byte),
+                layout.land(&file[byte - 1..], frame as u64, through),
+                Landing::At(start + 1 - byte),
                 "frame {frame}"
             );
         }
@@ -771,20 +753,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_sync_refuses_a_frame_of_another_bitrate() {
-        let (mut file, starts) = cbr(600, 0, 0);
+    fn a_landing_refuses_any_frame_up_to_the_target_that_is_not_the_layouts() {
+        let (file, starts) = cbr(600, 0, 0);
         let layout = Layout::read(&crate::ranged::spool(&file)).unwrap();
         let byte = layout.byte(500) as usize;
-        file[starts[500] + 2] = 0xb2;
-        assert_eq!(layout.sync(&file[byte - 1..]), None);
-        assert_eq!(layout.sync(&[0u8; 2000]), None);
+        let land = |file: &[u8]| layout.land(&file[byte - 1..], 500, 503);
+        assert!(matches!(land(&file), Landing::At(_)));
+        assert_eq!(layout.land(&[0u8; 2000], 500, 503), Landing::Contradicts);
+        assert_eq!(
+            layout.land(&file[byte - 1..byte + 800], 500, 503),
+            Landing::Short,
+            "the bytes end before the target"
+        );
 
-        // A tag frame part way through, which Symphonia drops, is no frame to enter on.
-        let (mut joined, starts) = cbr(600, 0, 0);
-        let byte = layout.byte(300) as usize;
-        assert!(layout.sync(&joined[byte - 1..]).is_some());
-        joined[starts[300] + 36..starts[300] + 40].copy_from_slice(b"Info");
-        assert_eq!(layout.sync(&joined[byte - 1..]), None);
+        // The entry frame, a lead frame or the frame after the target at another bitrate.
+        for at in [500, 502, 504] {
+            let mut other = file.clone();
+            other[starts[at] + 2] = 0xb2;
+            assert_eq!(land(&other), Landing::Contradicts, "frame {at}");
+        }
+
+        // A lead frame three bytes short moves every frame after it off the arithmetic, though
+        // each is the layout's.
+        let mut shifted = file[..starts[502] + 4].to_vec();
+        shifted.extend(&file[starts[502] + 7..]);
+        assert_eq!(land(&shifted), Landing::Contradicts);
+
+        // A tag frame part way through, which Symphonia drops, is no frame to enter on or lead
+        // with.
+        for at in [500, 502] {
+            let mut joined = file.clone();
+            joined[starts[at] + 36..starts[at] + 40].copy_from_slice(b"Info");
+            assert_eq!(land(&joined), Landing::Contradicts, "frame {at}");
+        }
     }
 
     #[test]
@@ -796,15 +797,15 @@ pub(crate) mod tests {
         file[starts[120] + 36..starts[120] + 40].copy_from_slice(b"Info");
         let mut index = Index::new(&layout);
         walk_in_pieces(&mut index, &layout, &file, 1000, 299);
-        assert!(matches!(index.place(&layout, 119), Place::Found { .. }));
-        assert_eq!(index.place(&layout, 120), Place::Unknown);
-        assert_eq!(index.place(&layout, 200), Place::Unknown);
+        assert!(index.trusts(&layout, 119));
+        assert!(!index.trusts(&layout, 120));
+        assert!(!index.trusts(&layout, 200));
 
         // Side information that is not zeroed makes it an audio frame, which is counted.
         file[starts[120] + 5] = 0x10;
         let mut index = Index::new(&layout);
         walk_in_pieces(&mut index, &layout, &file, 1000, 299);
-        assert!(matches!(index.place(&layout, 200), Place::Found { .. }));
+        assert!(index.trusts(&layout, 200));
     }
 
     #[test]
@@ -855,39 +856,29 @@ pub(crate) mod tests {
         let mut index = Index::new(&layout);
         walk_in_pieces(&mut index, &layout, &file[..starts[200]], 1000, 299);
         for frame in [0, 1, 63, 64, 65, 150, 198] {
-            let Place::Found { mark, hops, until } = index.place(&layout, frame) else {
-                panic!("frame {frame} was walked past");
-            };
-            assert!(until as usize <= starts[200], "only what arrived");
-            let found = hop(&file[mark as usize..until as usize], hops).unwrap();
-            assert_eq!(
-                mark as usize + found,
-                starts[frame as usize],
-                "frame {frame}"
-            );
+            assert!(index.trusts(&layout, frame), "frame {frame}");
         }
-        assert_eq!(index.place(&layout, 250), Place::Expected);
-
-        // An early frame replays only its own hops, after a later seek has walked further.
-        let Place::Found { mark, until, .. } = index.place(&layout, 1) else {
-            panic!("frame 1 was walked past");
-        };
-        assert_eq!(mark as usize, starts[0]);
-        assert!((until as usize) < starts[3], "until {until}");
+        assert!(index.trusts(&layout, 250), "past the download");
 
         // Past junk where a frame should start the walk stops, and nothing beyond it is taken
         // on trust.
         file[starts[220]] = 0;
         walk_in_pieces(&mut index, &layout, &file, 1000, 299);
-        assert!(matches!(index.place(&layout, 219), Place::Found { .. }));
-        assert_eq!(index.place(&layout, 250), Place::Unknown);
+        assert!(index.trusts(&layout, 219));
+        assert!(!index.trusts(&layout, 250));
 
         // A frame of another stream shows the file is not constant at all.
         file[starts[220]] = 0xff;
         file[starts[220] + 1] = 0xf3;
         let mut index = Index::new(&layout);
         walk_in_pieces(&mut index, &layout, &file, 1000, 299);
-        assert_eq!(index.place(&layout, 219), Place::Unknown);
+        assert!(!index.trusts(&layout, 219));
+
+        // So does one a seek lands on, wherever it was found.
+        let mut index = Index::new(&layout);
+        walk_in_pieces(&mut index, &layout, &file[..starts[200]], 1000, 299);
+        index.contradict();
+        assert!(!index.trusts(&layout, 10));
     }
 
     #[test]
@@ -943,15 +934,7 @@ pub(crate) mod tests {
         let layout = Layout::read(&crate::ranged::spool(&file)).unwrap();
         let mut index = Index::new(&layout);
         walk_in_pieces(&mut index, &layout, &file[..384 * 640], 1000, 690);
-        assert_eq!(
-            index.place(&layout, 690),
-            Place::Unknown,
-            "past the download"
-        );
-        assert_eq!(
-            index.place(&layout, 10),
-            Place::Unknown,
-            "before the change"
-        );
+        assert!(!index.trusts(&layout, 690), "past the download");
+        assert!(!index.trusts(&layout, 10), "before the change");
     }
 }
