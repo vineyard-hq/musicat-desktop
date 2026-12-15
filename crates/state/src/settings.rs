@@ -920,6 +920,86 @@ enum SettingsSave {
     Retry(String),
 }
 
+/// What the app last read from or wrote to `settings.json`, shared with the writes that run on a
+/// background thread. A write holds the lock from its read to its rename, and so does a reload,
+/// so each compares against the one before it and the watcher never takes the app's own write for
+/// another program's.
+#[derive(Default)]
+struct Disk {
+    bytes: Option<Vec<u8>>,
+    /// The sequence number of the newest write that landed, so an older one still in flight never
+    /// replaces it.
+    written: u64,
+    /// How many times the app took up another program's change to the file, so a write staged
+    /// from the values before it never replaces it.
+    reloads: u64,
+}
+
+/// One write of `settings.json`, serialized on the UI thread and carried out wherever it runs.
+struct SettingsWrite {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    /// Orders this write among the others, newest highest.
+    sequence: u64,
+    /// [`Disk::reloads`] when the values were serialized.
+    reloads: u64,
+    disk: Arc<Mutex<Disk>>,
+}
+
+/// How a settings write went.
+enum Written {
+    /// It landed, or a newer write already had.
+    Done,
+    /// Another program changed the file, so it was left alone. `overridden` says the reload that
+    /// follows drops values the app meant to save.
+    Changed { overridden: bool },
+    /// It failed in a way that may pass if tried again.
+    Retry(String),
+}
+
+impl SettingsWrite {
+    /// Writes the file unless another program changed it since the app last saw it, or a newer
+    /// write already landed. Blocks on the file system, so it belongs off the UI thread.
+    fn run(self) -> Written {
+        let Some(parent) = self.path.parent() else {
+            return Written::Done;
+        };
+        if let Err(error) = fs::create_dir_all(parent) {
+            log::error!("settings: cannot create {}: {error}", parent.display());
+            return Written::Retry(error.to_string());
+        }
+        let mut disk = lock(&self.disk);
+        if disk.written > self.sequence || disk.reloads != self.reloads {
+            return Written::Done;
+        }
+        let current = match fs::read(&self.path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                log::warn!("settings: cannot read {}: {error}", self.path.display());
+                return Written::Retry(error.to_string());
+            }
+        };
+        if current != disk.bytes {
+            log::warn!(
+                "settings: not saving {}, file changed on disk",
+                self.path.display()
+            );
+            let overridden = current
+                .as_deref()
+                .is_some_and(|current| overrides(current, &self.bytes));
+            return Written::Changed { overridden };
+        }
+        if let Err(error) = save_settings(&self.path, &self.bytes, current.as_deref()) {
+            log::error!("settings: cannot write {}: {error:#}", self.path.display());
+            return Written::Retry(format!("{error:#}"));
+        }
+        disk.bytes = Some(self.bytes);
+        disk.written = self.sequence;
+        Written::Done
+    }
+}
+
 impl Default for Values {
     fn default() -> Self {
         Self {
@@ -1313,7 +1393,11 @@ pub struct AppSettings {
     writable: bool,
     /// What `settings.json` held when it was last read or written, so the watcher can tell our
     /// own writes from another program's.
-    disk: Option<Vec<u8>>,
+    disk: Arc<Mutex<Disk>>,
+    /// The sequence number the next settings write gets.
+    sequence: u64,
+    /// The UI thread's copy of [`Disk::reloads`], read when a write is staged.
+    reloads: u64,
     /// The line of the parse error while `settings.json` does not parse.
     broken: Option<usize>,
     /// The watch on the config folder. Dropping it ends the watch.
@@ -1404,7 +1488,13 @@ impl AppSettings {
             state_changed: false,
             watch: None,
             writable,
-            disk,
+            disk: Arc::new(Mutex::new(Disk {
+                bytes: disk,
+                written: 0,
+                reloads: 0,
+            })),
+            sequence: 0,
+            reloads: 0,
             broken,
             watcher: None,
             reload: None,
@@ -3188,7 +3278,14 @@ impl AppSettings {
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
             for attempt in 0..=SAVE_RETRIES {
-                let Ok(result) = this.update(cx, |this, cx| this.save_now(cx)) else {
+                let Ok(Some(write)) = this.update(cx, |this, _| this.stage_settings()) else {
+                    break;
+                };
+                let written = cx
+                    .background_executor()
+                    .spawn(async move { write.run() })
+                    .await;
+                let Ok(result) = this.update(cx, |this, cx| this.settled(written, cx)) else {
                     break;
                 };
                 let SettingsSave::Retry(error) = result else {
@@ -3274,55 +3371,55 @@ impl AppSettings {
         );
     }
 
-    /// Writes `settings.json` now, or logs why it cannot. A save skipped because another
-    /// program changed the file warns the user when the reload that follows drops their change.
+    /// Writes `settings.json` now on the calling thread, or logs why it cannot. Kept for the
+    /// save on quit and the few choices that must land before they return.
     fn save_now(&mut self, cx: &mut App) -> SettingsSave {
-        if !self.writable {
-            return SettingsSave::Complete;
-        }
-        let Some(parent) = self.path.parent() else {
+        let Some(write) = self.stage_settings() else {
             return SettingsSave::Complete;
         };
-        if let Err(error) = fs::create_dir_all(parent) {
-            log::error!("settings: cannot create {}: {error}", parent.display());
-            return SettingsSave::Retry(error.to_string());
-        }
+        let written = write.run();
+        self.settled(written, cx)
+    }
 
+    /// Serializes the values for a write of `settings.json`, or `None` while the file cannot be
+    /// written. Each write staged is newer than every one before it.
+    fn stage_settings(&mut self) -> Option<SettingsWrite> {
+        if !self.writable {
+            return None;
+        }
         let bytes = match serde_json::to_vec_pretty(&self.values) {
             Ok(bytes) => bytes,
             Err(error) => {
                 log::error!("settings: cannot serialize values: {error}");
-                return SettingsSave::Complete;
+                return None;
             }
         };
-        let current = match fs::read(&self.path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                log::warn!("settings: cannot read {}: {error}", self.path.display());
-                return SettingsSave::Retry(error.to_string());
+        self.sequence += 1;
+        Some(SettingsWrite {
+            path: self.path.clone(),
+            bytes,
+            sequence: self.sequence,
+            reloads: self.reloads,
+            disk: self.disk.clone(),
+        })
+    }
+
+    /// Applies how a write went. A save skipped because another program changed the file warns
+    /// the user when the reload that follows drops their change.
+    fn settled(&mut self, written: Written, cx: &mut App) -> SettingsSave {
+        match written {
+            Written::Done => {
+                self.failing = false;
+                SettingsSave::Complete
             }
-        };
-        if current != self.disk {
-            log::warn!(
-                "settings: not saving {}, file changed on disk",
-                self.path.display()
-            );
-            if current
-                .as_deref()
-                .is_some_and(|current| overrides(current, &bytes))
-            {
-                Toasts::show(Outcome::Warning, "toast-settings-overwritten", cx);
+            Written::Changed { overridden } => {
+                if overridden {
+                    Toasts::show(Outcome::Warning, "toast-settings-overwritten", cx);
+                }
+                SettingsSave::Complete
             }
-            return SettingsSave::Complete;
+            Written::Retry(error) => SettingsSave::Retry(error),
         }
-        if let Err(error) = save_settings(&self.path, &bytes, current.as_deref()) {
-            log::error!("settings: cannot write {}: {error:#}", self.path.display());
-            return SettingsSave::Retry(format!("{error:#}"));
-        }
-        self.disk = Some(bytes);
-        self.failing = false;
-        SettingsSave::Complete
     }
 
     /// Watches the config and themes folders for changes made by another program.
@@ -3495,16 +3592,21 @@ impl AppSettings {
 
     /// Accepts valid external settings, treats an empty file like a deletion, and protects
     /// nonempty broken files from app saves.
+    /// Holds the lock on what the app last saw on disk throughout, so a write of the app's own
+    /// that is still landing is never read halfway and taken for another program's.
     fn reload_settings(&mut self, cx: &mut Context<Self>) -> SettingsReload {
+        let disk = self.disk.clone();
+        let mut disk = lock(&disk);
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let changed = self.disk.is_some() || self.broken.is_some();
-                self.disk = None;
+                let changed = disk.bytes.is_some() || self.broken.is_some();
+                disk.bytes = None;
                 self.writable = true;
                 self.broken = None;
                 if changed {
                     self.save = None;
+                    self.took_up_change(&mut disk);
                 }
                 return SettingsReload::Unchanged;
             }
@@ -3513,15 +3615,18 @@ impl AppSettings {
                 return SettingsReload::Retry;
             }
         };
-        if self.disk.as_ref() == Some(&bytes) && self.broken.is_none() {
+        if disk.bytes.as_ref() == Some(&bytes) && self.broken.is_none() {
             self.writable = true;
             self.broken = None;
             return SettingsReload::Unchanged;
         }
         if empty_settings(&bytes) {
-            self.disk = Some(bytes);
+            // emptied like a deletion, so no write staged from before replaces it
+            disk.bytes = Some(bytes);
             self.writable = true;
             self.broken = None;
+            self.save = None;
+            self.took_up_change(&mut disk);
             return SettingsReload::Unchanged;
         }
         let values = match serde_json::from_slice::<Values>(json(&bytes)) {
@@ -3532,6 +3637,7 @@ impl AppSettings {
                 self.writable = false;
                 self.broken = Some(error.line());
                 self.save = None;
+                self.took_up_change(&mut disk);
                 if newly_broken {
                     self.report_broken(cx);
                 }
@@ -3541,12 +3647,21 @@ impl AppSettings {
 
         log::info!("settings: reloaded {}", self.path.display());
         let previous = std::mem::replace(&mut self.values, values);
-        self.disk = Some(bytes);
+        disk.bytes = Some(bytes);
+        self.took_up_change(&mut disk);
+        drop(disk);
         self.writable = true;
         self.broken = None;
         self.save = None;
         self.push_globals(&previous, cx);
         SettingsReload::Changed
+    }
+
+    /// Notes that the file now holds another program's change, while the lock is held, so no
+    /// write staged before it, running or waiting, replaces it.
+    fn took_up_change(&mut self, disk: &mut Disk) {
+        disk.reloads += 1;
+        self.reloads = disk.reloads;
     }
 
     /// Pushes the globals that the setters push themselves, for whatever a reload changed.
@@ -3936,7 +4051,11 @@ fn remove_deleted_from_resumes(
     let mut prune = |resume: &mut Resume| {
         if resume.provider != provider
             || resume.account.as_deref() != Some(account)
-            || !resume.ids().any(deleted)
+            // a file kept only in the collection's own order counts too
+            || !resume
+                .ids()
+                .chain(resume.source.iter().map(|mark| &mark.id))
+                .any(deleted)
         {
             return false;
         }
@@ -3956,6 +4075,15 @@ fn remove_deleted_from_resumes(
                 .position(|row| !is_filtered_resume_stub(resume, row, include_music_videos))
         {
             resume.current = Some(resume.upcoming.remove(index));
+        }
+        // past the tracks kept whole, the next one saved by id alone plays instead
+        if lost_current
+            && resume.current.is_none()
+            && let Some(index) = resume.later.iter().position(|mark| {
+                !is_filtered_resume_stub(resume, &mark.stub(), include_music_videos)
+            })
+        {
+            resume.current = Some(resume.later.remove(index).stub());
         }
         resume.ids().next().is_none()
     };
@@ -4689,6 +4817,44 @@ mod tests {
                 [&second_upcoming]
             );
         }
+    }
+
+    #[test]
+    fn pruning_saved_current_promotes_a_track_saved_by_id_alone() {
+        let gone = TrackId::Local("/music/gone.mp3".into());
+        let survivor = TrackId::Provider("survivor".into());
+        let mut active = Some(Resume {
+            provider: "musicat".to_owned(),
+            account: Some("first".to_owned()),
+            current: Some(Stub {
+                id: gone.clone(),
+                ..Stub::default()
+            }),
+            upcoming: vec![Stub {
+                id: gone.clone(),
+                ..Stub::default()
+            }],
+            later: vec![logic::queue::Mark {
+                id: survivor.clone(),
+                occurrence: Some(2),
+                ..logic::queue::Mark::default()
+            }],
+            ..Resume::default()
+        });
+        assert!(remove_deleted_from_resumes(
+            &mut active,
+            &mut Vec::new(),
+            "musicat",
+            "first",
+            std::slice::from_ref(&gone),
+            false,
+        ));
+        let resume = active.unwrap();
+        let current = resume.current.unwrap();
+        assert_eq!(current.id, survivor);
+        assert!(current.bare);
+        assert_eq!(current.occurrence, Some(2));
+        assert!(resume.later.is_empty());
     }
 
     #[test]

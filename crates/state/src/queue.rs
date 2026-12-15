@@ -183,8 +183,11 @@ impl Queue {
 
     /// Restores a saved queue. A queue saved by an older version has one origin for all of it,
     /// which goes to every track except the ones queued by hand.
+    /// Files kept by id alone take their tags from the library at once.
     pub(crate) fn revive(&mut self, resume: Resume, cx: &mut Context<Self>) -> Option<Track> {
-        self.edit(cx, |order| order.revive(resume))
+        let revived = self.edit(cx, |order| order.revive(resume));
+        self.refresh_local(cx);
+        revived
     }
 
     /// Restores an exact synced playback queue (`past`, `current`, `upcoming`) in order without
@@ -506,6 +509,8 @@ fn sync_stub(track: Track) -> Option<Stub> {
         occurrence: None,
         released: track.release_date,
         ai: track.meta.ai,
+        bare: false,
+        ordinal: None,
     })
 }
 

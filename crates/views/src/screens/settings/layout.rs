@@ -18,9 +18,9 @@ const COLUMN: Pixels = px(760.);
 /// a revealed setting stops.
 const FADE_TAIL: Pixels = px(16.);
 /// How wide the dialog grows at most, in covers.
-const DIALOG_WIDTH: f32 = 8.6;
+const DIALOG_WIDTH: f32 = 8.9;
 /// How tall the dialog grows at most, in covers.
-const DIALOG_HEIGHT: f32 = 6.2;
+const DIALOG_HEIGHT: f32 = 5.7;
 /// How wide the dialog's own border is, which its inside stands within.
 const FRAME_EDGE: Pixels = px(1.);
 /// How wide the line is that parts the categories from the pages, the pane's one-pixel border.
@@ -61,7 +61,7 @@ pub(crate) struct Layout {
 impl Layout {
     /// Keeps the larger settings dialog clear of the window edges.
     pub(crate) fn window_inset(metrics: &Metrics) -> Pixels {
-        metrics.pad * 2.
+        metrics.pad * 1.75
     }
 
     /// The places for the dialog over the window as it is now.
@@ -76,11 +76,12 @@ impl Layout {
     /// the pages beside it keep a roomy column, and a rail of icons otherwise. The content
     /// column is as wide as the pane leaves after its margins, up to `COLUMN`.
     pub(crate) fn fit(viewport: Size<Pixels>, metrics: &Metrics) -> Self {
-        let room = Self::window_inset(metrics) * 2.;
-        let width = (viewport.width - room)
+        let inset = Self::window_inset(metrics);
+        let width = (viewport.width - inset * 2.)
             .min(metrics.cover * DIALOG_WIDTH)
             .max(Pixels::ZERO);
-        let height = (viewport.height - metrics.title_bar - room)
+        // Leave an extra pad above and below the dialog, clear of the title bar.
+        let height = (viewport.height - metrics.title_bar - (inset + metrics.pad) * 2.)
             .min(metrics.cover * DIALOG_HEIGHT)
             .max(Pixels::ZERO);
         let dialog = size(width, height);
@@ -314,7 +315,8 @@ mod tests {
         let metrics = Metrics::default();
         let layout = Layout::fit(FIRST, &metrics);
         assert_eq!(layout.nav, Nav::Column);
-        assert!(layout.side > metrics.list_row * 4.);
+        let search = layout.side - layout.gutter * 2.;
+        assert!(search >= metrics.list_row * 3.75);
         assert!(layout.dialog.height > FIRST.height - metrics.title_bar - metrics.inset * 2.);
         assert!(layout.room().fits(Room::Roomy), "{layout:?}");
         assert!(fits(&layout), "{layout:?}");
