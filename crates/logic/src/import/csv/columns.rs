@@ -134,15 +134,21 @@ impl Layout {
         layout
     }
 
-    /// Whether rows can be read with this layout: it finds titles, or ids Musicat plays without
-    /// a title, as in a YouTube Music Takeout playlist.
-    pub fn readable(&self) -> bool {
+    /// Whether the `rows` under the header can be read with this layout: it finds titles, or ids
+    /// Musicat plays without a title, as in a YouTube Music Takeout playlist or a column of
+    /// YouTube links. A column of Spotify links alone is not enough.
+    pub fn readable(&self, rows: &[Record]) -> bool {
         self.title.is_some()
-            || self.ids.iter().any(|ids| {
-                matches!(
-                    ids,
-                    Ids::Bare(_, SourceKind::YouTube | SourceKind::YouTubeMusic)
-                )
+            || self.ids.iter().any(|ids| match *ids {
+                Ids::Bare(_, kind) => {
+                    matches!(kind, SourceKind::YouTube | SourceKind::YouTubeMusic)
+                }
+                Ids::Linked(at) => rows
+                    .iter()
+                    .take(SAMPLE)
+                    .filter_map(|row| row.cells.get(at))
+                    .any(|cell| cells::linked(cell).is_some_and(|id| id.native().is_some())),
+                Ids::ByPlatform { .. } => false,
             })
     }
 
@@ -297,6 +303,13 @@ fn tune_my_music(headers: &[Header]) -> Option<Layout> {
     layout.isrc = exact(headers, "isrc");
     layout.playlist = exact(headers, "playlist name");
     layout.ids = platform_ids(headers);
+    // TuneMyMusic writes none of these, but a spreadsheet with its two column names may
+    let generic = synonyms(headers);
+    layout.album_artist = generic.album_artist;
+    layout.duration = generic.duration;
+    layout.explicit = generic.explicit;
+    layout.year = generic.year;
+    layout.artwork = generic.artwork;
     Some(layout)
 }
 

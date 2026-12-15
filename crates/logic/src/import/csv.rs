@@ -12,7 +12,7 @@ mod records;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use music::import::{Completeness, Isrc, Retrieved, Shortfall, SourceRecording};
+use music::import::{Completeness, Isrc, RecordingId, Retrieved, Shortfall, SourceRecording};
 use music::playlist_file;
 
 use cells::Join;
@@ -124,7 +124,7 @@ pub fn read(bytes: &[u8]) -> Result<Sheet, CsvError> {
         .take(PREAMBLE)
         .enumerate()
         .map(|(at, header)| (at, Layout::detect(&header.cells, &records[at + 1..])))
-        .filter(|(_, layout)| layout.readable())
+        .filter(|(at, layout)| layout.readable(&records[at + 1..]))
         .collect();
     // a known tool's header wins over a row of details above it that happens to name a title,
     // but a format guessed from the rows below never wins over an earlier header that reads, so
@@ -177,13 +177,23 @@ fn recording(
     position: u32,
 ) -> Option<SourceRecording> {
     let text = |at: Option<usize>| at.and_then(|at| cell(record, at)).map(str::to_owned);
-    let id = layout.ids.iter().find_map(|ids| match *ids {
-        Ids::Linked(at) => cells::linked(cell(record, at)?),
-        Ids::Bare(at, kind) => cells::bare(cell(record, at)?, kind),
-        Ids::ByPlatform { id, platform } => {
-            cells::bare(cell(record, id)?, cells::platform(cell(record, platform)?)?)
-        }
-    });
+    let ids: Vec<RecordingId> = layout
+        .ids
+        .iter()
+        .filter_map(|ids| match *ids {
+            Ids::Linked(at) => cells::linked(cell(record, at)?),
+            Ids::Bare(at, kind) => cells::bare(cell(record, at)?, kind),
+            Ids::ByPlatform { id, platform } => {
+                cells::bare(cell(record, id)?, cells::platform(cell(record, platform)?)?)
+            }
+        })
+        .collect();
+    // an id Musicat plays wins over one it does not, whichever column comes first
+    let id = ids
+        .iter()
+        .find(|id| id.native().is_some())
+        .or(ids.first())
+        .cloned();
     let native = id.as_ref().and_then(|id| id.native());
     let title = text(layout.title).unwrap_or_default();
     if title.is_empty() && native.is_none() {
@@ -264,7 +274,7 @@ fn count(rows: usize) -> u32 {
 mod tests {
     use std::time::Duration;
 
-    use music::import::{Credit, Explicit, RecordingId, SourceKind};
+    use music::import::{Credit, Explicit, SourceKind};
     use music::{TrackId, YOUTUBE};
 
     use super::*;
@@ -555,6 +565,47 @@ mod tests {
                 .entries
                 .iter()
                 .all(|entry| entry.native.is_none() && entry.id.is_none())
+        );
+    }
+
+    #[test]
+    fn a_header_below_a_line_without_delimiters_is_found() {
+        let sheet = read(b"Road Trip\nTitle;Artist\nSong;Band\n").unwrap();
+        assert_eq!(sheet.entries[0].title, "Song");
+        assert_eq!(names(&sheet.entries[0]), ["Band"]);
+    }
+
+    #[test]
+    fn a_spreadsheet_with_tune_my_music_names_keeps_its_other_columns() {
+        let text = "Track Name,Artist Name,Duration (ms),Explicit\nSong,Band,180000,true\n";
+        let sheet = read(text.as_bytes()).unwrap();
+        assert_eq!(sheet.entries[0].duration, secs(180));
+        assert_eq!(sheet.entries[0].explicit, Explicit::Yes);
+    }
+
+    #[test]
+    fn a_title_less_column_of_youtube_links_plays_natively() {
+        let sheet = read(b"URL\nhttps://youtu.be/dQw4w9WgXcQ\n").unwrap();
+        assert_eq!(
+            sheet.entries[0].native,
+            Some(TrackId::outside(YOUTUBE, "dQw4w9WgXcQ"))
+        );
+        let spotify = b"URL\nhttps://open.spotify.com/track/0000000000000000000013\n";
+        // a Spotify link alone names nothing Musicat plays
+        assert!(read(spotify).map_or(true, |sheet| sheet.entries.is_empty()));
+    }
+
+    #[test]
+    fn a_playable_id_wins_over_an_earlier_column() {
+        let text = "Title,Spotify ID,YouTube ID\n,0000000000000000000014,dQw4w9WgXcQ\n";
+        let sheet = read(text.as_bytes()).unwrap();
+        let [entry] = sheet.entries.as_slice() else {
+            panic!("{sheet:?}");
+        };
+        assert_eq!(entry.native, Some(TrackId::outside(YOUTUBE, "dQw4w9WgXcQ")));
+        assert_eq!(
+            entry.id,
+            Some(RecordingId::new(SourceKind::YouTube, "dQw4w9WgXcQ"))
         );
     }
 
