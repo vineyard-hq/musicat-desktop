@@ -1493,16 +1493,7 @@ async fn matching(
         blocking(run, move || store::memory(&database, &scope)).await?
     };
     // the songs already going in, so a later entry landing on one is a repeat
-    let mut taken: HashMap<TrackId, u32> = HashMap::new();
-    for entry in entries.iter() {
-        if matches!(
-            entry.outcome,
-            EntryOutcome::Confident | EntryOutcome::Earlier
-        ) && let Some(id) = entry.pick.as_ref().and_then(|track| track.id.as_ref())
-        {
-            taken.entry(key(run, id)).or_insert(entry.position);
-        }
-    }
+    let mut taken = taken_by(entries, |id| key(run, id));
 
     // the matcher runs on tokio and hands each outcome over in order, at most a few ahead
     let (mut sender, mut outcomes) = futures::channel::mpsc::channel::<(u32, Verdict)>(IN_FLIGHT);
@@ -1627,6 +1618,23 @@ fn settle(
             entry.alternatives = nearest;
         }
     }
+}
+
+/// The first entry that took each song, by its key from `key`: a song going in, one an earlier
+/// import wrote, and one a full playlist had no room for, so a later entry landing on any of
+/// them is a repeat rather than a second song to place.
+fn taken_by(entries: &[Entry], key: impl Fn(&TrackId) -> TrackId) -> HashMap<TrackId, u32> {
+    let mut taken = HashMap::new();
+    for entry in entries {
+        if matches!(
+            entry.outcome,
+            EntryOutcome::Confident | EntryOutcome::Earlier | EntryOutcome::Full
+        ) && let Some(id) = entry.pick.as_ref().and_then(|track| track.id.as_ref())
+        {
+            taken.entry(key(id)).or_insert(entry.position);
+        }
+    }
+    taken
 }
 
 /// Whether the recording is one of a service Musicat plays, so its source's word that it is
@@ -2340,5 +2348,26 @@ mod tests {
         // a whole read that filled the playlist still says it is full
         update.completeness = Completeness::Whole;
         assert_eq!(ended_toast(&update).key.as_ref(), "toast-import-full");
+    }
+
+    #[test]
+    fn a_song_a_full_playlist_left_out_stays_taken_on_resume() {
+        let picked = |position, outcome, video: &str| Entry {
+            pick: Some(Track {
+                id: Some(TrackId::outside("youtube", video)),
+                ..Track::default()
+            }),
+            ..entry(position, outcome, false)
+        };
+        let entries = [
+            picked(0, EntryOutcome::Full, "one"),
+            picked(1, EntryOutcome::Confident, "two"),
+            picked(2, EntryOutcome::Ambiguous, "three"),
+            picked(3, EntryOutcome::Full, "two"),
+        ];
+        let taken = taken_by(&entries, TrackId::clone);
+        assert_eq!(taken.get(&TrackId::outside("youtube", "one")), Some(&0));
+        assert_eq!(taken.get(&TrackId::outside("youtube", "two")), Some(&1));
+        assert!(!taken.contains_key(&TrackId::outside("youtube", "three")));
     }
 }
