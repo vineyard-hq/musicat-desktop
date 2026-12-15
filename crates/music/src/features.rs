@@ -17,6 +17,10 @@ use async_trait::async_trait;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+mod recordings;
+
+pub use recordings::{RecordingHit, RecordingSearch, UploadHit, UploadKind, UploadSearch};
+
 use crate::sync::{
     HistoryEntry, HistorySnapshot, PlaybackPosition, PlaybackSnapshot, PlaybackWrite,
 };
@@ -992,6 +996,8 @@ impl Feature for dyn SkipSegments {}
 impl Feature for dyn AiMarks {}
 impl Feature for dyn TrackClassification {}
 impl Feature for dyn ArtistProfiles {}
+impl Feature for dyn RecordingSearch {}
+impl Feature for dyn UploadSearch {}
 impl Feature for dyn PlaylistAhead {}
 impl Feature for Playcounts {}
 impl Feature for Transcodes {}
