@@ -21,6 +21,9 @@ pub(crate) struct Hold {
     position: Duration,
     /// The provider and account the queue belongs to. It comes back only to them.
     owner: Owner,
+    /// Whether the account had yet to vouch for the queue when it was put aside, so it is
+    /// checked before its song is prepared once it comes back.
+    unvetted: bool,
 }
 
 /// The provider and account playback here belongs to.
@@ -43,10 +46,10 @@ impl Playback {
         let order = self.queue.read(cx).hold();
         self.together = true;
         self.together_deleted.clear();
-        // a check of the saved queue still out would put the listener's own queue up during the
-        // session, so it is called off; one checking a queue restored offline is asked again
-        // once that queue comes back
-        let vetting = self.vetting.take().is_some();
+        // a check of the saved queue still out is kept, as its request runs on whether or not it
+        // is waited for, and its answer is not applied during the session; the queue it was
+        // checking is checked again once it comes back
+        let vetting = self.vetting.is_some();
         let unvetted = self.unvetted || (vetting && !self.queue.read(cx).is_empty());
         self.queue.update(cx, |queue, _| queue.hold_saving(true));
         self.clear_sync(cx);
@@ -61,6 +64,7 @@ impl Playback {
             order,
             position,
             owner: self.owner(cx),
+            unvetted,
         }
     }
 
@@ -83,7 +87,11 @@ impl Playback {
             // a queue that never showed, as when its songs could not be checked, stays saved
             // for the account to pick up again rather than be saved over as empty
             Some(hold) if hold.order.is_empty() && hold.order.past().len() == 0 => self.adopt(cx),
-            Some(hold) => self.take_back(hold, &deleted, cx),
+            Some(hold) => {
+                // the stop above forgot the check still owed, which the queue brings back
+                self.unvetted = hold.unvetted;
+                self.take_back(hold, &deleted, cx);
+            }
             // after a switch, the provider signed in now picks up its own saved queue
             None if owner.1.is_some() => self.adopt(cx),
             None => {}
@@ -140,11 +148,17 @@ impl Playback {
     /// Stops what plays on every engine, empties the queue and calls off everything asked for
     /// before, so no start, radio page, file, load or seek meant for the listener's own queue
     /// lands in the session's, and none of the session's lands in the queue put back. History
-    /// and scrobbling are left as they are.
+    /// and scrobbling are left as they are. A check or lookup of the restored queue still out
+    /// is kept, since its request runs to the end regardless and it applies nothing during a
+    /// session, so a later one waits for it rather than run alongside it.
     fn idle(&mut self, cx: &mut Context<Self>) {
         self.starts += 1;
         self.collect_token += 1;
+        let vetting = self.vetting.take();
+        let looking_up = self.looking_up.take();
         self.forget_queue_work();
+        self.vetting = vetting;
+        self.looking_up = looking_up;
         self.forget_track();
         self.pending_open = None;
         self.opening = false;
