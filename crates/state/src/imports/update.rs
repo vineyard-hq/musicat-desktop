@@ -111,13 +111,16 @@ impl Before {
 
 /// Whether two rows of a list are the same row read again: the same id when the source names
 /// one, else the same ISRC or the same title, main artist, length and explicit flag. Two rows
-/// whose ISRCs differ are two recordings, however alike their text.
+/// whose ISRCs differ are two recordings, however alike their text, and even under one id, as a
+/// service that swapped the recording behind a track keeps its id.
 fn same_row(one: &SourceRecording, other: &SourceRecording) -> bool {
+    if let (Some(isrc), Some(other)) = (&one.isrc, &other.isrc)
+        && isrc != other
+    {
+        return false;
+    }
     match (&one.id, &other.id) {
         (Some(one), Some(other)) => one == other,
-        (None, None) if one.isrc.is_some() && other.isrc.is_some() && one.isrc != other.isrc => {
-            false
-        }
         (None, None) => {
             let keys = other.keys();
             one.keys().iter().any(|key| {
@@ -255,5 +258,35 @@ mod tests {
         let mut again = named.clone();
         again.title = "One (2017 Remaster)".to_owned();
         assert!(same_row(&named, &again));
+    }
+
+    /// An update whose row keeps its source id while the service swapped the recording behind
+    /// it, so its ISRC changed: the earlier pick is not carried over.
+    #[test]
+    fn a_row_under_the_same_id_with_another_isrc_is_matched_again() {
+        let id = music::import::RecordingId::new(music::import::SourceKind::Spotify, "a");
+        let mut old = row(5, "Viva La Vida", "Coldplay");
+        old.id = Some(id.clone());
+        let mut swapped = old.clone();
+        swapped.isrc = music::import::Isrc::new("GBAYE0800999");
+        assert!(!same_row(&old, &swapped));
+        let before = Before::new(
+            vec![Kept {
+                original: old.clone(),
+                pick: track("album", "Viva La Vida", "Coldplay", 242),
+                written: true,
+            }],
+            TrackId::clone,
+        );
+        let mut entries = vec![pending(swapped), pending(old.clone())];
+        let changed = before.carry(&mut entries, 8);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(entries[0].outcome, EntryOutcome::Pending);
+        assert!(entries[0].pick.is_none());
+        // the same id and ISRC, or an ISRC on one side only, still carries the pick
+        assert_eq!(entries[1].outcome, EntryOutcome::Earlier);
+        let mut unnamed = old.clone();
+        unnamed.isrc = None;
+        assert!(same_row(&old, &unnamed));
     }
 }
