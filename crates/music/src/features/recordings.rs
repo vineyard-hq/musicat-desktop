@@ -80,3 +80,32 @@ pub trait UploadSearch: Send + Sync {
     /// the service no longer knows is left out.
     async fn uploads_by_id(&self, ids: &[&str]) -> Result<Vec<Track>>;
 }
+
+/// What an import's card shows of a list before anything is imported: its name, owner, cover
+/// and stated length, read without its songs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListCard {
+    pub name: String,
+    pub owner: Option<String>,
+    pub artwork: Option<String>,
+    /// How many songs the service says the list holds, when it says.
+    pub expected: Option<u32>,
+    /// Whether the first page holds no song and points at no further page.
+    pub empty: bool,
+}
+
+/// A catalog's card for a playlist, an album or one song, for the import dialog. Each answer
+/// costs one request and never looks a song up, so a list of music videos costs no searches
+/// to preview. A list or song the service does not have, or keeps private, fails with
+/// [`crate::Gone`] in the error's chain.
+#[async_trait]
+pub trait ListCards: Send + Sync {
+    /// The card of the playlist `id`, as the service's own id names it.
+    async fn playlist_card(&self, id: &str) -> Result<ListCard>;
+
+    /// The card of the album `id`.
+    async fn album_card(&self, id: &str) -> Result<ListCard>;
+
+    /// The card of the one song `id`, imported as a list of one.
+    async fn song_card(&self, id: &str) -> Result<ListCard>;
+}

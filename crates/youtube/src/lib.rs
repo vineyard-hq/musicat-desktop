@@ -4,6 +4,7 @@
 mod accounts;
 mod ai;
 mod auth;
+mod cards;
 mod cast;
 mod client;
 mod comments;
@@ -31,7 +32,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
-    AiMarks, ArtistBios, CollectionRadio, Comments, Downloads, Keeps, PlaylistArrival,
+    AiMarks, ArtistBios, CollectionRadio, Comments, Downloads, Keeps, ListCards, PlaylistArrival,
     PlaylistCovers, PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio,
     RecordingSearch, ServiceIds, ShelfPicks, SkipSegments, SongArrival,
 };
@@ -157,6 +158,7 @@ impl YouTubeProvider {
                 .with::<dyn AiMarks>(Arc::new(ai::Marks::default()))
                 .with::<dyn Comments>(Arc::new(comments::GuestComments(api.clone())))
                 .with::<dyn RecordingSearch>(Arc::new(recordings::Recordings::new(client.clone())))
+                .with::<dyn ListCards>(Arc::new(cards::Cards::new(client.clone())))
                 .fact(ShelfPicks)
                 .fact(Qualities(playback::QUALITIES)),
             api: client,
@@ -417,6 +419,7 @@ fn features(client: &Arc<YouTubeClient>) -> Features {
         .with::<dyn SkipSegments>(client.clone())
         .with::<dyn AiMarks>(Arc::new(ai::Marks::default()))
         .with::<dyn RecordingSearch>(Arc::new(recordings::Recordings::new(client.clone())))
+        .with::<dyn ListCards>(Arc::new(cards::Cards::new(client.clone())))
         .fact(Keeps)
         .fact(Downloads)
         .fact(Qualities(playback::QUALITIES))

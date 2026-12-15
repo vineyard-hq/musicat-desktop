@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 
 mod recordings;
 
-pub use recordings::{RecordingHit, RecordingSearch, UploadHit, UploadKind, UploadSearch};
+pub use recordings::{
+    ListCard, ListCards, RecordingHit, RecordingSearch, UploadHit, UploadKind, UploadSearch,
+};
 
 use crate::sync::{
     HistoryEntry, HistorySnapshot, PlaybackPosition, PlaybackSnapshot, PlaybackWrite,
@@ -1009,6 +1011,7 @@ impl Feature for dyn TrackClassification {}
 impl Feature for dyn ArtistProfiles {}
 impl Feature for dyn RecordingSearch {}
 impl Feature for dyn UploadSearch {}
+impl Feature for dyn ListCards {}
 impl Feature for dyn PlaylistAhead {}
 impl Feature for Playcounts {}
 impl Feature for Transcodes {}

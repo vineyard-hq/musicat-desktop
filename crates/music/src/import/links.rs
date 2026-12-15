@@ -80,6 +80,57 @@ fn youtube_list(url: &Url, host: &str, kind: SourceKind) -> Option<Pasted> {
     }
 }
 
+/// Whether `named`, a list of a service Musicat plays, has an id of the whole length its kind
+/// takes, so it is worth asking about. A link still being typed names a shorter id, and asking
+/// for it only fails. A video id has 11 characters and an album's 17; a playlist id's length
+/// depends on its prefix, and one of a prefix not known here counts as whole.
+pub fn complete(named: &SourceRef) -> bool {
+    let id = named.id.as_str();
+    let shaped = !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    shaped
+        && match named.list {
+            ListKind::Track => id.len() == 11,
+            ListKind::Album => id.len() == 17,
+            ListKind::Playlist | ListKind::Likes => whole_list_id(id),
+        }
+}
+
+/// Whether a SoundCloud address names a whole page: a short link with its code, or an account's
+/// address with a track, a set or its likes after the account's name.
+pub fn soundcloud_complete(address: &str) -> bool {
+    let Some(url) = link::address(address) else {
+        return false;
+    };
+    let segments = link::segments(&url);
+    let short = matches!(link::host(&url), Some("on.soundcloud.com" | "snd.sc"));
+    match short {
+        true => !segments.is_empty(),
+        false => segments.len() >= 2,
+    }
+}
+
+/// Whether a YouTube playlist id has the length its prefix takes.
+fn whole_list_id(id: &str) -> bool {
+    let after = |prefix: &str| {
+        id.get(..prefix.len())
+            .filter(|head| *head == prefix)
+            .map(|_| id.len() - prefix.len())
+    };
+    if let Some(rest) = after("RDCLAK5uy_").or_else(|| after("OLAK5uy_")) {
+        return rest == 33;
+    }
+    if let Some(rest) = after("PL") {
+        return rest == 16 || rest >= 32;
+    }
+    if let Some(rest) = ["UU", "FL", "UL", "PU"].into_iter().find_map(after) {
+        return rest == 22;
+    }
+    id.len() >= 2
+}
+
 /// Whether a YouTube list id names a mix made on the spot rather than a saved list. Curated
 /// lists share the mixes' `RD` prefix but go on with `CLAK`.
 fn mix(list: &str) -> bool {
@@ -202,5 +253,54 @@ mod tests {
             Some(Pasted::Elsewhere(SourceKind::Tidal))
         );
         assert_eq!(read_text("https://example.com/playlist/1"), None);
+    }
+
+    fn named(list: ListKind, id: &str) -> SourceRef {
+        SourceRef {
+            kind: SourceKind::YouTubeMusic,
+            list,
+            id: id.to_owned(),
+            region: None,
+        }
+    }
+
+    #[test]
+    fn only_an_id_of_its_whole_length_is_worth_asking_about() {
+        let playlist = "PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG";
+        assert!(complete(&named(ListKind::Playlist, playlist)));
+        for typed in 1..playlist.len() {
+            let partial = &playlist[..typed];
+            // the old 16-character ids are whole too
+            let whole = typed == 18;
+            assert_eq!(
+                complete(&named(ListKind::Playlist, partial)),
+                whole,
+                "{partial}"
+            );
+        }
+        assert!(complete(&named(
+            ListKind::Playlist,
+            "RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs"
+        )));
+        assert!(!complete(&named(ListKind::Playlist, "RDCLAK5uy_kmPRjHD")));
+        assert!(complete(&named(ListKind::Playlist, "LM")));
+        assert!(complete(&named(ListKind::Track, "dQw4w9WgXcQ")));
+        assert!(!complete(&named(ListKind::Track, "dQw4w9WgX")));
+        assert!(!complete(&named(ListKind::Track, "dQw4w9WgXc!")));
+        assert!(complete(&named(ListKind::Album, "MPREb_4pL8gzRtw1p")));
+        assert!(!complete(&named(ListKind::Album, "MPREb_4pL8")));
+    }
+
+    #[test]
+    fn a_soundcloud_address_is_whole_once_it_names_more_than_an_account() {
+        assert!(soundcloud_complete(
+            "https://soundcloud.com/daftpunk/one-more-time"
+        ));
+        assert!(soundcloud_complete(
+            "https://soundcloud.com/daftpunk/sets/discovery"
+        ));
+        assert!(soundcloud_complete("https://on.soundcloud.com/abc123"));
+        assert!(!soundcloud_complete("https://soundcloud.com/daftpunk"));
+        assert!(!soundcloud_complete("https://on.soundcloud.com/"));
     }
 }
