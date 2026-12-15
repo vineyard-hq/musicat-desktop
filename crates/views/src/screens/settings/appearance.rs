@@ -495,8 +495,8 @@ impl SettingsView {
                 }
                 match decoded {
                     Ok(image) => {
-                        crate::chrome::wallpaper::hand_over(path.clone(), image, cx);
                         this.set_background_image(Some(path), cx);
+                        crate::chrome::wallpaper::hand_over(image, cx);
                     }
                     Err(error) => {
                         log::warn!(

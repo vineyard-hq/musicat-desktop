@@ -1424,6 +1424,8 @@ pub struct AppSettings {
     disk: Arc<Mutex<Disk>>,
     /// The sequence number the next settings write gets.
     sequence: u64,
+    /// Advances on a new image selection, including when a later selection restores an old path.
+    background_revision: u64,
     /// The UI thread's copy of [`Disk::reloads`], read when a write is staged.
     reloads: u64,
     /// The line of the error while `settings.toml` does not read.
@@ -1532,6 +1534,7 @@ impl AppSettings {
                 reloads: 0,
             })),
             sequence: 0,
+            background_revision: 0,
             reloads: 0,
             broken,
             unmoved,
@@ -2216,11 +2219,17 @@ impl AppSettings {
         self.values.appearance.background_image.as_deref()
     }
 
+    /// Identifies which selection a decoded background belongs to, without copying its path.
+    pub fn background_revision(&self) -> u64 {
+        self.background_revision
+    }
+
     /// Captures the image and the last settings reload so a slow file picker cannot replace
     /// a newer choice, even when two edits have brought the same path back.
-    pub fn background_selection(&self) -> (u64, Option<PathBuf>) {
+    pub fn background_selection(&self) -> (u64, u64, Option<PathBuf>) {
         (
             self.reloads,
+            self.background_revision,
             self.values.appearance.background_image.clone(),
         )
     }
@@ -3343,6 +3352,7 @@ impl AppSettings {
         if image.is_some() && appearance.background_image.is_none() {
             appearance.background_image_transparency = ui::WALLPAPER_TRANSPARENCY;
         }
+        self.background_revision += 1;
         appearance.background_image = image;
         self.schedule_save(cx);
     }
@@ -3728,6 +3738,9 @@ impl AppSettings {
         };
 
         log::info!("settings: reloaded {}", self.path.display());
+        if self.values.appearance.background_image != values.appearance.background_image {
+            self.background_revision += 1;
+        }
         let previous = std::mem::replace(&mut self.values, values);
         disk.bytes = Some(bytes);
         self.took_up_change(&mut disk);
@@ -5081,6 +5094,25 @@ server_side_decorations = true
         let restored = first_launch(&root);
         assert_eq!(restored.background_image(), Some(Path::new("prior.png")));
         assert_eq!(restored.gapless(), gapless);
+    }
+
+    #[gpui::test]
+    fn returning_to_the_same_background_requires_a_fresh_decode(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let settings = cx.new(|_| first_launch(&root));
+        settings.update(cx, |settings, cx| {
+            let a = PathBuf::from("a.png");
+            settings.set_background_image(Some(a.clone()), cx);
+            let first = settings.background_revision();
+            settings.set_background_image(Some(PathBuf::from("b.png")), cx);
+            settings.set_background_image(Some(a.clone()), cx);
+            assert_ne!(first, settings.background_revision());
+            let second = settings.background_revision();
+            settings.set_background_image(Some(a), cx);
+            assert_ne!(second, settings.background_revision());
+        });
     }
 
     #[gpui::test]

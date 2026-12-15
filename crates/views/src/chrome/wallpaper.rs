@@ -29,6 +29,7 @@ pub(crate) struct Wallpaper {
     /// The file the settings named when last followed: the one `image` was read from, the one
     /// being read now, or one that did not decode while `image` keeps the one before it.
     path: Option<PathBuf>,
+    revision: u64,
     image: Option<Arc<RenderImage>>,
     load: Option<Task<()>>,
 }
@@ -36,7 +37,7 @@ pub(crate) struct Wallpaper {
 /// An image the listener just picked in Settings, decoded there before the pick was saved, for
 /// the root to take over in place of the one it holds. Handing it over spares a second decode
 /// and replaces the held image even when the file has the same path.
-struct Picked(Option<(PathBuf, Arc<RenderImage>)>);
+struct Picked(Option<(u64, Arc<RenderImage>)>);
 
 impl Global for Picked {}
 
@@ -51,8 +52,9 @@ pub(crate) fn decode_pick(
 }
 
 /// Leaves a decoded pick for the root, which takes it on its next frame.
-pub(crate) fn hand_over(path: PathBuf, image: RenderImage, cx: &mut App) {
-    cx.set_global(Picked(Some((path, Arc::new(image)))));
+pub(crate) fn hand_over(image: RenderImage, cx: &mut App) {
+    let revision = Musicat::global(cx).settings.read(cx).background_revision();
+    cx.set_global(Picked(Some((revision, Arc::new(image)))));
 }
 
 impl Wallpaper {
@@ -67,20 +69,25 @@ impl Wallpaper {
             .is_some_and(|picked| picked.0.is_some())
             .then(|| cx.global_mut::<Picked>().0.take())
             .flatten();
-        let wanted = Musicat::global(cx).settings.read(cx).background_image();
-        if let Some((path, image)) = picked
-            && wanted == Some(path.as_path())
+        let settings = Musicat::global(cx).settings.read(cx);
+        let revision = settings.background_revision();
+        let wanted = settings.background_image();
+        if let Some((picked_at, image)) = picked
+            && revision == picked_at
+            && let Some(path) = wanted.map(Path::to_path_buf)
         {
             self.load = None;
+            self.revision = revision;
             if let Some(old) = self.image.replace(image) {
                 cx.drop_image(old, Some(window));
             }
             self.path = Some(path);
             return true;
         }
-        if wanted == self.path.as_deref() {
+        if self.revision == revision && wanted == self.path.as_deref() {
             return self.path.is_some();
         }
+        self.revision = revision;
         self.path = wanted.map(Path::to_path_buf);
         self.load = None;
         let Some(path) = self.path.clone() else {
@@ -98,8 +105,8 @@ impl Wallpaper {
         self.load = Some(cx.spawn(async move |root, cx| {
             let decoded = decode.await;
             root.update(cx, |root, cx| {
-                let wanted = Musicat::global(cx).settings.read(cx).background_image();
-                if wanted != Some(path.as_path()) || root.wallpaper.path.as_deref() != wanted {
+                let wanted = Musicat::global(cx).settings.read(cx).background_revision();
+                if wanted != revision || root.wallpaper.revision != revision {
                     return;
                 }
                 match decoded {
