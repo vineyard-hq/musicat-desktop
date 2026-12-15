@@ -21,6 +21,7 @@ pub(crate) struct LikeButton {
     station: bool,
     playback: Entity<Playback>,
     frosted: bool,
+    compact: bool,
 }
 
 /// The shuffle, previous, play, next and repeat buttons of a player. `big` is only true in
@@ -47,7 +48,14 @@ impl LikeButton {
             station: ListenMode::of(track).live(),
             playback: playback.clone(),
             frosted: false,
+            compact: false,
         }
+    }
+
+    /// Leave the space for the title when the mini player cannot save this track.
+    pub(crate) fn compact(mut self) -> Option<Self> {
+        self.compact = true;
+        (self.known && self.saves && !self.station).then(|| self.frosted(true))
     }
 
     /// Blurs the hover fill, for a heart floating over the ambient background.
@@ -83,6 +91,7 @@ impl RenderOnce for LikeButton {
                 false => theme.muted_foreground,
             })
             .when(self.frosted, Button::frosted)
+            .when(self.compact, Button::name_only)
             .disabled(!self.known || hidden)
             .when(hidden, |button| button.invisible())
             .on_click(move |_, _, cx| {
@@ -128,9 +137,9 @@ impl RenderOnce for Transport {
             .when(!self.compact, |row| {
                 row.child(shuffle(playback, frosted, cx))
             })
-            .child(previous(playback, frosted, cx))
-            .child(toggle(playback, big, frosted, cx))
-            .child(next(playback, frosted, cx))
+            .child(previous(playback, frosted, cx).when(self.compact, Button::name_only))
+            .child(toggle(playback, big, frosted, cx).when(self.compact, Button::name_only))
+            .child(next(playback, frosted, cx).when(self.compact, Button::name_only))
             .when(!self.compact, |row| {
                 row.child(repeat(playback, frosted, cx))
             })

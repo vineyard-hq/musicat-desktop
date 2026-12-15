@@ -342,7 +342,7 @@ const SHORTCUTS: &[Shortcut] = &[
         id: "toggle-mini-player",
         key: "mini-player-toggle",
         section: Section::View,
-        scope: Scope::Anywhere,
+        scope: Scope::AwayFromText,
         bind: bind::<ToggleMiniPlayer>,
         defaults: &["alt-shift-o"],
         mac: &[],

@@ -51,7 +51,7 @@ pub trait WindowDrag: InteractiveElement + Sized {
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 match event.click_count {
                     1 => press.read(cx).set(true),
-                    2 if !SYSTEM_ZOOMS => zoom(window),
+                    2 if !SYSTEM_ZOOMS && window.is_resizable() => zoom(window),
                     _ => {}
                 }
             })

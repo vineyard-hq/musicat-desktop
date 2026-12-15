@@ -42,6 +42,7 @@ pub(crate) struct MiniLyrics {
     deadline: Option<Duration>,
     visibility: Option<gpui::Subscription>,
     visible: bool,
+    playing: bool,
 }
 
 impl MiniLyrics {
@@ -66,6 +67,7 @@ impl MiniLyrics {
             deadline: None,
             visibility: None,
             visible: false,
+            playing: false,
         }
     }
 
@@ -88,7 +90,7 @@ impl MiniLyrics {
         self.arm(at, until, cx);
     }
 
-    fn shown(&self, cx: &App) -> (Option<Verse>, Duration, Option<Duration>) {
+    fn shown(&mut self, cx: &App) -> (Option<Verse>, Duration, Option<Duration>) {
         let Some(lines) = synced(self.lyrics.read(cx)) else {
             return (None, Duration::ZERO, None);
         };
@@ -100,6 +102,7 @@ impl MiniLyrics {
                 matches!(playback.state(), PlaybackState::Playing),
             ),
         };
+        self.playing = playing;
         let worded = self.settings.read(cx).karaoke_lyrics();
         let until = (playing && self.visible)
             .then(|| next_change(lines, at, worded))
@@ -140,7 +143,18 @@ impl MiniLyrics {
             Verse::Ahead(line) => (line, Some(0)),
         };
         let line = &lines[index];
-        let text = SharedString::from(line.text.trim().to_owned());
+        let text = match line.text.trim() {
+            "" => line
+                .words
+                .iter()
+                .flatten()
+                .map(|word| word.text.trim())
+                .collect::<Vec<_>>()
+                .join(" "),
+            text => text.to_owned(),
+        };
+        let rtl = unicode_bidi::get_base_direction(text.as_str()) == unicode_bidi::Direction::Rtl;
+        let text = SharedString::from(text);
         let size = theme.text(Text::Small);
         let run = TextRun {
             len: text.len(),
@@ -167,16 +181,22 @@ impl MiniLyrics {
                     .get(n)
                     .map_or(word.end, |next| next.start.min(word.end));
                 let part = portion(at, word.start, end);
-                animate = moving && part < 1.;
-                let from = lit_until(&text, line, n - 1)
-                    .map(|i| shaped.x_for_index(i))
-                    .unwrap_or_default();
-                let to = lit_until(&text, line, n)
-                    .map(|i| shaped.x_for_index(i))
-                    .unwrap_or(width);
-                match moving && to >= from {
-                    true => from + (to - from) * part,
-                    false => to,
+                if let Some((start, end)) =
+                    lit_until(&text, line, n - 1).zip(lit_until(&text, line, n))
+                {
+                    animate = moving && part < 1.;
+                    let from = shaped.x_for_index(start);
+                    let to = shaped.x_for_index(end);
+                    let (from, to) = match rtl {
+                        true => (width - from, width - to),
+                        false => (from, to),
+                    };
+                    match moving && to >= from {
+                        true => from + (to - from) * part,
+                        false => to,
+                    }
+                } else {
+                    width
                 }
             }
             None => width,
@@ -188,12 +208,21 @@ impl MiniLyrics {
                 .or_else(|| lines.get(index + 1).map(|line| line.start))
                 .unwrap_or(line.start + BREAK);
             let progress = portion(at, line.start, end);
-            left = -overflow * ((progress - 0.1) / 0.8).clamp(0., 1.);
-            animate |= at >= line.start && progress < 0.9;
+            let phase = ((progress - 0.1) / 0.8).clamp(0., 1.);
+            left = -overflow
+                * match rtl {
+                    true => 1. - phase,
+                    false => phase,
+                };
+            animate |= (0.1..0.9).contains(&progress);
         }
-        if animate && self.wake.is_some() {
+        if animate && self.playing {
             window.request_animation_frame();
         }
+        let edge = match rtl {
+            true => width - fill,
+            false => Pixels::ZERO,
+        };
         let copy = |ink| {
             div()
                 .w(width)
@@ -207,7 +236,7 @@ impl MiniLyrics {
         div()
             .id("mini-lyrics-verse")
             .role(Role::Label)
-            .aria_label(text.clone())
+            .aria_value(text.clone())
             .relative()
             .size_full()
             .overflow_hidden()
@@ -224,11 +253,11 @@ impl MiniLyrics {
                         div()
                             .absolute()
                             .top_0()
-                            .left_0()
+                            .left(edge)
                             .h_full()
                             .w(fill)
                             .overflow_hidden()
-                            .child(copy(theme.foreground)),
+                            .child(copy(theme.foreground).absolute().left(-edge)),
                     ),
             )
             .into_any_element()

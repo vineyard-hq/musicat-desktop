@@ -462,6 +462,14 @@ impl Button {
         self
     }
 
+    /// Keep an icon's spoken name in a window too small for a tooltip bubble.
+    pub fn name_only(mut self) -> Self {
+        if let Some((key, _)) = self.tooltip.take() {
+            self.name.get_or_insert_with(|| i18n::lookup(&key, None));
+        }
+        self
+    }
+
     pub fn tooltip_above(mut self, key: impl Into<SharedString>) -> Self {
         self.tooltip = Some((key.into(), Perch::Above));
         self

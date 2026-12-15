@@ -105,13 +105,17 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
 
     cx.on_window_closed(move |cx, closed| {
         if crate::main_window(cx).is_none_or(|main| main.window_id() != closed) {
+            if cx.windows().is_empty() {
+                ui::clear_artwork_cache(cx);
+            }
             return;
         }
         cx.remove_global::<crate::MainWindow>();
-        // GPUI temporarily takes the observers out while dispatching a close.
-        // Let them see the companion close too, so the wake lock can be released.
-        cx.defer(|cx| {
-            crate::mini_player::close(cx);
+        // A companion can stay open after the workspace closes into the tray.
+        // The workspace alone owns fullscreen and the display wake lock.
+        Musicat::global(cx).wake.clone().update(cx, |wake, cx| {
+            wake.set_focused(false, cx);
+            wake.set_fullscreen(false, cx);
         });
         let hiding = cx.has_global::<HidingToTray>();
         if hiding {
@@ -121,9 +125,10 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
         // the tray is asked only when the window is to hide into it
         let lingers = (hiding || close_to_tray) && lingers(hiding, cx);
         match last_window_action(lingers, hiding, close_to_tray) {
-            // Nothing draws a cover in the tray, so their pixels go until a window opens again.
             LastWindow::HideToTray => {
-                ui::clear_artwork_cache(cx);
+                if cx.windows().is_empty() {
+                    ui::clear_artwork_cache(cx);
+                }
                 crate::dock::show(false);
             }
             LastWindow::Quit => state::Musicat::quit(cx),
@@ -346,7 +351,7 @@ fn change_font_size(
 /// Evaluates an OS close request on a live window, starting the quit drain without removing the
 /// final window when pending playlist removals must finish first.
 fn should_close_window(cx: &mut App) -> bool {
-    // Only the workspace installs the close guard. The mini player closes with it.
+    // Only the workspace installs the close guard. The mini player never keeps a quit pending.
     let last_window = cx
         .windows()
         .iter()

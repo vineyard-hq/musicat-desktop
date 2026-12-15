@@ -66,8 +66,17 @@ impl Layout {
 /// A wheel gesture previews the new position immediately and seeks once it settles.
 struct Scrub {
     track: music::TrackId,
+    device: Option<String>,
     target: Duration,
     _commit: Task<()>,
+}
+
+impl Scrub {
+    /// The same track can play locally and on another device at different positions.
+    fn matches(&self, track: Option<&music::TrackId>, player: &Playback, cx: &App) -> bool {
+        track == Some(&self.track)
+            && self.device == player.steered(cx).map(|remote| remote.device.id)
+    }
 }
 
 /// The compact playback window. The desktop supplies the platform resize operation
@@ -78,6 +87,7 @@ pub struct MiniPlayer {
     resize: fn(&mut Window, Size<Pixels>, &mut App),
     requested: Size<Pixels>,
     hovered: bool,
+    focus: gpui::FocusHandle,
     tray: Sprung,
     progress: Sprung,
     cover: Option<Arc<str>>,
@@ -89,6 +99,7 @@ pub struct MiniPlayer {
 }
 
 impl MiniPlayer {
+    /// The platform resizer preserves focus as timed lyrics appear or disappear.
     pub fn new(resize: fn(&mut Window, Size<Pixels>, &mut App), cx: &mut Context<Self>) -> Self {
         let musicat = Musicat::global(cx);
         let playback = musicat.playback.clone();
@@ -122,6 +133,7 @@ impl MiniPlayer {
             resize,
             requested: Self::size(cx),
             hovered: false,
+            focus: cx.focus_handle(),
             tray: Sprung::at(0.),
             progress: Sprung::at(fraction(elapsed, total)),
             cover: None,
@@ -133,6 +145,7 @@ impl MiniPlayer {
         }
     }
 
+    /// Start collapsed until the lyrics entity has a timed line to show.
     pub fn size(cx: &App) -> Size<Pixels> {
         Layout::new(cx).window_size(false)
     }
@@ -155,23 +168,23 @@ impl MiniPlayer {
         let from = self
             .scrub
             .as_ref()
-            .filter(|s| s.track == track)
+            .filter(|s| s.matches(Some(&track), player, cx))
             .map_or(elapsed, |s| s.target);
         let target = match forward {
             true => from.saturating_add(STEP).min(total),
             false => from.saturating_sub(STEP),
         };
+        let device = player.steered(cx).map(|remote| remote.device.id);
         let commit = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             this.update(cx, |this, cx| {
+                let player = this.playback.read(cx);
                 if let Some(scrub) = this.scrub.take()
-                    && this
-                        .playback
-                        .read(cx)
-                        .shown_track(cx)
-                        .and_then(|track| track.id)
-                        .as_ref()
-                        == Some(&scrub.track)
+                    && scrub.matches(
+                        player.shown_track(cx).and_then(|t| t.id).as_ref(),
+                        player,
+                        cx,
+                    )
                 {
                     this.playback
                         .update(cx, |player, cx| player.seek(scrub.target, cx));
@@ -182,6 +195,7 @@ impl MiniPlayer {
         });
         self.scrub = Some(Scrub {
             track,
+            device,
             target,
             _commit: commit,
         });
@@ -251,7 +265,7 @@ impl MiniPlayer {
                 div()
                     .id("mini-player-track")
                     .role(Role::Label)
-                    .aria_label(name.clone())
+                    .aria_value(name.clone())
                     .min_w_0()
                     .truncate()
                     .child(name),
@@ -261,7 +275,7 @@ impl MiniPlayer {
                     div()
                         .id("mini-player-artists")
                         .role(Role::Label)
-                        .aria_label(artists.clone())
+                        .aria_value(artists.clone())
                         .min_w_0()
                         .truncate()
                         .text_size(theme.text(ui::Text::Tiny))
@@ -273,17 +287,19 @@ impl MiniPlayer {
     }
 
     /// The window actions appear beside the metadata on hover.
-    fn corner(&self) -> impl IntoElement {
+    fn corner(&self, shown: bool) -> impl IntoElement {
         div()
             .flex()
             .flex_none()
+            .when(!shown, |row| row.absolute().left_0())
             .child(
                 Button::new("mini-player-restore")
                     .ghost()
                     .frosted()
                     .small()
                     .icon("icons/maximize.svg")
-                    .tooltip("mini-player-restore")
+                    .name(t!("mini-player-restore"))
+                    .hidden_until_hover("mini-player", !shown)
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(input::RestorePlayer), cx)
                     }),
@@ -294,7 +310,8 @@ impl MiniPlayer {
                     .frosted()
                     .small()
                     .icon("icons/x.svg")
-                    .tooltip("mini-player-close")
+                    .name(t!("mini-player-close"))
+                    .hidden_until_hover("mini-player", !shown)
                     .on_click(|_, window, _| window.remove_window()),
             )
     }
@@ -303,10 +320,18 @@ impl MiniPlayer {
 impl Render for MiniPlayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
+        window.set_rem_size(theme.font_size);
         let layout = Layout::new(cx);
         let track = self.playback.read(cx).shown_track(cx);
         let id = track.as_ref().and_then(|track| track.id.as_ref());
-        if self.scrub.as_ref().is_some_and(|s| Some(&s.track) != id) {
+        if self
+            .scrub
+            .as_ref()
+            .is_some_and(|s| !s.matches(id, self.playback.read(cx), cx))
+        {
             self.scrub = None;
         }
         let (elapsed, total) = self.playback.read(cx).shown_time(cx);
@@ -331,9 +356,13 @@ impl Render for MiniPlayer {
             true => 0.2,
             false => 0.6,
         };
-        let progress = self
-            .progress
-            .follow(target, spring(pace, 0.), 0.0001, window, cx);
+        let progress = self.progress.follow(
+            target,
+            spring(pace, 0.),
+            0.5 / (f32::from(layout.width) * window.scale_factor()),
+            window,
+            cx,
+        );
         let open = self.lyrics.read(cx).available(cx);
         let level = self.tray.follow(
             match open {
@@ -355,6 +384,9 @@ impl Render for MiniPlayer {
         let margin = layout.margin;
         let gap = layout.inset * 2.;
         let tile_fade = (fade * 1.6).min(1.);
+        // A transparent workspace must not remove contrast over the desktop.
+        let mut surface = theme.background;
+        surface.a = 1.;
         let card = div()
             .absolute()
             .left(margin)
@@ -362,14 +394,14 @@ impl Render for MiniPlayer {
             .w(layout.width)
             .h(layout.height)
             .rounded(radius)
-            .bg(theme.background)
+            .bg(surface)
             .child(self.art(&layout, true, fade))
             .child(
                 div()
                     .absolute()
                     .inset_0()
                     .rounded(radius)
-                    .bg(theme.background.opacity(SCRIM)),
+                    .bg(surface.opacity(SCRIM)),
             )
             .when(timed, |card| {
                 card.child(
@@ -423,21 +455,19 @@ impl Render for MiniPlayer {
                                     .child(self.details(track.as_ref(), cx)),
                             ),
                     )
-                    .when(self.hovered, |row| row.child(self.corner()))
-                    .when_some(
-                        track
-                            .as_ref()
-                            .filter(|_| !id.is_some_and(|id| id.is_local())),
-                        |row, track| {
-                            row.child(
-                                LikeButton::new(Some(track), &self.playback, cx).frosted(true),
-                            )
-                        },
-                    )
+                    .child(self.corner(
+                        self.hovered
+                            || (window.is_window_active() && window.last_input_was_keyboard()),
+                    ))
+                    .children(LikeButton::new(track.as_ref(), &self.playback, cx).compact())
                     .child(Transport::new(&self.playback).compact()),
             );
         div()
             .id("mini-player")
+            .group("mini-player")
+            .track_focus(&self.focus)
+            .key_context(input::MINI_PLAYER_CONTEXT)
+            .on_action(|_: &input::CloseWindow, window, _| window.remove_window())
             .role(Role::Group)
             .aria_label(t!("mini-player-title"))
             .relative()
@@ -468,7 +498,7 @@ impl Render for MiniPlayer {
                             .w_full()
                             .h(radius + layout.tray)
                             .rounded_b(radius)
-                            .bg(theme.background)
+                            .bg(surface)
                             .pt(radius)
                             .child(self.lyrics.clone()),
                     ),
