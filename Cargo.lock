@@ -8634,6 +8634,7 @@ dependencies = [
  "icons",
  "input",
  "jiff",
+ "libc",
  "log",
  "logic",
  "lyrics",

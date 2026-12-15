@@ -21,6 +21,10 @@ log.workspace = true
 open.workspace = true
 dirs.workspace = true
 unicode-bidi.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 gpui_platform.workspace = true
 tempfile.workspace = true

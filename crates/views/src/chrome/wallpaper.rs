@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,6 +15,11 @@ use crate::root::Root;
 
 /// The largest file read as a background image.
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The names Windows gives to devices in every folder, which open the device rather than a file
+/// whatever extension follows. `COM` and `LPT` also take a digit, superscripts included.
+#[cfg(any(windows, test))]
+const DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
 
 /// The image the listener laid behind the whole window. It is decoded once for the screen the
 /// window is on and held here, apart from the artwork cache, whose budget a picture this size
@@ -166,9 +171,10 @@ fn read(path: &Path, room: (u32, u32)) -> Result<RenderImage, ImageCacheError> {
 
 /// The bytes of the regular file at `path`, which may be no longer than `limit`. Never more than
 /// that is read, even from a file that grows while it is read, and anything but a regular file,
-/// such as a folder, a pipe or a device, is refused before it is read.
+/// such as a folder, a pipe or a device, is refused before it is read. On Windows a network or
+/// device path is refused before the file system is touched at all.
 fn bytes(path: &Path, limit: u64) -> Result<Vec<u8>, ImageCacheError> {
-    let file = File::open(path)?;
+    let file = open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(ImageCacheError::Asset(
@@ -191,11 +197,103 @@ fn bytes(path: &Path, limit: u64) -> Result<Vec<u8>, ImageCacheError> {
     Ok(bytes)
 }
 
+/// Opens `path` for reading without waiting on it. A pipe opens at once rather than blocking
+/// until something writes to it, so the caller can refuse it from the open handle, and a
+/// terminal never becomes the app's controlling one.
+#[cfg(unix)]
+fn open(path: &Path) -> Result<File, ImageCacheError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    Ok(OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?)
+}
+
+/// Opens `path` for reading once its text names a file on a local drive, so that a network
+/// share or a device named in the settings is never reached.
+#[cfg(windows)]
+fn open(path: &Path) -> Result<File, ImageCacheError> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if !on_local_drive(&wide) {
+        return Err(ImageCacheError::Asset(
+            "the path is not a file on a local drive".into(),
+        ));
+    }
+    Ok(OpenOptions::new().read(true).open(path)?)
+}
+
+/// Opens `path` for reading.
+#[cfg(not(any(unix, windows)))]
+fn open(path: &Path) -> Result<File, ImageCacheError> {
+    Ok(OpenOptions::new().read(true).open(path)?)
+}
+
+/// Whether the Windows path in `path`, as UTF-16, names a file on a drive letter, judged from
+/// its text alone. Only `C:\…` and its long form `\\?\C:\…` pass. A share in any spelling
+/// (`\\server`, `//server`, `\\?\UNC\…`), a device namespace (`\\.\`, `\??\`, `\\?\GLOBALROOT`),
+/// a relative or drive-relative path, and a last component that is a device name such as
+/// `NUL` or `com1.png` are refused. A drive letter mapped to a share, or a link on a local
+/// drive that points to one, cannot be told from its text and still passes.
+#[cfg(any(windows, test))]
+fn on_local_drive(path: &[u16]) -> bool {
+    let separator = |unit: u16| unit == u16::from(b'\\') || unit == u16::from(b'/');
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let rest = match path.strip_prefix(verbatim.as_slice()) {
+        Some(rest) => rest,
+        None => path,
+    };
+    let [drive, colon, root, ..] = rest else {
+        return false;
+    };
+    let lettered = u8::try_from(*drive).is_ok_and(|drive| drive.is_ascii_alphabetic())
+        && *colon == u16::from(b':')
+        && match rest.len() == path.len() {
+            true => separator(*root),
+            false => *root == u16::from(b'\\'),
+        };
+    if !lettered {
+        return false;
+    }
+    let last = path
+        .rsplit(|unit| separator(*unit))
+        .next()
+        .unwrap_or_default();
+    !is_device_name(&String::from_utf16_lossy(last))
+}
+
+/// Whether `name`, the last component of a Windows path, opens a device: a reserved name such
+/// as `CON` or `LPT1`, alone or before an extension, a stream or trailing dots and spaces.
+#[cfg(any(windows, test))]
+fn is_device_name(name: &str) -> bool {
+    let stem = name
+        .split(['.', ':'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if DEVICE_NAMES.contains(&stem.as_str()) {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let port: String = chars.by_ref().take(3).collect();
+    let digit = chars.next();
+    (port == "COM" || port == "LPT")
+        && chars.next().is_none()
+        && digit.is_some_and(|digit| digit.is_ascii_digit() || matches!(digit, '¹' | '²' | '³'))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
-    use super::bytes;
+    use super::{bytes, on_local_drive};
+
+    fn local(path: &str) -> bool {
+        on_local_drive(&path.encode_utf16().collect::<Vec<_>>())
+    }
 
     #[test]
     fn a_file_is_read_up_to_its_limit_and_refused_past_it() {
@@ -220,6 +318,91 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
+        assert!(error.contains("regular file"), "{error}");
+    }
+
+    #[test]
+    fn files_on_a_local_drive_pass_in_short_and_long_form() {
+        assert!(local(r"C:\Users\me\Pictures\sky.png"));
+        assert!(local("d:/Pictures/sky.png"));
+        assert!(local(r"C:\Pictures/mixed\sky.png"));
+        assert!(local(r"\\?\C:\Pictures\sky.png"));
+        let deep = format!(r"\\?\C:\{}\sky.png", ["folder"; 60].join(r"\"));
+        assert!(deep.len() > 260);
+        assert!(local(&deep));
+        assert!(local(&deep[4..]));
+        assert!(local(r"C:\Pictures\console.png"));
+        assert!(local(r"C:\Pictures\com10.png"));
+    }
+
+    #[test]
+    fn shares_in_every_spelling_are_refused_before_any_file_is_touched() {
+        for path in [
+            r"\\server\share\sky.png",
+            "//server/share/sky.png",
+            r"\/server\share\sky.png",
+            r"/\server/share/sky.png",
+            r"\\?\UNC\server\share\sky.png",
+            r"//?/UNC/server/share/sky.png",
+            r"\\?\unc\server\share\sky.png",
+            r"\??\UNC\server\share\sky.png",
+            r"\\localhost\C$\sky.png",
+            r"\\127.0.0.1\share\sky.png",
+        ] {
+            assert!(!local(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn devices_and_paths_without_a_drive_are_refused() {
+        for path in [
+            r"\\.\PhysicalDrive0",
+            "//./pipe/name",
+            r"\\.\C:\sky.png",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\sky.png",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\sky.png",
+            r"\\?\C:/sky.png",
+            r"\??\C:\sky.png",
+            r"\Pictures\sky.png",
+            "sky.png",
+            "C:sky.png",
+            "C:",
+            "",
+            r"C:\Pictures\NUL",
+            r"C:\Pictures\con.png",
+            r"C:\Pictures\Aux .png",
+            r"C:\Pictures\COM1",
+            r"C:\Pictures\lpt9.gif",
+            r"C:\Pictures\COM¹.png",
+            r"C:\Pictures\CONOUT$",
+            r"C:\Pictures\nul...",
+            r"C:\Pictures\prn:stream",
+        ] {
+            assert!(!local(path), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_nobody_writes_to_is_refused_without_waiting() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("picture.png");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        let (sent, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            let error = bytes(&path, 16).err().map(|error| error.to_string());
+            sent.send(error).ok();
+        });
+        let error = received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reading a pipe blocked")
+            .expect("a pipe was read");
         assert!(error.contains("regular file"), "{error}");
     }
 }
