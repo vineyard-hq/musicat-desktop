@@ -887,7 +887,12 @@ impl Imports {
                     this.starting.retain(|job| job.batch != batch);
                     match written {
                         Ok(jobs) => {
-                            this.jobs.extend(jobs);
+                            // a read of the saved jobs that finished first may hold them already
+                            for job in jobs {
+                                if !this.jobs.iter().any(|held| held.id == job.id) {
+                                    this.jobs.push(job);
+                                }
+                            }
                             this.run(cx);
                         }
                         Err(error) => {
@@ -1131,9 +1136,15 @@ impl Imports {
             this.update(cx, |this, cx| {
                 this.load_task = None;
                 match loaded {
-                    Ok(jobs) => {
+                    Ok(mut jobs) => {
                         if !jobs.is_empty() {
                             log::info!("imports: an earlier run left {} to finish", jobs.len());
+                        }
+                        // an import accepted while the read went on may be in it or not yet
+                        for job in std::mem::take(&mut this.jobs) {
+                            if !jobs.iter().any(|kept| kept.id == job.id) {
+                                jobs.push(job);
+                            }
                         }
                         this.jobs = jobs;
                         this.run(cx);
@@ -1736,11 +1747,18 @@ async fn settle_stopped(
     };
     if !job.created {
         let (feature, id) = (run.feature.clone(), job.playlist.clone());
-        if run.io.spawn(send::made(feature, id)).await.ok().flatten() == Some(true) {
-            // kept before the membership read, which may fail, so a later import of the same
-            // source finds this playlist rather than offering to make it again
-            job.created = true;
-            save_job(run, job).await?;
+        match network(run, async move { feature.held(&id).await }).await {
+            Ok(_) => {
+                // kept before the membership read, which may fail, so a later import of the
+                // same source finds this playlist rather than offering to make it again
+                job.created = true;
+                save_job(run, job).await?;
+            }
+            // a playlist the account does not have was never made
+            Err(Halt::Fail(Failure::Gone)) => {}
+            // a read that failed says nothing of whether it was made, so the job is settled
+            // again later rather than ended without its playlist
+            Err(halt) => return Err(halt),
         }
     }
     if job.created {
