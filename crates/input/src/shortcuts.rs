@@ -412,13 +412,13 @@ pub fn shortcut(id: &str) -> Option<&'static Shortcut> {
     shortcuts().find(|shortcut| shortcut.id == id)
 }
 
-/// The keystroke to show for the shortcut `id`: the first of the user's keys, or the default
-/// this platform's users know best, which on macOS is the one with ⌘ and elsewhere the one
-/// without the Super key. `None` when the shortcut has no key.
+/// The keystroke to show for the shortcut `id`: the first of the user's keys that binds, or the
+/// default this platform's users know best, which on macOS is the one with ⌘ and elsewhere the
+/// one without the Super key. `None` when the shortcut has no key that works.
 pub fn shown(id: &str, overrides: &BTreeMap<String, Vec<String>>) -> Option<String> {
     let shortcut = shortcut(id)?;
     if let Some(keys) = overrides.get(id) {
-        return keys.first().cloned();
+        return keys.iter().find(|key| parse(key).is_some()).cloned();
     }
     let defaults = shortcut.keys(overrides);
     let mac = cfg!(target_os = "macos");
@@ -724,6 +724,24 @@ mod tests {
             .expect("Backspace stays bound in text fields");
         assert!(backspace > shuffle);
         assert!(backspace > repeat);
+    }
+
+    #[test]
+    fn a_tooltip_shows_only_a_saved_key_that_binds() {
+        // a hand-edited chord never binds, so the tooltip shows the next key that does
+        let overrides = BTreeMap::from([(
+            "toggle-shuffle".to_owned(),
+            vec!["ctrl-k ctrl-s".to_owned(), "ctrl-2".to_owned()],
+        )]);
+        assert_eq!(
+            shown("toggle-shuffle", &overrides).as_deref(),
+            Some("ctrl-2")
+        );
+        let broken = BTreeMap::from([(
+            "toggle-shuffle".to_owned(),
+            vec!["ctrl-k ctrl-s".to_owned()],
+        )]);
+        assert_eq!(shown("toggle-shuffle", &broken), None);
     }
 
     #[test]

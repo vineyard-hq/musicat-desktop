@@ -344,14 +344,7 @@ impl Modal {
     /// `forward` false the one before, wrapping inside the dialog. Focus outside it moves in.
     /// With no control to reach, focus rests on the dialog itself.
     pub fn step(forward: bool, window: &mut Window, cx: &mut App) {
-        let id = window.window_handle().window_id();
-        let Some(drawn) = cx.try_global::<OpenModals>().and_then(|open| {
-            open.0
-                .iter()
-                .rev()
-                .filter(|(at, _)| *at == id)
-                .find_map(|(_, drawn)| drawn.upgrade())
-        }) else {
+        let Some(drawn) = topmost(window, cx) else {
             return;
         };
         let scope = drawn.read(cx).scope();
@@ -370,16 +363,7 @@ impl Modal {
     /// the focus is inside the topmost one. A form in a dialog beneath another asks before it
     /// steps between its fields, so Tab goes to the dialog on top.
     pub fn holds_focus(window: &Window, cx: &App) -> bool {
-        let id = window.window_handle().window_id();
-        cx.try_global::<OpenModals>()
-            .and_then(|open| {
-                open.0
-                    .iter()
-                    .rev()
-                    .filter(|(at, _)| *at == id)
-                    .find_map(|(_, drawn)| drawn.upgrade())
-            })
-            .is_none_or(|drawn| drawn.read(cx).scope().contains_focused(window, cx))
+        topmost(window, cx).is_none_or(|drawn| drawn.read(cx).scope().contains_focused(window, cx))
     }
 
     /// Whether any modal is currently drawn in `window`, with or without a focus handle.
@@ -450,7 +434,8 @@ impl RenderOnce for Modal {
         drawn.read(cx).held.set(held);
         // A dialog with no focus of its own takes the keyboard as it opens, so a key never
         // presses the control behind it that held focus.
-        if focus.is_none() && !drawn.read(cx).shown.replace(true) {
+        let owns = focus.is_none();
+        if owns && !drawn.read(cx).shown.replace(true) {
             take_keyboard(drawn.downgrade(), window, cx);
         }
         track_open(window_id, drawn.downgrade(), cx);
@@ -530,8 +515,11 @@ impl RenderOnce for Modal {
             )
             .child({
                 let leaving = ElementId::NamedChild(Arc::new(id.clone()), "leave".into());
+                // A dialog with no focus of its own holds it on its named panel, so a screen
+                // reader announces the dialog when it opens.
                 let panel = base
                     .id((id, "panel"))
+                    .when(owns, |this| this.track_focus(&own))
                     .role(gpui::accesskit::Role::Dialog)
                     .aria_label(name)
                     .when_some(about, |this, detail| this.aria_description(detail))
@@ -715,17 +703,16 @@ impl RenderOnce for Modal {
                 })
                 .child(popup)
                 .into_any_element(),
-            // The popup is deferred and takes no room, so the wrapper has none for a press to
-            // land on and focus there never moves but by Tab.
+            // The wrapper carries the dialog's keys, and its named panel holds the focus.
             None => div()
                 .key_context(context)
-                .track_focus(&own)
                 .map(walked)
-                // Enter gives the dialog's default answer, or nothing, never the page's
-                .on_action(move |_: &Submit, window, cx| {
-                    if let Some(submit) = &submit {
-                        submit(&(), window, cx);
-                    }
+                // Enter on the dialog itself gives its default answer, or nothing, never the
+                // page's. On a control inside, the key goes on, so the control presses.
+                .on_action(move |_: &Submit, window, cx| match &submit {
+                    Some(submit) if own.is_focused(window) => submit(&(), window, cx),
+                    _ if own.is_focused(window) => {}
+                    _ => cx.propagate(),
                 })
                 .child(popup)
                 .into_any_element(),
@@ -828,11 +815,34 @@ fn give_back(opener: FocusHandle, window: &mut Window, cx: &mut App) {
         if focused.is_some() && focused != FocusFallback::get(cx) {
             return;
         }
+        // A dialog still open takes the keyboard rather than the page behind it, and one with
+        // no opener of its own hands focus to this one's when it closes in turn.
+        if let Some(open) = topmost(window, cx) {
+            let scope = open.read(cx).scope();
+            window.focus(&scope, cx);
+            let open = open.read(cx);
+            if open.given.borrow().is_none() && open.opener.borrow().is_none() {
+                open.opener.replace(Some(opener));
+            }
+            return;
+        }
         window.focus(&opener, cx);
         if window.focused(cx).is_none() {
             FocusFallback::release(window, cx);
         }
     });
+}
+
+/// The dialog drawn last in `window` that is still open, which stands on top of the others.
+fn topmost(window: &Window, cx: &App) -> Option<Entity<Drawn>> {
+    let id = window.window_handle().window_id();
+    cx.try_global::<OpenModals>().and_then(|open| {
+        open.0
+            .iter()
+            .rev()
+            .filter(|(at, _)| *at == id)
+            .find_map(|(_, drawn)| drawn.upgrade())
+    })
 }
 
 /// Records `drawn` as an open modal in `window` and prunes any modals that stopped rendering.
@@ -1101,6 +1111,108 @@ mod tests {
         cx.update(|_, _| {});
         cx.run_until_parked();
         assert!(cx.update(|window, _| target.is_focused(window)));
+    }
+
+    /// A focusless dialog holding a focusable row that is not a `Button`, as an account picker
+    /// draws, which records its presses in `pressed`.
+    struct Picker {
+        pressed: Rc<Cell<u32>>,
+    }
+
+    impl Render for Picker {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let pressed = self.pressed.clone();
+            Modal::new("picker", "Pick").child(
+                div()
+                    .id("account-row")
+                    .focusable()
+                    .tab_index(0)
+                    .size_4()
+                    .on_click(move |_, _, _| pressed.set(pressed.get() + 1)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    async fn enter_presses_a_focusable_row_inside_a_focusless_dialog(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new("enter", Submit, Some(DIALOG_CONTEXT))])
+        });
+        let (host, cx) = cx.add_window_view(|_, _| Picker {
+            pressed: Rc::default(),
+        });
+        cx.run_until_parked();
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+
+        // the dialog holds focus once it opens, and Tab reaches the row
+        walk(cx, "tab");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        host.read_with(cx, |host, _| assert_eq!(host.pressed.get(), 1));
+    }
+
+    /// A page control under a focusless prompt that opens first, and a dialog with a focus of
+    /// its own that opens after it beneath the prompt.
+    struct Prompted {
+        target: FocusHandle,
+        beneath: FocusHandle,
+        prompt: bool,
+        second: bool,
+    }
+
+    impl Render for Prompted {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(div().track_focus(&self.target).size_4())
+                .when(self.second, |this| {
+                    this.child(
+                        Modal::new("code", "Code")
+                            .focus(&self.beneath)
+                            .action(button("join")),
+                    )
+                })
+                .when(self.prompt, |this| {
+                    this.child(Modal::new("invite", "Invite").action(button("install")))
+                })
+        }
+    }
+
+    #[gpui::test]
+    async fn a_closing_dialog_hands_focus_to_one_still_open(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        let (host, cx) = cx.add_window_view(|_, cx| Prompted {
+            target: cx.focus_handle().tab_stop(true),
+            beneath: cx.focus_handle(),
+            prompt: false,
+            second: false,
+        });
+        cx.run_until_parked();
+        let (target, beneath) =
+            host.read_with(cx, |host, _| (host.target.clone(), host.beneath.clone()));
+        focus_on(cx, &target);
+        let set = |cx: &mut VisualTestContext, prompt: bool, second: bool| {
+            host.update(cx, |host, cx| {
+                host.prompt = prompt;
+                host.second = second;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|_, _| {});
+            cx.run_until_parked();
+        };
+        set(cx, true, false);
+        set(cx, true, true);
+        set(cx, false, true);
+        cx.update(|window, cx| {
+            assert!(!target.is_focused(window));
+            assert!(beneath.contains_focused(window, cx));
+        });
     }
 
     /// A settings dialog with one control and a focusless confirmation over it.

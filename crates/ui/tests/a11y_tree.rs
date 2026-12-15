@@ -19,7 +19,8 @@
 //! TabList, Menu, MenuItem, Dialog and Row roles sit on elements nested below
 //! what `render` returns, so only a live tree sees them, and the test platform
 //! drops the `a11y_init` callbacks, so no headless run ever builds one. Those
-//! stay manual-only NVDA passes. `Input` is covered below through a real
+//! stay manual-only NVDA passes, as does the focus a dialog with no focus handle
+//! of its own takes as it opens, which lands on that named Dialog node. `Input` is covered below through a real
 //! entity, since its field div carries the role itself.
 //!
 //! The same goes for the nodes nested below a primitive's own: the named
