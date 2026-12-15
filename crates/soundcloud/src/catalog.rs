@@ -775,7 +775,9 @@ async fn user_rows(
                 }
             };
             if !wire.may_be_playable_metadata() {
-                if rows == Rows::Every {
+                // a feed lists each track once, so one met again on a later page is the same row,
+                // whether it plays or not; a row with no id stays a place of its own
+                if rows == Rows::Every && wire.numeric_id().is_none_or(|id| seen.insert(id)) {
                     entries.push(Some(wire.unplayable()));
                 }
                 continue;
@@ -795,7 +797,9 @@ async fn user_rows(
                     }
                 }
             } else if rows == Rows::Every && !wire.needs_hydration() {
-                entries.push(Some(wire.unplayable()));
+                if seen.insert(id) {
+                    entries.push(Some(wire.unplayable()));
+                }
             } else if wire.needs_hydration() && seen.insert(id) {
                 anyhow::ensure!(
                     pending.len() < MAX_HYDRATION_IDS,
