@@ -390,8 +390,22 @@ pub(super) fn looked(database: &Database, scope: &str, matcher: u32) -> Result<H
     Ok(originals
         .iter()
         .filter_map(|original| serde_json::from_str::<SourceRecording>(original).ok())
-        .flat_map(|original| original.keys())
+        .flat_map(|original| reached_keys(&original))
         .collect())
+}
+
+/// The keys a look at `original` stands for in a later run: a recording with an id only its id,
+/// so a recording without one sharing its ISRC or its title still gets a look of its own, as it
+/// would in the same run; one without an id every key it has.
+pub(super) fn reached_keys(original: &SourceRecording) -> Vec<SourceKey> {
+    let keys = original.keys();
+    match original.id {
+        Some(_) => keys
+            .into_iter()
+            .filter(|key| matches!(key, SourceKey::Id { .. }))
+            .collect(),
+        None => keys,
+    }
 }
 
 /// Sends the entries of `scope`'s finished import into `playlist` that the listener still has

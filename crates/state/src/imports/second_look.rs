@@ -903,7 +903,14 @@ mod tests {
         again.position = 11;
         assert!(reached.contains(&again));
         assert!(reached.found(&again).is_some());
-        assert!(earlier.contains(&unnamed));
+        // an earlier run's look reads back the same way: the song with an id holds back only
+        // itself, and the row without one holds back its copies
+        let saved = |source: &SourceRecording| super::super::store::reached_keys(source);
+        let earlier = Reached::new(saved(&first).into_iter().collect());
+        assert!(earlier.contains(&first));
+        assert!(!earlier.contains(&unnamed));
+        let earlier = Reached::new(saved(&unnamed).into_iter().collect());
+        assert!(earlier.contains(&again));
     }
 
     #[test]
