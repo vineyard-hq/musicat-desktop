@@ -182,6 +182,24 @@ impl Listing {
         }
     }
 
+    /// A paused queue from the same album or playlist may predate the favorites filter.
+    /// Compare rows only on a Play press, never on each render.
+    fn can_resume(&self, playback: &Playback, cx: &App) -> bool {
+        let Self::Listed(table) = self else {
+            return true;
+        };
+        let delegate = table.read(cx).delegate();
+        let source = delegate.source();
+        if !source.favorites_only() {
+            return true;
+        }
+        let tracks = delegate
+            .kept()
+            .iter()
+            .filter_map(|&row| source.peek(row, cx));
+        playback.shown_queue(cx).matches_listing(tracks, cx)
+    }
+
     /// Loads a collection on demand or starts the tracks already held by the page.
     fn start(&self, playback: &mut Playback, shuffle: bool, cx: &mut Context<Playback>) {
         let tracks = match self {
@@ -352,6 +370,9 @@ impl RenderOnce for HeroPlayButton {
                 .disabled(disabled)
                 .on_click(move |_, _, cx| {
                     playback.update(cx, |playback, cx| match playing {
+                        Some(false) if !listing.can_resume(playback, cx) => {
+                            listing.start(playback, false, cx)
+                        }
                         Some(_) => playback.toggle_play(cx),
                         None => listing.start(playback, false, cx),
                     });

@@ -53,6 +53,14 @@ impl QueueView {
         }
     }
 
+    /// Only a local queue knows the entire collection it was started from.
+    pub fn matches_listing<'a>(&self, tracks: impl Iterator<Item = &'a Track>, cx: &App) -> bool {
+        match &self.source {
+            Source::Local(queue) => queue.read(cx).matches_listing(tracks),
+            Source::Remote(_) => false,
+        }
+    }
+
     pub fn editable(&self) -> bool {
         matches!(self.source, Source::Local(_))
     }

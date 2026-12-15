@@ -476,8 +476,8 @@ impl DetailView {
     }
 
     fn sift(&mut self, change: FilterChange, cx: &mut Context<Self>) {
-        if matches!(change, FilterChange::Reset) && self.filters_pending {
-            // A reset includes saved axes the table cannot offer until its songs arrive.
+        if matches!(change, FilterChange::Reset) {
+            // Reset also clears saved filters that the current rows no longer offer.
             self.filters_pending = false;
             let key = self.sort_key(cx);
             self.settings.update(cx, |settings, cx| {
