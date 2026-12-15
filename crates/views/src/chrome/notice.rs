@@ -37,7 +37,7 @@ const SWAP_REST: f32 = 0.002;
 /// How close the progress bar has to come to the amount done to stop moving.
 const FILL_REST: f32 = 0.001;
 /// Where the README says what to install alongside Sonora.
-const INSTALL: &str = "https://github.com/sonorahq/sonora#linux";
+const INSTALL: &str = "https://github.com/vineyard-hq/musicat-desktop#linux";
 
 type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 

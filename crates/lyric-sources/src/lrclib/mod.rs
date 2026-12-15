@@ -14,9 +14,9 @@ const DRIFT: Duration = Duration::from_secs(1);
 const SHARED: usize = 3;
 const ENDPOINT: &str = "https://lrclib.net/api/search";
 const AGENT: &str = concat!(
-    "sonora/",
+    "musicat/",
     env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
+    " (https://github.com/vineyard-hq/musicat-desktop)"
 );
 
 pub struct LrcLib {

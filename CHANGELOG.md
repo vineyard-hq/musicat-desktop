@@ -115,7 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Musicat no longer checks for Sonora updates or reports installations.
 - Listen together is unavailable in release builds, and its settings have been removed.
 - Your Discord status no longer carries a Get Sonora button, is named after the service you listen on, and leaves out a link that only Musicat can open.
-- Your Discord status finds a cover online or uploads one only when you turn on Find covers online or Upload covers, and uploads go to Sonora's cover server only if you turn that on.
+- Your Discord status finds a cover online or uploads one only when you turn on Find covers online or Upload covers, and uploads go to Musicat's cover server only if you turn that on.
 - The window, taskbar, tray and system media controls say Musicat, and so do the app's messages.
 - Signing out of Musicat signs you out on this computer at once, even when Musicat is out of reach. Your browser and other devices stay signed in.
 - Musicat now requires browser sign-in. Invite codes, uploads and the old shared song library have been retired.
@@ -127,6 +127,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - New Releases groups releases under This week, Last week and each month before instead of a heading for every day.
 - Playing a song you found with a song list's search queues the whole list after it, and the search no longer changes the song count and runtime at the top. Filters still narrow both.
 - Spotify through Soloist plays on the output device picked in Settings → Sound instead of always on the system default, unless the device is set to play directly.
+- The What to install link on Linux sound and sign-in notices opens Musicat's Linux setup guide.
+- Settings → Appearance no longer links to Sonora's community themes page.
 
 ### Fixed
 
