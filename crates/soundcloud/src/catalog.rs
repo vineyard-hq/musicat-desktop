@@ -750,7 +750,8 @@ async fn user_rows(
     )
     .await?;
     let mut entries = Vec::new();
-    let mut pending: HashMap<u64, (usize, Option<i64>)> = HashMap::new();
+    // a stub waiting for its full row, with the row an import keeps should none come
+    let mut pending: HashMap<u64, (usize, Option<i64>, Option<Track>)> = HashMap::new();
     let mut pending_order = Vec::new();
     let mut seen = HashSet::new();
     let mut cursors = HashSet::new();
@@ -783,7 +784,7 @@ async fn user_rows(
             if let Some(mut track) = wire.to_track() {
                 let target = pending
                     .remove(&id)
-                    .map(|(index, original_added_at)| (Some(index), original_added_at))
+                    .map(|(index, original_added_at, _)| (Some(index), original_added_at))
                     .or_else(|| seen.insert(id).then_some((None, added_at)));
                 if let Some((slot, slot_added_at)) = target {
                     remember_track(transport, &wire);
@@ -800,7 +801,8 @@ async fn user_rows(
                     pending.len() < MAX_HYDRATION_IDS,
                     "too many soundcloud tracks to hydrate"
                 );
-                pending.insert(id, (entries.len(), added_at));
+                let stub = (rows == Rows::Every).then(|| wire.unplayable());
+                pending.insert(id, (entries.len(), added_at, stub));
                 pending_order.push(id);
                 entries.push(None);
             }
@@ -821,10 +823,12 @@ async fn user_rows(
         .collect();
     let hydrated = hydrate_track_ids(transport, &pending_ids).await?;
     for id in pending_ids {
-        let Some((index, added_at)) = pending.remove(&id) else {
+        let Some((index, added_at, stub)) = pending.remove(&id) else {
             continue;
         };
+        // a row its lookup confirms gone keeps its place for an import, as a set's does
         let Some(wire) = hydrated.get(&id) else {
+            entries[index] = stub;
             continue;
         };
         if let Some(mut track) = wire.to_track() {
@@ -1884,6 +1888,43 @@ mod tests {
         assert_eq!(uploads[50].name, "Last");
         let likes = user_tracks(&transport, 183, Feed::Likes).await.unwrap();
         assert_eq!(likes[0].name, "Older");
+    }
+
+    #[tokio::test]
+    async fn a_like_gone_on_lookup_keeps_its_place_in_an_import_read() {
+        let transport = StubTransport::new(|path, _| match path {
+            "/users/183" => Ok(json!({ "id": 183, "username": "Forss" })),
+            "/users/183/track_likes" => Ok(json!({
+                "collection": [
+                    {"track": clear_track(100, "First", 10, "Artist")},
+                    {"track": { "id": 101, "kind": "track", "policy": "ALLOW" }},
+                    {"track": clear_track(102, "Last", 10, "Artist")}
+                ]
+            })),
+            "/tracks" => Ok(json!([])),
+            "/tracks/101" => Err(crate::MissingResource.into()),
+            other => Err(anyhow!("unexpected path: {other}")),
+        });
+        let detail = whole_playlist(&transport, "likes:183").await.unwrap();
+        // with no stated length, the gone row still counts, so the read is not taken as whole
+        // with a song short
+        assert_eq!(detail.playlist.track_count, 3);
+        let rows: Vec<(Option<TrackId>, bool)> = detail
+            .tracks
+            .iter()
+            .map(|track| (track.id.clone(), track.playable))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some(TrackId::outside(music::SOUNDCLOUD, "100")), true),
+                (Some(TrackId::outside(music::SOUNDCLOUD, "101")), false),
+                (Some(TrackId::outside(music::SOUNDCLOUD, "102")), true),
+            ]
+        );
+        // the listener's own view of the likes still leaves it out
+        let playable = user_tracks(&transport, 183, Feed::Likes).await.unwrap();
+        assert_eq!(playable.len(), 2);
     }
 
     #[tokio::test]
