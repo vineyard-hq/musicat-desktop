@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use logic::matching::{Candidate, Catalog, Lookup, Upload};
 use music::features::{RecordingHit, RecordingSearch, UploadKind, UploadSearch};
 use music::pace::{Host, Pace, Throttled};
-use music::{Album, Features, ItemId, Track, TrackId, trouble};
+use music::{Album, ContentKind, Features, ItemId, Track, TrackId, trouble};
 
 /// The waits before each further try of a request that failed for a passing reason, when the
 /// service named no wait of its own.
@@ -115,9 +115,21 @@ impl Catalog for MatchCatalog {
         Self::ask(&self.youtube, || self.recordings.albums(query)).await
     }
 
+    /// An album's rows. A row is a song only when the provider shows it is official audio;
+    /// any other row, one whose kind it cannot tell included, is held to an official video's
+    /// rules, so an album's video never goes in on its own.
     async fn album_tracks(&self, album: &ItemId) -> Result<Vec<Candidate>, Lookup> {
-        self.hits(|| self.recordings.album_tracks(album.as_str()))
-            .await
+        let hits = Self::ask(&self.youtube, || {
+            self.recordings.album_tracks(album.as_str())
+        })
+        .await?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| {
+                let upload = album_row(&hit);
+                Candidate::new(hit.track, upload)
+            })
+            .collect())
     }
 
     async fn soundcloud(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
@@ -161,6 +173,15 @@ fn upload(kind: UploadKind) -> Upload {
         UploadKind::OfficialAudio => Upload::Song,
         UploadKind::OfficialVideo => Upload::OfficialVideo,
         UploadKind::FanUpload => Upload::FanVideo,
+    }
+}
+
+/// The matcher's kind for an album row: a song only when the provider read it as official
+/// audio and nothing about the track says video.
+fn album_row(hit: &RecordingHit) -> Upload {
+    match (hit.kind, hit.track.content_kind) {
+        (UploadKind::OfficialAudio, ContentKind::Song | ContentKind::Unspecified) => Upload::Song,
+        _ => Upload::OfficialVideo,
     }
 }
 
@@ -229,6 +250,29 @@ mod tests {
         assert_eq!(upload(UploadKind::OfficialAudio), Upload::Song);
         assert_eq!(upload(UploadKind::OfficialVideo), Upload::OfficialVideo);
         assert_eq!(upload(UploadKind::FanUpload), Upload::FanVideo);
+    }
+
+    #[test]
+    fn an_album_row_of_unknown_kind_is_never_taken_for_a_song() {
+        let row = |kind, content_kind| RecordingHit {
+            track: Track {
+                content_kind,
+                ..Track::default()
+            },
+            kind,
+        };
+        assert_eq!(
+            album_row(&row(UploadKind::OfficialAudio, ContentKind::Song)),
+            Upload::Song
+        );
+        for (kind, content) in [
+            (UploadKind::OfficialAudio, ContentKind::Video),
+            (UploadKind::OfficialAudio, ContentKind::Unknown),
+            (UploadKind::OfficialVideo, ContentKind::Song),
+            (UploadKind::FanUpload, ContentKind::Unspecified),
+        ] {
+            assert_eq!(album_row(&row(kind, content)), Upload::OfficialVideo);
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use music::features::{RecordingHit, RecordingSearch, UploadKind};
-use music::{Album, MusicApi as _, Track};
+use music::{Album, ContentKind, MusicApi as _, Track};
 use serde_json::{Value, json};
 use ytmusic::nav::Nav as _;
 use ytmusic::{Client, parse};
@@ -84,16 +84,21 @@ impl RecordingSearch for Recordings {
         self.client.search_albums(query).await
     }
 
+    /// The album's rows as YouTube Music lists them, read in one request. Rows are not swapped
+    /// for playable songs, since a swap searches once more for every video row, past the
+    /// matcher's request budget. Each row keeps its own title and its own kind.
     async fn album_tracks(&self, album_id: &str) -> Result<Vec<RecordingHit>> {
-        let mut detail = self.client.api().album(album_id).await?;
-        detail.tracks = self.client.swap_playable(detail.tracks).await;
-        let kinds: Vec<UploadKind> = detail.tracks.iter().map(album_row_kind).collect();
-        Ok(wire::album_detail(detail)
-            .tracks
-            .into_iter()
-            .zip(kinds)
-            .map(|(track, kind)| RecordingHit { track, kind })
-            .collect())
+        let response = self
+            .client
+            .api()
+            .execute_with(
+                "browse",
+                Client::Music,
+                json!({ "browseId": album_id }),
+                false,
+            )
+            .await?;
+        Ok(album_rows(&response))
     }
 
     async fn tracks(&self, ids: &[&str]) -> Result<Vec<Track>> {
@@ -180,12 +185,50 @@ fn upload_kind(video_type: Option<&str>, listing: Listing) -> Option<UploadKind>
     })
 }
 
-/// The kind of an album row after the swap for playable songs. A row still a video found no
-/// song to play in its place, and an album lists only its label's own videos.
-fn album_row_kind(track: &ytmusic::Track) -> UploadKind {
-    match track.is_video() {
-        true => UploadKind::OfficialVideo,
-        false => UploadKind::OfficialAudio,
+/// Every row of an album page, with its kind, each credited to the album's artists when the
+/// row names none, as the album page leaves them out.
+fn album_rows(response: &Value) -> Vec<RecordingHit> {
+    let header = parse::find_renderer(response, "musicResponsiveHeaderRenderer")
+        .or_else(|| parse::find_renderer(response, "musicDetailHeaderRenderer"));
+    let artists = header.map_or_else(Vec::new, |header| {
+        let mut artists = parse::artist_runs(header.runs(&["straplineTextOne"]));
+        artists.extend(parse::artist_runs(header.runs(&["subtitle"])));
+        artists
+    });
+    parse::find_renderers(response, "musicShelfRenderer")
+        .into_iter()
+        .chain(parse::find_renderers(
+            response,
+            "musicPlaylistShelfRenderer",
+        ))
+        .flat_map(|shelf| shelf.items(&["contents"]))
+        .filter_map(|item| {
+            let mut source = parse::list_item_track(item)?;
+            let video_type = video_type(item, source.video_id.as_deref()?);
+            let kind = album_row_kind(video_type)?;
+            if source.artists.is_empty() {
+                source.artists = artists.clone();
+            }
+            let content = match kind {
+                UploadKind::OfficialAudio => ContentKind::Song,
+                _ => ContentKind::Video,
+            };
+            Some(RecordingHit {
+                track: wire::track_with_kind(source, content),
+                kind,
+            })
+        })
+        .collect()
+}
+
+/// What kind of upload an album row is. Only a row YouTube Music marks as official audio is a
+/// song: a row whose kind is anything else, or not given, is an album's own video, which the
+/// matcher never takes on its own. `None` for a row that is no recording.
+fn album_row_kind(video_type: Option<&str>) -> Option<UploadKind> {
+    match video_type {
+        Some("MUSIC_VIDEO_TYPE_ATV") => Some(UploadKind::OfficialAudio),
+        Some("MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK" | "MUSIC_VIDEO_TYPE_PODCAST_EPISODE") => None,
+        _ => Some(UploadKind::OfficialVideo),
     }
 }
 
@@ -263,19 +306,74 @@ mod tests {
     }
 
     #[test]
-    fn an_album_row_still_a_video_after_the_swap_is_never_a_song() {
-        let row = |kind| ytmusic::Track {
-            kind,
-            ..ytmusic::Track::default()
+    fn an_album_row_is_a_song_only_when_youtube_music_says_it_is_official_audio() {
+        assert_eq!(
+            album_row_kind(Some("MUSIC_VIDEO_TYPE_ATV")),
+            Some(UploadKind::OfficialAudio)
+        );
+        for video in [
+            Some("MUSIC_VIDEO_TYPE_OMV"),
+            Some("MUSIC_VIDEO_TYPE_UGC"),
+            None,
+        ] {
+            assert_eq!(
+                album_row_kind(video),
+                Some(UploadKind::OfficialVideo),
+                "{video:?}"
+            );
+        }
+        assert_eq!(
+            album_row_kind(Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE")),
+            None
+        );
+    }
+
+    #[test]
+    fn album_rows_keep_their_titles_and_take_the_albums_artists() {
+        let row = |id: &str, title: &str, video_type: Option<&str>| {
+            let mut endpoint = json!({ "videoId": id });
+            if let Some(video_type) = video_type {
+                endpoint["watchEndpointMusicSupportedConfigs"] =
+                    json!({ "watchEndpointMusicConfig": { "musicVideoType": video_type } });
+            }
+            json!({ "musicResponsiveListItemRenderer": {
+                "playlistItemData": { "videoId": id },
+                "flexColumns": [
+                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{
+                        "text": title,
+                        "navigationEndpoint": { "watchEndpoint": endpoint }
+                    }] } } }
+                ]
+            } })
         };
+        let response = json!({
+            "header": { "musicResponsiveHeaderRenderer": {
+                "title": { "runs": [{ "text": "Album" }] },
+                "straplineTextOne": { "runs": [{
+                    "text": "Artist",
+                    "navigationEndpoint": { "browseEndpoint": { "browseId": "UC1" } }
+                }] }
+            } },
+            "musicShelfRenderer": { "contents": [
+                row("atv", "Song", Some("MUSIC_VIDEO_TYPE_ATV")),
+                row("omv", "Single (feat. Guest)", Some("MUSIC_VIDEO_TYPE_OMV")),
+                row("bare", "Untyped", None),
+            ] }
+        });
+        let rows = album_rows(&response);
+        let kinds: Vec<UploadKind> = rows.iter().map(|row| row.kind).collect();
         assert_eq!(
-            album_row_kind(&row(ytmusic::TrackKind::Video)),
-            UploadKind::OfficialVideo
+            kinds,
+            [
+                UploadKind::OfficialAudio,
+                UploadKind::OfficialVideo,
+                UploadKind::OfficialVideo
+            ]
         );
-        assert_eq!(
-            album_row_kind(&row(ytmusic::TrackKind::Song)),
-            UploadKind::OfficialAudio
-        );
+        assert_eq!(rows[1].track.name, "Single (feat. Guest)");
+        assert_eq!(rows[1].track.content_kind, ContentKind::Video);
+        assert_eq!(rows[0].track.content_kind, ContentKind::Song);
+        assert_eq!(rows[0].track.artists.to_string(), "Artist");
     }
 
     #[test]
