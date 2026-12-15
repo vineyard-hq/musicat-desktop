@@ -74,6 +74,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
+- Musicat keeps its data in a folder named musicat, so it starts once signed out, with default settings and no offline downloads. Turn on launch at login again if you used it.
 - See songs, artists, albums and playlists as they arrive in quick search and on the results page.
 - Search shows YouTube Music matches without waiting for slower SoundCloud results.
 - Search lists only songs from SoundCloud, so its artists, albums and playlists no longer crowd YouTube Music's. Pasted SoundCloud links to artists, sets and likes still open.
@@ -114,7 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Musicat no longer checks for Sonora updates or reports installations.
 - Listen together is unavailable in release builds, and its settings have been removed.
 - Your Discord status no longer carries a Get Sonora button, is named after the service you listen on, and leaves out a link that only Musicat can open.
-- Your Discord status finds a cover online or uploads one only when you turn on Find covers online or Upload covers, and uploads go to Sonora's cover server only if you turn that on.
+- Your Discord status finds a cover online or uploads one only when you turn on Find covers online or Upload covers, and uploads go to Musicat's cover server only if you turn that on.
 - The window, taskbar, tray and system media controls say Musicat, and so do the app's messages.
 - Signing out of Musicat signs you out on this computer at once, even when Musicat is out of reach. Your browser and other devices stay signed in.
 - Musicat now requires browser sign-in. Invite codes, uploads and the old shared song library have been retired.
@@ -126,6 +127,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - New Releases groups releases under This week, Last week and each month before instead of a heading for every day.
 - Playing a song you found with a song list's search queues the whole list after it, and the search no longer changes the song count and runtime at the top. Filters still narrow both.
 - Spotify through Soloist plays on the output device picked in Settings → Sound instead of always on the system default, unless the device is set to play directly.
+- The What to install link on Linux sound and sign-in notices opens Musicat's Linux setup guide.
+- Settings → Appearance no longer links to Sonora's community themes page.
+- The executable and command line are now called `musicat`. The Nix package keeps `sonora` as an alias for now.
+- The log file is now `musicat.log`, and the macOS app is now `Musicat.app`.
+- Musicat's own links now start with `musicat://` and open Musicat on Windows too. Musicat still installs `sonora://` theme links handed to it, such as with `musicat <link>`.
+- Linux media controls list the player as `musicat`, so `playerctl -p musicat` reaches it.
+- Set `MUSICAT_LOG` to change what the log records. `SONORA_LOG` still works.
+- On macOS, Musicat has its own app identity, so macOS may ask again for permissions you already granted.
 
 ### Fixed
 

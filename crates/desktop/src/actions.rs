@@ -8,7 +8,7 @@ use input::{
 };
 use music::ItemId;
 use router::Destination;
-use state::{AppSettings, Equalizer, Shelf, Sonora};
+use state::{AppSettings, Equalizer, Musicat, Shelf};
 use ui::{ActiveTheme as _, Copy, Cut, Look, Paste, SelectAll, Theme};
 
 /// How far one font size shortcut moves the size, the same step as the buttons in Settings.
@@ -93,9 +93,9 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
         false => Some(false),
     }));
     ui::set_window_close_guard(should_close_window, cx);
-    Sonora::on_quit_cancelled(show, cx);
+    Musicat::on_quit_cancelled(show, cx);
 
-    cx.on_action(|_: &Quit, cx: &mut App| state::Sonora::quit(cx));
+    cx.on_action(|_: &Quit, cx: &mut App| state::Musicat::quit(cx));
     cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
     cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
@@ -108,7 +108,7 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
         if hiding {
             cx.remove_global::<HidingToTray>();
         }
-        let close_to_tray = Sonora::global(cx).settings.read(cx).close_to_tray();
+        let close_to_tray = Musicat::global(cx).settings.read(cx).close_to_tray();
         // the tray is asked only when the window is to hide into it
         let lingers = (hiding || close_to_tray) && lingers(hiding, cx);
         match last_window_action(lingers, hiding, close_to_tray) {
@@ -117,13 +117,13 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
                 ui::clear_artwork_cache(cx);
                 crate::dock::show(false);
             }
-            LastWindow::Quit => state::Sonora::quit(cx),
+            LastWindow::Quit => state::Musicat::quit(cx),
         }
     })
     .detach();
 
     cx.on_action(|_: &SignOut, cx: &mut App| {
-        let session = Sonora::global(cx).session.clone();
+        let session = Musicat::global(cx).session.clone();
         session.update(cx, |session, cx| session.sign_out(cx));
     });
 
@@ -131,11 +131,11 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
     cx.on_action(
         |_: &Refresh, cx: &mut App| match router::trail(cx).read(cx).current() {
             Destination::History => {
-                let history = Sonora::global(cx).history.clone();
+                let history = Musicat::global(cx).history.clone();
                 history.update(cx, |history, cx| history.refresh(cx));
             }
             Destination::Releases => {
-                let releases = Sonora::global(cx).releases.clone();
+                let releases = Musicat::global(cx).releases.clone();
                 releases.update(cx, |releases, cx| {
                     if !releases.is_loading() {
                         releases.reload(cx);
@@ -144,7 +144,7 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
             }
             at if !at.refreshes() => {}
             at => {
-                let library = Sonora::global(cx).library.clone();
+                let library = Musicat::global(cx).library.clone();
                 library.update(cx, |library, cx| match at {
                     // a route keeps its id as text, read back here
                     Destination::Album(id) | Destination::Playlist(id) => {
@@ -161,17 +161,17 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
     );
 
     cx.on_action(|_: &TogglePlayback, cx: &mut App| {
-        let playback = Sonora::global(cx).playback.clone();
+        let playback = Musicat::global(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.toggle_play(cx));
     });
 
     cx.on_action(|_: &SongPrevious, cx: &mut App| {
-        let playback = Sonora::global(cx).playback.clone();
+        let playback = Musicat::global(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.previous(cx));
     });
 
     cx.on_action(|_: &SongNext, cx: &mut App| {
-        let playback = Sonora::global(cx).playback.clone();
+        let playback = Musicat::global(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.next(cx));
     });
 
@@ -181,17 +181,17 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
     cx.on_action(|_: &SeekForward, cx: &mut App| skip(cx, true));
 
     cx.on_action(|_: &ToggleShuffle, cx: &mut App| {
-        let playback = Sonora::global(cx).playback.clone();
+        let playback = Musicat::global(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.toggle_shuffle(cx));
     });
 
     cx.on_action(|_: &ToggleRepeat, cx: &mut App| {
-        let playback = Sonora::global(cx).playback.clone();
+        let playback = Musicat::global(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.toggle_repeat(cx));
     });
 
     cx.on_action(|_: &CycleRepeat, cx: &mut App| {
-        let playback = Sonora::global(cx).playback.clone();
+        let playback = Musicat::global(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.cycle_repeat(cx));
     });
 
@@ -221,7 +221,7 @@ pub fn register(tray: bool, show: impl Fn(&mut App) + 'static, cx: &mut App) {
 /// those choices change, from settings or from a hand edit of `settings.json`. The observer
 /// clears every binding first, so it rebuilds the fixed ones too.
 fn bind_keys(cx: &mut App) {
-    let settings = Sonora::global(cx).settings.clone();
+    let settings = Musicat::global(cx).settings.clone();
     let mut bound = settings.read(cx).keybinds().clone();
     cx.bind_keys(input::bindings(&bound, cx));
     cx.observe(&settings, move |settings, cx| {
@@ -292,20 +292,20 @@ fn menus() -> Vec<Menu> {
 
 /// Turns the volume by `steps` notches, the same step the volume wheel takes.
 fn nudge_volume(cx: &mut App, steps: i8) {
-    let playback = Sonora::global(cx).playback.clone();
+    let playback = Musicat::global(cx).playback.clone();
     playback.update(cx, |playback, cx| playback.nudge_volume(steps, cx));
 }
 
 /// Moves 5 seconds forward or back through the track, the same step as the media keys.
 fn skip(cx: &mut App, forward: bool) {
-    let playback = Sonora::global(cx).playback.clone();
+    let playback = Musicat::global(cx).playback.clone();
     playback.update(cx, |playback, cx| playback.skip(forward, cx));
 }
 
 /// Runs `edit` on the equalizer while its screen is the one shown, the only place undo applies.
 fn edit_equalizer(cx: &mut App, edit: fn(&mut Equalizer, &mut Context<Equalizer>)) {
     if router::trail(cx).read(cx).current() == Destination::Equalizer {
-        let equalizer = Sonora::global(cx).equalizer.clone();
+        let equalizer = Musicat::global(cx).equalizer.clone();
         equalizer.update(cx, edit);
     }
 }
@@ -316,7 +316,7 @@ fn change_font_size(
     cx: &mut App,
     change: impl FnOnce(&mut AppSettings, &mut Context<AppSettings>),
 ) {
-    let settings = Sonora::global(cx).settings.clone();
+    let settings = Musicat::global(cx).settings.clone();
     settings.update(cx, change);
     let (tint, tint_secondary) = (cx.theme().tint, cx.theme().tint_secondary);
     let (look, overrides) = {
@@ -338,19 +338,19 @@ fn change_font_size(
 fn should_close_window(cx: &mut App) -> bool {
     let last_window = cx.windows().len() <= 1;
     let hiding = cx.has_global::<HidingToTray>();
-    let close_to_tray = Sonora::global(cx).settings.read(cx).close_to_tray();
+    let close_to_tray = Musicat::global(cx).settings.read(cx).close_to_tray();
     let check = CloseCheck {
         last_window,
         // only a last window that is to hide asks, so no other close waits on the tray
         lingers: last_window && (hiding || close_to_tray) && lingers(hiding, cx),
         hiding,
         close_to_tray,
-        pending_quit: Sonora::has_pending_quit(cx),
+        pending_quit: Musicat::has_pending_quit(cx),
     };
     match check.action() {
         WindowClose::Allow => true,
         WindowClose::DrainQuit => {
-            Sonora::quit(cx);
+            Musicat::quit(cx);
             false
         }
     }

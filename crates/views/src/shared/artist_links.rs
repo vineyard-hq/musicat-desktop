@@ -1,7 +1,7 @@
 use gpui::{Hsla, SharedString};
 use music::{ArtistRef, SavedArtist};
 use router::{Destination, navigate};
-use state::{Peek, Sonora, Spot};
+use state::{Musicat, Peek, Spot};
 use ui::{InlineLink, InlineLinks, Pin, PinKind};
 
 use crate::shared::ahead::rest;
@@ -59,8 +59,8 @@ impl ArtistLinks for InlineLinks {
                 let Some(id) = link.value.as_deref().map(routed) else {
                     return;
                 };
-                let sonora = Sonora::global(cx);
-                let artist = sonora
+                let musicat = Musicat::global(cx);
+                let artist = musicat
                     .library
                     .read(cx)
                     .artist(&id)
@@ -70,12 +70,12 @@ impl ArtistLinks for InlineLinks {
                         name: link.label.to_string(),
                         ..SavedArtist::default()
                     });
-                let playback = sonora.playback.clone();
+                let playback = musicat.playback.clone();
                 CardMenu::opener(Item::Artist(artist), playback)(event, window, cx);
             })
             .pin_with(|link, cx| {
                 let id = routed(link.value.as_deref()?);
-                let library = Sonora::global(cx).library.read(cx);
+                let library = Musicat::global(cx).library.read(cx);
                 let cover = library.artist(&id).and_then(|artist| artist.cover.clone());
                 Some(Pin::new(PinKind::Artist, id.to_string(), link.label.as_ref()).cover(cover))
             })

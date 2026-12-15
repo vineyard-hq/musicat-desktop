@@ -43,7 +43,7 @@ use gpui::prelude::*;
 use gpui::{App, Corners, Div, Edges, Entity, Global, Pixels, SharedString, Window, div};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use state::AppSettings;
-use state::{PageWidth, Sonora};
+use state::{Musicat, PageWidth};
 use ui::{ActiveTheme as _, Label, MIN_CONTENT, Room, Rounding};
 
 /// How many insets a page keeps beside it on its narrower side when it moves towards the
@@ -84,7 +84,8 @@ fn frame_rounding(
 pub(crate) fn foot_radius(window: &Window, cx: &App) -> Pixels {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if Chrome::bottom(cx) > Pixels::ZERO {
-        return window_radius(Sonora::global(cx).settings.read(cx), cx, window).unwrap_or_default();
+        return window_radius(Musicat::global(cx).settings.read(cx), cx, window)
+            .unwrap_or_default();
     }
     let _ = (window, cx);
     Pixels::ZERO
@@ -299,7 +300,7 @@ impl Chrome {
     /// The width a page lays itself out in. The centred layout stops it at `metrics.page`, and
     /// the wide layout lets it fill the content area. This is the one place the choice is read.
     pub fn page(window: &Window, cx: &App) -> Pixels {
-        let width = Sonora::global(cx).settings.read(cx).page_width();
+        let width = Musicat::global(cx).settings.read(cx).page_width();
         page_fit(Self::content(window, cx), cx.theme().metrics.page, width)
     }
 
@@ -316,7 +317,7 @@ impl Chrome {
     /// its narrower side. A page with little room beside it stays centred on the content area.
     /// It stays put too while the bar is an island centred on the page.
     pub fn shift(slack: Pixels, window: &Window, cx: &App) -> Pixels {
-        let page = Sonora::global(cx)
+        let page = Musicat::global(cx)
             .settings
             .read(cx)
             .player_bar_island_page();

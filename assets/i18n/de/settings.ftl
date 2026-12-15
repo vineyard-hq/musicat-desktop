@@ -106,8 +106,6 @@ settings-theme = Design
 settings-theme-detail = Wähle die Farbpalette der Anwendung
 settings-opacity = Deckkraft
 settings-opacity-detail = Deckkraft des App-Hintergrunds anpassen
-settings-theme-explore = Community-Designs entdecken
-settings-theme-explore-detail = Designs finden, die andere erstellt haben, und mit einem Klick installieren
 settings-theme-delete = Design löschen
 settings-theme-delete-title = { $name } löschen?
 settings-theme-delete-detail = Es wird aus deinem Designordner entfernt. Das lässt sich nicht rückgängig machen.
@@ -223,7 +221,6 @@ settings-discord-preview-hint = Klicke auf den Namen, das Abzeichen oder einen B
 
 # the Discord status when the track is left out of it
 discord-listening = Hört Musik
-get-sonora = Sonora holen
 settings-fullscreen-controls-autohide-automatic = Automatisch
 settings-fullscreen-controls-autohide-always-hidden = Immer ausgeblendet
 settings-fullscreen-controls-autohide-always-shown = Immer sichtbar

@@ -11,7 +11,7 @@ use gpui::{
 };
 use i18n::t;
 use music::SoundServer;
-use state::{AppSettings, Requirement, Requirements, Sonora, UpdateState, Updates};
+use state::{AppSettings, Musicat, Requirement, Requirements, UpdateState, Updates};
 use ui::{
     ActiveTheme as _, ArrowRing, Button, Linger, Springs, Sprung, Text, Unfold, corners, spring,
 };
@@ -36,8 +36,8 @@ const SWAP_FROM: f32 = 0.4;
 const SWAP_REST: f32 = 0.002;
 /// How close the progress bar has to come to the amount done to stop moving.
 const FILL_REST: f32 = 0.001;
-/// Where the README says what to install alongside Sonora.
-const INSTALL: &str = "https://github.com/sonorahq/sonora#linux";
+/// Where the README says what to install alongside Musicat.
+const INSTALL: &str = "https://github.com/vineyard-hq/musicat-desktop#linux";
 
 type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -130,10 +130,10 @@ impl Tone {
 
 impl AppNotice {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let sonora = Sonora::global(cx);
-        let updates = sonora.updates.clone();
-        let requirements = sonora.requirements.clone();
-        let settings = sonora.settings.clone();
+        let musicat = Musicat::global(cx);
+        let updates = musicat.updates.clone();
+        let requirements = musicat.requirements.clone();
+        let settings = musicat.settings.clone();
         cx.observe(&updates, |_, _, cx| cx.notify()).detach();
         cx.observe(&requirements, |_, _, cx| cx.notify()).detach();
         Self {

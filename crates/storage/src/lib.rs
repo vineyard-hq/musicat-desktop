@@ -383,7 +383,7 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "sonora-state-test-{name}-{}.sqlite",
+            "musicat-state-test-{name}-{}.sqlite",
             std::process::id()
         ));
         for suffix in ["", "-wal", "-shm"] {

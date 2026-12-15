@@ -106,8 +106,6 @@ settings-theme = 테마
 settings-theme-detail = 애플리케이션 색상 팔레트 선택
 settings-opacity = 불투명도
 settings-opacity-detail = 앱 배경의 불투명도 조절
-settings-theme-explore = 커뮤니티 테마 둘러보기
-settings-theme-explore-detail = 다른 사람들이 만든 테마를 찾아 한 번의 클릭으로 설치하세요.
 settings-theme-delete = 테마 삭제
 settings-theme-delete-title = { $name } 테마를 삭제하시겠습니까?
 settings-theme-delete-detail = 테마 폴더에서 제거됩니다. 이 작업은 되돌릴 수 없습니다.
@@ -231,7 +229,6 @@ settings-discord-preview-hint = 이름, 배지 또는 버튼을 클릭하여 변
 
 # the Discord status when the track is left out of it
 discord-listening = 음악 듣는 중
-get-sonora = Sonora 다운로드
 settings-fullscreen-controls-autohide-automatic = 자동
 settings-fullscreen-controls-autohide-always-hidden = 항상 숨김
 settings-fullscreen-controls-autohide-always-shown = 항상 표시

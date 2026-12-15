@@ -1,4 +1,4 @@
-//! Sonora Session as the app shows it: the dialog that takes a friend's code, the code of the
+//! listen-together session as the app shows it: the dialog that takes a friend's code, the code of the
 //! session the listener started, and the people in it as faces. All of it is `state::Listening`'s
 //! to answer, and this only draws it.
 
@@ -6,7 +6,7 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Focusable as _, Render, SharedString, Window, div};
 use i18n::t;
-use state::{Listening, Room, RoomMember, SESSION_CODE_LENGTH, Session, Sonora};
+use state::{Listening, Musicat, Room, RoomMember, SESSION_CODE_LENGTH, Session};
 use ui::{ActiveTheme as _, Button, Field, Form, Modal, ModalFocus, OtpInput, OtpSlots};
 
 use crate::shared::copy_text;
@@ -27,7 +27,7 @@ pub(crate) struct SessionJoin {
 
 impl SessionJoin {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let listening = Sonora::global(cx).listening.clone();
+        let listening = Musicat::global(cx).listening.clone();
         cx.observe(&listening, |_, _, cx| cx.notify()).detach();
         let code = cx.new(|cx| {
             OtpInput::new(SESSION_CODE_LENGTH, "devices-session-code", cx).grouped(GROUP)
@@ -120,8 +120,8 @@ pub(crate) struct SessionCode {
 
 impl SessionCode {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let listening = Sonora::global(cx).listening.clone();
-        let session = Sonora::global(cx).session.clone();
+        let listening = Musicat::global(cx).listening.clone();
+        let session = Musicat::global(cx).session.clone();
         cx.observe(&listening, |_, _, cx| cx.notify()).detach();
         Self {
             listening,

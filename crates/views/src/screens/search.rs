@@ -12,8 +12,8 @@ use i18n::t;
 use input::{SEARCH_CONTEXT, SearchQueue};
 use music::{Album, Playlist, SavedArtist, Track};
 use state::{
-    AlbumHit, Answer, ArtistHit, Genres, Hit, Kind, Network, Outside, Playback, PlaylistHit,
-    Search, Section, Sonora,
+    AlbumHit, Answer, ArtistHit, Genres, Hit, Kind, Musicat, Network, Outside, Playback,
+    PlaylistHit, Search, Section,
 };
 use ui::ActiveTheme as _;
 use ui::{
@@ -365,7 +365,7 @@ impl SearchView {
         .detach();
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         let current_playback = playback_status(&playback, cx);
         cx.observe(&playback, |this, playback, cx| {
@@ -497,7 +497,7 @@ impl SearchView {
 
     /// Whether the search or browse failure screen is currently replacing the results.
     fn failed(&self, asked: bool, cx: &App) -> bool {
-        if Sonora::global(cx).session.read(cx).local_only() {
+        if Musicat::global(cx).session.read(cx).local_only() {
             return asked && self.search.read(cx).error().is_some();
         }
         Network::lost(cx)
@@ -1458,7 +1458,7 @@ impl SearchView {
     /// Local queries can be retried regardless of connectivity. Only streaming needs the
     /// network failure screen or the genre browser.
     fn failure(&self, asked: bool, gutter: Sides, cx: &Context<Self>) -> Option<AnyElement> {
-        let local = Sonora::global(cx).session.read(cx).local_only();
+        let local = Musicat::global(cx).session.read(cx).local_only();
         if local && !asked {
             return None;
         }
@@ -1794,7 +1794,7 @@ fn menu(
 }
 
 fn album_of(hit: &AlbumHit, cx: &App) -> Album {
-    Sonora::global(cx)
+    Musicat::global(cx)
         .library
         .read(cx)
         .album(&hit.id)
@@ -1811,7 +1811,7 @@ fn album_of(hit: &AlbumHit, cx: &App) -> Album {
 }
 
 fn playlist_of(hit: &PlaylistHit, cx: &App) -> Playlist {
-    Sonora::global(cx)
+    Musicat::global(cx)
         .library
         .read(cx)
         .playlist(&hit.id)
@@ -1827,7 +1827,7 @@ fn playlist_of(hit: &PlaylistHit, cx: &App) -> Playlist {
 
 fn artist_of(hit: &ArtistHit, cx: &App) -> SavedArtist {
     let id = hit.id.clone().unwrap_or_default();
-    Sonora::global(cx)
+    Musicat::global(cx)
         .library
         .read(cx)
         .artist(&id)

@@ -13,7 +13,7 @@ use gpui::{
 use i18n::t;
 use music::{ArtistRef, Contributor};
 use router::{Destination, Link as _};
-use state::{Origin, Playback, Sonora};
+use state::{Musicat, Origin, Playback};
 use ui::{
     ActiveTheme as _, Artwork, Avatar, Badge, Cell, ClippedText, InlineLinks, Pinnable, ROW_GROUP,
     STACKED_LEADING, Tails as _, Text, Theme, clock,
@@ -361,7 +361,7 @@ impl RenderOnce for LinkCell {
                 this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                     cx.stop_propagation();
                     window.prevent_default();
-                    let playback = Sonora::global(cx).playback.clone();
+                    let playback = Musicat::global(cx).playback.clone();
                     CardMenu::opener(item.clone(), playback)(event, window, cx);
                 })
             })

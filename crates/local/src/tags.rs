@@ -24,7 +24,9 @@ const BREAKS: [char; 2] = ['\n', '\r'];
 /// How many names a copy tries before giving up, should files already take them.
 const DRAFT_TRIES: usize = 8;
 /// What every copy's name starts with, so the scan can tell one left by a crash from music.
-const DRAFT_PREFIX: &str = ".sonora-draft-";
+const DRAFT_PREFIX: &str = ".musicat-draft-";
+/// The prefix copies had before the rename, so one a crash left behind is still known for one.
+const OLD_DRAFT_PREFIX: &str = ".sonora-draft-";
 /// The longest extension a copy keeps. Lofty tells the format by it, and a longer one is no
 /// format it knows, so the name stays short whatever the file is called.
 const DRAFT_EXTENSION: usize = 8;
@@ -665,7 +667,10 @@ pub(super) fn is_draft(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    let Some(rest) = name.strip_prefix(DRAFT_PREFIX) else {
+    let Some(rest) = name
+        .strip_prefix(DRAFT_PREFIX)
+        .or_else(|| name.strip_prefix(OLD_DRAFT_PREFIX))
+    else {
         return false;
     };
     let stem = rest.split_once('.').map_or(rest, |(stem, _)| stem);
@@ -1119,7 +1124,7 @@ pub(super) mod tests {
         info.extend_from_slice(&packed.to_be_bytes());
         info.extend_from_slice(&[0; 16]);
 
-        let vendor = b"sonora";
+        let vendor = b"musicat";
         let mut block = Vec::new();
         block.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
         block.extend_from_slice(vendor);
@@ -1231,7 +1236,7 @@ pub(super) mod tests {
     fn saving_leaves_a_file_named_like_the_copy_alone() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("song.flac");
-        let other = root.path().join(".sonora-song.flac");
+        let other = root.path().join(".musicat-song.flac");
         flac(&path, &["TITLE=Song"]);
         std::fs::write(&other, b"not ours").unwrap();
 
@@ -1300,6 +1305,7 @@ pub(super) mod tests {
 
     #[test]
     fn only_a_name_shaped_like_a_copy_is_a_copy() {
+        assert!(is_draft(Path::new("/music/.musicat-draft-412-7.flac")));
         assert!(is_draft(Path::new("/music/.sonora-draft-412-7.flac")));
         assert!(is_draft(Path::new("/music/.sonora-draft-412-7")));
         assert!(!is_draft(Path::new("/music/.sonora-draft-notes.flac")));

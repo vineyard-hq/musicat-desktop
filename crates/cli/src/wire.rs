@@ -55,19 +55,19 @@ pub enum Value {
     Provider(Option<String>),
     /// What a search found, best first.
     Hits(Vec<Hit>),
-    /// The Sonora Session Sonora is in, `None` while it is in none.
+    /// The listen-together session Musicat is in, `None` while it is in none.
     Session(Option<SessionInfo>),
-    /// A read-only snapshot of the queue, as `sonora queue` prints it.
+    /// A read-only snapshot of the queue, as `musicat queue` prints it.
     Queue(QueueSnapshot),
-    /// The lyrics of the current track as Musicat holds them, as `sonora lyrics` prints them.
+    /// The lyrics of the current track as Musicat holds them, as `musicat lyrics` prints them.
     Lyrics(LyricsSnapshot),
-    /// Whether the current track is a favorite, as `sonora like` prints it.
+    /// Whether the current track is a favorite, as `musicat like` prints it.
     Liked(bool),
-    /// The listener's playlists, as `sonora playlist list` prints them.
+    /// The listener's playlists, as `musicat playlist list` prints them.
     Playlists(Vec<PlaylistSummary>),
 }
 
-/// One playlist in `sonora playlist list`.
+/// One playlist in `musicat playlist list`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistSummary {
     pub id: String,
@@ -80,7 +80,7 @@ pub struct PlaylistSummary {
 /// makes an unbounded reply. `current` and `next` are picked before the cut.
 pub const LYRICS_LIMIT: usize = 500;
 
-/// The lyrics of the current track as `sonora lyrics` prints them. This is a public contract,
+/// The lyrics of the current track as `musicat lyrics` prints them. This is a public contract,
 /// so a field is only ever added, never renamed or removed, without bumping `VERSION`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LyricsSnapshot {
@@ -172,7 +172,7 @@ impl LyricsSnapshot {
 /// `upcoming` its next ones, both in play order; `truncated` says when either was cut.
 pub const QUEUE_LIMIT: usize = 100;
 
-/// The queue as `sonora queue` prints it: what played, what plays and what follows, in play
+/// The queue as `musicat queue` prints it: what played, what plays and what follows, in play
 /// order. This is a public contract, so a field is only ever added, never renamed or
 /// removed, without bumping `VERSION`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -234,7 +234,7 @@ pub enum QueueEntryKind {
     Suggested,
 }
 
-/// A Sonora Session as `sonora session` prints it.
+/// A listen-together session as `musicat session` prints it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     /// The six digits friends join with.
@@ -247,7 +247,7 @@ pub struct SessionInfo {
     pub members: Vec<String>,
 }
 
-/// A search hit as `sonora search` lists it.
+/// A search hit as `musicat search` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hit {
     pub kind: Kind,
@@ -259,22 +259,22 @@ pub struct Hit {
     pub by: String,
     /// In whole seconds, for a song.
     pub duration: Option<u64>,
-    /// What `sonora add` and `sonora play-next` take, empty when no public link is cached.
+    /// What `musicat add` and `musicat play-next` take, empty when no public link is cached.
     #[serde(default)]
     pub link: String,
 }
 
-/// A provider as `sonora providers` lists it.
+/// A provider as `musicat providers` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provider {
-    /// What `sonora provider` takes to switch to it.
+    /// What `musicat provider` takes to switch to it.
     pub slug: String,
     /// Whether an account, or a guest session, is stored to switch to.
     pub stored: bool,
     pub current: bool,
 }
 
-/// What plays now, as `sonora current` prints it. This is a public contract, so a field is
+/// What plays now, as `musicat current` prints it. This is a public contract, so a field is
 /// only ever added, never renamed or removed, without bumping `VERSION`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Current {
@@ -285,7 +285,7 @@ pub struct Current {
     pub volume: u8,
     pub shuffle: bool,
     pub repeat: Repeat,
-    /// The provider the track comes from, as `sonora providers` lists it, `local` for a file.
+    /// The provider the track comes from, as `musicat providers` lists it, `local` for a file.
     /// `None` while no provider is chosen.
     #[serde(default)]
     pub provider: Option<String>,
@@ -297,7 +297,7 @@ pub struct Current {
     pub origin: Option<Origin>,
 }
 
-/// A collection a track plays from, as `sonora current` prints it.
+/// A collection a track plays from, as `musicat current` prints it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub kind: OriginKind,

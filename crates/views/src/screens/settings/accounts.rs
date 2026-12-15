@@ -10,7 +10,7 @@ use gpui::{
 use i18n::t;
 use music::ScanDepth;
 use router::{Destination, SettingsPage, navigate};
-use state::{Failure, Scan, SessionState, Sonora};
+use state::{Failure, Musicat, Scan, SessionState};
 use ui::{
     ActiveTheme as _, Avatar, Button, ClippedText, HoverFade, Initials, LEADING, Label, Skeleton,
     Switch, Text, mix,
@@ -347,14 +347,14 @@ impl SettingsView {
     /// page reports.
     pub(super) fn rescan_local_folder(&mut self, depth: ScanDepth, cx: &mut Context<Self>) {
         Scan::global(cx).update(cx, |scan, _| scan.asked());
-        Sonora::global(cx)
+        Musicat::global(cx)
             .library
             .clone()
             .update(cx, |library, cx| library.rescan_local(depth, cx));
     }
 
     pub(super) fn remove_local_folder(&mut self, path: String, cx: &mut Context<Self>) {
-        Sonora::global(cx)
+        Musicat::global(cx)
             .library
             .clone()
             .update(cx, |library, cx| {

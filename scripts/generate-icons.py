@@ -376,14 +376,14 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         workdir = Path(tmp)
 
-        scalable = assets / "linux" / "sonora.svg"
+        scalable = assets / "linux" / "musicat.svg"
         scalable.parent.mkdir(parents=True, exist_ok=True)
         scalable.write_text(round_svg(master, 512), encoding="utf-8")
 
         (assets / "macos").mkdir(parents=True, exist_ok=True)
-        (assets / "macos" / "sonora.svg").write_text(readme_svg(master), encoding="utf-8")
+        (assets / "macos" / "musicat.svg").write_text(readme_svg(master), encoding="utf-8")
         (assets / "windows").mkdir(parents=True, exist_ok=True)
-        (assets / "windows" / "sonora.svg").write_text(
+        (assets / "windows" / "musicat.svg").write_text(
             rounded_svg(master, 512), encoding="utf-8"
         )
 
@@ -396,7 +396,7 @@ def main():
                 / "hicolor"
                 / f"{pixels}x{pixels}"
                 / "apps"
-                / "sonora.png"
+                / "musicat.png"
             )
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(blob)
@@ -407,7 +407,7 @@ def main():
                 squircle_svg(master, points), points * scale, workdir, kind
             )
             icns.append((kind, blob))
-        write_icns(icns, assets / "macos" / "sonora.icns")
+        write_icns(icns, assets / "macos" / "musicat.icns")
 
         ico = [
             (
@@ -418,7 +418,7 @@ def main():
         ]
         windows = assets / "windows"
         windows.mkdir(parents=True, exist_ok=True)
-        write_ico(ico, windows / "sonora.ico")
+        write_ico(ico, windows / "musicat.ico")
 
         tray = assets / "tray"
         tray.mkdir(parents=True, exist_ok=True)
@@ -429,12 +429,17 @@ def main():
             (tray / obsolete).unlink(missing_ok=True)
 
         # Last, so an actool failure leaves every other icon already written.
-        bundle = assets / "macos" / "sonora.icon"
+        bundle = assets / "macos" / "musicat.icon"
         car = assets / "macos" / "Assets.car"
         compiled = False
         if sys.platform != "darwin":
-            print("icons: actool needs macOS, sonora.icon and Assets.car left as they were")
-        elif write_icon_bundle(master, bundle) or not car.exists():
+            print("icons: actool needs macOS, musicat.icon and Assets.car left as they were")
+        # A catalog compiled under another bundle name lacks the one Info.plist asks for.
+        elif (
+            write_icon_bundle(master, bundle)
+            or not car.exists()
+            or bundle.stem.encode() not in car.read_bytes()
+        ):
             car.unlink(missing_ok=True)
             compile_icon_bundle(bundle, workdir, car)
             compiled = True
