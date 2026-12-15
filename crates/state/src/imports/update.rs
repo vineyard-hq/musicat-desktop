@@ -110,10 +110,14 @@ impl Before {
 }
 
 /// Whether two rows of a list are the same row read again: the same id when the source names
-/// one, else the same ISRC or the same title, main artist, length and explicit flag.
+/// one, else the same ISRC or the same title, main artist, length and explicit flag. Two rows
+/// whose ISRCs differ are two recordings, however alike their text.
 fn same_row(one: &SourceRecording, other: &SourceRecording) -> bool {
     match (&one.id, &other.id) {
         (Some(one), Some(other)) => one == other,
+        (None, None) if one.isrc.is_some() && other.isrc.is_some() && one.isrc != other.isrc => {
+            false
+        }
         (None, None) => {
             let keys = other.keys();
             one.keys().iter().any(|key| {
@@ -240,6 +244,14 @@ mod tests {
             "a",
         ));
         assert!(!same_row(&one, &named));
+        // the same text but another ISRC, as a remaster beside the original can be
+        let mut remaster = row(9, "Viva La Vida", "Coldplay");
+        remaster.isrc = music::import::Isrc::new("GBAYE0800999");
+        assert!(same_row(
+            &row(5, "Viva La Vida", "Coldplay"),
+            &row(1, "Viva La Vida", "Coldplay")
+        ));
+        assert!(!same_row(&row(5, "Viva La Vida", "Coldplay"), &remaster));
         let mut again = named.clone();
         again.title = "One (2017 Remaster)".to_owned();
         assert!(same_row(&named, &again));
