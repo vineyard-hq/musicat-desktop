@@ -359,6 +359,19 @@ impl RenderOnce for Field {
     }
 }
 
+/// Lets Tab and Shift-Tab walk every tab stop of the window, in the order they were drawn, from
+/// anywhere inside the element: the page's controls, then a list or grid as one stop, then on.
+/// A form, a menu or a review nearer the focus answers Tab first. While a dialog is open the walk
+/// waits, since the dialog keeps its own order and the page under it must not take the focus.
+pub trait TabThroughWindow: InteractiveElement + Sized {
+    fn tabs_through_window(self) -> Self {
+        self.on_action(|_: &NextField, window, cx| walk_window(true, window, cx))
+            .on_action(|_: &PreviousField, window, cx| walk_window(false, window, cx))
+    }
+}
+
+impl<E: InteractiveElement> TabThroughWindow for E {}
+
 /// Moves the focus `by` fields along `order` from the one that holds it, wrapping round at either
 /// end. With none of them focused it goes to the first, or the last going backwards.
 /// Moves the focus `by` places along `order`, wrapping round at either end, for a form that
@@ -379,4 +392,78 @@ pub fn step_focus(order: &[FocusHandle], by: isize, window: &mut Window, cx: &mu
         None => 0,
     };
     window.focus(&order[next as usize], cx);
+}
+
+/// Moves the focus to the window's next or previous tab stop, unless a dialog is open.
+fn walk_window(forward: bool, window: &mut Window, cx: &mut App) {
+    if crate::Modal::any_open(window, cx) {
+        return;
+    }
+    match forward {
+        true => window.focus_next(cx),
+        false => window.focus_prev(cx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{FocusHandle, KeyBinding, TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    /// A page focused on its own, with a button, a grid and a control after it as tab stops.
+    struct Page {
+        main: FocusHandle,
+        button: FocusHandle,
+        grid: FocusHandle,
+        after: FocusHandle,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context("Page")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .child(div().track_focus(&self.button))
+                .child(div().track_focus(&self.grid))
+                .child(div().track_focus(&self.after))
+        }
+    }
+
+    #[gpui::test]
+    fn tab_from_a_focused_page_walks_its_stops_and_leaves_the_grid(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("tab", NextField, Some("Page")),
+                KeyBinding::new("shift-tab", PreviousField, Some("Page")),
+            ])
+        });
+        let (page, cx) = cx.add_window_view(|_, cx| Page {
+            main: cx.focus_handle(),
+            button: cx.focus_handle().tab_stop(true),
+            grid: cx.focus_handle().tab_stop(true),
+            after: cx.focus_handle().tab_stop(true),
+        });
+        let cx: &mut VisualTestContext = cx;
+        let focused = |cx: &mut VisualTestContext, pick: fn(&Page) -> &FocusHandle| {
+            let handle = page.read_with(cx, |page, _| pick(page).clone());
+            cx.update(|window, _| handle.is_focused(window))
+        };
+        let main = page.read_with(cx, |page, _| page.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |page| &page.button));
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |page| &page.grid));
+        // the grid is one stop: the next Tab leaves it
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |page| &page.after));
+        cx.simulate_keystrokes("shift-tab");
+        assert!(focused(cx, |page| &page.grid));
+        cx.simulate_keystrokes("shift-tab");
+        assert!(focused(cx, |page| &page.button));
+    }
 }

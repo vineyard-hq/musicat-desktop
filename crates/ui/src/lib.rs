@@ -93,7 +93,9 @@ pub use filters::{
     Filter, FilterChange, FlagAxis, RangeAxis, RangeScrubber, RangeState, SortAxis, Unit,
 };
 pub use flight::{Flight, Zoom};
-pub use form::{FORM_CONTEXT, Field, Form, NextField, PreviousField, Submit, step_focus};
+pub use form::{
+    FORM_CONTEXT, Field, Form, NextField, PreviousField, Submit, TabThroughWindow, step_focus,
+};
 pub use glass::{BAR_FILL, GLASS_BLUR, GLASS_FILL, Glass, blurring, popover_fill};
 pub use glide::{Glide, ScrollPosition, scrolling};
 pub use hint::Hint;

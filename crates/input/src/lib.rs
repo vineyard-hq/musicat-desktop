@@ -239,6 +239,10 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("shift-ctrl-z", Redo, Some(&away_from_text)),
         KeyBinding::new("ctrl-y", Redo, Some(&away_from_text)),
         KeyBinding::new("escape", Dismiss, Some(WORKSPACE_CONTEXT)),
+        // Tab walks the window's tab stops from anywhere on the page; a form, a menu or a review
+        // nearer the focus answers it first
+        KeyBinding::new("tab", NextField, Some(WORKSPACE_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousField, Some(WORKSPACE_CONTEXT)),
         KeyBinding::new("backspace", Backspace, editing),
         KeyBinding::new("ctrl-backspace", BackspaceWord, editing),
         KeyBinding::new("delete", Delete, editing),
@@ -387,5 +391,40 @@ mod tests {
             .collect();
         keys.sort();
         assert_eq!(keys, [(false, "tab"), (true, "tab")]);
+    }
+
+    /// The action Tab or Shift-Tab runs with `contexts` focused, as the keymap resolves it.
+    fn tab_in(shift: bool, contexts: &[&str]) -> Option<&'static str> {
+        let keymap = gpui::Keymap::new(shared());
+        let typed = match shift {
+            true => "shift-tab",
+            false => "tab",
+        };
+        let (bindings, _) =
+            keymap.bindings_for_input(&[gpui::Keystroke::parse(typed).unwrap()], &stack(contexts));
+        bindings.first().map(|binding| binding.action().name())
+    }
+
+    #[test]
+    fn tab_walks_the_page_from_the_workspace_and_leaves_forms_and_menus_their_own() {
+        assert_eq!(tab_in(false, &[WORKSPACE_CONTEXT]), Some("form::NextField"));
+        assert_eq!(
+            tab_in(true, &[WORKSPACE_CONTEXT]),
+            Some("form::PreviousField")
+        );
+        // a grid or a list on the page hands Tab on to the page
+        assert_eq!(
+            tab_in(false, &[WORKSPACE_CONTEXT, GRID_CONTEXT]),
+            Some("form::NextField")
+        );
+        // a menu walks its own items
+        assert_eq!(
+            tab_in(false, &[WORKSPACE_CONTEXT, MENU_CONTEXT]),
+            Some(gpui::Action::name(&SelectNext))
+        );
+        assert_eq!(
+            tab_in(false, &[WORKSPACE_CONTEXT, FORM_CONTEXT]),
+            Some("form::NextField")
+        );
     }
 }
