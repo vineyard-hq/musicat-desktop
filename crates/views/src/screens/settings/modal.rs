@@ -71,15 +71,6 @@ impl SettingsModal {
         cx.notify();
     }
 
-    /// Keyboard navigation follows the same categories the listener can see.
-    fn tabs(cx: &App) -> Vec<SettingsTab> {
-        let studio = super::studio::uploads_open(cx);
-        SettingsTab::ALL
-            .into_iter()
-            .filter(|tab| *tab != SettingsTab::Studio || studio)
-            .collect()
-    }
-
     /// Steps from the current tab, including from a drill-in or the equalizer, wrapping at either end.
     fn step(&self, forward: bool, cx: &mut Context<Self>) {
         let view = self.view.read(cx);
@@ -93,7 +84,7 @@ impl SettingsModal {
         let Some(page) = current.settings_page() else {
             return;
         };
-        let tabs = Self::tabs(cx);
+        let tabs = SettingsTab::ALL;
         let Some(at) = tabs.iter().position(|tab| *tab == page.tab()) else {
             return;
         };
@@ -119,7 +110,7 @@ impl SettingsModal {
                 .map(SettingsPage::tab),
         };
         let calm = self.calm;
-        let tabs = Self::tabs(cx);
+        let tabs = SettingsTab::ALL;
         let count = tabs.len();
         let accent = theme.sidebar_accent;
 
