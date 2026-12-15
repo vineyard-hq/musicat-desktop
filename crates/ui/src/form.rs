@@ -348,25 +348,35 @@ impl RenderOnce for Field {
     }
 }
 
-/// Moves the focus `by` places along `order`, for a form that answers Tab itself. With nothing
-/// in `order` focused it starts at the first or the last field. Past either end, and with an
-/// empty `order`, the key goes on, so the dialog around the form reaches its buttons.
+/// Moves the focus `by` places along the fields of `order` that are drawn, for a form that
+/// answers Tab itself. With none of them focused, past either end, and with nothing drawn, the
+/// key goes on to the window's Tab order, so the dialog around the form reaches its buttons
+/// and comes back round to the fields.
 pub fn step_focus(order: &[FocusHandle], by: isize, window: &mut Window, cx: &mut App) {
     // a dialog drawn over this form keeps the keyboard, so the key goes on to it
     if !crate::Modal::holds_focus(window, cx) {
         cx.propagate();
         return;
     }
-    let count = order.len() as isize;
-    let next = match order
+    // a field the form keeps but does not draw now, such as a gain a low-pass filter hides,
+    // is no place for the keyboard
+    let order: Vec<&FocusHandle> = order
+        .iter()
+        .filter(|focus| focus.is_rendered(window))
+        .collect();
+    // focus on something outside the fields, such as the dialog's buttons, moves on in the
+    // order the dialog draws its controls, so Tab from Cancel reaches Save
+    let Some(at) = order
         .iter()
         .position(|focus| focus.contains_focused(window, cx))
-    {
-        Some(at) => at as isize + by,
-        None if by < 0 => count - 1,
-        None => 0,
+    else {
+        cx.propagate();
+        return;
     };
-    match usize::try_from(next).ok().and_then(|next| order.get(next)) {
+    match usize::try_from(at as isize + by)
+        .ok()
+        .and_then(|next| order.get(next))
+    {
         Some(focus) => window.focus(focus, cx),
         None => cx.propagate(),
     }

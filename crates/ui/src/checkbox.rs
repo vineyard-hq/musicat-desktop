@@ -196,7 +196,8 @@ impl RenderOnce for Checkbox {
                     spread_radius: RING,
                     inset: false,
                 };
-                this.track_focus(&focus)
+                // a tab stop, so Tab reaches it in the order it is drawn
+                this.track_focus(&focus.tab_stop(true))
                     .rounded(radius)
                     .focus_visible(move |style| style.shadow(vec![ring]))
             })
