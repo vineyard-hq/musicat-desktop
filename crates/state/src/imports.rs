@@ -392,6 +392,9 @@ pub struct Imports {
     /// The loading toast each import posted as it started, by batch, which the end of its last
     /// playlist settles in place.
     toasts: HashMap<String, usize>,
+    /// The batches whose loading toast still says they wait for another import, which turns
+    /// into the started toast as their first playlist's run begins.
+    queued_toasts: HashSet<String>,
     /// The jobs of an import being saved, shown to the library before they are taken on.
     starting: Vec<Job>,
 }
@@ -446,6 +449,7 @@ impl Imports {
             keep_task: None,
             review: review::Review::default(),
             toasts: HashMap::new(),
+            queued_toasts: HashSet::new(),
             starting: Vec::new(),
         };
         imports.load(cx);
@@ -784,6 +788,9 @@ impl Imports {
         };
         let toast = Toasts::post(toast, cx);
         self.toasts.insert(batch.clone(), toast);
+        if queued {
+            self.queued_toasts.insert(batch.clone());
+        }
         self.starting = jobs.clone();
         cx.notify();
         let database = self.database.clone();
@@ -828,6 +835,7 @@ impl Imports {
                     }
                     Err(error) => {
                         log::warn!("imports: cannot keep a new import: {error:#}");
+                        this.queued_toasts.remove(&batch);
                         let failed = Toast::new(Outcome::Failed, "toast-import-not-started");
                         match this.toasts.remove(&batch) {
                             Some(id) => {
@@ -911,7 +919,7 @@ impl Imports {
         job.failure = Some(Failure::Gone);
         self.keep(&job, cx);
         if !job.revisit {
-            self.say_ended(&job, ended_toast(&job), cx);
+            self.say_ended_now(&job, ended_toast(&job), cx);
         }
         self.run(cx);
         cx.notify();
@@ -927,7 +935,7 @@ impl Imports {
             self.retries = Retries::default();
         }
         self.keep(&job, cx);
-        self.say_ended(&job, ended_toast(&job), cx);
+        self.say_ended_now(&job, ended_toast(&job), cx);
         self.run(cx);
         cx.notify();
     }
@@ -1106,6 +1114,7 @@ impl Imports {
         self.revisit_task = None;
         self.review = review::Review::default();
         self.toasts.clear();
+        self.queued_toasts.clear();
         self.starting.clear();
         cx.notify();
     }
@@ -1158,6 +1167,7 @@ impl Imports {
             stop: self.stop.clone(),
             progressed: Arc::new(AtomicBool::new(false)),
         };
+        self.announce(&job, cx);
         let id = job.id.clone();
         self.run_task = Some(cx.spawn(async move |this, cx| {
             let ended = drive(job, run, &this, cx).await;
@@ -1223,11 +1233,43 @@ impl Imports {
         self.run(cx);
     }
 
+    /// Turns the loading toast of `job`'s import from waiting for another import into the
+    /// started toast as its run begins, so a toast never says an import waits while it runs.
+    fn announce(&mut self, job: &Job, cx: &mut Context<Self>) {
+        if !self.queued_toasts.remove(&job.batch) {
+            return;
+        }
+        let Some(&id) = self.toasts.get(&job.batch) else {
+            return;
+        };
+        let started = Toast::new(Outcome::Loading, "toast-import-started")
+            .name(base_name(&job.name, job.part).to_owned())
+            .note("toast-import-keep-listening");
+        Toasts::settle(id, started, cx);
+    }
+
     /// Shows how `job` ended. The last playlist of an import turns the loading toast its start
     /// posted into `toast`; any other, or one whose start toast is gone, shows its own.
     fn say_ended(&mut self, job: &Job, toast: Toast, cx: &mut Context<Self>) {
         let last = !self.jobs.iter().any(|other| other.batch == job.batch);
-        match last.then(|| self.toasts.remove(&job.batch)).flatten() {
+        self.settle_toast(job, last, toast, cx);
+    }
+
+    /// Shows how `job` ended as [`Imports::say_ended`] does, but always in place of the loading
+    /// toast of its import, for an ending the listener caused, such as Stop or a deleted
+    /// playlist, so the spinner never stays beside the answer. Any later playlist of the same
+    /// import shows its own toast when it ends.
+    fn say_ended_now(&mut self, job: &Job, toast: Toast, cx: &mut Context<Self>) {
+        self.settle_toast(job, true, toast, cx);
+    }
+
+    /// Settles the loading toast of `job`'s import into `toast` when `settle`, and otherwise,
+    /// or when that toast is gone, shows `toast` on its own.
+    fn settle_toast(&mut self, job: &Job, settle: bool, toast: Toast, cx: &mut Context<Self>) {
+        if settle {
+            self.queued_toasts.remove(&job.batch);
+        }
+        match settle.then(|| self.toasts.remove(&job.batch)).flatten() {
             Some(id) => {
                 Toasts::settle_or_post(id, toast, cx);
             }
