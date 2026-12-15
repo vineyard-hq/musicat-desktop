@@ -32,6 +32,9 @@ pub struct Entry {
     pub info: Option<Info>,
     /// The album an `#EXTALB:` line gave.
     pub album: Option<String>,
+    /// The artist an `#EXTART:` line gave, kept whether or not an `#EXTINF:` line came with it.
+    /// [`Info::artist`] takes it too when the display text names no artist.
+    pub artist: Option<String>,
 }
 
 /// Where an entry points, as the line spelled it.
@@ -108,16 +111,18 @@ pub fn m3u(bytes: &[u8]) -> M3u {
             continue;
         }
         let mut info: Option<Info> = info.take();
-        if let Some(artist) = artist.take()
+        let artist = artist.take();
+        if let Some(artist) = &artist
             && let Some(info) = info.as_mut()
             && info.artist.is_none()
         {
-            info.artist = Some(artist);
+            info.artist = Some(artist.clone());
         }
         playlist.entries.push(Entry {
             target: target(line),
             info,
             album: album.take(),
+            artist,
         });
     }
     playlist
@@ -133,7 +138,20 @@ fn strip_tag<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 /// What an `#EXTINF:` line says, given what follows the tag: a length in seconds, optional
 /// attributes, a comma and the display text.
 fn extinf(rest: &str) -> Info {
-    let (head, display) = rest.split_once(',').unwrap_or((rest, ""));
+    // the first comma outside a quoted attribute, so `tvg-name="Jazz, Live"` stays whole
+    let mut quoted = false;
+    let comma = rest.char_indices().find_map(|(at, c)| match c {
+        '"' => {
+            quoted = !quoted;
+            None
+        }
+        ',' if !quoted => Some(at),
+        _ => None,
+    });
+    let (head, display) = match comma {
+        Some(at) => (&rest[..at], &rest[at + 1..]),
+        None => (rest, ""),
+    };
     let duration = head
         .split_whitespace()
         .next()
@@ -206,6 +224,21 @@ mod tests {
     }
 
     #[test]
+    fn a_comma_inside_a_quoted_attribute_does_not_end_the_header() {
+        let info = extinf("-1 tvg-name=\"Jazz, Live\",Station, with a comma");
+        assert_eq!(info.title, "Station, with a comma");
+        assert_eq!(info.duration, None);
+    }
+
+    #[test]
+    fn an_artist_line_without_extinf_is_kept() {
+        let playlist = m3u(b"#EXTM3U\n#EXTART:Artist\nfile.mp3\nnext.mp3\n");
+        assert_eq!(playlist.entries[0].artist.as_deref(), Some("Artist"));
+        assert_eq!(playlist.entries[0].info, None);
+        assert_eq!(playlist.entries[1].artist, None);
+    }
+
+    #[test]
     fn extinf_lines_describe_the_entry_after_them() {
         let text = "\u{FEFF}#EXTM3U\r\n#PLAYLIST:Road trip\r\n\
             #EXTINF:157,Sam Smith - Unholy (feat. Kim Petras)\r\n\
@@ -250,5 +283,6 @@ mod tests {
 
         assert_eq!(fourth.target, Target::Path("plain.mp3".to_owned()));
         assert_eq!((&fourth.info, &fourth.album), (&None, &None));
+        assert_eq!(third.artist.as_deref(), Some("Post Malone"));
     }
 }
