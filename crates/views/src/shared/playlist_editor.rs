@@ -757,15 +757,19 @@ impl PlaylistEditor {
                 // titles and artists of a list searched for may go to the enrichment catalogs
                 .when(looks_up, |card| card.looks_up())
                 .when(chosen, |card| {
-                    card.on_clear(&clear, move |_, cx| {
-                        editor.update(cx, |this, cx| this.clear_file(cx)).ok();
+                    card.on_clear(&clear, move |window, cx| {
+                        editor
+                            .update(cx, |this, cx| this.clear_file(window, cx))
+                            .ok();
                     })
                 })
                 .into_any_element(),
             Recognition::Problem(problem) => ImportTrouble::new(problem)
                 .when(chosen, |trouble| {
-                    trouble.on_clear(&clear, move |_, cx| {
-                        editor.update(cx, |this, cx| this.clear_file(cx)).ok();
+                    trouble.on_clear(&clear, move |window, cx| {
+                        editor
+                            .update(cx, |this, cx| this.clear_file(window, cx))
+                            .ok();
                     })
                 })
                 .into_any_element(),
@@ -773,8 +777,15 @@ impl PlaylistEditor {
         Some((div().child(card), clears))
     }
 
-    /// Puts a chosen file away, which leaves the dialog making a blank playlist again.
-    fn clear_file(&mut self, cx: &mut Context<Self>) {
+    /// Puts a chosen file away, which leaves the dialog making a blank playlist again. The
+    /// button that did it goes with the file, so the focus moves first to Choose file, or to the
+    /// link field while Choose file is off for want of a network.
+    fn clear_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = match Network::lost(cx) {
+            true => self.link.read(cx).focus_handle(cx),
+            false => self.buttons.choose.clone(),
+        };
+        window.focus(&next, cx);
         self.link.update(cx, |input, cx| input.set_text("", cx));
         Musicat::global(cx)
             .imports
