@@ -26,7 +26,9 @@ async fn ask(source: &SourceRecording) -> Vec<(Catalog, Result<Enrichment, Enric
     let mut answers = Vec::new();
     let mut known = Enriched::new(source);
     for enricher in enrich::all(client()) {
-        let answer = enricher.enrich(source, true).await;
+        let answer = enricher
+            .enrich(source, true, &std::sync::atomic::AtomicBool::new(false))
+            .await;
         eprintln!(
             "{} / {:?}: {}: {answer:#?}",
             source.title,

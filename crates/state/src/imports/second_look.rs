@@ -55,7 +55,10 @@ pub(super) fn details_of<'a>(
 }
 
 /// Looks at `source` once more, which the first pass took to `first`. `stop` is checked before
-/// every request, so a stopped job waits for no more than the request under way.
+/// every request and after every answer, and handed to the source's details and every catalog
+/// so they check it before each request and retry of their own, so a stopped job waits for no
+/// more than the request under way. The matcher's searches check it through the catalog the
+/// import was made with.
 pub(super) async fn look(
     import: &Import<'_>,
     source: SourceRecording,
@@ -73,9 +76,16 @@ pub(super) async fn look(
             return Looked::Stopped;
         }
         let mut fuller = source.clone();
-        match details.detail(&mut fuller).await {
+        let answer = details.detail(&mut fuller, stop).await;
+        if stopped() {
+            return Looked::Stopped;
+        }
+        match answer {
             Ok(true) => {
                 let again = import.again(&fuller, &Enriched::new(&fuller)).await;
+                if stopped() {
+                    return Looked::Stopped;
+                }
                 if let Err(why) = keep(&mut verdict, again.verdict) {
                     return Looked::Cut(why);
                 }
@@ -102,7 +112,11 @@ pub(super) async fn look(
         if stopped() {
             return Looked::Stopped;
         }
-        match enricher.enrich(&source, names).await {
+        let answer = enricher.enrich(&source, names, stop).await;
+        if stopped() {
+            return Looked::Stopped;
+        }
+        match answer {
             Ok(enrichment) => {
                 enriched.fold(&enrichment);
                 learned = true;
@@ -120,6 +134,9 @@ pub(super) async fn look(
     }
     if learned {
         let again = import.again(&source, &enriched).await;
+        if stopped() {
+            return Looked::Stopped;
+        }
         if let Err(why) = keep(&mut verdict, again.verdict) {
             return Looked::Cut(why);
         }
@@ -193,8 +210,19 @@ mod tests {
         Verdict::Decided(Box::new(outcome))
     }
 
-    /// A playable catalog that knows no song, so every match again finds nothing.
-    struct Empty;
+    /// A playable catalog that knows no song, so every match again finds nothing, and counts
+    /// the searches it was asked for.
+    #[derive(Default)]
+    struct Empty {
+        searched: Mutex<u32>,
+    }
+
+    impl Empty {
+        fn searched(&self) -> Result<(), Lookup> {
+            *self.searched.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
 
     #[async_trait]
     impl Catalog for Empty {
@@ -202,37 +230,42 @@ mod tests {
             false
         }
         async fn songs(&self, _: &str) -> Result<Vec<Candidate>, Lookup> {
-            Ok(Vec::new())
+            self.searched().map(|_| Vec::new())
         }
         async fn videos(&self, _: &str) -> Result<Vec<Candidate>, Lookup> {
-            Ok(Vec::new())
+            self.searched().map(|_| Vec::new())
         }
         async fn albums(&self, _: &str) -> Result<Vec<Album>, Lookup> {
-            Ok(Vec::new())
+            self.searched().map(|_| Vec::new())
         }
         async fn album_tracks(&self, _: &ItemId) -> Result<Vec<Candidate>, Lookup> {
-            Ok(Vec::new())
+            self.searched().map(|_| Vec::new())
         }
         async fn soundcloud(&self, _: &str) -> Result<Vec<Candidate>, Lookup> {
-            Ok(Vec::new())
+            self.searched().map(|_| Vec::new())
         }
         async fn tracks(&self, _: &[TrackId]) -> Result<Vec<Track>, Lookup> {
-            Ok(Vec::new())
+            self.searched().map(|_| Vec::new())
         }
     }
 
-    /// A source's details that answer `answer`, and press Stop while they do when `stops`.
+    /// A source's details that answer `answer`, and press Stop through the flag they are handed
+    /// while they do when `stops`.
     struct Described {
         answer: Result<bool, RetrieveError>,
-        stops: Option<Arc<AtomicBool>>,
+        stops: bool,
         asked: Mutex<u32>,
     }
 
     #[async_trait]
     impl Details for Described {
-        async fn detail(&self, recording: &mut SourceRecording) -> Result<bool, RetrieveError> {
+        async fn detail(
+            &self,
+            recording: &mut SourceRecording,
+            stop: &AtomicBool,
+        ) -> Result<bool, RetrieveError> {
             *self.asked.lock().unwrap() += 1;
-            if let Some(stop) = &self.stops {
+            if self.stops {
                 stop.store(true, Ordering::Relaxed);
             }
             if self.answer == Ok(true) {
@@ -245,14 +278,16 @@ mod tests {
     fn described(answer: Result<bool, RetrieveError>) -> Described {
         Described {
             answer,
-            stops: None,
+            stops: false,
             asked: Mutex::new(0),
         }
     }
 
-    /// A catalog of enrichment that answers `answer` and counts what it was asked.
+    /// A catalog of enrichment that answers `answer` and counts what it was asked, and presses
+    /// Stop through the flag it is handed while it answers when `stops`.
     struct Enriching {
         answer: Result<Enrichment, EnrichError>,
+        stops: bool,
         asked: Mutex<Vec<bool>>,
     }
 
@@ -265,8 +300,12 @@ mod tests {
             &self,
             _: &SourceRecording,
             names: bool,
+            stop: &AtomicBool,
         ) -> Result<Enrichment, EnrichError> {
             self.asked.lock().unwrap().push(names);
+            if self.stops {
+                stop.store(true, Ordering::Relaxed);
+            }
             self.answer.clone()
         }
     }
@@ -274,6 +313,7 @@ mod tests {
     fn enriching(answer: Result<Enrichment, EnrichError>) -> Arc<Enriching> {
         Arc::new(Enriching {
             answer,
+            stops: false,
             asked: Mutex::new(Vec::new()),
         })
     }
@@ -306,8 +346,17 @@ mod tests {
         enrichers: &[Arc<dyn Enricher>],
         stop: &AtomicBool,
     ) -> Looked {
-        let catalog = Empty;
-        let import = Import::new(&catalog, Memory::default(), Policy::default());
+        run_on(&Empty::default(), first, details, enrichers, stop)
+    }
+
+    fn run_on(
+        catalog: &Empty,
+        first: Outcome,
+        details: Option<&dyn Details>,
+        enrichers: &[Arc<dyn Enricher>],
+        stop: &AtomicBool,
+    ) -> Looked {
+        let import = Import::new(catalog, Memory::default(), Policy::default());
         futures::executor::block_on(look(
             &import,
             song(),
@@ -449,15 +498,55 @@ mod tests {
         assert_eq!(*details.asked.lock().unwrap(), 0);
 
         // Stop pressed while the details were asked for asks no catalog after them
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
         let details = Described {
-            stops: Some(stop.clone()),
+            stops: true,
             ..described(Ok(false))
         };
         let looked = run(first, Some(&details), &enrichers, &stop);
         assert_eq!(looked, Looked::Stopped);
         assert_eq!(*details.asked.lock().unwrap(), 1);
         assert!(catalog.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn no_request_follows_a_stop_pressed_during_the_second_look() {
+        let first = proposal(vec![Doubt::UnknownLength]);
+        // details that added something are not matched again once Stop was pressed meanwhile
+        let searches = Empty::default();
+        let catalog = enriching(Ok(length(200)));
+        let enrichers: Vec<Arc<dyn Enricher>> = vec![catalog.clone()];
+        let details = Described {
+            stops: true,
+            ..described(Ok(true))
+        };
+        let stop = AtomicBool::new(false);
+        let looked = run_on(&searches, first.clone(), Some(&details), &enrichers, &stop);
+        assert_eq!(looked, Looked::Stopped);
+        assert_eq!(*searches.searched.lock().unwrap(), 0);
+        assert!(catalog.asked.lock().unwrap().is_empty());
+
+        // a catalog answering as Stop is pressed is followed by no other catalog nor search
+        let searches = Empty::default();
+        let stopping = Arc::new(Enriching {
+            stops: true,
+            ..Arc::into_inner(enriching(Ok(length(200)))).unwrap()
+        });
+        let after = enriching(Ok(length(200)));
+        let enrichers: Vec<Arc<dyn Enricher>> = vec![stopping.clone(), after.clone()];
+        let stop = AtomicBool::new(false);
+        let looked = run_on(&searches, first.clone(), None, &enrichers, &stop);
+        assert_eq!(looked, Looked::Stopped);
+        assert_eq!(stopping.asked.lock().unwrap().len(), 1);
+        assert!(after.asked.lock().unwrap().is_empty());
+        assert_eq!(*searches.searched.lock().unwrap(), 0);
+
+        // without a stop the same look does search again, so the counts above are not vacuous
+        let searches = Empty::default();
+        let enrichers: Vec<Arc<dyn Enricher>> = vec![enriching(Ok(length(200)))];
+        let looked = run_on(&searches, first, None, &enrichers, &AtomicBool::new(false));
+        assert!(matches!(looked, Looked::Done { .. }), "{looked:?}");
+        assert!(*searches.searched.lock().unwrap() > 0);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! request is sent only when its answer could fill something the source left out.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,10 +40,10 @@ impl DeezerEnricher {
 
     /// The recording Deezer holds under `isrc`. Deezer picks one of the releases carrying the
     /// code, not necessarily the first, so its album and year are left out.
-    async fn by_isrc(&self, isrc: &Isrc) -> Result<Found, EnrichError> {
+    async fn by_isrc(&self, isrc: &Isrc, stop: &AtomicBool) -> Result<Found, EnrichError> {
         let row: Row = self
             .deezer
-            .fetch(&format!("/track/isrc:{isrc}"))
+            .fetch_until(&format!("/track/isrc:{isrc}"), Some(stop))
             .await
             .map_err(failure)?;
         Ok(Found {
@@ -59,7 +60,11 @@ impl DeezerEnricher {
     /// do, with its year read from the song itself when the source gives none. Without a length
     /// of the source's, hits that agree on title and artist but not on length are takes that
     /// cannot be told apart, so nothing is taken.
-    async fn by_search(&self, source: &SourceRecording) -> Result<Found, EnrichError> {
+    async fn by_search(
+        &self,
+        source: &SourceRecording,
+        stop: &AtomicBool,
+    ) -> Result<Found, EnrichError> {
         let Some(primary) = source.primary() else {
             return Err(EnrichError::NotFound);
         };
@@ -74,12 +79,16 @@ impl DeezerEnricher {
         )
         .map_err(|_| EnrichError::Refused)?;
         let path = format!("/search/track?{}", url.query().unwrap_or_default());
-        let page: Page = self.deezer.fetch(&path).await.map_err(failure)?;
+        let page: Page = self
+            .deezer
+            .fetch_until(&path, Some(stop))
+            .await
+            .map_err(failure)?;
         let hit = pick(source, page.data).ok_or(EnrichError::NotFound)?;
         let year = match source.year.is_none() && self::year(&hit).is_none() {
             true => match self
                 .deezer
-                .fetch::<Row>(&format!("/track/{}", hit.id))
+                .fetch_until::<Row>(&format!("/track/{}", hit.id), Some(stop))
                 .await
             {
                 Ok(detail) => year(&detail),
@@ -109,10 +118,11 @@ impl Enricher for DeezerEnricher {
         &self,
         recording: &SourceRecording,
         _names: bool,
+        stop: &AtomicBool,
     ) -> Result<Enrichment, EnrichError> {
         let found = match ask(recording) {
-            Ask::Isrc(isrc) => self.by_isrc(isrc).await?,
-            Ask::Search => self.by_search(recording).await?,
+            Ask::Isrc(isrc) => self.by_isrc(isrc, stop).await?,
+            Ask::Search => self.by_search(recording, stop).await?,
             Ask::Nothing => return Err(EnrichError::NotFound),
         };
         Ok(Enrichment {

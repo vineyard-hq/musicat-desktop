@@ -3,6 +3,7 @@
 //! artists are guests. A song's own lookup does, at a request per song, so a read never asks for
 //! it; [`Details`] does, for the few songs an import could not decide from the list alone.
 
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -170,9 +171,19 @@ impl Deezer {
     /// Fetches `path` from the API and reads it as `T`, after checking the body for the error
     /// shape Deezer sends with status 200. A spent quota is waited out a few times first.
     async fn fetch<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, RetrieveError> {
+        self.fetch_until(path, None).await
+    }
+
+    /// Like [`Deezer::fetch`], sending nothing more, a retry included, once `stop` is set: the
+    /// call then ends as `Offline`.
+    async fn fetch_until<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Result<T, RetrieveError> {
         let url = format!("{API}{path}");
         for attempt in 1..=QUOTA_TRIES {
-            let answer = self.http.get(&url, &[]).await?;
+            let answer = self.http.get_until(&url, &[], stop).await?;
             if answer.status == reqwest::StatusCode::NOT_FOUND {
                 return Err(RetrieveError::NotFound);
             }
@@ -366,7 +377,11 @@ impl Source for Deezer {
 #[async_trait]
 impl Details for Deezer {
     /// The song's own lookup: its ISRC, its credits with guests apart, and its release date.
-    async fn detail(&self, recording: &mut SourceRecording) -> Result<bool, RetrieveError> {
+    async fn detail(
+        &self,
+        recording: &mut SourceRecording,
+        stop: &AtomicBool,
+    ) -> Result<bool, RetrieveError> {
         let Some(id) = recording
             .id
             .as_ref()
@@ -375,7 +390,9 @@ impl Details for Deezer {
         else {
             return Ok(false);
         };
-        let row: Row = self.fetch(&format!("/track/{id}")).await?;
+        let row: Row = self
+            .fetch_until(&format!("/track/{id}"), Some(stop))
+            .await?;
         let found = self::recording(recording.position as usize, row, None);
         Ok(fill(recording, found))
     }

@@ -4,6 +4,7 @@
 //! replaces what the source itself said.
 
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -121,11 +122,13 @@ pub trait Enricher: Send + Sync {
     /// What the catalog knows of `recording`. `names` says whether the main artist's other
     /// names could help, because the artists were what kept the recording undecided; a catalog
     /// that learns names asks for them only then. A failure is never reported as
-    /// [`EnrichError::NotFound`].
+    /// [`EnrichError::NotFound`]. `stop` is checked before every request, retries included;
+    /// once it is set nothing more is sent and the call ends as [`EnrichError::Offline`].
     async fn enrich(
         &self,
         recording: &SourceRecording,
         names: bool,
+        stop: &AtomicBool,
     ) -> Result<Enrichment, EnrichError>;
 }
 

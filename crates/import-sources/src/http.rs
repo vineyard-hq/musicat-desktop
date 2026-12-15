@@ -2,7 +2,7 @@
 //! failures that pass, and turned into a typed error when the service keeps refusing.
 
 use std::io::Read as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use music::import::RetrieveError;
@@ -106,13 +106,27 @@ impl Http {
 
     /// Sends a GET with `headers` and the generic agent.
     pub async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Answer, RetrieveError> {
-        self.send(|| {
-            headers
-                .iter()
-                .fold(self.client.get(url), |request, (name, value)| {
-                    request.header(*name, *value)
-                })
-        })
+        self.get_until(url, headers, None).await
+    }
+
+    /// Like [`Http::get`], sending nothing, the first attempt or a retry, once `stop` is set: the
+    /// call then ends as `Offline`.
+    pub async fn get_until(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        stop: Option<&AtomicBool>,
+    ) -> Result<Answer, RetrieveError> {
+        self.send(
+            || {
+                headers
+                    .iter()
+                    .fold(self.client.get(url), |request, (name, value)| {
+                        request.header(*name, *value)
+                    })
+            },
+            stop,
+        )
         .await
     }
 
@@ -124,7 +138,7 @@ impl Http {
         body: &serde_json::Value,
     ) -> Result<Answer, RetrieveError> {
         let body = body.to_string();
-        self.send(|| {
+        let build = || {
             headers
                 .iter()
                 .fold(self.client.post(url), |request, (name, value)| {
@@ -132,19 +146,27 @@ impl Http {
                 })
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body.clone())
-        })
-        .await
+        };
+        self.send(build, None).await
     }
 
     /// Sends the request `build` makes until it is answered, waiting out failures that pass. A
     /// 429 with a short `Retry-After` is waited out too; a long one, or one that repeats, comes
     /// back as `RateLimited`. A service that keeps failing or cannot be reached is `Offline`, and
     /// an answer larger than any a reader expects is `Changed`. Logs name the host and the kind
-    /// of path alone, since a search's query holds titles and artists.
-    async fn send(&self, build: impl Fn() -> RequestBuilder) -> Result<Answer, RetrieveError> {
+    /// of path alone, since a search's query holds titles and artists. Once `stop` is set no
+    /// attempt more is sent and the call ends as `Offline`.
+    async fn send(
+        &self,
+        build: impl Fn() -> RequestBuilder,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Answer, RetrieveError> {
         let mut wait = FIRST_WAIT;
         for attempt in 1..=ATTEMPTS {
             self.pace().await;
+            if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                return Err(RetrieveError::Offline);
+            }
             self.sent.fetch_add(1, Ordering::Relaxed);
             let last = attempt == ATTEMPTS;
             let request = build()

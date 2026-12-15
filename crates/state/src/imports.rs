@@ -1059,7 +1059,7 @@ impl Imports {
                 .features_of(Shelf::Streaming)
                 .get::<dyn SongIdentity>(),
             catalog: MatchCatalog::of(self.session.read(cx).features_of(Shelf::Streaming))
-                .map(Arc::new),
+                .map(|catalog| Arc::new(catalog.stopping(self.stop.clone()))),
             enrichers: self.enrichers.clone(),
             database: self.database.clone(),
             io: self.io.clone(),

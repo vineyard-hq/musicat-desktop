@@ -15,6 +15,7 @@ mod links;
 mod parse;
 
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -88,10 +89,15 @@ impl Spotify {
         self.http.sent()
     }
 
-    /// The embed page of `source`, keeping the token it hands out.
-    async fn embed(&self, source: &SourceRef) -> Result<Embed, RetrieveError> {
+    /// The embed page of `source`, keeping the token it hands out. Nothing is sent once `stop`
+    /// is set.
+    async fn embed(
+        &self,
+        source: &SourceRef,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Embed, RetrieveError> {
         let url = format!("{OPEN}/embed/{}/{}", kind(source.list), source.id);
-        let answer = self.http.get(&url, &[]).await?;
+        let answer = self.http.get_until(&url, &[], stop).await?;
         let embed = match answer.status {
             StatusCode::NOT_FOUND => Err(RetrieveError::NotFound),
             status if !status.is_success() => Err(refused(status)),
@@ -104,8 +110,8 @@ impl Spotify {
     }
 
     /// The anonymous token, from the last embed page read, or from the embed page of the song
-    /// `id` when none was read yet.
-    async fn token(&self, id: &str) -> Result<String, RetrieveError> {
+    /// `id` when none was read yet, unless `stop` is set.
+    async fn token(&self, id: &str, stop: &AtomicBool) -> Result<String, RetrieveError> {
         if let Some(token) = self.token.lock().ok().and_then(|kept| kept.clone()) {
             return Ok(token);
         }
@@ -115,7 +121,10 @@ impl Spotify {
             id: id.to_owned(),
             region: None,
         };
-        self.embed(&song).await?.token.ok_or(RetrieveError::Changed)
+        self.embed(&song, Some(stop))
+            .await?
+            .token
+            .ok_or(RetrieveError::Changed)
     }
 
     fn forget_token(&self) {
@@ -263,7 +272,7 @@ impl Spotify {
     }
 
     async fn list(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
-        let embed = self.embed(source).await?;
+        let embed = self.embed(source, None).await?;
         let page = self.page(source).await;
         let token = embed.token.clone();
         let full = match (&page, &token) {
@@ -346,7 +355,7 @@ impl Spotify {
     }
 
     async fn track(&self, source: &SourceRef) -> Result<Retrieved, RetrieveError> {
-        let embed = self.embed(source).await?;
+        let embed = self.embed(source, None).await?;
         let rows = embed.rows;
         if rows.len() != 1 {
             return Err(RetrieveError::Changed);
@@ -427,7 +436,11 @@ impl Details for Spotify {
     /// The song's own metadata: its ISRC, its length to the millisecond, its credits with their
     /// roles and its album. One request with the token already held; the embed page of the song
     /// first when none is, and once more when the token ran out.
-    async fn detail(&self, recording: &mut SourceRecording) -> Result<bool, RetrieveError> {
+    async fn detail(
+        &self,
+        recording: &mut SourceRecording,
+        stop: &AtomicBool,
+    ) -> Result<bool, RetrieveError> {
         let Some(id) = recording
             .id
             .as_ref()
@@ -442,12 +455,12 @@ impl Details for Spotify {
         let url = format!("{METADATA}/{gid}?market=from_token");
         let mut renewed = false;
         loop {
-            let bearer = format!("Bearer {}", self.token(&id).await?);
+            let bearer = format!("Bearer {}", self.token(&id, stop).await?);
             let headers = [
                 ("Authorization", bearer.as_str()),
                 ("Accept", "application/json"),
             ];
-            let answer = self.http.get(&url, &headers).await?;
+            let answer = self.http.get_until(&url, &headers, Some(stop)).await?;
             match answer.status {
                 // an anonymous token lasts about an hour
                 StatusCode::UNAUTHORIZED if !renewed => {
@@ -527,6 +540,8 @@ fn longest(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use music::import::Completeness;
     use serde_json::{Value, json};
 
@@ -740,6 +755,32 @@ mod tests {
         });
         let read = spotify.retrieve(&playlist()).await.unwrap();
         assert_eq!(read.completeness, Completeness::Whole);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_song_s_details_send_nothing_once_stop_is_pressed() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let pressed = stop.clone();
+        // the metadata keeps failing for a passing reason, and Stop is pressed meanwhile
+        let spotify = Spotify {
+            http: Http::fake(move |_| {
+                pressed.store(true, std::sync::atomic::Ordering::Relaxed);
+                reply(500, "")
+            }),
+            queries: Mutex::new(None),
+            token: Mutex::new(Some("token".to_owned())),
+        };
+        let mut song = SourceRecording::new(0, "Song");
+        song.id = Some(music::import::RecordingId::new(SourceKind::Spotify, ID));
+        let answer = spotify.detail(&mut song, &stop).await;
+        assert_eq!(answer, Err(RetrieveError::Offline));
+        // the first attempt went, and no retry followed it
+        assert_eq!(spotify.sent(), 1);
+        // with Stop already pressed, not even the token's embed page is asked for
+        let spotify = reading(3, true, |_| reply(500, ""));
+        let answer = spotify.detail(&mut song, &stop).await;
+        assert_eq!(answer, Err(RetrieveError::Offline));
+        assert_eq!(spotify.sent(), 0);
     }
 
     #[tokio::test(start_paused = true)]

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -113,9 +114,10 @@ impl MusicBrainzEnricher {
         &self,
         source: &SourceRecording,
         isrc: &Isrc,
+        stop: &AtomicBool,
     ) -> Result<Option<Found>, EnrichError> {
         let answer: IsrcAnswer = match self
-            .get(&format!("/isrc/{isrc}"), &[("inc", "artist-credits")])
+            .get(&format!("/isrc/{isrc}"), &[("inc", "artist-credits")], stop)
             .await
         {
             Ok(answer) => answer,
@@ -126,7 +128,7 @@ impl MusicBrainzEnricher {
     }
 
     /// The other names of the one artist answering to `name`, asked once per name.
-    async fn names(&self, name: &str) -> Result<Option<Names>, EnrichError> {
+    async fn names(&self, name: &str, stop: &AtomicBool) -> Result<Option<Names>, EnrichError> {
         let key = text::key(name);
         if key.is_empty() {
             return Ok(None);
@@ -139,7 +141,11 @@ impl MusicBrainzEnricher {
         }
         let query = format!("artist:\"{0}\" OR alias:\"{0}\"", escaped(name));
         let answer: ArtistAnswer = self
-            .get("/artist", &[("query", query.as_str()), ("limit", ARTISTS)])
+            .get(
+                "/artist",
+                &[("query", query.as_str()), ("limit", ARTISTS)],
+                stop,
+            )
             .await?;
         let found = answering(name, answer.artists);
         self.remember(key, found.clone());
@@ -169,16 +175,20 @@ impl MusicBrainzEnricher {
     /// reads the answer as `T`. A 503 or 429 holds every MusicBrainz request of the process back
     /// for its `Retry-After`; a long one, or one that repeats to the last attempt, comes back as
     /// `RateLimited`. A service that keeps failing or cannot be reached is `Offline`, and a 404
-    /// is `NotFound`.
+    /// is `NotFound`. Once `stop` is set no attempt more is sent and the call ends as `Offline`.
     async fn get<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, &str)],
+        stop: &AtomicBool,
     ) -> Result<T, EnrichError> {
         let url = format!("{API}{path}");
         let mut wait = FIRST_WAIT;
         for attempt in 1..=ATTEMPTS {
             musicbrainz::turn().await;
+            if stop.load(Ordering::Relaxed) {
+                return Err(EnrichError::Offline);
+            }
             let last = attempt == ATTEMPTS;
             let response = match self
                 .client
@@ -280,13 +290,14 @@ impl Enricher for MusicBrainzEnricher {
         &self,
         recording: &SourceRecording,
         names: bool,
+        stop: &AtomicBool,
     ) -> Result<Enrichment, EnrichError> {
         let found = match &recording.isrc {
-            Some(isrc) if wants_isrc(recording) => self.by_isrc(recording, isrc).await?,
+            Some(isrc) if wants_isrc(recording) => self.by_isrc(recording, isrc, stop).await?,
             _ => None,
         };
         let artist = match recording.primary() {
-            Some(name) if names => self.names(name).await?,
+            Some(name) if names => self.names(name, stop).await?,
             _ => None,
         };
         let enrichment = Enrichment {

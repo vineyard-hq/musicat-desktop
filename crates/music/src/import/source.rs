@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -81,8 +82,13 @@ pub trait Details: Send + Sync {
     /// Adds what the source says of `recording` beyond its list row, keeping every field the
     /// source gave in `raw`. Answers whether anything the matcher reads was added. Usually one
     /// request; a source whose song lookup needs a token may first fetch one, and fetch it again
-    /// once when it ran out.
-    async fn detail(&self, recording: &mut SourceRecording) -> Result<bool, RetrieveError>;
+    /// once when it ran out. `stop` is checked before every request, retries included; once it
+    /// is set nothing more is sent and the call ends as [`RetrieveError::Offline`].
+    async fn detail(
+        &self,
+        recording: &mut SourceRecording,
+        stop: &AtomicBool,
+    ) -> Result<bool, RetrieveError>;
 }
 
 /// A service whose lists come in only as exported files: its links are told apart so the dialog

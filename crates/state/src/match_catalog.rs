@@ -5,6 +5,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -28,6 +29,8 @@ pub struct MatchCatalog {
     uploads: Option<Arc<dyn UploadSearch>>,
     youtube: Arc<Pace>,
     soundcloud: Arc<Pace>,
+    /// The import's Stop, when it has one: once set, no request or retry more is sent.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 /// Why a request failed, and whether trying again may help.
@@ -48,12 +51,25 @@ impl MatchCatalog {
             uploads: features.get::<dyn UploadSearch>(),
             youtube: Host::YouTubeMusic.pace(),
             soundcloud: Host::SoundCloud.pace(),
+            stop: None,
         })
     }
 
+    /// Sends no request, a retry included, once `stop` is set; the lookup then fails as
+    /// `Offline`, which a caller that set `stop` reads as stopped.
+    pub fn stopping(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
     /// Runs `call` on `pace`, trying a request that failed for a passing reason up to three
-    /// more times, after the service's own wait or 1, 2 and 4 seconds.
-    async fn ask<T, F, Fut>(pace: &Pace, mut call: F) -> Result<T, Lookup>
+    /// more times, after the service's own wait or 1, 2 and 4 seconds. Nothing is sent once
+    /// `stop` is set.
+    async fn ask<T, F, Fut>(
+        pace: &Pace,
+        stop: Option<&AtomicBool>,
+        mut call: F,
+    ) -> Result<T, Lookup>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
@@ -61,6 +77,9 @@ impl MatchCatalog {
         let mut tries = 0;
         loop {
             let turn = pace.turn().await;
+            if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                return Err(Lookup::Offline);
+            }
             let error = match call().await {
                 Ok(answer) => {
                     turn.succeeded();
@@ -91,7 +110,7 @@ impl MatchCatalog {
         F: FnMut() -> Fut,
         Fut: Future<Output = anyhow::Result<Vec<RecordingHit>>>,
     {
-        let hits = Self::ask(&self.youtube, call).await?;
+        let hits = Self::ask(&self.youtube, self.stop.as_deref(), call).await?;
         Ok(hits
             .into_iter()
             .map(|hit| Candidate::new(hit.track, upload(hit.kind)))
@@ -114,14 +133,17 @@ impl Catalog for MatchCatalog {
     }
 
     async fn albums(&self, query: &str) -> Result<Vec<Album>, Lookup> {
-        Self::ask(&self.youtube, || self.recordings.albums(query)).await
+        Self::ask(&self.youtube, self.stop.as_deref(), || {
+            self.recordings.albums(query)
+        })
+        .await
     }
 
     /// An album's rows. A row is a song only when the provider shows it is official audio;
     /// any other row, one whose kind it cannot tell included, is held to an official video's
     /// rules, so an album's video never goes in on its own.
     async fn album_tracks(&self, album: &ItemId) -> Result<Vec<Candidate>, Lookup> {
-        let hits = Self::ask(&self.youtube, || {
+        let hits = Self::ask(&self.youtube, self.stop.as_deref(), || {
             self.recordings.album_tracks(album.as_str())
         })
         .await?;
@@ -138,7 +160,10 @@ impl Catalog for MatchCatalog {
         let Some(uploads) = &self.uploads else {
             return Err(Lookup::Failed);
         };
-        let hits = Self::ask(&self.soundcloud, || uploads.uploads(query)).await?;
+        let hits = Self::ask(&self.soundcloud, self.stop.as_deref(), || {
+            uploads.uploads(query)
+        })
+        .await?;
         Ok(hits
             .into_iter()
             .map(|hit| Candidate::new(hit.track, Upload::SoundCloud))
@@ -157,13 +182,21 @@ impl Catalog for MatchCatalog {
         };
         let mut tracks = Vec::new();
         if !catalog.is_empty() {
-            tracks = Self::ask(&self.youtube, || self.recordings.tracks(&catalog)).await?;
+            tracks = Self::ask(&self.youtube, self.stop.as_deref(), || {
+                self.recordings.tracks(&catalog)
+            })
+            .await?;
         }
         if let Some(uploads) = &self.uploads
             && !outside.is_empty()
         {
             let outside: Vec<&str> = outside.iter().map(String::as_str).collect();
-            tracks.extend(Self::ask(&self.soundcloud, || uploads.uploads_by_id(&outside)).await?);
+            tracks.extend(
+                Self::ask(&self.soundcloud, self.stop.as_deref(), || {
+                    uploads.uploads_by_id(&outside)
+                })
+                .await?,
+            );
         }
         Ok(tracks)
     }
@@ -324,6 +357,31 @@ mod tests {
                 passing: false
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_try_follows_a_stop() {
+        let stop = AtomicBool::new(false);
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        // a lost connection is tried again, but Stop pressed during the first try ends it
+        let answer: Result<(), Lookup> =
+            MatchCatalog::ask(&Host::YouTubeMusic.pace(), Some(&stop), || async {
+                tries.fetch_add(1, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                Err(anyhow!("cannot reach search: error sending request"))
+            })
+            .await;
+        assert_eq!(answer, Err(Lookup::Offline));
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        // with Stop already pressed, nothing is tried
+        let answer: Result<(), Lookup> =
+            MatchCatalog::ask(&Host::YouTubeMusic.pace(), Some(&stop), || async {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+            .await;
+        assert_eq!(answer, Err(Lookup::Offline));
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
     }
 
     #[test]

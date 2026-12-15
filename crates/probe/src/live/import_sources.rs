@@ -135,7 +135,10 @@ async fn spotify_reads_a_long_playlist_whole_within_its_budget() -> Result<()> {
     let mut song = read.entries[read.entries.len() - 1].clone();
     let before = spotify.sent();
     let details = spotify.details().context("spotify has no song details")?;
-    let added = details.detail(&mut song).await.context("no song details")?;
+    let added = details
+        .detail(&mut song, &std::sync::atomic::AtomicBool::new(false))
+        .await
+        .context("no song details")?;
     eprintln!("spotify song details: added {added}, {song:?}");
     within("spotify song details", spotify.sent() - before, 1)?;
     if song.isrc.is_none() {
