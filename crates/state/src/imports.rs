@@ -3803,7 +3803,7 @@ mod tests {
         unkept.kept(&new);
         assert!(unkept.stops.is_empty());
         // a second reopening ends the second run's Stop too
-        unkept.hold(scope.clone(), "a".to_owned());
+        unkept.hold(scope, "a".to_owned());
         unkept.reopened(["a"]);
         assert!(unkept.stops.is_empty());
     }
