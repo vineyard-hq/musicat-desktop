@@ -1,6 +1,8 @@
-//! The services Musicat imports lists from without playing them: Spotify, Deezer and Apple Music. Each is a
-//! `music::import::Source` that reads public lists with no account. Only `sonora` names this
-//! crate, so a change to how a service is read rebuilds this crate and the binary alone.
+//! The services Musicat imports lists from without playing them: Spotify, Deezer and Apple
+//! Music. Each is a `music::import::Source` that reads public lists with no account. Only
+//! `musicat-desktop` names this crate, so a change to how a service is read rebuilds this crate and the
+//! binary alone. Tidal offers no whole list without an account, so [`tidal::recognise`] only
+//! tells its links apart, for the import dialog to ask for an exported file instead.
 
 use std::sync::Arc;
 
@@ -11,6 +13,7 @@ pub mod deezer;
 mod http;
 mod read;
 pub mod spotify;
+pub mod tidal;
 
 /// Every import source this crate holds, sending their requests through `client`, which the
 /// app shares between its outside lookups.
