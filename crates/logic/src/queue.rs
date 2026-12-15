@@ -1329,6 +1329,14 @@ impl<O: Clone + PartialEq> Order<O> {
             .map(|entry| entry.track.as_ref())
     }
 
+    /// Compare the original collection, including repeated songs, independently of shuffle
+    /// and hand-queued tracks. Skip preview slots just as `start` does.
+    pub fn matches_listing<'a>(&self, tracks: impl Iterator<Item = &'a Track>) -> bool {
+        self.source.iter().map(|entry| &entry.track.id).eq(tracks
+            .filter(|track| track.playable || track.id.is_some())
+            .map(|track| &track.id))
+    }
+
     /// The underlying collection, retained while a hand-queued track is playing.
     pub fn context_origin(&self) -> Option<&O> {
         self.source.iter().find_map(|entry| entry.origin.as_ref())
@@ -2555,6 +2563,18 @@ mod tests {
             duration: Duration::from_secs(180),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_filtered_listing_only_resumes_its_own_collection() {
+        let mut order = super::Order::new(false);
+        let favorites = [track("a"), track("a"), track("c")];
+        order.start(vec![track("a"), track("b"), track("c")], 0, Some("album"));
+        assert!(!order.matches_listing(favorites.iter()));
+        order.start(favorites.to_vec(), 1, Some("album"));
+        assert!(order.matches_listing(favorites.iter()));
+        assert!(!order.matches_listing(favorites[1..].iter()));
+        assert!(!order.matches_listing(favorites.iter().rev()));
     }
 
     /// An order taken back is the one held whole, past what a saved queue keeps, and reads as a

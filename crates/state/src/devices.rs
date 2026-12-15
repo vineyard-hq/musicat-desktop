@@ -2040,12 +2040,15 @@ async fn load(
             .chain(&start.upcoming)
             .map(|track| track.id.clone())
             .collect();
-        let read = match restart {
-            true => start.track.iter().map(|track| track.id.clone()).collect(),
-            false => ids.clone(),
-        };
-        resolve_queue(&*client, &mut known, read).await;
-        ids.iter().map(|id| known.get(id).cloned()).collect()
+        // A fresh start with no collection has only these rows. Resolve them before
+        // replacing playback, since a skip can cancel a later background fill.
+        if !restart || (start.context.is_none() && !preserve_queue) {
+            resolve_queue(&*client, &mut known, ids).await
+        } else {
+            let read = start.track.iter().map(|track| track.id.clone()).collect();
+            resolve_queue(&*client, &mut known, read).await;
+            ids.iter().map(|id| known.get(id).cloned()).collect()
+        }
     } else {
         Vec::new()
     };
@@ -2181,6 +2184,7 @@ fn started(state: &Snapshot, asked: &Snapshot) -> Option<Snapshot> {
     asked.track.as_ref()?;
     let mut previous = state.previous.clone();
     previous.extend(state.track.clone());
+    previous.extend_from_slice(&asked.previous);
     Some(seeked(
         &Snapshot {
             previous,

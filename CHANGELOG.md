@@ -28,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sync recent listening history and resume playback across Musicat devices.
 - Turn Sync playback and history on or off per device in Settings → Account.
 - Album and playlist pages show their blurred cover behind the header.
+- Filter album and playlist pages to your favorite songs.
 - Songs, Liked Songs, History and Releases show the accent colour behind the header.
 - Open your Profile page from the account menu to see what you listen to, edit your details, and customize which cards show and where. Changes last until you quit.
 - Remove songs you already played from the queue history.
