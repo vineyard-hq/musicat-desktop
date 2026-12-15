@@ -135,11 +135,13 @@ pub enum Start {
 /// How far the import into one playlist has got, for its row and its page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
-    /// Songs in the playlist so far.
+    /// Songs of the list in the playlist so far, as the account confirmed each write.
     pub written: u32,
-    /// Songs the import means to put in, `0` while the list is still being read.
+    /// Songs the list holds, as its read or the file gave them, `0` while the list is still
+    /// being read.
     pub total: u32,
-    /// Waiting for a connection, or for the import before it.
+    /// Waiting for a connection, or for the import before it, which [`Imports::queued`] tells
+    /// apart.
     pub waiting: bool,
 }
 
@@ -469,11 +471,17 @@ impl Imports {
             .iter()
             .enumerate()
             .find(|(_, job)| ItemId::provider(&job.playlist) == *playlist)?;
-        Some(Progress {
-            written: job.counts.written,
-            total: job.counts.wanted,
-            waiting: index > 0 || self.waiting,
-        })
+        Some(job.progress(index > 0 || self.waiting))
+    }
+
+    /// Whether the import into `playlist` waits for another import to finish before it starts,
+    /// rather than for a connection or a retry of its own.
+    pub fn queued(&self, playlist: &ItemId) -> bool {
+        let fills = |job: &Job| ItemId::provider(&job.playlist) == *playlist;
+        match self.jobs.iter().position(fills) {
+            Some(index) => index > 0,
+            None => self.starting.iter().any(fills) && !self.jobs.is_empty(),
+        }
     }
 
     /// The playlists imports are filling that the library does not list yet, oldest first, for
@@ -497,11 +505,7 @@ impl Imports {
                 playlist: ItemId::provider(&job.playlist),
                 name: job.name.clone(),
                 artwork: job.artwork.clone(),
-                progress: Progress {
-                    written: job.counts.written,
-                    total: job.counts.wanted,
-                    waiting: waiting || self.waiting,
-                },
+                progress: job.progress(waiting || self.waiting),
             })
             .collect()
     }
@@ -790,6 +794,7 @@ impl Imports {
                                     .iter()
                                     .filter(|recording| range.contains(&recording.position)),
                             );
+                            job.counts = Counts::of(&entries);
                             (job, entries)
                         })
                         .collect()
@@ -1254,6 +1259,23 @@ impl Imports {
                 log::warn!("imports: cannot save an import: {error:#}");
             }
         }));
+    }
+}
+
+impl Job {
+    /// How far the job has got, `waiting` when it waits for a connection or another import.
+    /// Until its list is read it counts nothing, and after that it counts the songs of the list
+    /// in the playlist out of every song the list holds.
+    fn progress(&self, waiting: bool) -> Progress {
+        let read = self.phase != Phase::Retrieving;
+        Progress {
+            written: self.counts.written,
+            total: match read {
+                true => self.counts.entries,
+                false => 0,
+            },
+            waiting,
+        }
     }
 }
 
@@ -2724,6 +2746,22 @@ mod tests {
             counts: Counts::default(),
             revisit: false,
         }
+    }
+
+    #[test]
+    fn progress_shows_no_numbers_while_reading_then_songs_added_of_the_whole_list() {
+        let mut job = job(1, "one");
+        job.counts = Counts {
+            entries: 12,
+            written: 3,
+            wanted: 9,
+            ..Counts::default()
+        };
+        assert_eq!(job.progress(false).total, 0);
+        job.phase = Phase::Matching;
+        let progress = job.progress(true);
+        assert_eq!((progress.written, progress.total), (3, 12));
+        assert!(progress.waiting);
     }
 
     #[test]
