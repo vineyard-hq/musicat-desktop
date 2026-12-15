@@ -91,6 +91,9 @@ pub const CHECKLIST_CONTEXT: &str = "Checklist";
 /// has no use for walk the list the page shows, so what the query narrowed can be picked and
 /// played without the query being left behind.
 pub const FILTER_CONTEXT: &str = "Filter";
+/// The context of a page that shows the Not added yet review of an import under its list, where
+/// Tab walks on from the list into the review's controls and Shift-Tab walks back.
+pub const REVIEW_CONTEXT: &str = "ImportReview";
 
 /// The floating player owns its close and restore shortcuts only while focused.
 pub const MINI_PLAYER_CONTEXT: &str = "MiniPlayer";
@@ -249,6 +252,8 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("escape", Dismiss, form),
         KeyBinding::new("tab", NextField, form),
         KeyBinding::new("shift-tab", PreviousField, form),
+        KeyBinding::new("tab", NextField, Some(REVIEW_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousField, Some(REVIEW_CONTEXT)),
         KeyBinding::new("space", Activate, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("enter", Submit, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("+", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
