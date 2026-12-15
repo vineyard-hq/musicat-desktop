@@ -22,7 +22,7 @@ use gpui::{
 };
 use i18n::t;
 use logic::profile::{CardKind, Draft, Layout, Range, plays_since};
-use music::{ItemId, UserProfile};
+use music::{ItemId, Track, UserProfile};
 use state::{Musicat, Playback, PlaybackState, Session, SessionState};
 use ui::{
     ActiveTheme as _, Button, Input, Label, ModalFocus, Popovers, Room, Scrollbar, Text, Vacancy,
@@ -51,6 +51,9 @@ pub(crate) struct ProfileView {
     /// Whether the hero last drew the mark for something playing, which follows the player's
     /// actual state rather than the press the status above tracks.
     listening: bool,
+    /// The song the Now Playing card last drew. Playback can swap in a newer copy of the same
+    /// song, with its cover or corrected tags, which changes neither of the above.
+    now_playing: Option<Track>,
     session: Entity<Session>,
     /// The menus of the cards.
     popovers: Popovers,
@@ -136,11 +139,17 @@ impl ProfileView {
         cx.observe(&history, |_, _, cx| cx.notify()).detach();
         let current_playback = playback_status(&playback, cx);
         let listening = playing(&playback, cx);
+        let now_playing = playback.read(cx).track().cloned();
         cx.observe(&playback, |this, playback, cx| {
             let listening = playing(&playback, cx);
             let moved = this.listening != listening;
             this.listening = listening;
-            if this.playback_status.changed(&playback, cx) || moved {
+            let track = playback.read(cx).track();
+            let refreshed = this.now_playing.as_ref() != track;
+            if refreshed {
+                this.now_playing = track.cloned();
+            }
+            if this.playback_status.changed(&playback, cx) || moved || refreshed {
                 cx.notify();
             }
         })
@@ -158,6 +167,7 @@ impl ProfileView {
         Self {
             playback_status: current_playback,
             listening,
+            now_playing,
             session,
             popovers: Popovers::default(),
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(me)),
