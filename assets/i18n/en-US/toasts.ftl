@@ -289,7 +289,6 @@ toast-queue-saved-none = { $name } was made, but none of the queue's songs could
 toast-queue-saved-unread = { $name } was made, but whether every song went in could not be checked
 toast-queue-saved-once = Songs in the queue more than once were saved once, at their first place
 
-toast-uploads-finished = Uploads finished
 toast-artist-linked = Artist linked to YouTube Music
 toast-artist-link-failed = Couldn't link the artist
 toast-artist-link-unreadable = That isn't a link to a YouTube Music artist

@@ -221,6 +221,8 @@ const VOLUME_SEND: Duration = Duration::from_millis(120);
 /// The level a mute button restores when the volume was already zero.
 const DEFAULT_UNMUTE_VOLUME: f32 = 0.7;
 const SIMILAR_LIMIT: usize = 20;
+/// How many tracks a restored queue kept by id alone are looked up at once.
+const BARE_BATCH: usize = 100;
 
 /// How many unreadable files a toast names before it cuts the list short.
 const LISTED_FILES: usize = 5;
@@ -1320,10 +1322,15 @@ pub struct Playback {
     awaiting_reconnect: bool,
     /// The position last written to settings for resuming.
     stored: Duration,
-    /// The account being asked about the songs of the saved queue before it is restored.
+    /// The account being asked about the songs of the restored queue.
     vetting: Option<Task<()>>,
-    /// Set while the queue on show was restored offline, before the account could say which of
-    /// its songs it may still play, so it is checked once the account signs in.
+    /// The account being asked about tracks a restored queue kept by id alone.
+    looking_up: Option<Task<()>>,
+    /// Tracks kept by id alone that the account did not answer for in this pass, left out of the
+    /// lookups until the next sign-in or reconnect asks about them again.
+    missed: HashSet<TrackId>,
+    /// Set while the queue on show was restored before the account said which of its songs it
+    /// may still play, so it is checked once the account is signed in and reachable.
     unvetted: bool,
     sleep: Option<Sleep>,
     sleep_task: Option<Task<()>>,
@@ -1522,6 +1529,7 @@ impl Playback {
                     (slug, account),
                 );
             }
+            this.look_up_bare(cx);
             this.continue_station(cx);
             this.suggest_similar(false, cx);
             if let Some(engine) = this.active_engine() {
@@ -1699,6 +1707,8 @@ impl Playback {
             awaiting_reconnect: false,
             stored: Duration::ZERO,
             vetting: None,
+            looking_up: None,
+            missed: HashSet::new(),
             unvetted: false,
             sleep: None,
             sleep_task: None,
@@ -2389,6 +2399,19 @@ impl Playback {
                 self.load = None;
                 self.wait_for_file(id, at, cx);
             }
+            return false;
+        }
+        // a track a restored queue kept by id alone is looked up before an engine gets it
+        if self.awaits_details(track, cx) {
+            // what played before stops, so the one picked is the one paused or played
+            self.halt();
+            self.track = Some(track.clone());
+            self.load = None;
+            // the load was asked to play, so the answer plays it whatever played before
+            self.hold(at, cx);
+            self.intent = Intent::Play;
+            self.deferred_load = Some(id);
+            self.look_up_bare(cx);
             return false;
         }
         if lane == Lane::Outside && !self.ensure_outside(&id, cx) {
@@ -4569,11 +4592,9 @@ impl Playback {
             self.preloaded = None;
             return;
         };
-        if next
-            .id
-            .as_ref()
-            .is_some_and(|id| self.reason(id, cx).is_some())
-        {
+        if next.id.as_ref().is_some_and(|id| {
+            self.reason(id, cx).is_some() || queue.is_bare(id) || queue.heard_bare(id)
+        }) {
             self.preloaded = None;
             return;
         }
@@ -4884,7 +4905,11 @@ impl Playback {
         let queue = self.queue.read(cx);
         // the line ends at a song the provider cannot play, such as a local file, which another
         // engine plays in between
-        let upcoming = queue.connect_upcoming().take(lined_up(queue)).collect();
+        // and before a song still to be looked up, which has no details to fetch it by yet
+        let upcoming = queue
+            .connect_upcoming()
+            .take(lined_up(queue).min(queue.settled_ahead()))
+            .collect();
         engine.lineup(upcoming);
     }
 
@@ -5470,6 +5495,13 @@ impl Playback {
         else {
             return;
         };
+        // an account song of a restored queue waits for the account to vouch for it, so a song
+        // it lost is never fetched before the check drops it
+        if (self.unvetted || self.vetting.is_some() || self.queue.read(cx).is_bare(id))
+            && id.provider().is_some()
+        {
+            return;
+        }
         // holding it paused asks its service for it, which the listener may have turned off or
         // which cannot be reached while offline
         if !may_request(id, self.outside_allowed) || self.reason(id, cx).is_some() {
@@ -5511,102 +5543,55 @@ impl Playback {
         let account = session.saved_account();
         let reopened = session.reopened();
         let signed_in = matches!(session.state(), SessionState::SignedIn(_));
-        let client = session.client();
         let Some(mut resume) = self.settings.update(cx, |settings, cx| {
             settings.resume_for(slug, account.as_deref(), reopened, signed_in, cx)
         }) else {
             return;
         };
         resume.keep(|id| !id.is_station());
-        // only the account's own songs are its to answer for; an outside song never reaches it
-        let asked: Vec<String> = resume
-            .ids()
-            .filter_map(TrackId::provider)
-            .map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let Some(client) = client.filter(|_| !asked.is_empty()) else {
-            // offline, the queue shows unchecked and is checked once the account signs in
-            self.unvetted = !asked.is_empty();
-            return self.take_up(resume, HashMap::new(), cx);
-        };
-        // The account answers only for the songs it may still play, so a song it lost goes
-        // before any of the queue shows, and the rest show as the account has them now.
-        self.vetting = Some(Io::global(cx).load(
-            async move { client.tracks_by_id(&asked).await },
-            move |this: &mut Self, read, cx| {
-                this.vetting = None;
-                let session = this.session.read(cx);
-                let same =
-                    session.playback_slug() == Some(slug) && session.saved_account() == account;
-                // a listen together session started meanwhile plays through the queue
-                if !same || this.together || this.track.is_some() || !this.queue.read(cx).is_empty()
-                {
-                    return;
-                }
-                // A deletion check may have pruned or emptied this resume while metadata loaded.
-                let Some(resume) = this
-                    .settings
-                    .read(cx)
-                    .resume()
-                    .filter(|latest| {
-                        latest.provider == resume.provider && latest.account == resume.account
-                    })
-                    .cloned()
-                else {
-                    return;
-                };
-                let whole = session.answers_whole();
-                match read {
-                    Ok(read) if whole || !read.is_empty() => {
-                        let mut resume = resume;
-                        resume.keep(|id| {
-                            !id.is_station()
-                                && id.provider().is_none_or(|song| read.contains_key(song))
-                        });
-                        this.take_up(resume, read, cx);
-                    }
-                    // unchecked, the queue is kept for a run that can ask, but not shown
-                    answered => {
-                        if let Err(error) = answered {
-                            log::warn!("playback: cannot check the saved queue: {error:#}");
-                        }
-                        this.settings
-                            .update(cx, |settings, cx| settings.set_resume(Some(resume), cx));
-                    }
-                }
-            },
-            cx,
-        ));
+        // The queue shows straight away, unchecked, and `vet` asks the account about its songs
+        // once it can, dropping any it may no longer play. Only the account's own songs are its
+        // to answer for; an outside song never reaches it.
+        self.unvetted = resume.ids().any(|id| id.provider().is_some());
+        self.take_up(resume, HashMap::new(), cx);
     }
 
-    /// Asks the account that signed in about a queue restored offline, showing its songs as the
-    /// account has them now, and drops the ones it may no longer play when the provider's
-    /// answers are whole. An unanswered check is asked again at the next sign-in.
+    /// Asks the account about a restored queue it has not vouched for yet, showing its songs as
+    /// the account has them now, and drops the ones it may no longer play when the provider's
+    /// answers are whole. An unanswered check is asked again at the next sign-in or reconnect.
+    /// The restored song is held ready to play only once the answer is in.
     fn vet(&mut self, cx: &mut Context<Self>) {
         // the queue on show during a listen together session is the session's
-        if self.together || !self.unvetted || self.vetting.is_some() {
+        if self.together || self.vetting.is_some() {
             return;
+        }
+        // a sign-in or reconnect asks again about the tracks the last lookups missed, and a
+        // lookup still out with the client it replaced is asked again of the new one
+        self.missed.clear();
+        self.looking_up = None;
+        if !self.unvetted {
+            return self.look_up_bare(cx);
         }
         let session = self.session.read(cx);
         let Some(client) = session.client() else {
             return;
         };
         let account = session.saved_account();
+        // a track kept by id alone is asked about as it is looked up
         let asked: Vec<String> = self
             .queue
             .read(cx)
-            .ids()
+            .known_ids()
             .iter()
             .filter_map(TrackId::provider)
             .map(str::to_owned)
             .collect();
         self.unvetted = false;
         if asked.is_empty() {
-            return;
+            return self.look_up_bare(cx);
         }
         let checked: HashSet<String> = asked.iter().cloned().collect();
+        let replacements = self.queue.read(cx).replacements();
         self.vetting = Some(Io::global(cx).load(
             async move { client.tracks_by_id(&asked).await },
             move |this: &mut Self, read, cx| {
@@ -5614,6 +5599,10 @@ impl Playback {
                 let session = this.session.read(cx);
                 if session.saved_account() != account {
                     return;
+                }
+                // an answer about a queue the listener has since replaced is not this one's
+                if this.queue.read(cx).replacements() != replacements {
+                    return this.vet(cx);
                 }
                 // the queue on show belongs to a listen together session started meanwhile, and
                 // the listener's own is checked once it comes back
@@ -5661,6 +5650,10 @@ impl Playback {
                         if !gone.is_empty() {
                             this.remove_from_queue(&gone, cx);
                         }
+                        // a pick waiting on a row the check just answered plays now, as nothing
+                        // else is left to look up for it
+                        this.play_bare_current(cx);
+                        this.look_up_bare(cx);
                     }
                     answered => {
                         if let Err(error) = answered {
@@ -5669,11 +5662,142 @@ impl Playback {
                             );
                         }
                         this.unvetted = true;
+                        // the tracks kept by id alone are looked up all the same
+                        this.look_up_bare(cx);
                     }
                 }
             },
             cx,
         ));
+    }
+
+    /// Looks up the next batch of the tracks a restored queue kept by id alone, the current one
+    /// and the soonest first, so they show and play as the account has them now. Each answer
+    /// asks for the next batch, until none is left. A track the account dropped goes when its
+    /// answers are whole; one a partial answer left out stays bare and is asked about again at
+    /// the next sign-in or reconnect, as is a batch that failed.
+    fn look_up_bare(&mut self, cx: &mut Context<Self>) {
+        // a lookup asked for while the restored queue is checked waits for the check to answer
+        if !self.may_look_up(cx) || self.looking_up.is_some() || self.vetting.is_some() {
+            return;
+        }
+        let missed = &self.missed;
+        let ids = self.queue.read(cx).bare(BARE_BATCH, |id| {
+            id.provider().is_some() && !missed.contains(id)
+        });
+        if ids.is_empty() {
+            return;
+        }
+        let session = self.session.read(cx);
+        let Some(client) = session.client() else {
+            return;
+        };
+        let account = session.saved_account();
+        let asked: Vec<String> = ids
+            .iter()
+            .filter_map(TrackId::provider)
+            .map(str::to_owned)
+            .collect();
+        let replacements = self.queue.read(cx).replacements();
+        self.looking_up = Some(Io::global(cx).load(
+            async move { client.tracks_by_id(&asked).await },
+            move |this: &mut Self, read, cx| {
+                this.looking_up = None;
+                let session = this.session.read(cx);
+                // the queue on show belongs to a listen together session started meanwhile, and
+                // the listener's own is looked up once it comes back
+                if session.saved_account() != account || this.together {
+                    return;
+                }
+                // an answer about a queue the listener has since replaced is not this one's
+                if this.queue.read(cx).replacements() != replacements {
+                    return this.look_up_bare(cx);
+                }
+                let whole = session.answers_whole();
+                let read = match read {
+                    Ok(read) => read,
+                    Err(error) => {
+                        log::warn!("playback: cannot look up the restored queue: {error:#}");
+                        this.missed.extend(ids);
+                        this.play_bare_current(cx);
+                        this.look_up_bare(cx);
+                        return;
+                    }
+                };
+                let (gone, missed): (Vec<TrackId>, Vec<TrackId>) = ids
+                    .into_iter()
+                    .filter(|id| id.provider().is_some_and(|song| !read.contains_key(song)))
+                    .partition(|_| whole);
+                this.missed.extend(missed);
+                this.queue.update(cx, |queue, cx| {
+                    queue.refresh(|id| read.get(&id.to_string()), cx);
+                    if !this.include_music_videos {
+                        queue.filter_radio(cx);
+                    }
+                });
+                if !this.include_music_videos {
+                    this.unline();
+                }
+                if !gone.is_empty() {
+                    this.remove_from_queue(&gone, cx);
+                }
+                this.play_bare_current(cx);
+                this.look_up_bare(cx);
+            },
+            cx,
+        ));
+    }
+
+    /// Whether tracks kept by id alone can be looked up, now or once the check of the restored
+    /// queue answers: signed in, and no listen together session showing its own queue.
+    fn may_look_up(&self, cx: &App) -> bool {
+        !self.together && self.session.read(cx).client().is_some()
+    }
+
+    /// Whether `track` is the current one and still to be looked up, with a lookup able to
+    /// answer for it, so loading it waits rather than hand an engine a song with no details.
+    fn awaits_details(&self, track: &Track, cx: &App) -> bool {
+        let queue = self.queue.read(cx);
+        let Some(id) = track.id.as_ref().filter(|id| id.provider().is_some()) else {
+            return false;
+        };
+        queue.current_bare()
+            && queue.current().and_then(|current| current.id.as_ref()) == Some(id)
+            && !self.missed.contains(id)
+            && self.may_look_up(cx)
+    }
+
+    /// Takes up the current track once its lookup has answered, or failed, as the one to play,
+    /// and plays it when the listener pressed play meanwhile. One the account could not answer
+    /// for plays as it was saved, as it would offline.
+    pub(super) fn play_bare_current(&mut self, cx: &mut Context<Self>) {
+        let current = self.queue.read(cx).current().cloned();
+        // the playing copy takes the details it gained, keeping a length the engine reported
+        if let Some(fresh) = current.clone() {
+            match self.track.as_ref() {
+                Some(track) if track.id == fresh.id && track.duration.is_zero() => {
+                    self.track = Some(fresh);
+                    cx.notify();
+                }
+                Some(track) if track.id == fresh.id => self.refresh_track(&fresh, cx),
+                _ => {}
+            }
+        }
+        if !self.resume_ready && self.resume_at.is_some() && self.deferred_load.is_none() {
+            self.prepare_resume(cx);
+        }
+        let Some(id) = self.deferred_load.clone() else {
+            return;
+        };
+        let waiting = current.as_ref().and_then(|track| track.id.as_ref()) == Some(&id)
+            && self.track.as_ref().and_then(|track| track.id.as_ref()) == Some(&id);
+        if !waiting || self.awaits_details(&current.unwrap_or_default(), cx) {
+            return;
+        }
+        self.deferred_load = None;
+        if self.intent == Intent::Play {
+            self.reload_and_seek(self.position, cx);
+        }
     }
 
     /// Restores a saved queue the account was asked about, its songs as `read` has them now.
@@ -5993,6 +6117,17 @@ impl Playback {
 
         let position = Duration::from_secs_f32(total.as_secs_f32() * fraction.clamp(0., 1.));
         self.seek(position, cx);
+    }
+
+    /// Whether sound is moving now: playing, and not parked behind a seek that has yet to land.
+    pub fn sounding(&self) -> bool {
+        self.state == PlaybackState::Playing && self.clock.since.is_some()
+    }
+
+    /// The queue occurrence the current track plays as, which tells two plays of the same song
+    /// apart.
+    pub fn occurrence<'a>(&self, cx: &'a App) -> Option<&'a str> {
+        self.queue.read(cx).current_uid()
     }
 
     /// How many seeks the listener asked for since launch.
@@ -7174,6 +7309,7 @@ impl Playback {
         self.warm = None;
         // a check of the saved queue still out belongs to the account going
         self.vetting = None;
+        self.looking_up = None;
         self.unvetted = false;
     }
 
