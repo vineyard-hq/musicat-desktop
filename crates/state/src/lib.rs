@@ -113,7 +113,7 @@ pub use settings::{
     AppSettings, DiscordBadge, DiscordName, FilterValue, FullscreenControlsAutohide,
     MUSICAT_SOURCE, PageWidth, PlayerBarIsland, PlayerBarLayout, Reloaded, RomanizationScripts,
     SYSTEM_FONT, SideTab, ThemeFamily, ThemeOffer, ThemeVariant, VisualizerScreens, YOUTUBE_SOURCE,
-    equalizer_profile_label, remember_window, window_placement,
+    check_settings, equalizer_profile_label, remember_window, window_placement,
 };
 pub use signal::{Change, Equalizing, FLOAT_BITS, Following, Signal, SignalPath};
 pub use song::{SongDetail, SongPageChanged};

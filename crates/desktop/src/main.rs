@@ -49,9 +49,18 @@ const FIRST_SIZE: Size<Pixels> = size(px(920.), px(640.));
 /// burst has to stay quiet before it's considered over, so every file lands in one queue
 /// instead of racing the others in.
 const OPEN_COALESCE: Duration = Duration::from_millis(250);
+/// The hidden argument the Nix settings helper checks a settings file with.
+const CHECK_SETTINGS: &str = "--check-settings";
+/// What a settings check prints when Musicat reads the file, which the helper waits to see.
+const SETTINGS_READ: &str = "musicat: settings read";
 
 fn main() -> ExitCode {
     memory::tune();
+    // The Nix settings helper asks whether a settings file reads before it writes one. It runs
+    // before the instance, the log, the socket and any window, so it never starts a Musicat.
+    if let Some(code) = check_settings() {
+        return code;
+    }
     if let Some(code) = webview::probed() {
         exit(code);
     }
@@ -387,6 +396,38 @@ fn destination(linked: &Linked) -> Option<Destination> {
 struct MainWindow(gpui::AnyWindowHandle);
 
 impl gpui::Global for MainWindow {}
+
+/// Answers `musicat --check-settings <file>`, a hidden argument for the Nix settings helper, or
+/// `None` for any other launch. It prints [`SETTINGS_READ`] and succeeds only when Musicat reads
+/// the whole file, so a package that predates the argument can never pass for one that checked.
+fn check_settings() -> Option<ExitCode> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != CHECK_SETTINGS {
+        return None;
+    }
+    let (Some(path), None) = (args.next(), args.next()) else {
+        eprintln!("musicat: {CHECK_SETTINGS} takes one settings file");
+        return Some(ExitCode::from(2));
+    };
+    let path = PathBuf::from(path);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("musicat: cannot read {}: {error}", path.display());
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    Some(match state::check_settings(&bytes) {
+        Ok(()) => {
+            println!("{SETTINGS_READ}");
+            ExitCode::SUCCESS
+        }
+        Err(line) => {
+            eprintln!("musicat: cannot read {}, line {line}", path.display());
+            ExitCode::FAILURE
+        }
+    })
+}
 
 fn main_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
     cx.try_global::<MainWindow>().map(|main| main.0)

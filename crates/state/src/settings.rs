@@ -989,6 +989,22 @@ impl SettingsWrite {
         if disk.written > self.sequence || disk.reloads != self.reloads {
             return Written::Done;
         }
+        // Coordinate with the Nix writer across the disk check, backup and publication.
+        // Both writers replace the files, so lock their stable parent directory. A busy
+        // helper uses the normal save retry path without blocking the UI on a reload.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _profile = match fs::File::open(parent) {
+            Ok(folder) => match folder.try_lock() {
+                Ok(()) => Some(folder),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Written::Retry("settings folder is busy".into());
+                }
+                // Some filesystems cannot lock directories. The helper refuses a merge
+                // there, so leave ordinary application saves available.
+                Err(std::fs::TryLockError::Error(_)) => None,
+            },
+            Err(error) => return Written::Retry(error.to_string()),
+        };
         let current = match fs::read(&self.path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -3976,6 +3992,12 @@ fn absolute_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_owned())
 }
 
+/// Whether Musicat reads the settings file `bytes` as a whole, as a launch would. The Nix settings
+/// helper asks this before it publishes a merge or keeps a backup. `Err` holds the line to fix.
+pub fn check_settings(bytes: &[u8]) -> Result<(), usize> {
+    file::read_bytes(bytes).map(drop)
+}
+
 /// Keeps the previous valid settings in `settings.backup.toml` before saving a new version.
 /// Unchanged saves and previous files that do not read leave the backup alone. The caller must
 /// check that `previous` still matches the last contents it accepted from disk. When links lead
@@ -4693,6 +4715,39 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "[playback]\ngapless = false\n"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_save_rechecks_disk_after_the_nix_writer_releases_the_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let path = settings_file(&root);
+        let mut settings = AppSettings::load_from(path.clone(), store);
+        let folder = fs::File::open(root.path()).unwrap();
+        folder.try_lock().unwrap();
+        assert!(matches!(
+            settings.stage_settings().unwrap().run(),
+            Written::Retry(_)
+        ));
+        let changed = "[playback]\ngapless = false\n";
+        fs::write(&path, changed).unwrap();
+        drop(folder);
+        assert!(matches!(
+            settings.stage_settings().unwrap().run(),
+            Written::Changed { .. }
+        ));
+        assert_eq!(fs::read_to_string(path).unwrap(), changed);
+    }
+
+    #[test]
+    fn the_settings_check_reads_the_whole_file_as_a_launch_does() {
+        let valid = "[playback]\ngapless = true\n\n[search]\nsoundcloud = false\n";
+        assert_eq!(check_settings(valid.as_bytes()), Ok(()));
+        let wrong_type = "[playback]\ngapless = \"yes\"\n\n[search]\nsoundcloud = false\n";
+        assert_eq!(check_settings(wrong_type.as_bytes()), Err(2));
+        assert!(check_settings(b"[playback\n").is_err());
+        assert!(check_settings(b"\xff").is_err());
     }
 
     #[test]

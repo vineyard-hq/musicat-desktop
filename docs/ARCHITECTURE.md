@@ -134,6 +134,26 @@ same file, Musicat refuses to save rather than replace the only previous copy, a
 once one of them is a file of its own.
 [`file.rs`](../crates/state/src/settings/file.rs) maps each setting to its table.
 
+Home Manager merges `programs.musicat.settings` on activation. Both Home Manager and NixOS
+apply those settings at launch. If only `settings.json` exists, Musicat migrates it first and
+the declared settings take effect on the following launch. The merge keeps comments and
+undeclared preferences. On Linux and macOS both writers lock the settings directory from
+the disk check through replacement. Musicat retries a busy save and checks for external edits
+again. The Nix helper skips a merge if the filesystem cannot lock the directory. Before it writes,
+the helper runs the packaged `musicat --check-settings` on the merged file and on the file it would
+back up. That hidden argument reads the file with the app's own reader before the instance, the log
+or any window starts. A merge Musicat would refuse is not written, and a file it cannot read never
+replaces `settings.backup.toml`. The flake's package marks that it has the check with
+`share/musicat/settings-check`, and the helper never runs a package without it, since an older
+Musicat would open the app instead. Such a package, including every one that keeps `settings.json`,
+gets no merge, so after a rollback to one, check your opt-outs in the file it reads. A launch as
+another instance through `MUSICAT_INSTANCE` leaves every settings file alone, while Home Manager
+activation always merges into your own settings. It moves keys spelt the
+`settings.json` way to their tables with a warning, through
+[`legacy-keys.json`](../packaging/nix/legacy-keys.json), which mirrors `PLACES` in `file.rs`.
+Change both together. `python3 packaging/nix/test-settings.py` checks that they match and tests the
+merge.
+
 The first launch that finds an older `settings.json` and no `settings.toml` moves the settings
 over once and keeps the bytes it read as a new file, `settings.json.old`, which on Linux and
 macOS only you can read. If that name is taken, Musicat adds a number. A `settings.json` that is a link, such as one into

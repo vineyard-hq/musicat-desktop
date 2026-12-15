@@ -115,6 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Quick search shows up to seven suggestions to leave more of the page visible.
 - Quick search makes more room for music when several playlists outside your library match.
 - Settings live in a commented `settings.toml` holding only what you changed, and your `settings.json` moves over on its own, kept as `settings.json.old`.
+- The Nix `programs.musicat.settings` option takes `settings.toml` tables, like `playback.gapless`, keeps your comments in the file and warns about old key names.
 - Quick search gives songs and albums by the artist you searched for priority over unrelated results.
 - Find artists like Beyoncé and AC/DC by typing “beyonce” or “acdc”.
 - Search and quick search leave the album name out of song results and recent picks.
