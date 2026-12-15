@@ -1,15 +1,13 @@
-//! What the app draws of a playlist import: the card for a pasted link in the New playlist
-//! dialog, the notice that says why a link cannot be imported, and the quiet line an importing
-//! playlist carries on its row and its page.
+//! What the New playlist dialog draws of a list to import: its card, the card's stand-in while
+//! the list is looked up, and the notice that says why it cannot be imported.
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{App, Div, SharedString, StyleRefinement, Window, div};
 use i18n::t;
-use music::ItemId;
 use music::import::{ListKind, SourceKind};
-use state::{Found, ImportProblem, ImportProgress, Musicat};
-use ui::{ActiveTheme as _, ArrowRing, Artwork, Button, Label, Notice, PinKind, Skeleton, Text};
+use state::{Found, ImportProblem};
+use ui::{ActiveTheme as _, Artwork, Label, Notice, PinKind, Skeleton, Text};
 
 /// The card of a list ready to import: its artwork, its name, where it comes from and how many
 /// songs it holds, with a line when it goes into more than one playlist or was imported before.
@@ -199,92 +197,6 @@ impl RenderOnce for ImportTrouble {
             ),
         };
         Notice::new(title, message).spoken("import-trouble")
-    }
-}
-
-/// The quiet line an importing playlist carries, "Importing · 120 of 250", with Stop import.
-/// It draws nothing while no import fills `playlist`.
-#[derive(IntoElement)]
-pub(crate) struct ImportLine {
-    base: Div,
-    playlist: ItemId,
-    stop: bool,
-}
-
-impl ImportLine {
-    pub fn new(playlist: ItemId) -> Self {
-        Self {
-            base: div(),
-            playlist,
-            stop: false,
-        }
-    }
-
-    /// Adds the Stop import button, for the playlist's page.
-    pub fn stoppable(mut self) -> Self {
-        self.stop = true;
-        self
-    }
-}
-
-impl Styled for ImportLine {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.base.style()
-    }
-}
-
-impl RenderOnce for ImportLine {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self {
-            base,
-            playlist,
-            stop,
-        } = self;
-        let imports = Musicat::global(cx).imports.clone();
-        let Some(progress) = imports.read(cx).progress(&playlist) else {
-            return base.into_any_element();
-        };
-        let theme = cx.theme();
-        let text = progress_text(progress);
-        // a row or a page holds one line, so ids of its own are unique among its siblings
-        base.id("import-progress")
-            .role(Role::Status)
-            .aria_label(text.clone())
-            .flex()
-            .items_center()
-            .gap_2()
-            .min_w_0()
-            .child(ArrowRing::new("import-ring", None).color(theme.muted_foreground))
-            .child(
-                Label::new(text)
-                    .text_size(theme.text(Text::Small))
-                    .text_color(theme.muted_foreground),
-            )
-            .when(stop, |line| {
-                line.child(
-                    Button::new("stop-import")
-                        .ghost()
-                        .small()
-                        .label(t!("playlist-import-stop"))
-                        .on_click(move |_, _, cx| {
-                            imports.update(cx, |imports, cx| imports.stop(&playlist, cx))
-                        }),
-                )
-            })
-            .into_any_element()
-    }
-}
-
-/// What the line says of how far the import has got.
-fn progress_text(progress: ImportProgress) -> SharedString {
-    match (progress.waiting, progress.total) {
-        (true, _) => t!("playlist-importing-paused"),
-        (false, 0) => t!("playlist-importing-reading"),
-        (false, total) => t!(
-            "playlist-importing",
-            count = progress.written as usize,
-            total = total as usize
-        ),
     }
 }
 

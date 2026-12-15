@@ -1,0 +1,96 @@
+//! The quiet line an importing playlist carries on its row and its page.
+
+use gpui::accesskit::Role;
+use gpui::prelude::*;
+use gpui::{App, Div, SharedString, StyleRefinement, Window, div};
+use i18n::t;
+use music::ItemId;
+use state::{ImportProgress, Musicat};
+use ui::{ActiveTheme as _, ArrowRing, Button, Label, Text};
+
+/// The quiet line an importing playlist carries, "Importing · 120 of 250", with Stop import.
+/// It draws nothing while no import fills `playlist`.
+#[derive(IntoElement)]
+pub(crate) struct ImportLine {
+    base: Div,
+    playlist: ItemId,
+    stop: bool,
+}
+
+impl ImportLine {
+    pub fn new(playlist: ItemId) -> Self {
+        Self {
+            base: div(),
+            playlist,
+            stop: false,
+        }
+    }
+
+    /// Adds the Stop import button, for the playlist's page.
+    pub fn stoppable(mut self) -> Self {
+        self.stop = true;
+        self
+    }
+}
+
+impl Styled for ImportLine {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl RenderOnce for ImportLine {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            base,
+            playlist,
+            stop,
+        } = self;
+        let imports = Musicat::global(cx).imports.clone();
+        let Some(progress) = imports.read(cx).progress(&playlist) else {
+            return base.into_any_element();
+        };
+        let theme = cx.theme();
+        let text = progress_text(progress);
+        // a row or a page holds one line, so ids of its own are unique among its siblings
+        base.id("import-progress")
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(ArrowRing::new("import-ring", None).color(theme.muted_foreground))
+            .child(
+                Label::new(text)
+                    .text_size(theme.text(Text::Small))
+                    .text_color(theme.muted_foreground),
+            )
+            .when(stop, |line| {
+                line.child(
+                    Button::new("stop-import")
+                        .ghost()
+                        .small()
+                        .label(t!("playlist-import-stop"))
+                        .on_click(move |_, _, cx| {
+                            imports.update(cx, |imports, cx| imports.stop(&playlist, cx))
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+/// What the line says of how far the import has got.
+fn progress_text(progress: ImportProgress) -> SharedString {
+    match (progress.waiting, progress.total) {
+        (true, _) => t!("playlist-importing-paused"),
+        (false, 0) => t!("playlist-importing-reading"),
+        (false, total) => t!(
+            "playlist-importing",
+            count = progress.written as usize,
+            total = total as usize
+        ),
+    }
+}
+

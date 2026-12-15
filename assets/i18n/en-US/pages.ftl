@@ -368,3 +368,77 @@ playlist-importing = Importing · { $count } of { $total }
 playlist-importing-reading = Importing · reading the list
 playlist-importing-paused = Import paused · trying again soon
 playlist-import-stop = Stop import
+
+# import review
+import-review-title = Not added yet
+import-review-count = { $count }
+import-review-explain =
+    { $count ->
+        [one] Musicat wasn't sure about this song, so it isn't in the playlist yet. Pick a match or skip it.
+       *[other] Musicat wasn't sure about these songs, so they aren't in the playlist yet. Pick a match or skip them.
+    }
+import-review-entry = { $song }, not added yet
+import-review-song = { $title } by { $artists }
+import-review-from =
+    { $source ->
+        [youtube-music] From YouTube Music
+        [youtube] From YouTube
+        [soundcloud] From SoundCloud
+        [spotify] From Spotify
+        [apple-music] From Apple Music
+        [deezer] From Deezer
+        [tidal] From Tidal
+       *[file] From your file
+    }
+import-review-best = Best match
+import-review-none = No match found
+import-review-accept = Accept
+import-review-accept-named = Accept { $song }
+import-review-find = Find another
+import-review-find-named = Find another for { $song }
+import-review-skip = Skip
+import-review-skip-named = Skip { $song }
+import-review-use = Use this
+import-review-use-named = Use { $song }
+import-review-preview = Preview
+import-review-preview-named = Preview { $song }
+import-review-stop-preview = Stop preview
+import-review-stop-preview-named = Stop the preview of { $song }
+import-review-others = Other matches
+import-review-search = Search
+import-review-search-hint = Search for the song
+import-review-searching = Searching…
+import-review-search-empty = Nothing found. Try other words.
+import-doubt-version =
+    { $version ->
+        [live] This may be a live recording
+        [session] This may be a session recording
+        [acoustic] This may be an acoustic version
+        [edit] This may be an edited version
+        [alternate] This may be another take
+        [remix] This may be a remix
+        [demo] This may be a demo
+        [instrumental] This may be an instrumental
+        [rerecorded] This may be a newer recording
+        [cover] This may be another artist's cover
+        [karaoke] This may be a karaoke version
+        [sped-up] This may be a sped up version
+        [slowed] This may be a slowed version
+        [nightcore] This may be a nightcore version
+        [extended] This may be an extended version
+        [acappella] This may be an a cappella version
+        [language] This may be sung in another language
+        [arranged] This may be a different arrangement
+        [reprise] This may be a reprise
+        [altered] This may have an effect added
+       *[other] This may be a different version
+    }
+import-doubt-length = The length is different ({ $original } in the original, { $found } here)
+import-doubt-clean-only = Only a clean version was found
+import-doubt-explicit-only = Only an explicit version was found
+import-doubt-video-only = Only a music video was found
+import-doubt-soundcloud-only = Only a SoundCloud upload was found
+import-doubt-cross-script = The names are written in different scripts
+import-doubt-close-second = There's another close match
+import-doubt-same-song = Another song in this playlist already matched this track
+import-doubt-artists = The artists are listed differently
