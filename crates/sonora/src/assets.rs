@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use anyhow::Result;
-use gpui::{App, AssetSource, SharedString};
+use gpui::{App, AppContext as _, AssetSource, SharedString};
 
 include!(concat!(env!("OUT_DIR"), "/fonts.rs"));
 
@@ -49,17 +49,35 @@ pub const LINUX_ICONS: &[(u32, &[u8])] = &[
     (512, artwork!("linux/icons/hicolor/512x512/apps/sonora.png")),
 ];
 
+/// Faces that only stand in for one script and are big enough to slow the first window, so they
+/// are added just after it opens rather than before.
+const LATE_FONTS: [&str; 1] = ["fonts/SonoraHangul.ttf"];
+
 /// Embedded fonts and platform artwork exposed to GPUI alongside the active icon pack.
 pub struct Assets;
 
 impl Assets {
+    /// Adds every embedded face but the [`LATE_FONTS`], which [`load_late_fonts`] adds.
+    ///
+    /// [`load_late_fonts`]: Self::load_late_fonts
     pub fn load_fonts(&self, cx: &App) -> Result<()> {
-        let embedded = FONTS
-            .iter()
-            .map(|(_, bytes)| Cow::Borrowed(*bytes))
-            .collect();
+        cx.text_system().add_fonts(faces(false))
+    }
 
-        cx.text_system().add_fonts(embedded)
+    /// Adds the [`LATE_FONTS`] on a background thread and redraws every window once they are
+    /// in, so text a window drew with another font until then takes them up.
+    pub fn load_late_fonts(&self, cx: &mut App) {
+        let text_system = cx.text_system().clone();
+        cx.spawn(async move |cx| {
+            let added = cx
+                .background_spawn(async move { text_system.add_fonts(faces(true)) })
+                .await;
+            match added {
+                Ok(()) => cx.update(|cx| cx.refresh_windows()),
+                Err(error) => log::error!("sonora: cannot load the late bundled fonts: {error:#}"),
+            }
+        })
+        .detach();
     }
 }
 
@@ -95,8 +113,27 @@ impl AssetSource for Assets {
 
 /// Matches the installed desktop file for launcher icons and window grouping on Linux.
 pub fn app_id() -> &'static str {
-    match cfg!(target_os = "linux") && std::path::Path::new("/.flatpak-info").exists() {
-        true => "io.github.nolight132.sonora",
-        false => "sonora",
+    "sonora"
+}
+
+/// The embedded faces that are late, or the ones that are not.
+fn faces(late: bool) -> Vec<Cow<'static, [u8]>> {
+    FONTS
+        .iter()
+        .filter(|(name, _)| LATE_FONTS.contains(name) == late)
+        .map(|(_, bytes)| Cow::Borrowed(*bytes))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A late face that was renamed or removed would quietly load before the first window again.
+    #[test]
+    fn every_late_font_is_embedded() {
+        for late in LATE_FONTS {
+            assert!(FONTS.iter().any(|(name, _)| *name == late), "{late}");
+        }
     }
 }

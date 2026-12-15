@@ -112,8 +112,8 @@ impl Icon {
     }
 
     /// Whether there is a tray to bring Musicat back from, which Windows and macOS always have.
-    pub fn hosted() -> bool {
-        true
+    pub fn hosted() -> Option<bool> {
+        Some(true)
     }
 
     /// Puts the icon in the tray, or takes it out. The status item stays alive once built, so the

@@ -48,6 +48,8 @@ const FIRST_SIZE: Size<Pixels> = size(px(920.), px(640.));
 /// burst has to stay quiet before it's considered over, so every file lands in one queue
 /// instead of racing the others in.
 const OPEN_COALESCE: Duration = Duration::from_millis(250);
+/// How long a lyrics source may take to open a connection to its server.
+const LYRICS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     memory::tune();
@@ -69,12 +71,18 @@ fn main() -> ExitCode {
     let args = match command {
         Ok(CommandType::Launch(items)) => items,
         Ok(CommandType::Local(local)) => return cli::local(local),
-        Ok(CommandType::Remote(request, format)) => {
-            return match single::connect(request.streams()) {
-                Ok(mut stream) => cli::run(&mut stream, &request, format),
-                Err(_) => cli::not_running(),
-            };
-        }
+        Ok(CommandType::Remote(request, format)) => match single::connect(request.streams()) {
+            Ok(mut stream) => return cli::run(&mut stream, &request, format),
+            // `sonora play <files>` with no Musicat running starts one with the files, as
+            // `sonora <file>` does, and lets the terminal go.
+            Err(_) => match request.launches() {
+                Some(items) => {
+                    console::detach();
+                    items
+                }
+                None => return cli::not_running(),
+            },
+        },
         Err(refusal) => return refusal.exit(),
     };
     logging::init();
@@ -84,7 +92,9 @@ fn main() -> ExitCode {
     let (asked, mut commands) = tokio::sync::mpsc::unbounded_channel::<single::Asked>();
     let _socket = match single::claim(&args, sender.clone(), asked) {
         single::Instance::First(socket) => socket,
-        single::Instance::Running => return ExitCode::SUCCESS,
+        single::Instance::Running => {
+            return ExitCode::SUCCESS;
+        }
         single::Instance::Failed => exit(1),
     };
     // Only the instance that owns the socket may replace Musicat, never a hand-off to one that runs.
@@ -167,7 +177,13 @@ fn main() -> ExitCode {
             database.clone(),
             storage::Cache::standard(),
         ));
-        let lyrics_http = music::tls::client();
+        // A lookup gives every source its own time limit, and a source that cannot even reach
+        // its server gives up well inside it.
+        let lyrics_http = music::tls::preconfigure(
+            reqwest::Client::builder().connect_timeout(LYRICS_CONNECT_TIMEOUT),
+        )
+        .build()
+        .unwrap_or_else(|_| music::tls::client());
         let lyrics: Vec<Arc<dyn LyricsProvider>> = vec![
             Arc::new(local::LocalLyrics),
             Arc::new(musicat::MusicatLyrics::new()),
@@ -224,15 +240,16 @@ fn main() -> ExitCode {
         ui::Theme::init(look, &overrides, cx);
         ui::set_artwork_variants(youtube::YouTubeProvider::thumbnail_at, cx);
 
-        let lingers = tray::install(show_window, toggle_window, cx);
+        let tray_icon = tray::install(show_window, toggle_window, cx);
         // The last-window handler drains pending playlist removals before quitting.
         cx.set_quit_mode(QuitMode::Explicit);
-        actions::register(lingers, show_window, cx);
+        actions::register(tray_icon, show_window, cx);
         #[cfg(target_os = "macos")]
         gestures::install(cx);
         memory::watch(cx);
 
         open_window(cx);
+        assets::Assets.load_late_fonts(cx);
         let session = Sonora::global(cx).session.clone();
         session.update(cx, |session, cx| session.restore(cx));
 

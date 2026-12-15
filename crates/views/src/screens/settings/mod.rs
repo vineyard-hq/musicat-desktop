@@ -101,7 +101,6 @@ enum Slot {
     Uploads,
     Theme,
     Adaptive,
-    CommunityThemes,
     Icons,
     Corners,
     /// The typeface and the text size, chosen in one row.
@@ -1006,10 +1005,6 @@ impl SettingsView {
             ),
             Slot::Theme => (t!("settings-theme"), t!("settings-theme-detail")),
             Slot::Adaptive => (t!("settings-adaptive"), t!("settings-adaptive-detail")),
-            Slot::CommunityThemes => (
-                t!("settings-theme-explore"),
-                t!("settings-theme-explore-detail"),
-            ),
             Slot::Ambient => (
                 t!("settings-group-background"),
                 format!(
@@ -1314,7 +1309,6 @@ impl SettingsView {
             Slot::Uploads => self.uploads(cx),
             Slot::Theme | Slot::Icons | Slot::Corners => div().into_any_element(),
             Slot::Adaptive => self.adaptive_row(cx),
-            Slot::CommunityThemes => self.community_themes_row(cx),
             Slot::Ambient => self.ambient_row(cx),
             Slot::Visualizer => self.visualizer_row(cx),
             Slot::PlayerBarLayout => div().into_any_element(),

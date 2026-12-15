@@ -17,8 +17,6 @@ use super::{Group, SettingsView, Slot, TYPEFACES};
 use crate::shared::popups::matches_query;
 use crate::shared::row_button::RowButton as _;
 
-/// The website's gallery of themes people made, whose install buttons hand a theme to Sonora.
-const COMMUNITY_THEMES: &str = "https://sonorahq.org/themes";
 /// How large a pack's sample glyphs draw on its card.
 const SAMPLE: Pixels = px(14.);
 const TYPEFACE_LIMIT: usize = 200;
@@ -39,7 +37,7 @@ impl SettingsView {
         vec![
             Group::new("settings-theme")
                 .cards(Slot::Theme)
-                .rows([Slot::Adaptive, Slot::CommunityThemes]),
+                .rows([Slot::Adaptive]),
             Group::new("settings-icons").cards(Slot::Icons),
             Group::new("settings-corners").cards(Slot::Corners),
             Group::new("settings-group-interface").rows([
@@ -460,14 +458,6 @@ impl SettingsView {
             );
 
         Row::new(t!("settings-opacity"), control).into_any_element()
-    }
-
-    pub(super) fn community_themes_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        Button::new("community-themes")
-            .label(t!("settings-theme-explore"))
-            .outward(cx)
-            .on_click(|_, _, cx| cx.open_url(COMMUNITY_THEMES))
-            .into_any_element()
     }
 
     pub(super) fn adaptive_row(&self, cx: &mut Context<Self>) -> AnyElement {

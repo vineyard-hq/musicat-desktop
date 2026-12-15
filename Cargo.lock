@@ -4104,6 +4104,7 @@ dependencies = [
  "log",
  "lyrics",
  "music",
+ "notify",
  "percent-encoding",
  "ring",
  "rodio",

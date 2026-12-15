@@ -68,10 +68,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Listens sent to ListenBrainz from a streaming service name the service and link to the song on it, and every listen carries the credited artists, the track and disc number and the MusicBrainz release group and track when they are known.
 - Opening an M3U or M3U8 playlist file plays the music files it lists, and dropping one on the queue queues them all. Sonora shows up in Open With for playlist files as well. Dropping a folder on the queue adds all the music files directly inside it.
 - Keep a file's date when editing its tags, so it holds its place.
+- The local library picks up music other apps add, rename, retag or delete in your music folders without a Refresh.
 
 ### Changed
 
 - Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
+- Musicat opens its window sooner, loading the Korean font after it appears.
+- YouTube Music playlists full of music videos show their first songs sooner instead of waiting for the whole page.
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
@@ -115,7 +118,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Musicat no longer checks for Sonora updates or reports installations.
 - Listen together is unavailable in release builds, and its settings have been removed.
 - Your Discord status no longer carries a Get Sonora button, is named after the service you listen on, and leaves out a link that only Musicat can open.
-- Your Discord status finds a cover online or uploads one only when you turn on Find covers online or Upload covers, and uploads go to Sonora's cover server only if you turn that on.
+- Your Discord status finds a cover online or uploads one only when you turn on Find covers online or Upload covers, and uploads go to Musicat's cover server only if you turn that on.
 - The window, taskbar, tray and system media controls say Musicat, and so do the app's messages.
 - Signing out of Musicat signs you out on this computer at once, even when Musicat is out of reach. Your browser and other devices stay signed in.
 - Musicat now requires browser sign-in. Invite codes, uploads and the old shared song library have been retired.
@@ -127,10 +130,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - New Releases groups releases under This week, Last week and each month before instead of a heading for every day.
 - Playing a song you found with a song list's search queues the whole list after it, and the search no longer changes the song count and runtime at the top. Filters still narrow both.
 - Spotify through Soloist plays on the output device picked in Settings → Sound instead of always on the system default, unless the device is set to play directly.
+- The What to install link on Linux sound and sign-in notices opens Musicat's Linux setup guide.
+- Settings → Appearance no longer links to Sonora's community themes page.
 
 ### Fixed
 
 - Password fields no longer copy or cut their text to the clipboard.
+- Lyrics, covers and Discord cover lookups no longer wait forever on a source that stops answering.
+- `sonora play <files>` starts Musicat with local files when it is not running, as `sonora <files>` does.
+- A local scan tells you when playlist or favorite songs point to music files that are missing.
+- SoundCloud asks again briefly when it is busy instead of failing at once.
 - Hide details on Discord now also keeps the title and artist out of the status name.
 - Adding a song back to a playlist right after removing it now keeps it, even when it comes back as a YouTube song or under a local file's old name.
 - A radio station keeps going through a short outage of the music video check instead of ending, and autoplay waits at most a few seconds for it.

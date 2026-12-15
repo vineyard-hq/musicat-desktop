@@ -29,6 +29,7 @@ pub mod trouble;
 pub mod uploads;
 pub mod vault;
 pub mod version;
+pub mod watch;
 pub use version::Version;
 
 use std::collections::{HashMap, HashSet};
@@ -1535,6 +1536,12 @@ pub trait MusicProvider: Send + Sync {
     /// so playback can start before the library has loaded. Only for a provider whose tracks
     /// are files.
     fn playback_factory(&self) -> Option<Arc<dyn PlaybackFactory>> {
+        None
+    }
+
+    /// Tells when files change in the folders the library is read from, whether or not a scan
+    /// of them has finished. Only a provider whose library is folders on disk answers.
+    fn folder_watcher(&self) -> Option<Arc<dyn watch::FolderWatcher>> {
         None
     }
 

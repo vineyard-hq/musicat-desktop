@@ -23,14 +23,19 @@ const MUSICBRAINZ_RESULTS: &str = "5";
 /// The lowest score MusicBrainz may give a release group for its art to be trusted.
 const MUSICBRAINZ_SCORE: u32 = 90;
 const COVER_ART: &str = "https://coverartarchive.org/release-group";
-/// Sonora's own cover server, which keeps an upload for three hours and takes it the way Uguu
+/// Musicat's own cover server, which keeps an upload for three hours and takes it the way Uguu
 /// does, so any Uguu instance can stand in for it.
-const OFFICIAL_SERVER: &str = "https://covers.sonorahq.org/upload";
+const OFFICIAL_SERVER: &str = "https://musicat-covers.vinn.network/upload";
 /// The scheme the local provider gives its covers, folder art and pictures extracted from tags.
 const FILE_URL: &str = "file://";
 /// How long the fetch of a provider's cover, or its upload, may take before it counts as failed
 /// and the search answers instead.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long one catalogue request may take before that catalogue counts as failed and the next
+/// one is asked.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long opening a connection to a catalogue or the cover server may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// What an uploaded cover is shrunk to before it leaves the machine.
 const UPLOAD_LIMITS: CoverLimits = CoverLimits {
     side: 512,
@@ -38,9 +43,9 @@ const UPLOAD_LIMITS: CoverLimits = CoverLimits {
 };
 /// MusicBrainz refuses a client that does not say who it is.
 const AGENT: &str = concat!(
-    "sonora/",
+    "musicat/",
     env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
+    " (https://github.com/vineyard-hq/musicat-desktop)"
 );
 
 /// Finds cover art by name in public catalogues that need no account and serve every image from
@@ -48,7 +53,7 @@ const AGENT: &str = concat!(
 /// catalogue that lacks the album, or refuses or cannot be reached, hands over to the next. It is
 /// for a track whose own art cannot be handed to someone else, so a miss is `None` rather than an
 /// error.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ArtworkSearch {
     http: reqwest::Client,
 }
@@ -182,6 +187,18 @@ impl ArtworkQuery {
     }
 }
 
+impl Default for ArtworkSearch {
+    fn default() -> Self {
+        let http = music::tls::preconfigure(reqwest::Client::builder())
+            .connect_timeout(CONNECT_TIMEOUT)
+            // it fetches covers too, and an inflated reply could outgrow memory
+            .no_gzip()
+            .build()
+            .unwrap_or_else(|_| music::tls::client());
+        Self { http }
+    }
+}
+
 impl ArtworkSearch {
     pub fn new() -> Self {
         Self::default()
@@ -248,6 +265,7 @@ impl ArtworkSearch {
         let page: ItunesPage = self
             .http
             .get(ITUNES)
+            .timeout(SEARCH_TIMEOUT)
             .query(&[
                 ("term", terms.as_str()),
                 ("entity", entity),
@@ -289,6 +307,7 @@ impl ArtworkSearch {
         let found: ReleaseGroups = self
             .http
             .get(MUSICBRAINZ)
+            .timeout(SEARCH_TIMEOUT)
             .header(reqwest::header::USER_AGENT, AGENT)
             .query(&[
                 ("query", terms.as_str()),
@@ -328,6 +347,7 @@ impl ArtworkSearch {
         let response = self
             .http
             .head(&cover)
+            .timeout(SEARCH_TIMEOUT)
             .header(reqwest::header::USER_AGENT, AGENT)
             .send()
             .await
@@ -361,7 +381,7 @@ impl ArtworkSearch {
         };
         let jpeg = square_jpeg(&picture, UPLOAD_LIMITS)?;
 
-        let boundary = format!("sonora{:016x}", fastrand::u64(..));
+        let boundary = format!("musicat{:016x}", fastrand::u64(..));
         let mut body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"cover.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
         )
@@ -429,6 +449,7 @@ impl ArtworkSearch {
         let response = self
             .http
             .get(endpoint)
+            .timeout(SEARCH_TIMEOUT)
             .query(&[("q", terms.as_str()), ("limit", RESULTS)])
             .send()
             .await
