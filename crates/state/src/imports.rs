@@ -42,7 +42,7 @@ use crate::{
     Toast, Toasts, join,
 };
 
-pub use file::{FileFacts, FileFormat};
+pub use file::{FileFacts, FileFormat, LIST_EXTENSIONS, M3U_EXTENSIONS};
 pub use read::Problem;
 use read::Reach;
 pub use review::{Left, ReviewKey, Searched, Unresolved};

@@ -340,7 +340,7 @@ impl PlaylistEditor {
             files: true,
             directories: false,
             multiple: false,
-            prompt: None,
+            ..Default::default()
         });
         self.picking = Some(cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -685,6 +685,7 @@ impl PlaylistEditor {
                 crate::shared::local::pick_path(
                     false,
                     Some(t!("playlist-import-choose-prompt")),
+                    crate::shared::local::import_filters(),
                     "imports",
                     move |path, cx| {
                         // the file takes the place of any link typed before it

@@ -87,7 +87,7 @@ impl ProfileView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: None,
+            ..Default::default()
         });
         self.picking = Some(cx.spawn(async move |this, cx| {
             let picked = match receiver.await {

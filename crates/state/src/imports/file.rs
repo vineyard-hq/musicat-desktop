@@ -21,6 +21,12 @@ use super::read::Problem;
 /// The largest file an import reads.
 const MOST_BYTES: u64 = 20 * 1024 * 1024;
 
+/// The extensions of the spreadsheets and text lists an import reads, in any case.
+pub const LIST_EXTENSIONS: [&str; 3] = ["csv", "tsv", "txt"];
+
+/// The extensions of the M3U playlists an import reads, in any case.
+pub const M3U_EXTENSIONS: [&str; 2] = ["m3u", "m3u8"];
+
 /// What kind of file was chosen, as its card names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileFormat {
@@ -73,8 +79,8 @@ pub(super) fn read(path: &Path) -> Result<Chosen, Problem> {
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let m3u = match extension.as_str() {
-        "m3u" | "m3u8" => true,
-        "csv" | "tsv" | "txt" => false,
+        extension if M3U_EXTENSIONS.contains(&extension) => true,
+        extension if LIST_EXTENSIONS.contains(&extension) => false,
         _ => return Err(Problem::FileKind),
     };
     let size = std::fs::metadata(path)
