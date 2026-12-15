@@ -6247,6 +6247,13 @@ impl Playback {
         self.queue.read(cx).position(uid).is_some()
     }
 
+    /// Whether the queue's current entry is the track playing, so its occurrence is the one
+    /// heard. It is not after a skip whose load was refused while the song before plays on.
+    pub fn queue_follows(&self, cx: &App) -> bool {
+        let id = |track: Option<&Track>| track.and_then(|track| track.id.clone());
+        id(self.queue.read(cx).current()) == id(self.track.as_ref())
+    }
+
     /// How many seeks the listener asked for since launch.
     pub fn seeks(&self) -> u64 {
         self.seeks
