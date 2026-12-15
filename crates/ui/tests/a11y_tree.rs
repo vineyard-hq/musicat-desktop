@@ -960,6 +960,45 @@ async fn page_width_card_keeps_its_id_role_and_name(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn grid_tile_under_the_keyboard_keeps_its_name_and_place(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Card::new(("library-playlist", 3usize), "Road trip")
+            .said("Importing, 25 of 150 songs added")
+            .tile(gpui::px(160.))
+            .caret(true)
+            .aria_position_in_set(4)
+            .aria_size_of_set(12)
+            .press(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let mut node = Node::new(element.a11y_role().unwrap_or(Role::Unknown));
+        element.write_a11y_info(&mut node);
+        format!(
+            "{}\nposition={:?} size={:?}",
+            snapshot("caret-card", &element),
+            node.position_in_set(),
+            node.size_of_set()
+        )
+    });
+    let lines = rendered(&lines, "caret-card");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [card, place] = lines[..] else {
+        panic!("expected the card and its place: {lines:?}");
+    };
+    // the tile the arrow keys reach is what a screen reader reports, so it has to stay a named
+    // button that opens on a click, with the import's progress in the name it reads first
+    assert!(
+        card.contains("role=Button") && card.contains("click=true"),
+        "a grid tile under the keyboard is no button a screen reader can press: {card}"
+    );
+    assert!(
+        card.contains("name=Some(\"Road trip, Importing, 25 of 150 songs added\")"),
+        "a grid tile does not read what is said after its title: {card}"
+    );
+    assert_eq!(place, "position=Some(4) size=Some(12)");
+}
+
+#[gpui::test]
 async fn card_reads_its_description_and_choice(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let element = Card::new("album", "Abbey Road")

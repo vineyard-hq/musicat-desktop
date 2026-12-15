@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::artwork::cover_palette;
 use crate::artwork::{Artwork, Avatar};
-use crate::button::Button;
+use crate::button::{Button, FOCUS_RING};
 use crate::glass::{Glass, blurring};
 use crate::label::{TAILS, Tails as _};
 use crate::metrics::{Text, snapped};
@@ -103,6 +103,10 @@ pub struct Card {
     /// Whether the play control stops rather than pauses, as it does for a live broadcast.
     stops: bool,
     chosen: bool,
+    /// Whether the keyboard is on the card in a grid that holds the focus, see [`Card::caret`].
+    caret: bool,
+    /// What a screen reader reads right after the title as part of the card's name.
+    said: Option<SharedString>,
     tucked: bool,
     glance: bool,
     action: Option<AnyElement>,
@@ -153,6 +157,8 @@ impl Card {
             playing: false,
             stops: false,
             chosen: false,
+            caret: false,
+            said: None,
             tucked: false,
             glance: false,
             action: None,
@@ -414,6 +420,23 @@ impl Card {
         self
     }
 
+    /// Marks the card as the one the arrow keys reached in a grid that holds the keyboard focus:
+    /// a screen reader reports it as the focused item, and while the keys drive the app it wears
+    /// the accent ring a focused button wears, drawn inside its edge so a clipped row keeps it.
+    /// Pass true only while the grid around the card holds the focus.
+    pub fn caret(mut self, caret: bool) -> Self {
+        self.caret = caret;
+        self
+    }
+
+    /// Reads `said` right after the title as part of the card's name, for a fact as important as
+    /// the title, such as how far an import filling the playlist has got. A screen reader then
+    /// says it wherever it reads the name, where a description may go unread.
+    pub fn said(mut self, said: impl Into<SharedString>) -> Self {
+        self.said = Some(said.into());
+        self
+    }
+
     /// Fills the card with `color` while `lit`, for a row that marks where the app is. Under the
     /// pointer alone it takes the theme's `table_hover`, the hover every row shares. Either comes
     /// on at once and fades out the way a hover does.
@@ -486,6 +509,8 @@ impl RenderOnce for Card {
             playing,
             stops,
             chosen,
+            caret,
+            said,
             tucked,
             glance,
             action,
@@ -745,7 +770,10 @@ impl RenderOnce for Card {
             glance,
             playing,
         );
-        let name = title.clone();
+        let name = match said.filter(|said| !said.is_empty()) {
+            Some(said) => SharedString::from(format!("{title}, {said}")),
+            None => title.clone(),
+        };
         let name_tip = title.clone();
         let title = div()
             .id("card-title")
@@ -945,6 +973,23 @@ impl RenderOnce for Card {
             false => card,
         };
         card.style().refine(&overrides);
+        // the keyboard's card claims the focus a screen reader reports, and is ringed while the
+        // keys drive the app
+        let card = match caret {
+            true => card
+                .aria_active_descendant()
+                .when(window.last_input_was_keyboard(), |this| {
+                    this.relative().child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(theme.radius)
+                            .border(FOCUS_RING)
+                            .border_color(theme.primary),
+                    )
+                }),
+            false => card,
+        };
         let heard = ahead.map(|ahead| {
             Box::new(move |hovered: &bool, _: &mut Window, cx: &mut App| ahead(*hovered, cx))
                 as Box<dyn Fn(&bool, &mut Window, &mut App)>
