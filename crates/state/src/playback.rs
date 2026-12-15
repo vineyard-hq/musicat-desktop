@@ -5986,6 +5986,8 @@ impl Playback {
     /// it then. Leaves nothing loaded when the queue has run out.
     fn hold_next(&mut self, cx: &mut Context<Self>) {
         self.fetch = None;
+        // a seek still pending on the track that failed says nothing about the next one
+        self.seek_target = None;
         self.track = self.playable_next(cx);
         if self.track.is_some() {
             self.hold(Duration::ZERO, cx);
