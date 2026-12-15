@@ -11,6 +11,7 @@ use gpui::{App, Context, Entity, Task};
 use music::features::HistorySync;
 use music::sync::{HISTORY_LIMIT, HistoryEntry, new_uuid};
 use music::{Track, TrackId};
+use scrobble::Listened;
 use storage::Database;
 
 pub use self::store::HistoryKey;
@@ -22,9 +23,6 @@ use crate::{
 };
 
 /// Delay schedule between failed history sync attempts before waiting for reconnect.
-/// How far past what could have played in the time between two reports the sound may move
-/// and still count as heard, for reports that arrive late.
-const SEEK_SLACK: Duration = Duration::from_secs(1);
 const RETRY_BACKOFF: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(15),
@@ -52,10 +50,8 @@ struct Listen {
     length: Duration,
     /// The playlist it plays from, for the provider's report.
     playlist: Option<String>,
-    /// Sound heard up to the last confirmed position, seeks and stalls left out.
-    listened: Duration,
-    /// The position the sound was last confirmed at, and when, while the track plays.
-    mark: Option<(Duration, Instant)>,
+    /// How long the sound has been heard, timed as every scrobble is.
+    listened: Listened,
     /// Whether the play is already in the history, so one listen never counts twice.
     recorded: bool,
 }
@@ -71,12 +67,13 @@ struct PlayKey {
 }
 
 impl Listen {
-    /// A play of `key` starting at `now` from `at`, stamped with when it started.
+    /// A play of `key` starting at `now`, timed from `at` once the sound reports it, stamped with
+    /// when it started.
     fn new(
         key: PlayKey,
         mut track: Track,
         playlist: Option<String>,
-        at: Duration,
+        at: Option<Duration>,
         now: Instant,
     ) -> Self {
         let played_at_ms = self::now();
@@ -87,48 +84,30 @@ impl Listen {
             track,
             played_at_ms,
             playlist,
-            listened: Duration::ZERO,
-            mark: Some((at, now)),
+            listened: Listened::starting(true, at, now),
             recorded: false,
         }
     }
 
     /// Carries on timing this play from `at` when `key` names it, as a resume does, and says
     /// whether it did. Any other play, even of the same song, leaves this one as it stood.
-    fn resume(&mut self, key: &PlayKey, at: Duration, now: Instant) -> bool {
+    fn resume(&mut self, key: &PlayKey, at: Option<Duration>, now: Instant) -> bool {
         if self.key != *key {
             return false;
         }
-        self.listening(true, Some(at), now);
+        self.listening(true, at, now);
         true
     }
 
-    /// Counts the sound heard since the last confirmed position up to `at`, the position the
-    /// sound reports now, and keeps timing while `playing`. Only the distance the sound moved
-    /// counts, so a stall that holds it still adds nothing and a seek's jump is left out. With
-    /// no `at`, as once the track changed, the stretch closes on what was confirmed.
+    /// Counts the sound heard up to `at`, the position the sound reports now, and keeps timing
+    /// while `playing`, as [`Listened::hear`] does.
     fn listening(&mut self, playing: bool, at: Option<Duration>, now: Instant) {
-        if let (Some(at), Some((from, then))) = (at, self.mark) {
-            self.listened += progress(from, at, now.saturating_duration_since(then));
-        }
-        self.mark = at.filter(|_| playing).map(|at| (at, now));
+        self.listened.hear(playing, at, now);
     }
 
     /// How long the track has been heard, as far as the sound has confirmed.
     fn played(&self) -> Duration {
-        self.listened
-    }
-}
-
-/// How much of the move from `from` to `to` was heard over `elapsed`: none when the sound went
-/// back or jumped further than it could have played in that time, as a seek does.
-fn progress(from: Duration, to: Duration, elapsed: Duration) -> Duration {
-    let Some(moved) = to.checked_sub(from) else {
-        return Duration::ZERO;
-    };
-    match moved > elapsed * 2 + SEEK_SLACK {
-        true => Duration::ZERO,
-        false => moved,
+        self.listened.heard()
     }
 }
 
@@ -1025,7 +1004,7 @@ impl History {
         if self
             .listen
             .as_mut()
-            .is_some_and(|listen| listen.resume(&key, playback.position(), now))
+            .is_some_and(|listen| listen.resume(&key, playback.heard_position(), now))
         {
             return;
         }
@@ -1034,7 +1013,7 @@ impl History {
             .filter(|origin| origin.whence == Whence::Playlist)
             .map(|origin| origin.id.to_string());
         self.leave(cx);
-        let at = self.playback.read(cx).position();
+        let at = self.playback.read(cx).heard_position();
         self.listen = Some(Listen::new(key, track, playlist, at, now));
     }
 
@@ -1054,7 +1033,7 @@ impl History {
         // what counts is how far the sound itself moved, so buffering that holds it still while
         // the state stays Playing adds nothing
         let playing = current.is_some() && playback.sounding();
-        let at = current.map(|_| playback.position());
+        let at = current.and_then(|_| playback.heard_position());
         listen.listening(playing, at, Instant::now());
         // a pause can close the stretch that earned the play, so it counts paused too
         if !self.earned(cx) {
@@ -1382,49 +1361,14 @@ mod tests {
     #[test]
     fn another_occurrence_of_the_same_song_is_a_new_play() {
         let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
         let secs = Duration::from_secs;
-        let mut listen = Listen::new(key("first"), Track::default(), None, secs(0), start);
-        listen.listening(true, Some(secs(100)), at(100));
+        let mut listen = Listen::new(key("first"), Track::default(), None, Some(secs(0)), start);
+        listen.listening(true, Some(secs(100)), start + secs(100));
 
-        assert!(!listen.resume(&key("second"), secs(0), at(100)));
+        assert!(!listen.resume(&key("second"), Some(secs(0)), start + secs(100)));
         assert_eq!(listen.played(), secs(100));
 
-        let fresh = Listen::new(key("second"), Track::default(), None, secs(0), at(100));
+        let fresh = Listen::new(key("second"), Track::default(), None, None, start);
         assert_eq!(fresh.played(), Duration::ZERO);
-    }
-
-    #[test]
-    fn a_pause_and_a_seek_leave_time_out_of_the_same_play() {
-        let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
-        let secs = Duration::from_secs;
-        let mut listen = Listen::new(key("first"), Track::default(), None, secs(0), start);
-
-        listen.listening(false, Some(secs(30)), at(30));
-        assert!(listen.resume(&key("first"), secs(30), at(90)));
-        listen.listening(true, Some(secs(40)), at(100));
-        // a seek ahead jumps further than the time passed could have played
-        listen.listening(true, Some(secs(120)), at(101));
-        listen.listening(true, Some(secs(130)), at(111));
-
-        assert_eq!(listen.played(), secs(50));
-    }
-
-    #[test]
-    fn buffering_that_holds_the_sound_still_is_not_heard() {
-        let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
-        let secs = Duration::from_secs;
-        let mut listen = Listen::new(key("first"), Track::default(), None, secs(0), start);
-
-        listen.listening(true, Some(secs(25)), at(25));
-        // the buffer runs dry and the sound stands at 25 seconds for ten seconds while playing
-        for second in 26..=35 {
-            listen.listening(true, Some(secs(25)), at(second));
-        }
-        assert_eq!(listen.played(), secs(25));
-        listen.listening(true, Some(secs(30)), at(40));
-        assert_eq!(listen.played(), secs(30));
     }
 }

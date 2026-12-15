@@ -13,9 +13,12 @@ use serde::{Deserialize, Serialize};
 
 mod audioscrobbler;
 mod listenbrainz;
+mod listened;
 mod maloja;
 mod musicbrainz;
 mod tealfm;
+
+pub use listened::Listened;
 
 /// A track shorter than this never counts, and with [`Threshold::full_play`] on a play this long
 /// always does. Last.fm wrote both rules and ListenBrainz, Maloja and teal.fm repeat them, so they

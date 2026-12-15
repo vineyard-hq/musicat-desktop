@@ -14,7 +14,9 @@ use gpui::{App, Context, Entity, SharedString, Task};
 use music::connect::Collection;
 use music::features::{PublicService, ServiceIds};
 use music::{Cause, MediaKind, MusicApi, Report, Stream, Track, TrackId};
-use scrobble::{self, Account, KeyRefused, Link, Play, Secret, Service, Source, SourceIds};
+use scrobble::{
+    self, Account, KeyRefused, Link, Listened, Play, Secret, Service, Source, SourceIds,
+};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -216,11 +218,9 @@ pub struct Scrobbling {
     play: Option<Play>,
     current: Option<TrackId>,
     started: SystemTime,
-    /// How long the current play has played in the stretches that already ended. Seeks add
-    /// nothing, so skipping ahead never earns a listen.
-    listened: Duration,
-    /// When the stretch playing right now began, `None` while paused or loading.
-    since: Option<Instant>,
+    /// How long the current play has been heard, timed as the history times it, so seeks and
+    /// buffering never earn a listen.
+    listened: Listened,
     /// Whether the current play has already gone to the provider it came from.
     reported: bool,
     /// Where the current track was last heard, for the report that says it stopped.
@@ -312,8 +312,7 @@ impl Scrobbling {
             play: None,
             current: None,
             started: SystemTime::now(),
-            listened: Duration::ZERO,
-            since: None,
+            listened: Listened::default(),
             reported: false,
             position: Duration::ZERO,
             length: Duration::ZERO,
@@ -538,8 +537,7 @@ impl Scrobbling {
             self.length = track.duration;
             self.current = track.id.clone();
             self.started = SystemTime::now();
-            self.listened = Duration::ZERO;
-            self.since = None;
+            self.listened = Listened::default();
             self.reported = false;
             for row in &mut self.rows {
                 row.sent = false;
@@ -547,7 +545,8 @@ impl Scrobbling {
         }
         self.play = played(&track, self.started, source(&track, self.session.read(cx)));
         self.position = self.playback.read(cx).position();
-        self.listening(true);
+        let heard = self.playback.read(cx).heard_position();
+        self.listening(true, heard);
         self.report(Report::Playing, cx);
         self.show(cx);
     }
@@ -577,7 +576,8 @@ impl Scrobbling {
         }
         let playing = *playback.state() == PlaybackState::Playing;
         self.position = playback.position();
-        self.listening(playing);
+        let heard = playback.heard_position();
+        self.listening(playing, heard);
         match playing {
             true => {
                 self.report(Report::Playing, cx);
@@ -601,24 +601,17 @@ impl Scrobbling {
         self.play = None;
         self.current = None;
         self.reported = false;
-        self.listened = Duration::ZERO;
-        self.since = None;
+        self.listened = Listened::default();
         for row in &mut self.rows {
             row.sent = false;
             row.hide();
         }
     }
 
-    /// Opens or closes the stretch of listening as playback starts or stops moving.
-    fn listening(&mut self, playing: bool) {
-        match (playing, self.since) {
-            (true, None) => self.since = Some(Instant::now()),
-            (false, Some(since)) => {
-                self.listened += since.elapsed();
-                self.since = None;
-            }
-            _ => {}
-        }
+    /// Counts the sound heard up to `heard`, the position the sound reports now, and keeps
+    /// timing while `playing`, as [`Listened::hear`] does.
+    fn listening(&mut self, playing: bool, heard: Option<Duration>) {
+        self.listened.hear(playing, heard, Instant::now());
     }
 
     /// Hands the provider the current play as one finished stream. A play left within
@@ -649,9 +642,9 @@ impl Scrobbling {
         }))
     }
 
-    /// How long the current play has actually played, the running stretch included.
+    /// How long the current play has been heard, as far as the sound has confirmed.
     fn time_listened(&self) -> Duration {
-        self.listened + self.since.map_or(Duration::ZERO, |since| since.elapsed())
+        self.listened.heard()
     }
 
     /// Takes back every status still shown and hands the provider the play cut short, for the
@@ -698,7 +691,8 @@ impl Scrobbling {
         if current {
             self.position = playback.position();
         }
-        self.listening(playing);
+        let heard = playback.heard_position().filter(|_| current);
+        self.listening(playing, heard);
         if playing && self.told.elapsed() >= BEAT {
             self.report(Report::Progress, cx);
         }

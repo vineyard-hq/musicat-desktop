@@ -1322,6 +1322,8 @@ pub struct Playback {
     awaiting_reconnect: bool,
     /// The position last written to settings for resuming.
     stored: Duration,
+    /// Where the sound last reported it was, cleared whenever a position is asked for instead.
+    heard_at: Option<Duration>,
     /// The account being asked about the songs of the restored queue.
     vetting: Option<Task<()>>,
     /// The account being asked about tracks a restored queue kept by id alone.
@@ -1332,6 +1334,9 @@ pub struct Playback {
     /// The missed track a pick asked about once more, so the answer, whatever it is, lets it
     /// play rather than ask again, until the next sign-in, reconnect or return of the network.
     asked_again: Option<TrackId>,
+    /// Set when the network came back while a check or lookup of the restored queue was out,
+    /// so it is asked again once, when that answers, rather than alongside it.
+    recovered: bool,
     /// Set while the queue on show was restored before the account said which of its songs it
     /// may still play, so it is checked once the account is signed in and reachable.
     unvetted: bool,
@@ -1616,7 +1621,7 @@ impl Playback {
                     this.watch_sync_network(&network, cx);
                     // a lookup the outage failed, or a check it held up, is asked again once
                     // the network is back, whether or not the session had to reconnect
-                    cx.subscribe(&network, |this, _, _: &Reconnected, cx| this.vet(cx))
+                    cx.subscribe(&network, |this, _, _: &Reconnected, cx| this.recover(cx))
                         .detach();
                     cx.observe(&network, |this, _, cx| {
                         if Network::lost(cx) {
@@ -1713,10 +1718,12 @@ impl Playback {
             heard: None,
             awaiting_reconnect: false,
             stored: Duration::ZERO,
+            heard_at: None,
             vetting: None,
             looking_up: None,
             missed: HashSet::new(),
             asked_again: None,
+            recovered: false,
             unvetted: false,
             sleep: None,
             sleep_task: None,
@@ -2453,6 +2460,7 @@ impl Playback {
         self.track = Some(track.clone());
         self.state = PlaybackState::Loading;
         self.position = at;
+        self.heard_at = None;
         self.clock.reset(at, false);
         self.preloaded = None;
         self.resume_at = None;
@@ -5271,6 +5279,7 @@ impl Playback {
         self.resume_ready = false;
         self.state = PlaybackState::Paused;
         self.position = Duration::ZERO;
+        self.heard_at = None;
         self.clock.reset(Duration::ZERO, false);
         cx.notify();
     }
@@ -5534,6 +5543,7 @@ impl Playback {
                 self.resume_ready = true;
                 self.state = PlaybackState::Paused;
                 self.position = at;
+                self.heard_at = None;
                 self.clock.reset(at, false);
             }
             Err(error) => log::warn!(
@@ -5585,6 +5595,8 @@ impl Playback {
         // lookup still out with the client it replaced is asked again of the new one
         self.missed.clear();
         self.asked_again = None;
+        // this asks again, so a recovery waiting on the lookup dropped below is spent
+        self.recovered = false;
         self.looking_up = None;
         if !self.unvetted {
             return self.look_up_bare(cx);
@@ -5613,6 +5625,7 @@ impl Playback {
             async move { client.tracks_by_id(&asked).await },
             move |this: &mut Self, read, cx| {
                 this.vetting = None;
+                let recovered = std::mem::take(&mut this.recovered);
                 let session = this.session.read(cx);
                 if session.saved_account() != account {
                     return;
@@ -5679,6 +5692,10 @@ impl Playback {
                             );
                         }
                         this.unvetted = true;
+                        // the network came back meanwhile, so the check is asked again now
+                        if recovered {
+                            return this.vet(cx);
+                        }
                         // the tracks kept by id alone are looked up all the same
                         this.look_up_bare(cx);
                     }
@@ -5686,6 +5703,15 @@ impl Playback {
             },
             cx,
         ));
+    }
+
+    /// Asks again about the restored queue once the network is back: now, or once the check or
+    /// lookup still out answers, so a connection that comes and goes never runs two at once.
+    fn recover(&mut self, cx: &mut Context<Self>) {
+        match self.vetting.is_some() || self.looking_up.is_some() {
+            true => self.recovered = true,
+            false => self.vet(cx),
+        }
     }
 
     /// Looks up the next batch of the tracks a restored queue kept by id alone, the current one
@@ -5720,6 +5746,7 @@ impl Playback {
             async move { client.tracks_by_id(&asked).await },
             move |this: &mut Self, read, cx| {
                 this.looking_up = None;
+                let recovered = std::mem::take(&mut this.recovered);
                 let session = this.session.read(cx);
                 // the queue on show belongs to a listen together session started meanwhile, and
                 // the listener's own is looked up once it comes back
@@ -5737,7 +5764,11 @@ impl Playback {
                         log::warn!("playback: cannot look up the restored queue: {error:#}");
                         this.missed.extend(ids);
                         this.play_bare_current(cx);
-                        this.look_up_bare(cx);
+                        // the network came back meanwhile, so what was missed is asked again
+                        match recovered {
+                            true => this.vet(cx),
+                            false => this.look_up_bare(cx),
+                        }
                         return;
                     }
                 };
@@ -5759,7 +5790,10 @@ impl Playback {
                     this.remove_from_queue(&gone, cx);
                 }
                 this.play_bare_current(cx);
-                this.look_up_bare(cx);
+                match recovered {
+                    true => this.vet(cx),
+                    false => this.look_up_bare(cx),
+                }
             },
             cx,
         ));
@@ -5834,6 +5868,7 @@ impl Playback {
         self.track = Some(track);
         self.state = PlaybackState::Paused;
         self.position = at;
+        self.heard_at = None;
         self.clock.reset(at, false);
         self.stored = at;
         self.resume_at = Some(at);
@@ -5966,6 +6001,7 @@ impl Playback {
         self.intent = Intent::Pause;
         self.state = PlaybackState::Paused;
         self.position = at;
+        self.heard_at = None;
         self.clock.reset(at, false);
         self.resume_at = Some(at);
         self.resume_ready = false;
@@ -6050,6 +6086,7 @@ impl Playback {
                 engine.seek(position);
             }
             self.position = position;
+            self.heard_at = None;
             self.clock.reset(position, false);
             self.remember(true, cx);
             self.on_sync_seeked(cx);
@@ -6065,6 +6102,7 @@ impl Playback {
         // engine keeps only the latest target itself, and the audio thread merges seeks that
         // queue up behind a slow reopen.
         self.position = position;
+        self.heard_at = None;
         self.clock.reset(position, false);
         self.seek_target = Some(position);
         if self.state == PlaybackState::Loading && self.play_request.is_none() {
@@ -6199,6 +6237,13 @@ impl Playback {
     /// The position as last reported or asked for. It only moves on events.
     pub fn position(&self) -> Duration {
         self.position
+    }
+
+    /// Where the sound itself last reported it was, or `None` since a seek, load or restore
+    /// asked for a position the sound has yet to report from. A requested position is never
+    /// evidence of sound heard, so this is what the history and scrobbling time a play by.
+    pub fn heard_position(&self) -> Option<Duration> {
+        self.heard_at
     }
 
     /// The position right now: the clock while playing, else `position`. Never past the end.
@@ -6881,6 +6926,7 @@ impl Playback {
         if self.on_account() {
             self.state = PlaybackState::Idle;
             self.position = Duration::ZERO;
+            self.heard_at = None;
             self.clock.reset(Duration::ZERO, false);
         }
         self.prepare_resume(cx);
@@ -7086,6 +7132,7 @@ impl Playback {
             BackendEvent::Loading { at, .. } => {
                 self.state = PlaybackState::Loading;
                 self.position = at;
+                self.heard_at = None;
                 self.clock.reset(at, false);
             }
             BackendEvent::Playing { at, .. } => {
@@ -7097,6 +7144,8 @@ impl Playback {
                 self.paused_at = None;
                 self.failures = 0;
                 self.throttles = 0;
+                // only a start the engine reports from where it plays, with no seek waiting
+                self.heard_at = (self.seek_target.is_none() && pending.is_none()).then_some(at);
                 self.position =
                     self.clock
                         .landed(at, &mut self.seek_target, pending.is_some(), true);
@@ -7107,6 +7156,7 @@ impl Playback {
                 self.follow_up_seek(cx);
             }
             BackendEvent::Paused { at, .. } => {
+                self.heard_at = pending.is_none().then_some(at);
                 let at = pending.unwrap_or(at);
                 self.intent = Intent::Pause;
                 self.pressed = None;
@@ -7120,6 +7170,8 @@ impl Playback {
                 self.follow_up_seek(cx);
             }
             BackendEvent::Seeked { at, .. } => {
+                // the next report from the new place starts the timing over
+                self.heard_at = None;
                 self.position = self.clock.landed(
                     at,
                     &mut self.seek_target,
@@ -7143,6 +7195,7 @@ impl Playback {
                     failed = true;
                 }
                 self.position = at;
+                self.heard_at = Some(at);
                 match (self.state == PlaybackState::Playing, failed) {
                     (true, true) => self.clock.reset(at, true),
                     (true, false) => self.clock.correct(at),
@@ -7183,6 +7236,7 @@ impl Playback {
                 self.ends += 1;
                 self.state = PlaybackState::Idle;
                 self.position = Duration::ZERO;
+                self.heard_at = None;
                 self.clock.reset(Duration::ZERO, false);
                 self.on_sync_stopped();
                 cx.emit(PlaybackEvent::EndedPlayback);
@@ -7195,6 +7249,7 @@ impl Playback {
                 self.track = None;
                 self.state = PlaybackState::Idle;
                 self.position = Duration::ZERO;
+                self.heard_at = None;
                 self.clock.reset(Duration::ZERO, false);
                 self.on_sync_stopped();
                 cx.emit(PlaybackEvent::EndedPlayback);
@@ -7224,6 +7279,7 @@ impl Playback {
                 self.failures = self.failures.saturating_add(1);
                 self.state = PlaybackState::Idle;
                 self.position = Duration::ZERO;
+                self.heard_at = None;
                 self.clock.reset(Duration::ZERO, false);
                 self.on_sync_stopped();
                 let exhausted = self.failures >= FAILURE_LIMIT;
@@ -7327,6 +7383,7 @@ impl Playback {
         // a check of the saved queue still out belongs to the account going
         self.vetting = None;
         self.looking_up = None;
+        self.recovered = false;
         self.unvetted = false;
     }
 
@@ -7350,6 +7407,7 @@ impl Playback {
         self.track = None;
         self.state = PlaybackState::Idle;
         self.position = Duration::ZERO;
+        self.heard_at = None;
         self.clock.reset(Duration::ZERO, false);
         self.resume_at = None;
         self.seek_in_flight = None;
@@ -7380,6 +7438,7 @@ impl Playback {
         self.track = None;
         self.state = PlaybackState::Idle;
         self.position = Duration::ZERO;
+        self.heard_at = None;
         self.clock.reset(Duration::ZERO, false);
         self.failures = self.failures.saturating_add(1);
         cx.emit(PlaybackEvent::EndedPlayback);

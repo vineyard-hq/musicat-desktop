@@ -1118,6 +1118,7 @@ impl Playback {
         self.pressed = None;
         self.state = PlaybackState::Paused;
         self.position = at;
+        self.heard_at = None;
         self.clock.reset(at, false);
         self.stored = at;
         self.resume_at = Some(at);
