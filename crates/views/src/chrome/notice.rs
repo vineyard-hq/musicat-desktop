@@ -42,7 +42,7 @@ const FILL_REST: f32 = 0.001;
 /// thread and so tells no one when it moves.
 const POLL: Duration = Duration::from_millis(100);
 /// Where the README says what to install alongside Sonora.
-const INSTALL: &str = "https://github.com/sonorahq/sonora#linux";
+const INSTALL: &str = "https://github.com/vineyard-hq/musicat-desktop#linux";
 
 type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 

@@ -113,10 +113,7 @@ impl AssetSource for Assets {
 
 /// Matches the installed desktop file for launcher icons and window grouping on Linux.
 pub fn app_id() -> &'static str {
-    match cfg!(target_os = "linux") && std::path::Path::new("/.flatpak-info").exists() {
-        true => "io.github.nolight132.sonora",
-        false => "sonora",
-    }
+    "sonora"
 }
 
 /// The embedded faces that are late, or the ones that are not.

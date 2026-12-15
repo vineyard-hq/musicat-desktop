@@ -19,9 +19,9 @@ const RESULTS: &str = "10";
 const RELEASE_RESULTS: &str = "50";
 /// MusicBrainz refuses a client that does not say who it is.
 const AGENT: &str = concat!(
-    "sonora/",
+    "musicat/",
     env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
+    " (https://github.com/vineyard-hq/musicat-desktop)"
 );
 /// MusicBrainz allows one request a second from a client, and answers 503 to one that sends more.
 const SPACING: Duration = Duration::from_secs(1);
