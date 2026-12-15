@@ -19,7 +19,7 @@ use anyhow::Result;
 use futures::{SinkExt as _, StreamExt as _};
 use gpui::{App, AsyncApp, Context, Entity, Task, WeakEntity};
 use logic::matching::{
-    Candidate, Doubt, Import, Lookup, MATCHER, Outcome as Match, Policy, Verdict,
+    Candidate, Catalog as _, Doubt, Import, Lookup, MATCHER, Outcome as Match, Policy, Verdict,
     held_back_by_length,
 };
 use music::features::{GuestCatalog, ListCards, Placed, PlaylistImport, SongIdentity};
@@ -690,12 +690,11 @@ impl Imports {
                                 .get(job.part as usize - 1)
                                 .cloned()
                                 .unwrap_or_default();
-                            let entries = file
-                                .entries
-                                .iter()
-                                .filter(|recording| range.contains(&recording.position))
-                                .map(|original| Entry::pending(original.clone(), None))
-                                .collect();
+                            let entries = file_entries(
+                                file.entries
+                                    .iter()
+                                    .filter(|recording| range.contains(&recording.position)),
+                            );
                             (job, entries)
                         })
                         .collect()
@@ -1535,6 +1534,7 @@ async fn matching(
     this: &WeakEntity<Imports>,
     cx: &mut AsyncApp,
 ) -> std::result::Result<bool, Halt> {
+    look_up_songs(job, run, entries).await?;
     let mut passed = Vec::new();
     for entry in entries
         .iter_mut()
@@ -1652,6 +1652,107 @@ async fn matching(
             })
         }
     }
+}
+
+/// Looks up by id every entry of a file that names a song of a service Musicat plays, so it goes
+/// in with the title, artist, length and cover its service gives rather than the file's text,
+/// which may name another song. One request for every fifty songs. A song the service no
+/// longer has, or no longer plays, is unavailable, and nothing is put in its place. Saved
+/// before anything else is decided; a lookup that fails leaves them pending for the next run.
+async fn look_up_songs(
+    job: &Job,
+    run: &Run,
+    entries: &mut [Entry],
+) -> std::result::Result<(), Halt> {
+    let wanted: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.outcome == EntryOutcome::Pending
+                && entry.pick.is_none()
+                && entry.original.native.is_some()
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let catalog = run.catalog.clone().ok_or(Halt::Retry)?;
+    let asked: HashSet<TrackId> = wanted
+        .iter()
+        .filter_map(|&index| entries[index].original.native.as_ref())
+        .map(|id| match &run.identity {
+            Some(identity) => identity.recording(id),
+            None => id.clone(),
+        })
+        .collect();
+    let asked: Vec<TrackId> = asked.into_iter().collect();
+    let found = run
+        .io
+        .spawn(async move { catalog.tracks(&asked).await })
+        .await
+        .map_err(|_| Halt::Retry)?
+        .map_err(|why| match why {
+            Lookup::Offline | Lookup::Throttled { .. } => Halt::Wait,
+            Lookup::Failed => Halt::Retry,
+        })?;
+    let found: HashMap<TrackId, Track> = found
+        .into_iter()
+        .filter_map(|track| Some((key(run, track.id.as_ref()?), track)))
+        .collect();
+    let mut changed = Vec::with_capacity(wanted.len());
+    for index in wanted {
+        let entry = &mut entries[index];
+        looked_up(entry, &found, |id| key(run, id));
+        changed.push(entry.clone());
+    }
+    save_entries(run, job, &changed).await
+}
+
+/// Takes in what a lookup by id found for `entry`, a song of a service Musicat plays: the song
+/// as its service gives it goes in, and one it did not find, or that no longer plays, is
+/// unavailable.
+fn looked_up(
+    entry: &mut Entry,
+    found: &HashMap<TrackId, Track>,
+    key: impl Fn(&TrackId) -> TrackId,
+) {
+    let song = entry
+        .original
+        .native
+        .as_ref()
+        .and_then(|id| found.get(&key(id)))
+        .filter(|track| track.playable);
+    match song {
+        Some(track) => {
+            entry.pick = Some(track.clone());
+            entry.outcome = EntryOutcome::Confident;
+        }
+        None => entry.outcome = EntryOutcome::Unavailable,
+    }
+}
+
+/// The entries of one part of a chosen file, in its order, each still to decide, with an entry
+/// naming the same song of a service Musicat plays as one before it marked as its repeat, so
+/// the playlist holds it once and the toast counts it.
+fn file_entries<'a>(originals: impl IntoIterator<Item = &'a SourceRecording>) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = originals
+        .into_iter()
+        .map(|original| Entry::pending(original.clone(), None))
+        .collect();
+    let occurrences = plan::occurrences(entries.iter().map(|entry| {
+        let song = entry.original.native.as_ref();
+        (
+            entry.position,
+            song.map(|song| song.membership_key().into_owned()),
+        )
+    }));
+    for (entry, (_, occurrence)) in entries.iter_mut().zip(occurrences) {
+        if let plan::Occurrence::Repeat { of } = occurrence {
+            entry.outcome = EntryOutcome::Repeat { of };
+        }
+    }
+    entries
 }
 
 /// Takes in the matcher's outcome for `entry`. A sure song goes in, unless an earlier entry
@@ -2222,6 +2323,48 @@ mod tests {
                 skipped: 0,
             }
         );
+    }
+
+    #[test]
+    fn a_file_names_each_song_once_and_takes_its_text_from_its_service() {
+        let file = "#EXTINF:225,a-ha - Take On Me\n\
+            https://music.youtube.com/watch?v=dQw4w9WgXcQ\n\
+            https://youtu.be/dQw4w9WgXcQ\n\
+            #EXTINF:200,Queen - Bohemian Rhapsody\n\
+            C:\\Music\\Bohemian Rhapsody.mp3\n";
+        let playlist = logic::import::m3u::read(file.as_bytes());
+        let mut entries = file_entries(&playlist.entries);
+        let outcomes: Vec<EntryOutcome> = entries.iter().map(|entry| entry.outcome).collect();
+        assert_eq!(
+            outcomes,
+            [
+                EntryOutcome::Pending,
+                EntryOutcome::Repeat { of: 0 },
+                EntryOutcome::Pending
+            ]
+        );
+        let video = TrackId::outside(music::YOUTUBE, "dQw4w9WgXcQ");
+        let found: HashMap<TrackId, Track> = [(
+            video.clone(),
+            Track {
+                id: Some(video),
+                name: "Never Gonna Give You Up".into(),
+                artists: "Rick Astley".into(),
+                playable: true,
+                ..Track::default()
+            },
+        )]
+        .into();
+        looked_up(&mut entries[0], &found, TrackId::clone);
+        assert_eq!(entries[0].outcome, EntryOutcome::Confident);
+        let pick = entries[0].pick.as_ref().unwrap();
+        assert_eq!(pick.name.to_string(), "Never Gonna Give You Up");
+        assert_eq!(pick.artists.to_string(), "Rick Astley");
+        // a song its service no longer has is unavailable, with nothing in its place
+        let mut gone = file_entries(&playlist.entries[..1]).remove(0);
+        looked_up(&mut gone, &HashMap::new(), TrackId::clone);
+        assert_eq!(gone.outcome, EntryOutcome::Unavailable);
+        assert!(gone.pick.is_none());
     }
 
     #[test]

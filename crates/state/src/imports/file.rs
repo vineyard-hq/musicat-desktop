@@ -1,6 +1,11 @@
 //! A playlist file chosen in the New playlist dialog: a CSV or text export of another app, or
 //! an M3U playlist, read once when it is chosen into the recordings an import matches. Rows that
-//! cannot be read are counted, never dropped silently.
+//! cannot be read are counted, never dropped silently, and so are rows that point to a file on
+//! the computer and second rows of the same song.
+//!
+//! The numbers agree from the card to the playlist: the card's songs are the rows read less
+//! their repeats, and the completion toast counts the songs added out of every row the file
+//! has, unreadable ones and ones on the computer included, less the repeats.
 
 use std::path::Path;
 
@@ -37,9 +42,18 @@ pub struct FileFacts {
     /// The file's own name, as the listener chose it.
     pub name: String,
     pub format: FileFormat,
-    /// Rows that could not be brought in: unreadable rows of a sheet, or playlist entries that
-    /// name a file on disk without a title.
+    /// Rows that could not be brought in: `unreadable` and `local` together.
     pub left_out: u32,
+    /// Rows that could not be read: unreadable rows of a sheet, and playlist entries that name
+    /// nothing to look for, such as an `#EXTINF` line no entry follows. The card says "N songs
+    /// in this file couldn't be read".
+    pub unreadable: u32,
+    /// Playlist entries that point to a file on the computer with no title to look for. The
+    /// card says these apart, as songs that point to a file on the computer.
+    pub local: u32,
+    /// Entries that name a song an entry before them named already. They are kept once, and
+    /// the card's song count (`Preview::expected`) leaves them out.
+    pub repeats: u32,
 }
 
 /// A chosen file, read: the list as an import keeps it, the card, and its recordings.
@@ -81,22 +95,22 @@ pub(super) fn read(path: &Path) -> Result<Chosen, Problem> {
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| file_name.clone());
-    let (kind, format, name, mut entries, left_out) = match m3u {
+    let (kind, format, name, mut entries, unreadable, local) = match m3u {
         true => {
             let playlist = m3u::read(&bytes);
             if playlist.entries.is_empty() {
-                return Err(match playlist.not_importable {
+                return Err(match playlist.local {
                     0 => Problem::NoTitles,
                     _ => Problem::LocalOnly,
                 });
             }
-            let left_out = playlist.not_importable;
             (
                 SourceKind::M3u,
                 FileFormat::M3u,
                 playlist.name,
                 playlist.entries,
-                left_out,
+                playlist.unreadable,
+                playlist.local,
             )
         }
         false => {
@@ -106,13 +120,14 @@ pub(super) fn read(path: &Path) -> Result<Chosen, Problem> {
             if sheet.entries.is_empty() {
                 return Err(Problem::NoTitles);
             }
-            let left_out = sheet.unreadable.len();
+            let unreadable = sheet.unreadable.len();
             (
                 SourceKind::Csv,
                 format_of(sheet.format),
                 sheet.name,
                 sheet.entries,
-                left_out,
+                unreadable,
+                0,
             )
         }
     };
@@ -121,7 +136,9 @@ pub(super) fn read(path: &Path) -> Result<Chosen, Problem> {
         entry.position = position as u32;
     }
     let rows = entries.len() as u32;
-    let left_out = left_out as u32;
+    let (unreadable, local) = (unreadable as u32, local as u32);
+    let left_out = unreadable + local;
+    let repeats = repeats(&entries);
     let completeness = match left_out {
         0 => Completeness::Unknown,
         _ => Completeness::Partial {
@@ -143,16 +160,30 @@ pub(super) fn read(path: &Path) -> Result<Chosen, Problem> {
             name: name.filter(|name| !name.trim().is_empty()).unwrap_or(stem),
             owner: None,
             artwork: None,
-            expected: Some(rows),
+            expected: Some(rows - repeats),
         },
         facts: FileFacts {
             name: file_name,
             format,
             left_out,
+            unreadable,
+            local,
+            repeats,
         },
         completeness,
         entries,
     })
+}
+
+/// How many of `entries` name a song of a service Musicat plays that an entry before them named,
+/// which the playlist holds once.
+fn repeats(entries: &[SourceRecording]) -> u32 {
+    let mut seen = std::collections::HashSet::new();
+    entries
+        .iter()
+        .filter_map(|entry| entry.native.as_ref())
+        .filter(|song| !seen.insert(song.membership_key().into_owned()))
+        .count() as u32
 }
 
 /// The id a file is kept under: a hash of its bytes, so the same file chosen again is known as
