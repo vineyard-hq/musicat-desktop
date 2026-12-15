@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, HoverListenerMode, Hsla,
+    AnyElement, App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, HoverListenerMode, Hsla,
     Interactivity, MouseButton, Pixels, SharedString, Stateful, StyleRefinement, Svg,
     TextStyleRefinement, Transformation, Window, canvas, div, point, px, radians, relative, size,
     svg,
@@ -40,6 +40,8 @@ const GAP: f32 = 1.;
 const LARGE_GAP: f32 = 1.25;
 const ICON: Pixels = px(16.);
 const BORDER: Pixels = px(1.);
+/// How far the accent ring of a button the keyboard holds reaches past its edge.
+const FOCUS_RING: Pixels = px(2.);
 /// How small a swapped icon starts as it pops in.
 const POP_FROM: f32 = 0.6;
 /// How far an icon on a belt travels between its place and where it has faded out.
@@ -158,6 +160,8 @@ pub struct Button {
     unannounced: bool,
     /// The row group whose hover reveals the button, and whether it is hidden until then.
     hidden_until_hover: Option<(SharedString, bool)>,
+    /// Whether Tab stops on the button, see [`Button::reachable`].
+    reachable: bool,
 }
 
 impl Button {
@@ -204,6 +208,7 @@ impl Button {
             on_hover: None,
             unannounced: false,
             hidden_until_hover: None,
+            reachable: false,
         }
     }
 
@@ -432,6 +437,13 @@ impl Button {
         self
     }
 
+    /// Makes the button a stop for Tab, which Enter and Space then press, ringed in the accent
+    /// while the keyboard holds it. A disabled button stays out of the order.
+    pub fn reachable(mut self) -> Self {
+        self.reachable = true;
+        self
+    }
+
     /// Blurs whatever the hover and press fills float over. Only for buttons
     /// that sit on real content, like the fullscreen transport over the ambient
     /// background. Anywhere else the backdrop is flat paint and the blur buys
@@ -588,6 +600,7 @@ impl RenderOnce for Button {
             on_hover,
             unannounced,
             hidden_until_hover,
+            reachable,
         } = self;
         // a button with a tooltip of its own keeps a cut-short label from raising a second one
         let tipped = tooltip.is_some() || reason.is_some();
@@ -1167,6 +1180,18 @@ impl RenderOnce for Button {
                     .absolute()
                     .inset_0(),
                 )
+            })
+            .when(interactive && reachable, |this| {
+                let ring = BoxShadow {
+                    color: theme.primary,
+                    offset: point(Pixels::ZERO, Pixels::ZERO),
+                    blur_radius: Pixels::ZERO,
+                    spread_radius: FOCUS_RING,
+                    inset: false,
+                };
+                this.focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |style| style.shadow(vec![ring]))
             })
             .when(interactive, |this| {
                 this.when_some(on_click, |this, handler| {
