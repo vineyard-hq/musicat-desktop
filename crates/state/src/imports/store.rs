@@ -8,7 +8,9 @@ use std::sync::{Condvar, Mutex, PoisonError, RwLock};
 
 use anyhow::{Context as _, Result, bail};
 use logic::matching::{Candidate, Doubt, Memory};
-use music::import::{Completeness, ListKind, SourceKey, SourceKind, SourceRecording, SourceRef};
+use music::import::{
+    Completeness, Isrc, ListKind, SourceKey, SourceKind, SourceRecording, SourceRef,
+};
 use music::{Track, TrackId};
 use rusqlite::{OptionalExtension as _, params};
 use storage::Database;
@@ -27,6 +29,9 @@ const ENDED_OR_FAILED: &str = "('done', 'needs-attention', 'stopped', 'failed')"
 const UNSETTLED: &str = "('\"ambiguous\"', '\"unresolved\"')";
 /// How `import_decisions.verdict` stores a confirmed pick; a rejected one is `0`.
 const CONFIRMED: i64 = 1;
+/// The field of a remembered decision's JSON that holds the ISRC of the recording it was made
+/// for.
+const DECIDED_FOR: &str = "decided_for_isrc";
 
 /// Held for reading by every write of an import and for writing by [`forget`], so a save still on
 /// its way when an account is removed finishes before its rows go, or is refused.
@@ -349,7 +354,9 @@ fn write_outcome(database: &Database, job: &str, entry: &Entry) -> Result<()> {
 
 /// What the listener decided for recordings of `scope`'s imports before: the picks they
 /// confirmed and the songs they rejected, by the recording's key. Each row's `track` is a
-/// matcher candidate as JSON.
+/// matcher candidate as JSON, with the ISRC of the recording it was decided for beside the
+/// candidate's own fields when that recording had one; a row written before that reads as a
+/// decision for a recording whose ISRC is not known.
 pub(super) fn memory(database: &Database, scope: &str) -> Result<Memory> {
     let connection = database.open()?;
     let mut statement = connection.prepare(
@@ -373,8 +380,8 @@ pub(super) fn memory(database: &Database, scope: &str) -> Result<Memory> {
             continue;
         };
         match verdict {
-            CONFIRMED => match serde_json::from_str::<Candidate>(&track) {
-                Ok(pick) => memory.confirm(key, pick),
+            CONFIRMED => match decided(&track) {
+                Ok((pick, isrc)) => memory.confirm_for(key, pick, isrc),
                 Err(error) => log::warn!("imports: a remembered pick cannot be read: {error}"),
             },
             _ => memory.reject(key, TrackId::from(id.as_str())),
@@ -688,7 +695,7 @@ fn resolve_in(
         let Some(id) = decision.candidate.track.id.as_ref() else {
             continue;
         };
-        let track = serde_json::to_string(&decision.candidate).context("cannot write a pick")?;
+        let track = decision_json(&decision.candidate, entry.original.isrc.as_ref())?;
         let verdict = match decision.confirmed {
             true => CONFIRMED,
             false => 0,
@@ -948,6 +955,27 @@ fn settled(scope: &str) {
                 .is_some_and(|purging| purging.contains_key(scope))
         })
         .unwrap_or_else(PoisonError::into_inner);
+}
+
+/// A remembered decision's `track` column: the candidate as JSON with the ISRC of the
+/// recording it was decided for beside its fields, so no column is added for it.
+fn decision_json(candidate: &Candidate, isrc: Option<&Isrc>) -> Result<String> {
+    let mut value = serde_json::to_value(candidate).context("cannot write a pick")?;
+    if let (Some(isrc), Some(fields)) = (isrc, value.as_object_mut()) {
+        fields.insert(DECIDED_FOR.to_owned(), serde_json::to_value(isrc)?);
+    }
+    Ok(value.to_string())
+}
+
+/// Reads a remembered decision's `track` column back into its candidate and the ISRC of the
+/// recording it was decided for, `None` when that was not known or not kept.
+fn decided(track: &str) -> serde_json::Result<(Candidate, Option<Isrc>)> {
+    let mut value: serde_json::Value = serde_json::from_str(track)?;
+    let isrc = value
+        .as_object_mut()
+        .and_then(|fields| fields.remove(DECIDED_FOR))
+        .and_then(|isrc| serde_json::from_value::<Isrc>(isrc).ok());
+    Ok((serde_json::from_value(value)?, isrc))
 }
 
 #[cfg(test)]
@@ -1627,6 +1655,21 @@ mod tests {
     }
 
     #[test]
+    fn a_remembered_decision_keeps_the_isrc_it_was_made_for() {
+        let pick = Candidate::song(Track {
+            id: Some(TrackId::Provider("mine".to_owned())),
+            ..Track::default()
+        });
+        let isrc = Isrc::new("USAAA0000001");
+        let (read, kept) = decided(&decision_json(&pick, isrc.as_ref()).unwrap()).unwrap();
+        assert_eq!((read, kept), (pick.clone(), isrc));
+        let (read, kept) = decided(&decision_json(&pick, None).unwrap()).unwrap();
+        assert_eq!((read, kept), (pick.clone(), None));
+        let (read, kept) = decided(&serde_json::to_string(&pick).unwrap()).unwrap();
+        assert_eq!((read, kept), (pick, None));
+    }
+
+    #[test]
     fn remembered_picks_and_rejections_reach_the_matcher() {
         let dir = tempfile::tempdir().unwrap();
         let database = Database::at(dir.path().join("state.sqlite"));
@@ -1653,6 +1696,10 @@ mod tests {
         let remembered = memory(&database, SCOPE).unwrap();
         assert_eq!(remembered.confirmed(&source), Some(&pick));
         assert!(remembered.rejects(&source, &TrackId::Provider("wrong".to_owned())));
+        // a row written before decisions kept their ISRC serves a row with any
+        let mut coded = source.clone();
+        coded.isrc = Isrc::new("USAAA0000002");
+        assert_eq!(remembered.confirmed(&coded), Some(&pick));
         assert!(
             memory(&database, "musicat:someone-else")
                 .unwrap()

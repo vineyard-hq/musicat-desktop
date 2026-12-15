@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use music::TrackId;
-use music::import::{SourceKey, SourceRecording};
+use music::import::{Isrc, SourceKey, SourceRecording};
 
 use super::catalog::{Answer, Candidate, Catalog, Lookup, Request};
 
@@ -13,11 +13,16 @@ use super::catalog::{Answer, Candidate, Catalog, Lookup, Request};
 /// that recording.
 #[derive(Clone, Debug, Default)]
 pub struct Memory {
-    confirmed: HashMap<SourceKey, Candidate>,
+    confirmed: HashMap<SourceKey, Confirmed>,
     rejected: HashMap<SourceKey, HashSet<TrackId>>,
-    /// The ISRC keys each confirmed song is confirmed under, so a pick reached by a weaker key
-    /// is never handed to a recording whose own ISRC differs from every one it was chosen for.
-    isrcs: HashMap<TrackId, HashSet<SourceKey>>,
+}
+
+/// A pick the listener confirmed, with the ISRC of the recording it was confirmed for when that
+/// recording had one, so the decision is never reused for a recording with another ISRC.
+#[derive(Clone, Debug)]
+struct Confirmed {
+    pick: Candidate,
+    isrc: Option<Isrc>,
 }
 
 /// The songs an import has matched confidently so far, with the keys of the recording that took
@@ -26,32 +31,22 @@ pub struct Memory {
 pub(crate) struct Taken(HashMap<TrackId, Vec<SourceKey>>);
 
 impl Memory {
-    /// Remembers that the listener confirmed `pick` for the recording `key` names. It undoes an
-    /// earlier rejection of the same song under the same key; a later rejection still wins.
+    /// Remembers that the listener confirmed `pick` for the recording `key` names, a recording
+    /// whose ISRC is not known. It undoes an earlier rejection of the same song under the same
+    /// key; a later rejection still wins.
     pub fn confirm(&mut self, key: SourceKey, pick: Candidate) {
+        self.confirm_for(key, pick, None);
+    }
+
+    /// Like [`Memory::confirm`], for a recording whose ISRC was `isrc`, so the decision is never
+    /// reused for a recording with another one.
+    pub fn confirm_for(&mut self, key: SourceKey, pick: Candidate, isrc: Option<Isrc>) {
         if let Some(id) = &pick.track.id
             && let Some(rejected) = self.rejected.get_mut(&key)
         {
             rejected.remove(id);
         }
-        if matches!(key, SourceKey::Isrc(_)) {
-            // the key no longer names the song confirmed under it before
-            if let Some(id) = self
-                .confirmed
-                .get(&key)
-                .and_then(|old| old.track.id.as_ref())
-                && let Some(isrcs) = self.isrcs.get_mut(id)
-            {
-                isrcs.remove(&key);
-            }
-            if let Some(id) = &pick.track.id {
-                self.isrcs
-                    .entry(id.clone())
-                    .or_default()
-                    .insert(key.clone());
-            }
-        }
-        self.confirmed.insert(key, pick);
+        self.confirmed.insert(key, Confirmed { pick, isrc });
     }
 
     /// Remembers that the listener rejected the song `id` for the recording `key` names.
@@ -61,33 +56,27 @@ impl Memory {
 
     /// The confirmed pick for `source`, by its strongest key that has one, unless the listener
     /// rejected that song for `source` since, under any of its keys. A pick without an id names
-    /// no song and is never used. A pick reached by the source's id or text is not used either
-    /// when it was chosen only for recordings whose ISRCs differ from the source's own, since
-    /// two ISRCs are two recordings however alike their names.
+    /// no song and is never used. Nor is a decision made for a recording whose ISRC differs
+    /// from the source's, when both are known, since two ISRCs are two recordings however alike
+    /// their id or names.
     pub fn confirmed(&self, source: &SourceRecording) -> Option<&Candidate> {
         let keys = source.keys();
-        let own = source.isrc.clone().map(SourceKey::Isrc);
         keys.iter()
-            .filter_map(|key| self.confirmed.get(key).map(|pick| (key, pick)))
-            .find(|(key, pick)| {
-                pick.track.id.as_ref().is_some_and(|id| {
-                    !self.rejected_under(&keys, id)
-                        && (matches!(key, SourceKey::Isrc(_))
-                            || !self.chosen_for_other_isrcs(id, own.as_ref()))
-                })
+            .filter_map(|key| self.confirmed.get(key))
+            .find(|confirmed| {
+                let other = matches!(
+                    (&confirmed.isrc, &source.isrc),
+                    (Some(then), Some(now)) if then != now
+                );
+                !other
+                    && confirmed
+                        .pick
+                        .track
+                        .id
+                        .as_ref()
+                        .is_some_and(|id| !self.rejected_under(&keys, id))
             })
-            .map(|(_, pick)| pick)
-    }
-
-    /// Whether the song `id` was confirmed only for recordings with ISRCs other than `own`, the
-    /// ISRC key of the recording asking, which has to have one for that to say anything.
-    fn chosen_for_other_isrcs(&self, id: &TrackId, own: Option<&SourceKey>) -> bool {
-        let Some(own) = own else {
-            return false;
-        };
-        self.isrcs
-            .get(id)
-            .is_some_and(|isrcs| !isrcs.is_empty() && !isrcs.contains(own))
+            .map(|confirmed| &confirmed.pick)
     }
 
     /// Whether the song `id` was rejected for `source` under any of its keys.
@@ -107,11 +96,12 @@ impl Memory {
     /// Checks in one lookup that every confirmed pick still plays, and forgets those that do
     /// not, so their recordings are searched again. Call it once before an import.
     pub async fn check_playable(&mut self, catalog: &dyn Catalog) -> Result<(), Lookup> {
-        self.confirmed.retain(|_, pick| pick.track.id.is_some());
+        self.confirmed
+            .retain(|_, confirmed| confirmed.pick.track.id.is_some());
         let ids: Vec<TrackId> = self
             .confirmed
             .values()
-            .filter_map(|pick| pick.track.id.clone())
+            .filter_map(|confirmed| confirmed.pick.track.id.clone())
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -126,8 +116,10 @@ impl Memory {
             .filter(|track| track.playable)
             .filter_map(|track| track.id)
             .collect();
-        self.confirmed.retain(|_, pick| {
-            pick.track
+        self.confirmed.retain(|_, confirmed| {
+            confirmed
+                .pick
+                .track
                 .id
                 .as_ref()
                 .is_some_and(|id| playable.contains(id))
@@ -208,44 +200,102 @@ mod tests {
         assert!(memory.rejects(&source, &id));
     }
 
-    /// An update of a list whose row names a newer recording under the same text, with another
-    /// ISRC: the pick confirmed for the old recording is not handed to it by the text key, while
-    /// a row with the same ISRC, or with none, still gets it.
-    #[test]
-    fn a_pick_confirmed_for_another_isrc_is_not_reached_by_text() {
-        let mut old = SourceRecording::new(0, "Song");
-        old.artists = vec![Credit::primary("Artist")];
-        old.isrc = music::import::Isrc::new("USAAA0000001");
-        let pick = Candidate::song(Track {
-            id: Some(TrackId::Provider("pick".to_owned())),
+    fn recording(title: &str, id: &str, isrc: Option<&str>) -> SourceRecording {
+        let mut source = SourceRecording::new(0, title);
+        source.artists = vec![Credit::primary("Artist")];
+        source.id = Some(music::import::RecordingId::new(
+            music::import::SourceKind::Spotify,
+            id,
+        ));
+        source.isrc = isrc.and_then(Isrc::new);
+        source
+    }
+
+    fn pick(id: &str) -> Candidate {
+        Candidate::song(Track {
+            id: Some(TrackId::Provider(id.to_owned())),
             ..Track::default()
-        });
-        let mut memory = Memory::default();
-        // kept under every key of the recording, as the store does
-        for key in old.keys() {
-            memory.confirm(key, pick.clone());
+        })
+    }
+
+    /// Kept under every key of the recording with its ISRC, as the store does.
+    fn confirm_all(memory: &mut Memory, source: &SourceRecording, pick: &Candidate) {
+        for key in source.keys() {
+            memory.confirm_for(key, pick.clone(), source.isrc.clone());
         }
-        let mut newer = old.clone();
-        newer.isrc = music::import::Isrc::new("USAAA0000002");
+    }
+
+    /// An update of a list whose row names a newer recording under the same id and text, with
+    /// another ISRC: the decision made for the old recording is not reused, while a row with the
+    /// same ISRC, or with none on either side, still gets it.
+    #[test]
+    fn a_decision_made_for_another_isrc_is_not_reused() {
+        let old = recording("Song", "p", Some("USAAA0000001"));
+        let x = pick("x");
+        let mut memory = Memory::default();
+        confirm_all(&mut memory, &old, &x);
+        // the ISRCs agree
+        assert_eq!(memory.confirmed(&old), Some(&x));
+        // they differ
+        let newer = recording("Song", "p", Some("USAAA0000002"));
         assert!(memory.confirmed(&newer).is_none());
-        assert_eq!(memory.confirmed(&old), Some(&pick));
-        let mut unnamed = old.clone();
-        unnamed.isrc = None;
-        assert_eq!(memory.confirmed(&unnamed), Some(&pick));
-        // a pick chosen for a recording without an ISRC still serves one with any
-        let mut plain = SourceRecording::new(0, "Other");
-        plain.artists = vec![Credit::primary("Artist")];
+        // the row has none
+        assert_eq!(memory.confirmed(&recording("Song", "p", None)), Some(&x));
+        // the decision was made for a row with none
+        let plain = recording("Plain", "q", None);
         let mut memory = Memory::default();
-        memory.confirm(plain.keys()[0].clone(), pick.clone());
-        let mut coded = plain;
-        coded.isrc = music::import::Isrc::new("USAAA0000003");
-        assert_eq!(memory.confirmed(&coded), Some(&pick));
-        // and a song confirmed later for the newer ISRC as well serves both
+        confirm_all(&mut memory, &plain, &x);
+        assert_eq!(
+            memory.confirmed(&recording("Plain", "q", Some("USAAA0000003"))),
+            Some(&x)
+        );
+    }
+
+    /// The same ISRC confirmed later for another pick under another id and text never frees the
+    /// first decision for a row of the first id that now has another ISRC.
+    #[test]
+    fn a_later_decision_for_the_same_isrc_keeps_the_first_one_tied_to_it() {
+        let (x, y) = (pick("x"), pick("y"));
         let mut memory = Memory::default();
-        for key in old.keys().into_iter().chain(newer.keys()) {
-            memory.confirm(key, pick.clone());
-        }
-        assert_eq!(memory.confirmed(&newer), Some(&pick));
+        confirm_all(
+            &mut memory,
+            &recording("Song", "p", Some("USAAA0000001")),
+            &x,
+        );
+        confirm_all(
+            &mut memory,
+            &recording("Other", "q", Some("USAAA0000001")),
+            &y,
+        );
+        assert!(
+            memory
+                .confirmed(&recording("Song", "p", Some("USAAA0000002")))
+                .is_none()
+        );
+        // the row as it was still finds its own decision, by its id first
+        assert_eq!(
+            memory.confirmed(&recording("Song", "p", Some("USAAA0000001"))),
+            Some(&x)
+        );
+    }
+
+    /// A pick confirmed for a row without an ISRC is its own decision, and serves a later row
+    /// reached by the same text even though the same song was confirmed with an ISRC elsewhere.
+    #[test]
+    fn a_decision_made_without_an_isrc_is_reused_whatever_else_the_pick_was_chosen_for() {
+        let x = pick("x");
+        let mut memory = Memory::default();
+        confirm_all(
+            &mut memory,
+            &recording("Elsewhere", "e", Some("USAAA0000009")),
+            &x,
+        );
+        let mut plain = recording("Song", "p", None);
+        plain.id = None;
+        confirm_all(&mut memory, &plain, &x);
+        let mut later = recording("Song", "r", Some("USAAA0000004"));
+        later.id = None;
+        assert_eq!(memory.confirmed(&later), Some(&x));
     }
 
     /// A catalog that answers nothing and fails every lookup, for a memory with nothing to check.
