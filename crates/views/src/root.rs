@@ -298,7 +298,8 @@ impl Root {
         cx.subscribe(&navigation, |this, navigation, event, cx| {
             let NavigationEvent::Moved {
                 destination,
-                scroll,
+                visit,
+                restore,
                 left,
             } = event;
             // the page left keeps where it stood, for a step back or forward to it. A covering
@@ -311,9 +312,10 @@ impl Root {
             }
             // the screen left takes its links with it, and no link hears the pointer leave
             state::Ahead::global(cx).update(cx, |ahead, _| ahead.release());
-            let scroll = match scroll {
-                Some(spot) => Scroll::At(*spot),
-                None => Scroll::Top,
+            // read only now, after every move before this one saved the page it left
+            let scroll = match restore {
+                true => Scroll::At(navigation.read(cx).spot(*visit)),
+                false => Scroll::Top,
             };
             this.transition_to(destination.clone(), scroll, cx);
         })
@@ -1287,6 +1289,8 @@ impl Root {
             return;
         }
         bar.update(cx, |bar, _| bar.place(-at));
+        // the page may be cached, and a placement that lands at once has no tick to redraw it
+        App::notify(cx, view);
         let nudges = bar.read(cx).nudges();
         let visit = router::trail(cx).read(cx).visit();
         self.restore_target = Some(RestoreTarget {

@@ -3,14 +3,15 @@ use gpui::{Context, EntityId, EventEmitter, Pixels};
 use crate::{Destination, SettingsPage};
 
 pub enum NavigationEvent {
-    /// The page on show changed. `scroll` is where that page stood when the reader last left it,
-    /// for a step back or forward through history, and `None` for a fresh visit, which starts at
-    /// the top.
-    /// `left` is the visit the move stepped off, which `Navigation::leave` records the scroll
-    /// of, or `None` when the move replaced it.
+    /// The page on show changed. `visit` is the entry moved to, and `restore` whether it returns
+    /// to where the reader left it, for a step back or forward through history, rather than
+    /// starting at the top. Read its spot with `Navigation::spot` while handling the event, since
+    /// a move made in the same update may only save it then. `left` is the visit the move stepped
+    /// off, which `Navigation::leave` records the scroll of, or `None` when the move replaced it.
     Moved {
         destination: Destination,
-        scroll: Option<Spot>,
+        visit: Visit,
+        restore: bool,
         left: Option<Visit>,
     },
 }
@@ -63,6 +64,15 @@ impl Navigation {
     /// The entry on show now.
     pub fn visit(&self) -> Visit {
         self.trail[self.at].visit
+    }
+
+    /// Where the page of `visit` stood when the reader last left it, or the top for an entry no
+    /// longer in the trail.
+    pub fn spot(&self, visit: Visit) -> Spot {
+        self.trail
+            .iter()
+            .find(|entry| entry.visit == visit)
+            .map_or_else(Spot::default, |entry| entry.scroll)
     }
 
     /// Records how far down the page of `left` was scrolled when the reader left it, so a step
@@ -199,7 +209,8 @@ impl Navigation {
         let entry = &self.trail[self.at];
         cx.emit(NavigationEvent::Moved {
             destination: entry.destination.clone(),
-            scroll: restore.then_some(entry.scroll),
+            visit: entry.visit,
+            restore,
             left,
         });
         cx.notify();
@@ -263,11 +274,11 @@ mod tests {
                 move |navigation, event: &NavigationEvent, cx| {
                     let NavigationEvent::Moved {
                         destination,
-                        scroll,
+                        visit,
+                        restore,
                         left,
                     } = event;
                     let mut reader = heard.borrow_mut();
-                    reader.moves.push(scroll.map(|spot| spot.offset));
                     if let Some(left) = *left {
                         let spot = Spot {
                             offset: reader.offset(),
@@ -275,6 +286,8 @@ mod tests {
                         };
                         navigation.update(cx, |navigation, _| navigation.leave(left, spot));
                     }
+                    let spot = navigation.read(cx).spot(*visit);
+                    reader.moves.push(restore.then_some(spot.offset));
                     reader.shown = Some(destination.clone());
                 },
             )
@@ -336,6 +349,18 @@ mod tests {
             reader.borrow().moves[2..],
             [Some(Pixels::ZERO), Some(px(30.))]
         );
+    }
+
+    #[gpui::test]
+    fn a_step_back_in_the_same_update_finds_the_page_it_just_left(cx: &mut TestAppContext) {
+        let (navigation, reader) = trail(cx);
+        reader.borrow_mut().scroll(Destination::Home, px(30.));
+        // Home is saved only when the first move is heard, after Back has already been made
+        navigation.update(cx, |n, cx| {
+            n.go(Destination::History, cx);
+            n.back(cx);
+        });
+        assert_eq!(reader.borrow().moves, [None, Some(px(30.))]);
     }
 
     #[gpui::test]
