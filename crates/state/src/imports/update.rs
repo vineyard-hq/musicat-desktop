@@ -1,7 +1,8 @@
 //! What an update of a list owes to the imports of it before: a row an earlier import already
 //! decided keeps that decision rather than being matched again, which could land on another copy
-//! of the same recording, and a song the playlist already holds is never written twice, under
-//! its own id or another copy's.
+//! of the same recording, and a song the playlist already holds is never written twice. A song
+//! that only looks like one the playlist holds, by its title, artists and length, may be another
+//! recording, such as an edit or a re-recording, so the listener decides it.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -21,6 +22,18 @@ pub(super) struct Kept {
     pub original: SourceRecording,
     pub pick: Track,
     pub written: bool,
+}
+
+/// Whether the playlist a job fills holds a song already, as earlier imports put it there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Held {
+    No,
+    /// The very song, by its membership key.
+    Same,
+    /// Another song with the same title and artists and nearly the same length, which may be
+    /// the same recording or a different one with the same name. It is neither added nor left
+    /// out without the listener.
+    Lookalike,
 }
 
 /// The songs earlier imports put into the playlist a job fills, read before the job decides
@@ -45,15 +58,21 @@ impl Before {
     }
 
     /// Whether the playlist holds `track` already from an earlier import: the very song, by its
-    /// membership key `id`, or another copy of the same recording, such as the single beside the
-    /// album track.
-    pub fn holds(&self, track: &Track, id: &TrackId) -> bool {
-        self.written.contains(id)
-            || self
-                .kept
-                .iter()
-                .filter(|kept| kept.written)
-                .any(|kept| same_recording(&kept.pick, track))
+    /// membership key `id`, or a song that looks like it, such as the single beside the album
+    /// track, or an edit with the same name.
+    pub fn holds(&self, track: &Track, id: &TrackId) -> Held {
+        if self.written.contains(id) {
+            return Held::Same;
+        }
+        let alike = self
+            .kept
+            .iter()
+            .filter(|kept| kept.written)
+            .any(|kept| same_recording(&kept.pick, track));
+        match alike {
+            true => Held::Lookalike,
+            false => Held::No,
+        }
     }
 
     /// Gives every pending entry that is a row an earlier import already decided that import's
@@ -105,7 +124,7 @@ fn same_row(one: &SourceRecording, other: &SourceRecording) -> bool {
     }
 }
 
-/// Whether two catalog songs are copies of one recording: the same title and artists, and
+/// Whether two catalog songs look like copies of one recording: the same title and artists, and
 /// lengths within [`SAME_LENGTH`].
 fn same_recording(one: &Track, other: &Track) -> bool {
     let title = text::key(&one.name);
@@ -171,13 +190,21 @@ mod tests {
         assert_eq!(entries[0].pick.as_ref(), Some(&album));
         // a row the earlier import never decided is matched as any other
         assert_eq!(entries[1].outcome, EntryOutcome::Pending);
-        // and the single, should a row land on it, is the song the playlist holds already
+        // the very song is held, under its own id
+        assert_eq!(before.holds(&album, album.id.as_ref().unwrap()), Held::Same);
+        // the single, or an edit with the same name, only looks like it: the listener decides
         let single = track("single", "Viva La Vida", "Coldplay", 241);
-        assert!(before.holds(&single, single.id.as_ref().unwrap()));
+        assert_eq!(
+            before.holds(&single, single.id.as_ref().unwrap()),
+            Held::Lookalike
+        );
         let other = track("live", "Viva La Vida (Live)", "Coldplay", 260);
-        assert!(!before.holds(&other, other.id.as_ref().unwrap()));
+        assert_eq!(before.holds(&other, other.id.as_ref().unwrap()), Held::No);
         let namesake = track("one", "One", "Metallica", 242);
-        assert!(!before.holds(&namesake, namesake.id.as_ref().unwrap()));
+        assert_eq!(
+            before.holds(&namesake, namesake.id.as_ref().unwrap()),
+            Held::No
+        );
     }
 
     #[test]
@@ -197,7 +224,7 @@ mod tests {
         assert!(!entries[0].written);
         assert_eq!(entries[0].pick.as_ref(), Some(&album));
         // a song not written is not one the playlist holds
-        assert!(!before.holds(&album, album.id.as_ref().unwrap()));
+        assert_eq!(before.holds(&album, album.id.as_ref().unwrap()), Held::No);
     }
 
     #[test]

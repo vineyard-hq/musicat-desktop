@@ -1851,23 +1851,27 @@ async fn matching(
         .iter_mut()
         .filter(|entry| entry.outcome == EntryOutcome::Pending)
     {
-        let outcome = match (&entry.pick, entry.original.availability) {
-            (Some(track), _)
-                if track
-                    .id
-                    .as_ref()
-                    .is_some_and(|id| before.holds(track, &key(run, id))) =>
-            {
+        let held = entry.pick.as_ref().map(|track| match &track.id {
+            Some(id) => before.holds(track, &key(run, id)),
+            None => update::Held::No,
+        });
+        match (held, entry.original.availability) {
+            (Some(update::Held::Same), _) => {
                 entry.written = true;
-                EntryOutcome::Earlier
+                entry.outcome = EntryOutcome::Earlier;
             }
-            (Some(_), _) => EntryOutcome::Confident,
+            (Some(update::Held::Lookalike), _) => {
+                let Some(track) = entry.pick.clone() else {
+                    continue;
+                };
+                lookalike(entry, Candidate::song(track));
+            }
+            (Some(update::Held::No), _) => entry.outcome = EntryOutcome::Confident,
             (None, Availability::Unavailable) if own_song(&entry.original) => {
-                EntryOutcome::Unavailable
+                entry.outcome = EntryOutcome::Unavailable;
             }
             (None, _) => continue,
-        };
-        entry.outcome = outcome;
+        }
         passed.push(entry.clone());
     }
     if !passed.is_empty() {
@@ -1966,7 +1970,7 @@ async fn matching(
                 continue;
             }
         };
-        settle(entry, outcome, &mut taken, &before, run);
+        settle(entry, outcome, &mut taken, &before, |id| key(run, id));
         let saved = entry.clone();
         let (database, scope, id) = (run.database.clone(), run.scope.clone(), job.id.clone());
         blocking(run, move || {
@@ -2134,30 +2138,34 @@ fn file_entries<'a>(originals: impl IntoIterator<Item = &'a SourceRecording>) ->
 
 /// Takes in the matcher's outcome for `entry`. A sure song goes in, unless an earlier entry
 /// brought the same song already, or an earlier import into the same playlist wrote it. Anything
-/// less keeps its place and its candidates and is never written.
+/// less keeps its place and its candidates and is never written, and so does a sure song that
+/// only looks like one an earlier import put in. `key_of` reads an id as a membership key.
 fn settle(
     entry: &mut Entry,
     outcome: Match,
     taken: &mut HashMap<TrackId, u32>,
     before: &update::Before,
-    run: &Run,
+    key_of: impl Fn(&TrackId) -> TrackId,
 ) {
     entry.matcher = Some(MATCHER);
     entry.doubts.clear();
     entry.alternatives.clear();
     match outcome {
         Match::Confident { pick } => {
-            let id = pick.track.id.as_ref().map(|id| key(run, id));
+            let id = pick.track.id.as_ref().map(&key_of);
+            let held = id
+                .as_ref()
+                .map_or(update::Held::No, |id| before.holds(&pick.track, id));
+            if held == update::Held::Lookalike {
+                lookalike(entry, pick);
+                return;
+            }
             entry.pick = Some(pick.track);
             entry.outcome = EntryOutcome::Confident;
             let Some(id) = id else {
                 return;
             };
-            let held = entry
-                .pick
-                .as_ref()
-                .is_some_and(|track| before.holds(track, &id));
-            if held {
+            if held == update::Held::Same {
                 entry.outcome = EntryOutcome::Earlier;
                 entry.written = true;
                 taken.entry(id).or_insert(entry.position);
@@ -2199,6 +2207,16 @@ fn settle(
             }
         }
     }
+}
+
+/// Leaves `entry` for the listener with `pick`, a song that looks like one an earlier import put
+/// in the playlist but is not that song, so it may be another recording with the same name.
+fn lookalike(entry: &mut Entry, pick: Candidate) {
+    entry.outcome = EntryOutcome::Ambiguous;
+    entry.matcher = Some(MATCHER);
+    entry.pick = Some(pick.track.clone());
+    entry.doubts = vec![Doubt::SameSongTaken];
+    entry.alternatives = vec![pick];
 }
 
 /// The first entry that took each song, by its key from `key`: a song going in, one an earlier
@@ -2376,10 +2394,11 @@ async fn part_entries(
         let Some(track) = &entry.pick else {
             continue;
         };
+        // a song that only looks like one held is left for the matching that follows
         if track
             .id
             .as_ref()
-            .is_some_and(|id| before.holds(track, &key(run, id)))
+            .is_some_and(|id| before.holds(track, &key(run, id)) == update::Held::Same)
         {
             entry.outcome = EntryOutcome::Earlier;
             entry.written = true;
@@ -2788,6 +2807,70 @@ mod tests {
     use music::import::SourceRecording;
 
     use super::*;
+
+    fn song(id: &str, name: &str, seconds: u64) -> Track {
+        Track {
+            id: Some(TrackId::Provider(id.to_owned())),
+            name: name.to_owned(),
+            artists: "Coldplay".into(),
+            duration: Duration::from_secs(seconds),
+            playable: true,
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn an_update_leaves_a_song_that_only_looks_like_one_held_for_review() {
+        let album = song("album", "Viva La Vida", 242);
+        let before = update::Before::new(
+            vec![update::Kept {
+                original: SourceRecording::new(5, "Viva La Vida"),
+                pick: album.clone(),
+                written: true,
+            }],
+            TrackId::clone,
+        );
+        let mut taken = HashMap::new();
+        // a new edit with the same name and nearly the same length is neither added nor dropped
+        let edit = song("edit", "Viva La Vida", 240);
+        let mut new = Entry::pending(SourceRecording::new(9, "Viva La Vida"), None);
+        let pick = Candidate::song(edit.clone());
+        settle(
+            &mut new,
+            Match::Confident { pick },
+            &mut taken,
+            &before,
+            TrackId::clone,
+        );
+        assert_eq!(new.outcome, EntryOutcome::Ambiguous);
+        assert!(!new.written);
+        assert_eq!(new.pick.as_ref(), Some(&edit));
+        assert_eq!(new.doubts, [Doubt::SameSongTaken]);
+        assert!(taken.is_empty());
+        // the very song the playlist holds is there already
+        let mut again = Entry::pending(SourceRecording::new(10, "Viva La Vida"), None);
+        let pick = Candidate::song(album.clone());
+        settle(
+            &mut again,
+            Match::Confident { pick },
+            &mut taken,
+            &before,
+            TrackId::clone,
+        );
+        assert_eq!(again.outcome, EntryOutcome::Earlier);
+        assert!(again.written);
+        // and another song goes in
+        let mut other = Entry::pending(SourceRecording::new(11, "Yellow"), None);
+        let pick = Candidate::song(song("yellow", "Yellow", 269));
+        settle(
+            &mut other,
+            Match::Confident { pick },
+            &mut taken,
+            &before,
+            TrackId::clone,
+        );
+        assert_eq!(other.outcome, EntryOutcome::Confident);
+    }
 
     fn entry(position: u32, outcome: EntryOutcome, written: bool) -> Entry {
         Entry {
