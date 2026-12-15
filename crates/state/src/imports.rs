@@ -407,7 +407,9 @@ pub struct Imports {
     /// The job set aside after waiting too long, which its next run ends.
     aside: Option<String>,
     preview_task: Option<Task<()>>,
-    start_task: Option<Task<()>>,
+    /// The saves of accepted imports, by batch, each kept until its jobs join the queue, so a
+    /// second import accepted meanwhile never drops the first.
+    start_tasks: Vec<(String, Task<()>)>,
     load_task: Option<Task<()>>,
     run_task: Option<Task<()>>,
     retry_task: Option<Task<()>>,
@@ -472,7 +474,7 @@ impl Imports {
             retries: Retries::default(),
             aside: None,
             preview_task: None,
-            start_task: None,
+            start_tasks: Vec::new(),
             load_task: None,
             run_task: None,
             retry_task: None,
@@ -842,7 +844,7 @@ impl Imports {
         if queued {
             self.queued_toasts.insert(batch.clone());
         }
-        self.starting = jobs.clone();
+        self.starting.extend(jobs.iter().cloned());
         cx.notify();
         let database = self.database.clone();
         let limit = feature.limit();
@@ -874,34 +876,38 @@ impl Imports {
             store::save_parts(&database, &scope, &parts)?;
             Ok(parts.into_iter().map(|(job, _)| job).collect::<Vec<_>>())
         });
-        self.start_task = Some(cx.spawn(async move |this, cx| {
-            let written = join(write).await;
-            this.update(cx, |this, cx| {
-                this.start_task = None;
-                this.starting.clear();
-                match written {
-                    Ok(jobs) => {
-                        this.jobs.extend(jobs);
-                        this.run(cx);
-                    }
-                    Err(error) => {
-                        log::warn!("imports: cannot keep a new import: {error:#}");
-                        this.queued_toasts.remove(&batch);
-                        let failed = Toast::new(Outcome::Failed, "toast-import-not-started");
-                        match this.toasts.remove(&batch) {
-                            Some(id) => {
-                                Toasts::settle_or_post(id, failed, cx);
-                            }
-                            None => {
-                                Toasts::post(failed, cx);
+        let task = cx.spawn({
+            let batch = batch.clone();
+            async move |this, cx| {
+                let written = join(write).await;
+                this.update(cx, |this, cx| {
+                    this.start_tasks.retain(|(held, _)| *held != batch);
+                    this.starting.retain(|job| job.batch != batch);
+                    match written {
+                        Ok(jobs) => {
+                            this.jobs.extend(jobs);
+                            this.run(cx);
+                        }
+                        Err(error) => {
+                            log::warn!("imports: cannot keep a new import: {error:#}");
+                            this.queued_toasts.remove(&batch);
+                            let failed = Toast::new(Outcome::Failed, "toast-import-not-started");
+                            match this.toasts.remove(&batch) {
+                                Some(id) => {
+                                    Toasts::settle_or_post(id, failed, cx);
+                                }
+                                None => {
+                                    Toasts::post(failed, cx);
+                                }
                             }
                         }
                     }
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+        self.start_tasks.push((batch, task));
         true
     }
 
@@ -1151,7 +1157,7 @@ impl Imports {
         self.retries = Retries::default();
         self.aside = None;
         self.preview_task = None;
-        self.start_task = None;
+        self.start_tasks.clear();
         self.load_task = None;
         self.run_task = None;
         self.retry_task = None;
