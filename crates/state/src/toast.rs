@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
 
 const LINGER: Duration = Duration::from_secs(4);
+/// How long a toast with Undo stays, long enough to read it and reach the button.
+const UNDO_LINGER: Duration = Duration::from_secs(10);
 
 type Run = Rc<dyn Fn(&mut App)>;
 
@@ -235,8 +237,12 @@ impl Toast {
     }
 
     /// Adds an Undo button. `run` puts back what the toast reports was removed, and has to cope
-    /// with everything that may have changed since, since the toast stays up for seconds.
-    pub fn undo(self, run: impl Fn(&mut App) + 'static) -> Self {
+    /// with everything that may have changed since, since the toast stays up for about ten
+    /// seconds, unless it was made to last.
+    pub fn undo(mut self, run: impl Fn(&mut App) + 'static) -> Self {
+        if self.linger.is_some() {
+            self.linger = Some(UNDO_LINGER);
+        }
         self.action("common-undo", run)
     }
 
@@ -592,6 +598,15 @@ mod tests {
                 .action("trouble-retry", |_| {})
                 .bound()
         );
+    }
+
+    #[test]
+    fn a_toast_with_undo_stays_long_enough_to_reach_the_button() {
+        let skipped = Toast::new(Outcome::Info, "toast-import-review-skipped").undo(|_| {});
+        assert_eq!(skipped.linger, Some(UNDO_LINGER));
+        assert_eq!(Toast::new(Outcome::Info, "plain").linger, Some(LINGER));
+        let kept = Toast::new(Outcome::Info, "kept").lasting().undo(|_| {});
+        assert_eq!(kept.linger, None);
     }
 
     #[test]
