@@ -372,6 +372,8 @@ playlist-importing-reading-short = Importing · reading
 playlist-importing-paused-short = Import paused
 playlist-importing-queued = Waiting for another import to finish
 playlist-importing-queued-short = Waiting to import
+playlist-importing-stopping = Stopping the import…
+playlist-importing-stopping-short = Stopping…
 playlist-import-stop = Stop import
 
 # import review

@@ -162,6 +162,9 @@ pub struct Progress {
     /// Waiting for a connection, or for the import before it, which [`Imports::queued`] tells
     /// apart.
     pub waiting: bool,
+    /// The listener stopped it, and it is letting the one request it had out finish before it
+    /// ends, so it can be stopped no further.
+    pub stopping: bool,
 }
 
 /// A playlist an import is filling that the library does not list yet, which the grid shows as
@@ -509,7 +512,13 @@ impl Imports {
             .iter()
             .enumerate()
             .find(|(_, job)| ItemId::provider(&job.playlist) == *playlist)?;
-        Some(job.progress(index > 0 || self.waiting))
+        Some(job.progress(index > 0 || self.waiting, self.stopping(index)))
+    }
+
+    /// Whether the job at `index` was stopped and its run is still finishing the request it had
+    /// out, which only the running job can be.
+    fn stopping(&self, index: usize) -> bool {
+        index == 0 && self.run_task.is_some() && self.stop.load(Ordering::Relaxed)
     }
 
     /// Whether the import into `playlist` waits for another import to finish before it starts,
@@ -534,16 +543,17 @@ impl Imports {
             .jobs
             .iter()
             .enumerate()
-            .map(|(index, job)| (job, index > 0));
+            .map(|(index, job)| (job, index > 0, self.stopping(index)));
         starting
+            .map(|(job, waiting)| (job, waiting, false))
             .chain(queued)
-            .filter(|(job, _)| !job.refresh && !job.revisit)
-            .filter(|(job, _)| library.playlist(&ItemId::provider(&job.playlist)).is_none())
-            .map(|(job, waiting)| Arriving {
+            .filter(|(job, ..)| !job.refresh && !job.revisit)
+            .filter(|(job, ..)| library.playlist(&ItemId::provider(&job.playlist)).is_none())
+            .map(|(job, waiting, stopping)| Arriving {
                 playlist: ItemId::provider(&job.playlist),
                 name: job.name.clone(),
                 artwork: job.artwork.clone(),
-                progress: job.progress(waiting || self.waiting),
+                progress: job.progress(waiting || self.waiting, stopping),
             })
             .collect()
     }
@@ -899,6 +909,8 @@ impl Imports {
             // and what it may have changed is read back, and only then does the next import
             // start, so two imports never write at once
             self.stop.store(true, Ordering::Relaxed);
+            // its line says it is stopping until the run ends
+            cx.notify();
             return;
         }
         self.end_stopped(index, cx);
@@ -1364,7 +1376,7 @@ impl Job {
     /// How far the job has got, `waiting` when it waits for a connection or another import.
     /// Until its list is read it counts nothing, and after that it counts the songs of the list
     /// in the playlist out of every song the list holds.
-    fn progress(&self, waiting: bool) -> Progress {
+    fn progress(&self, waiting: bool, stopping: bool) -> Progress {
         let read = self.phase != Phase::Retrieving;
         Progress {
             written: self.counts.written,
@@ -1373,6 +1385,7 @@ impl Job {
                 false => 0,
             },
             waiting,
+            stopping,
         }
     }
 }
@@ -3130,9 +3143,9 @@ mod tests {
             wanted: 9,
             ..Counts::default()
         };
-        assert_eq!(job.progress(false).total, 0);
+        assert_eq!(job.progress(false, false).total, 0);
         job.phase = Phase::Matching;
-        let progress = job.progress(true);
+        let progress = job.progress(true, false);
         assert_eq!((progress.written, progress.total), (3, 12));
         assert!(progress.waiting);
     }

@@ -618,6 +618,7 @@ mod tests {
                 written: 0,
                 total: 0,
                 waiting: false,
+                stopping: false,
             },
         }
     }

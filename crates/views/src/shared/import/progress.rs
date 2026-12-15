@@ -1,4 +1,4 @@
-//! The quiet line an importing playlist carries on its row and its page.
+//! The quiet line an importing playlist carries on its tile, its row and its page.
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
@@ -108,6 +108,8 @@ impl RenderOnce for ImportLine {
                         .reachable()
                         .flex_none()
                         .label(t!("playlist-import-stop"))
+                        // a stop already asked for is finishing the request it had out
+                        .disabled(stage == Stage::Stopping)
                         .on_click(move |_, _, cx| {
                             imports.update(cx, |imports, cx| imports.stop(&playlist, cx))
                         }),
@@ -120,6 +122,8 @@ impl RenderOnce for ImportLine {
 /// Where an import stands, as its line tells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
+    /// Stopped by the listener and finishing the one request it had out before it ends.
+    Stopping,
     /// Waiting for another import to finish before it starts.
     Queued,
     /// Waiting for a connection or a retry of its own.
@@ -133,6 +137,9 @@ enum Stage {
 impl Stage {
     /// Where an import that has got as far as `progress` stands, `queued` behind another one.
     fn of(progress: ImportProgress, queued: bool) -> Self {
+        if progress.stopping {
+            return Self::Stopping;
+        }
         match (queued, progress.waiting, progress.total) {
             (true, _, _) => Self::Queued,
             (false, true, _) => Self::Paused,
@@ -147,6 +154,8 @@ impl Stage {
     /// What the line says, in the short form a tile has room for when `short` is set.
     fn text(self, short: bool) -> SharedString {
         match (self, short) {
+            (Self::Stopping, false) => t!("playlist-importing-stopping"),
+            (Self::Stopping, true) => t!("playlist-importing-stopping-short"),
             (Self::Queued, false) => t!("playlist-importing-queued"),
             (Self::Queued, true) => t!("playlist-importing-queued-short"),
             (Self::Paused, false) => t!("playlist-importing-paused"),
@@ -176,7 +185,19 @@ mod tests {
             written,
             total,
             waiting,
+            stopping: false,
         }
+    }
+
+    #[test]
+    fn a_stopped_import_says_it_is_stopping_whatever_it_was_doing() {
+        let stopping = |written, total, waiting| ImportProgress {
+            stopping: true,
+            ..progress(written, total, waiting)
+        };
+        assert_eq!(Stage::of(stopping(45, 150, false), false), Stage::Stopping);
+        assert_eq!(Stage::of(stopping(0, 0, false), false), Stage::Stopping);
+        assert_eq!(Stage::of(stopping(3, 120, true), false), Stage::Stopping);
     }
 
     #[test]
