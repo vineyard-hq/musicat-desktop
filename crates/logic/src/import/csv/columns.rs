@@ -136,7 +136,8 @@ impl Layout {
 
     /// Whether the `rows` under the header can be read with this layout: it finds titles, or ids
     /// Musicat plays without a title, as in a YouTube Music Takeout playlist or a column of
-    /// YouTube links. A column of Spotify links alone is not enough.
+    /// YouTube links. A column of Spotify links alone is not enough. A link column is searched
+    /// to its end, so a playable link below many unreadable rows still counts.
     pub fn readable(&self, rows: &[Record]) -> bool {
         self.title.is_some()
             || self.ids.iter().any(|ids| match *ids {
@@ -145,7 +146,6 @@ impl Layout {
                 }
                 Ids::Linked(at) => rows
                     .iter()
-                    .take(SAMPLE)
                     .filter_map(|row| row.cells.get(at))
                     .any(|cell| cells::linked(cell).is_some_and(|id| id.native().is_some())),
                 Ids::ByPlatform { .. } => false,

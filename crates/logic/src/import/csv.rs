@@ -596,6 +596,20 @@ mod tests {
     }
 
     #[test]
+    fn a_playable_link_below_many_unreadable_rows_is_found() {
+        let mut text = String::from("URL\n");
+        for _ in 0..60 {
+            text.push_str("https://example.com/unknown\n");
+        }
+        text.push_str("https://youtu.be/dQw4w9WgXcQ\n");
+        let sheet = read(text.as_bytes()).unwrap();
+        assert_eq!(
+            sheet.entries.last().and_then(|entry| entry.native.clone()),
+            Some(TrackId::outside(YOUTUBE, "dQw4w9WgXcQ"))
+        );
+    }
+
+    #[test]
     fn a_playable_id_wins_over_an_earlier_column() {
         let text = "Title,Spotify ID,YouTube ID\n,0000000000000000000014,dQw4w9WgXcQ\n";
         let sheet = read(text.as_bytes()).unwrap();
