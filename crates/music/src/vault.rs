@@ -64,6 +64,8 @@ pub const MASTER: usize = 32;
 const VERSION: &[u8] = b"sonora vault 1";
 /// What one track may take of the whole vault at most, as a fraction of the limit.
 const SHARE: u64 = 4;
+/// How many tenths of the limit the cache keeps after a sweep makes room.
+const KEPT_AFTER_SWEEP: u64 = 9;
 /// How long a half-written entry left by a crash stays before a sweep removes it.
 const ABANDONED: Duration = Duration::from_secs(24 * 60 * 60);
 /// The hidden folder beside a provider's plain downloads holding one index file per track,
@@ -661,9 +663,10 @@ impl Vault {
     }
 
     /// Drops what a crash left half-written in either place and the least recently played cache
-    /// entries until the cache fits its limit.
+    /// entries until the cache holds `KEPT_AFTER_SWEEP` tenths of its limit, so the next tracks
+    /// fit without walking both folders again for each one.
     fn sweep(&self) {
-        let limit = self.limit();
+        let limit = self.limit() / 10 * KEPT_AFTER_SWEEP;
         abandoned(&self.pinned);
         if let Err(error) = fs::remove_dir_all(self.root.join("players"))
             && error.kind() != io::ErrorKind::NotFound
@@ -1842,7 +1845,7 @@ impl<S: Source> Source for Recording<S> {
         if let Some(mut pending) = self.pending.take() {
             let written = match &chunk {
                 Some(bytes) => pending.write(bytes).map(|()| Some(pending)),
-                None => pending.commit().map(|()| None),
+                None => keep(pending).await.map(|()| None),
             };
             match written {
                 Ok(pending) => self.pending = pending,
@@ -1850,6 +1853,18 @@ impl<S: Source> Source for Recording<S> {
             }
         }
         Ok(chunk)
+    }
+}
+
+/// Commits `pending` on tokio's blocking pool when there is one, since keeping a cached track may
+/// sweep both vault folders. The caller still waits for it, so entries land in the same order.
+async fn keep(pending: Pending) -> Result<()> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => runtime
+            .spawn_blocking(move || pending.commit())
+            .await
+            .context("the vault stopped keeping the track")?,
+        Err(_) => pending.commit(),
     }
 }
 

@@ -15,6 +15,7 @@ lofty.workspace = true
 log.workspace = true
 lyrics.workspace = true
 music.workspace = true
+notify.workspace = true
 percent-encoding.workspace = true
 ring.workspace = true
 rodio.workspace = true

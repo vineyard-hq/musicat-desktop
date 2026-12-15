@@ -822,10 +822,12 @@ impl From<reqwest::Error> for Failure {
 }
 
 /// An http client for media bytes, which gives up on a stalled request sooner than an api
-/// client would, so a download asks again while its reader still waits. `fallback` stands in
-/// when it cannot be built.
+/// client would, so a download asks again while its reader still waits. It asks for the bytes as
+/// stored, so ranges and lengths always count the file itself. `fallback` stands in when it
+/// cannot be built.
 pub fn media(name: &str, fallback: impl FnOnce() -> reqwest::Client) -> reqwest::Client {
     let built = reqwest::Client::builder()
+        .no_gzip()
         .connect_timeout(MEDIA_CONNECT)
         .read_timeout(MEDIA_STALL)
         .build();

@@ -188,6 +188,8 @@ pub enum ScanDepth {
 #[serde(default)]
 pub struct ScanReport {
     pub issues: Vec<String>,
+    /// How many playlist and favorite songs point to files the scan did not find.
+    pub missing: usize,
     pub moved: Vec<(String, String)>,
     pub moved_albums: Vec<(String, String)>,
     /// Original file IDs proving the folder scope of each durable album alias.

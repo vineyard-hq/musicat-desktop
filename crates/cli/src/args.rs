@@ -853,6 +853,28 @@ mod tests {
         }
     }
 
+    /// With no Musicat running, only `play` with files starts one. A link, a search, `add` or
+    /// any other command still needs the running player.
+    #[test]
+    fn only_playing_files_starts_musicat() {
+        let link = "https://music.youtube.com/watch?v=abc";
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let anchored = path::absolute(file).expect("an absolute path");
+        let anchored = anchored.to_str().expect("a utf-8 path").to_owned();
+        let launches = |args: &[&str]| match parsed(args) {
+            CommandType::Remote(request, _) => request.launches(),
+            _ => panic!("a command should ask the running Musicat"),
+        };
+        assert_eq!(launches(&["play", file]), Some(vec![anchored]));
+        assert_eq!(launches(&["play", link]), None);
+        assert_eq!(launches(&["play", file, link]), None);
+        assert_eq!(launches(&["add", file]), None);
+        assert_eq!(launches(&["add", link]), None);
+        assert_eq!(launches(&["play", "-s", "queen"]), None);
+        assert_eq!(launches(&["play"]), None);
+        assert_eq!(launches(&["next"]), None);
+    }
+
     #[test]
     fn local_needs_a_search() {
         let args = ["sonora", "play", "--local"].map(OsString::from);
