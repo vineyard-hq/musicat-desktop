@@ -39,6 +39,10 @@ symphonia.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+# The tests that talk to a local server need a TLS provider before reqwest builds a client.
+rustls.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 alsa.workspace = true
 futures.workspace = true

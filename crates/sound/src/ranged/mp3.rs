@@ -98,8 +98,10 @@ pub struct Layout {
 }
 
 /// The frames a walk from the first audio frame has found, one header after another, which
-/// places each of them exactly whatever the file's bitrate does. It grows as the download does,
-/// and stops for good at anything that is not a frame of the stream.
+/// places each of them exactly. It grows as the download does, and stops for good at anything
+/// that is not a frame of the stream. A frame that is not the layout's, by its bitrate or its
+/// framing or where it starts, shows the file is not constant after all: the bit reservoir and
+/// the arithmetic both rest on that, so from then on no seek in the file is entered part way.
 #[derive(Debug, Default)]
 pub struct Index {
     /// Where every [`STRIDE`]th frame starts, from the first.
@@ -113,6 +115,8 @@ pub struct Index {
     /// Whether the walk met something other than a frame of the stream, past which it never
     /// goes.
     stopped: bool,
+    /// Whether the walk met a frame that contradicts the layout.
+    contradicted: bool,
 }
 
 /// Where an [`Index`] puts a frame.
@@ -120,12 +124,13 @@ pub struct Index {
 pub enum Place {
     /// Found by the walk: `hops` frames on from the frame starting at byte `mark`, with every
     /// header on the way ending by byte `until`, which has arrived and is no further than those
-    /// hops can take.
+    /// hops can take. Every frame the walk read up to the target was the layout's; the lead
+    /// frames past the download are taken to be, as the Info tag says.
     Found { mark: u64, hops: u64, until: u64 },
     /// Past where the download has got to, along a walk that so far starts every frame where the
     /// arithmetic puts it, so the arithmetic is taken for it.
     Expected,
-    /// Past where the walk stopped, or where the walk has found the arithmetic wrong.
+    /// Past where the walk stopped, or anywhere in a file the walk has found not constant.
     Unknown,
 }
 
@@ -343,7 +348,7 @@ impl Layout {
     /// How many frames a decoder entering part way decodes before the one it is after: enough
     /// for the reservoir to hold whatever a frame can reach back for, counting each frame at its
     /// shortest, unpadded and with a CRC, and then [`SETTLING`] granules decoded whole.
-    fn lead(&self) -> u64 {
+    pub(crate) fn lead(&self) -> u64 {
         let mpeg1 = self.frame.version == MPEG1;
         let reservoir = RESERVOIR[usize::from(!mpeg1)];
         let shortest = self.frame.scaled_length() / u64::from(self.frame.rate);
@@ -391,6 +396,7 @@ impl Index {
             at: layout.head as u64,
             read: layout.head as u64,
             stopped: false,
+            contradicted: false,
         }
     }
 
@@ -401,8 +407,8 @@ impl Index {
     }
 
     /// Walks on over `bytes`, which hold the file from byte `start`, until the start of frame
-    /// `until` is known or `bytes` run out. A header of another stream, or none at all where
-    /// the last frame ended, stops the walk for good.
+    /// `until` is known or `bytes` run out. No header where the last frame ended, or a tag
+    /// frame, stops the walk for good, and a frame that is not the layout's contradicts it.
     pub(crate) fn walk(&mut self, layout: &Layout, bytes: &[u8], start: u64, until: u64) {
         while !self.stopped && self.next < until {
             let Some(rest) = self
@@ -413,22 +419,28 @@ impl Index {
             else {
                 return;
             };
-            match Header::parse(rest).filter(|found| found.similar(&layout.frame)) {
+            let Some(found) = Header::parse(rest) else {
+                self.stopped = true;
+                return;
+            };
+            if !found.same(&layout.frame) || self.at.abs_diff(layout.byte(self.next)) > 1 {
+                self.contradicted = true;
+                self.stopped = true;
+                return;
+            }
+            match found.tagged(rest) {
                 // Symphonia drops a tag frame part way through a stream without counting it, so
                 // past one the walk no longer counts frames as the decoder does.
-                Some(found) => match found.tagged(rest) {
-                    None => return,
-                    Some(true) => self.stopped = true,
-                    Some(false) => {
-                        self.read = self.at + 4;
-                        self.at += found.length as u64;
-                        self.next += 1;
-                        if self.next.is_multiple_of(STRIDE) {
-                            self.marks.push(self.at);
-                        }
+                None => return,
+                Some(true) => self.stopped = true,
+                Some(false) => {
+                    self.read = self.at + 4;
+                    self.at += found.length as u64;
+                    self.next += 1;
+                    if self.next.is_multiple_of(STRIDE) {
+                        self.marks.push(self.at);
                     }
-                },
-                None => self.stopped = true,
+                }
             }
         }
     }
@@ -437,6 +449,9 @@ impl Index {
     /// past the walk only while every frame the walk found sits within a byte of it; the walk
     /// cannot vouch for what has not arrived, so that rests on the Info tag being honest.
     pub(crate) fn place(&self, layout: &Layout, frame: u64) -> Place {
+        if self.contradicted {
+            return Place::Unknown;
+        }
         if frame < self.next {
             let (mark, hops) = (self.marks[(frame / STRIDE) as usize], frame % STRIDE);
             // The hops read at most this far, however far later seeks have walked the index.
@@ -860,12 +875,19 @@ pub(crate) mod tests {
         assert_eq!(mark as usize, starts[0]);
         assert!((until as usize) < starts[3], "until {until}");
 
-        // Past a frame of another stream the walk stops, and nothing beyond it is taken on
-        // trust.
-        file[starts[220] + 1] = 0xf3;
+        // Past junk where a frame should start the walk stops, and nothing beyond it is taken
+        // on trust.
+        file[starts[220]] = 0;
         walk_in_pieces(&mut index, &layout, &file, 1000, 299);
         assert!(matches!(index.place(&layout, 219), Place::Found { .. }));
         assert_eq!(index.place(&layout, 250), Place::Unknown);
+
+        // A frame of another stream shows the file is not constant at all.
+        file[starts[220]] = 0xff;
+        file[starts[220] + 1] = 0xf3;
+        let mut index = Index::new(&layout);
+        walk_in_pieces(&mut index, &layout, &file, 1000, 299);
+        assert_eq!(index.place(&layout, 219), Place::Unknown);
     }
 
     #[test]
@@ -897,6 +919,39 @@ pub(crate) mod tests {
             lame_trim(&file[..LENGTH], &header),
             Some((529 + 576, 1000)),
             "right"
+        );
+    }
+
+    #[test]
+    fn an_index_refuses_a_file_once_any_frame_breaks_its_bitrate() {
+        // At 48 kHz, a frame at 64 kbit/s and one at 192 kbit/s take the bytes of two at 128,
+        // so every frame after them is back where the arithmetic puts it.
+        let frames = |third: u8, length: usize, count: usize| {
+            let mut frame = vec![0xff, 0xfb, third, 0x00];
+            frame.resize(length, 0);
+            frame.repeat(count)
+        };
+        let mut file = vec![0xff, 0xfb, 0x94, 0x00];
+        file.resize(4 + 32, 0);
+        file.extend(b"Info");
+        file.extend(0u32.to_be_bytes());
+        file.resize(384, 0);
+        file.extend(frames(0x94, 384, 600));
+        file.extend(frames(0x54, 192, 1));
+        file.extend(frames(0xb4, 576, 1));
+        file.extend(frames(0x94, 384, 100));
+        let layout = Layout::read(&crate::ranged::spool(&file)).unwrap();
+        let mut index = Index::new(&layout);
+        walk_in_pieces(&mut index, &layout, &file[..384 * 640], 1000, 690);
+        assert_eq!(
+            index.place(&layout, 690),
+            Place::Unknown,
+            "past the download"
+        );
+        assert_eq!(
+            index.place(&layout, 10),
+            Place::Unknown,
+            "before the change"
         );
     }
 }

@@ -7287,6 +7287,7 @@ dependencies = [
  "rodio",
  "rtrb",
  "rustfft",
+ "rustls",
  "rusty_aac",
  "serde",
  "symphonia",

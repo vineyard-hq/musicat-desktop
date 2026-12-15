@@ -138,12 +138,27 @@ impl Progressive {
             .file
             .as_ref()
             .and_then(|file| file.enter(&stream, self.duration, at, &mut open));
-        let (decoder, skip, take) = match entered {
-            Some(entry) => (
-                entry.decoder,
-                at.saturating_sub(entry.start),
-                entry.end.map(|end| end.saturating_sub(at)),
-            ),
+        // A seek entered part way rests on a download of its own. When that cannot reach the
+        // target, decoding from the top can, unless the target is past where the track ends.
+        let mut primed = None;
+        if let Some(entry) = entered {
+            let past_end = entry.end.is_some_and(|end| at >= end);
+            let skip = at.saturating_sub(entry.start);
+            let take = entry.end.map(|end| end.saturating_sub(at));
+            let mut trimmed = Trimmed::new(entry.decoder, skip, take);
+            let reached = trimmed.prime(|| cancel.cancelled());
+            ensure!(!cancel.cancelled(), "progressive seek interrupted");
+            match (reached, past_end) {
+                (Some(()), _) => primed = Some(trimmed),
+                (None, true) => bail!("progressive audio ended before the seek target"),
+                (None, false) => log::info!(
+                    "playback: entering the {} track part way fell short, decoding from the top",
+                    self.name
+                ),
+            }
+        }
+        let trimmed = match primed {
+            Some(trimmed) => trimmed,
             None => {
                 ensure!(!cancel.cancelled(), "progressive seek interrupted");
                 let Some(decoder) = open(stream.reader()) else {
@@ -155,18 +170,18 @@ impl Progressive {
                             .map_or("cannot open progressive audio", String::as_str)
                     );
                 };
-                (decoder, at, None)
+                let mut trimmed = Trimmed::new(decoder, at, None);
+                let reached = trimmed.prime(|| cancel.cancelled());
+                ensure!(!cancel.cancelled(), "progressive seek interrupted");
+                if reached.is_none() {
+                    if let Some(reason) = error.get() {
+                        bail!("{reason}");
+                    }
+                    bail!("progressive audio ended before the seek target");
+                }
+                trimmed
             }
         };
-        let mut trimmed = Trimmed::new(decoder, skip, take);
-        let reached = trimmed.prime(|| cancel.cancelled());
-        ensure!(!cancel.cancelled(), "progressive seek interrupted");
-        if reached.is_none() {
-            if let Some(reason) = error.get() {
-                bail!("{reason}");
-            }
-            bail!("progressive audio ended before the seek target");
-        }
         Ok(Decoded {
             inner: Inner::Trimmed(trimmed),
             progressive: Some(ProgressiveState {

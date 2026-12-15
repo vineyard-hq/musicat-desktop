@@ -290,9 +290,13 @@ impl Resuming {
                             true => content_range(&response).and_then(|(_, size)| size),
                             false => response.content_length(),
                         };
-                        self.total = match self.address.cap {
-                            Some(_) => self.size.map(|size| size.saturating_sub(self.from)),
-                            None => response.content_length(),
+                        // A server may answer a range with less than the rest of the file, which
+                        // is then asked for again from where it stopped rather than taken as the
+                        // end of the track.
+                        self.total = match (ranged, self.size) {
+                            (true, Some(size)) => Some(size.saturating_sub(self.from)),
+                            (true, None) if self.address.cap.is_some() => None,
+                            _ => response.content_length(),
                         };
                     }
                     self.until = until;
@@ -680,7 +684,9 @@ impl<B: Body> File<B> {
             // a seek into a track already downloaded is entered as well.
             Kind::Mp3(layout) => {
                 let frame = layout.entry(at)?;
-                let decoder = match self.place(main, &layout, frame) {
+                // The walk reads on to the target, so the lead frames are checked too.
+                let through = frame + layout.lead();
+                let decoder = match self.place(main, &layout, frame, through) {
                     mp3::Place::Found { mark, hops, until } => {
                         let window = usize::try_from(until - mark).ok()?;
                         let hop = |bytes: &[u8]| mp3::hop(bytes, hops);
@@ -717,11 +723,17 @@ impl<B: Body> File<B> {
 
 impl<B: Body> File<B> {
     /// Where frame `frame` of the MP3 laid out as `layout` is, after walking the frames the main
-    /// download holds as far as that frame, a chunk at a time so the download is never held up
-    /// for long.
-    fn place(&self, main: &Stream<B>, layout: &mp3::Layout, frame: u64) -> mp3::Place {
+    /// download holds as far as frame `through`, a chunk at a time so the download is never held
+    /// up for long.
+    fn place(
+        &self,
+        main: &Stream<B>,
+        layout: &mp3::Layout,
+        frame: u64,
+        through: u64,
+    ) -> mp3::Place {
         let mut index = lock(&self.frames);
-        while let Some(start) = index.resume(frame) {
+        while let Some(start) = index.resume(through) {
             // A newer seek has taken over; the walk so far is kept for the next one.
             if main.cancel.as_ref().is_some_and(|c| c.cancelled()) {
                 break;
@@ -735,10 +747,10 @@ impl<B: Body> File<B> {
                 let Ok(bytes) = spool.view(start as usize..end) else {
                     return false;
                 };
-                index.walk(layout, &bytes, start, frame + 1);
+                index.walk(layout, &bytes, start, through + 1);
                 true
             });
-            if walked != Some(true) || index.resume(frame) == Some(start) {
+            if walked != Some(true) || index.resume(through) == Some(start) {
                 break;
             }
         }
@@ -1906,6 +1918,165 @@ mod tests {
         );
         assert!(!decoder.is_interrupted());
         assert!(decoder.error().is_none());
+    }
+
+    #[test]
+    fn a_range_that_breaks_before_the_target_falls_back_to_the_main_download() {
+        use crate::decode::{Interrupter, Progressive};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let count = 2000;
+        let (file, starts) = mp3::tests::cbr(count, 0, 0);
+        let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 44_100.0);
+        let Some(Kind::Mp3(layout)) = Kind::detect(&spool(&file)) else {
+            panic!("a constant file is entered");
+        };
+        let at = layout.time(1500) + Duration::from_millis(10);
+        let entry = layout.entry(at).unwrap();
+        let from = layout.byte(entry) - 1;
+
+        // The range brings two frames, enough to open a decoder but three frames short of the
+        // target, and then breaks for good.
+        let main = Stream::manual(Plain, Some(file.len() as u64));
+        main.push(&file[..starts[60]]);
+        let ahead = Stream::manual(Plain, None);
+        ahead.push(&file[..layout.head]);
+        ahead.push(&file[from as usize..starts[entry as usize + 2]]);
+        let (reach, range_starts) = counting_reach(&runtime);
+        *lock(&reach.ahead) = Some(Ahead {
+            stream: ahead.clone(),
+            head: layout.head,
+            from,
+        });
+        let progressive = Arc::new(Progressive::new(
+            "test",
+            duration,
+            main.clone(),
+            File::detect(&main, reach),
+        ));
+        let cancel = progressive.current_cancel();
+        let seek = Interrupter::Progressive(progressive).prepare_seek();
+        let opener = std::thread::spawn(move || seek.open(at));
+        let started = Instant::now();
+        while !cancel.is_waiting() {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        ahead.finish_test(Some("ranged peer reset".to_owned()));
+        main.push(&file[starts[60]..]);
+        main.finish_test(None);
+        let entered = drain(opener.join().unwrap().unwrap());
+        assert_eq!(range_starts.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(entered, counted(&file, duration, at));
+    }
+
+    #[test]
+    fn a_change_of_bitrate_stops_every_later_seek_entering_part_way() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // At 48 kHz, 128 kbit/s and then at frame 700 four frames at 32 kbit/s, one at 128 and
+        // three at 256, whose bytes add up so every frame after them is where the arithmetic
+        // puts it. Frame 704 can reach back into frame 700 for its main data, which the three
+        // frames before it do not hold.
+        let count = 1200;
+        let mut file = vec![0xff, 0xfb, 0x94, 0x00];
+        file.resize(4 + 32, 0);
+        file.extend(b"Info");
+        file.extend(0x03u32.to_be_bytes());
+        file.extend((count as u32).to_be_bytes());
+        file.extend(((count + 1) as u32 * 384).to_be_bytes());
+        file.resize(384, 0);
+        file.extend(mp3_frames([0xff, 0xfb, 0x94, 0x00], 384, 700));
+        file.extend(mp3_frames([0xff, 0xfb, 0x14, 0x00], 96, 4));
+        file.extend(mp3_frames([0xff, 0xfb, 0x94, 0x00], 384, 1));
+        file.extend(mp3_frames([0xff, 0xfb, 0xd4, 0x00], 768, 3));
+        file.extend(mp3_frames([0xff, 0xfb, 0x94, 0x00], 384, 492));
+        assert_eq!(file.len(), (count + 1) * 384);
+        let duration = Duration::from_secs_f64(count as f64 * 1152.0 / 48_000.0);
+        let main = Stream::manual(Plain, Some(file.len() as u64));
+        main.push(&file);
+        main.finish_test(None);
+        let Some(Kind::Mp3(layout)) = Kind::detect(&spool(&file)) else {
+            panic!("the file passes for constant");
+        };
+        let open = |reader| forward("test", reader);
+        let early = layout.time(100) + Duration::from_millis(10);
+
+        let (reach, _) = counting_reach(&runtime);
+        let fresh = File::detect(&main, reach).unwrap();
+        assert!(fresh.enter(&main, duration, early, open).is_some());
+
+        let (reach, _) = counting_reach(&runtime);
+        let file_reach = File::detect(&main, reach).unwrap();
+        let at = layout.time(704) + Duration::from_millis(10);
+        assert_eq!(layout.entry(at), Some(701));
+        assert!(file_reach.enter(&main, duration, at, open).is_none());
+        assert!(
+            file_reach.enter(&main, duration, early, open).is_none(),
+            "nothing in the file is taken as constant any more"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_range_is_asked_again_for_the_rest() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use crate::stream::Source as _;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let file: Vec<u8> = (0..5000u32).map(|byte| (byte % 251) as u8).collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/track", listener.local_addr().unwrap());
+        let served = file.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8_lossy(&request).to_lowercase();
+                let start: usize = request
+                    .split("range: bytes=")
+                    .nth(1)
+                    .and_then(|range| range.split('-').next())
+                    .and_then(|start| start.parse().ok())
+                    .unwrap();
+                // The first answer stops 100 bytes in, as a short 206 does.
+                let end = match start {
+                    1000 => 1100,
+                    _ => served.len(),
+                };
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    end - 1,
+                    served.len(),
+                    end - start
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&served[start..end]).await.unwrap();
+                socket.shutdown().await.ok();
+            }
+        });
+
+        let address = Address::new("test", reqwest::Client::new(), url);
+        let mut download = Resuming::new(address, 1000);
+        let mut received = Vec::new();
+        while let Some(chunk) = download.chunk().await.unwrap() {
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, file[1000..]);
     }
 
     #[tokio::test]
