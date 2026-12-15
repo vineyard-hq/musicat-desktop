@@ -1035,6 +1035,9 @@ fn session(command: SessionCommand, cx: &mut App) -> Reply {
             return Reply::Failed(Failure::SignedOut);
         }
         SessionCommand::Start => listening.update(cx, |listening, cx| listening.start(cx)),
+        SessionCommand::Join(Some(_)) if !listening.read(cx).available(cx) => {
+            return Reply::Failed(Failure::SignedOut);
+        }
         SessionCommand::Join(Some(code)) => {
             listening.update(cx, |listening, cx| listening.join(&code, cx))
         }

@@ -495,6 +495,16 @@ impl Listening {
         if self.room.as_ref().is_some_and(|room| room.code == code) {
             return;
         }
+        // a listener signed in nowhere has nothing to play the session on, and would sit in it
+        // hearing none of it
+        let session = self.session.read(cx);
+        if session
+            .provider_slug()
+            .filter(|_| session.client().is_some())
+            .is_none()
+        {
+            return Toasts::show(Outcome::Info, "toast-session-join-needs-provider", cx);
+        }
         // moving to another session leaves this one at once, best effort, as when the app
         // quits. A host leaving hands the session on rather than ending it for everyone, which
         // only the host's own end does.

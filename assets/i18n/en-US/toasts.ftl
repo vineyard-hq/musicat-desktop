@@ -176,6 +176,7 @@ toast-output-direct-failed = Unable to play directly on the device
 toast-output-rate-failed = Unable to switch the device's sample rate
 toast-library-pin-failed = Could not update the pin.
 toast-session-needs-provider = Sign in to a streaming service to start a session.
+toast-session-join-needs-provider = Sign in to a streaming service to join a session.
 toast-session-needs-server = Listen together is unavailable in this build.
 toast-session-not-found = No session found for that code.
 toast-session-provider = This session plays from { $name }. Sign in to { $name } to join it.
