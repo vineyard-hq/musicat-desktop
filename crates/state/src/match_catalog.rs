@@ -43,6 +43,8 @@ impl MatchCatalog {
     pub fn of(features: &Features) -> Option<Self> {
         Some(Self {
             recordings: features.get::<dyn RecordingSearch>()?,
+            // By the owner's decision, imports use SoundCloud as a fallback for matching whatever
+            // the listener's setting for SoundCloud in search says.
             uploads: features.get::<dyn UploadSearch>(),
             youtube: Host::YouTubeMusic.pace(),
             soundcloud: Host::SoundCloud.pace(),
