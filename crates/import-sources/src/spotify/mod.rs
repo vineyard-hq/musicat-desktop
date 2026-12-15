@@ -36,8 +36,6 @@ const METADATA: &str = "https://spclient.wg.spotify.com/metadata/4/track";
 const GAP: Duration = Duration::from_millis(200);
 /// Rows asked for per page of the web player's query.
 const PAGE: u32 = 100;
-/// The most rows an embed page lists.
-const EMBED_LIMIT: usize = 100;
 
 /// Reads Spotify as an anonymous web-player visitor.
 pub struct Spotify {
@@ -319,11 +317,8 @@ impl Spotify {
                 let rows = longest(got, listing.map(|listing| listing.rows), embedded);
                 // the query's rows, cut where it stopped, stay partial however many they are
                 let stopped = (queried > 0 && rows.len() == queried).then_some(why);
-                // an embed shorter than its limit is the whole list; at the limit with no stated
-                // length, nothing can tell a whole list from a cut one
-                let total = total.or_else(|| {
-                    (rows.len() < EMBED_LIMIT).then(|| u32::try_from(rows.len()).ok())?
-                });
+                // only a count the list states shows a fallback read holds all of it: an embed
+                // shorter than its limit may be a list cut short, or one the query had begun
                 if total.is_none() {
                     return Err(RetrieveError::Changed);
                 }
@@ -540,6 +535,8 @@ mod tests {
     use crate::http::tests::reply;
 
     const ID: &str = "37i9dQZF1DX4UtSsGT1Sbe";
+    /// The most rows an embed page lists.
+    const EMBED_LIMIT: usize = 100;
 
     fn fixture(name: &str) -> String {
         let path = format!("{}/fixtures/spotify/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -567,9 +564,30 @@ mod tests {
         format!("{}{}{}", &html[..start], data, &html[end..])
     }
 
+    /// The server-rendered page of the playlist, stating `total` songs or none.
+    fn page_counting(total: Option<u32>) -> String {
+        use base64::Engine as _;
+        let html = fixture("page_playlist.html");
+        let marker = r#"<script id="initialState" type="text/plain">"#;
+        let start = html.find(marker).unwrap() + marker.len();
+        let end = start + html[start..].find("</script>").unwrap();
+        let engine = base64::engine::general_purpose::STANDARD;
+        let mut state: Value =
+            serde_json::from_slice(&engine.decode(html[start..end].trim()).unwrap()).unwrap();
+        let uri = format!("spotify:playlist:{ID}");
+        state["entities"]["items"][uri]["content"]["totalCount"] = json!(total);
+        let state = engine.encode(state.to_string());
+        format!("{}{}{}", &html[..start], state, &html[end..])
+    }
+
     /// A page of the web player's query stating `total` songs, with the fixture's three rows or
     /// none, naming the page from `next` when given.
     fn query(total: u32, rows: bool, next: Option<u32>) -> Result<Reply, ()> {
+        query_counting(Some(total), rows, next)
+    }
+
+    /// Like [`query`], stating no count when `total` is `None`.
+    fn query_counting(total: Option<u32>, rows: bool, next: Option<u32>) -> Result<Reply, ()> {
         let mut answer: Value = serde_json::from_str(&fixture("pathfinder_playlist.json")).unwrap();
         let content = &mut answer["data"]["playlistV2"]["content"];
         content["totalCount"] = json!(total);
@@ -585,6 +603,15 @@ mod tests {
     fn reading(
         embedded: usize,
         page: bool,
+        pages: impl Fn(u64) -> Result<Reply, ()> + Send + Sync + 'static,
+    ) -> Spotify {
+        reading_page(embedded, page.then(|| fixture("page_playlist.html")), pages)
+    }
+
+    /// Like [`reading`], with the server-rendered page `page`, or none.
+    fn reading_page(
+        embedded: usize,
+        page: Option<String>,
         pages: impl Fn(u64) -> Result<Reply, ()> + Send + Sync + 'static,
     ) -> Spotify {
         let script = format!(
@@ -604,9 +631,9 @@ mod tests {
                 if url.contains("/embed/") {
                     return reply(200, &embed(embedded));
                 }
-                match page {
-                    true => reply(200, &fixture("page_playlist.html")),
-                    false => reply(404, ""),
+                match &page {
+                    Some(page) => reply(200, page),
+                    None => reply(404, ""),
                 }
             }),
             queries: Mutex::new(None),
@@ -661,17 +688,58 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_embed_alone_is_whole_only_below_its_limit() {
-        // neither the page nor the query can be read, so the embed is all there is
-        let spotify = reading(99, false, |_| reply(500, ""));
+    async fn an_embed_alone_is_never_whole_without_a_stated_count() {
+        // neither the page nor the query can be read, so nothing states how long the list is,
+        // below the embed's limit or at it
+        for embedded in [99, EMBED_LIMIT] {
+            let spotify = reading(embedded, false, |_| reply(500, ""));
+            let read = spotify.retrieve(&playlist()).await.err();
+            assert_eq!(read, Some(RetrieveError::Changed), "{embedded}");
+        }
+
+        // the query fails before its first page and the page states no count
+        let spotify = reading_page(99, Some(page_counting(None)), |_| reply(500, ""));
+        let read = spotify.retrieve(&playlist()).await.err();
+        assert_eq!(read, Some(RetrieveError::Changed));
+
+        // the same with a count the page states: the embed's rows are partial, out of that count
+        let spotify = reading_page(99, Some(page_counting(Some(150))), |_| reply(500, ""));
+        let read = spotify.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        assert_eq!(read.expected, Some(150));
+
+        // and whole when the embed's rows meet the count the page states
+        let spotify = reading_page(99, Some(page_counting(Some(99))), |_| reply(500, ""));
         let read = spotify.retrieve(&playlist()).await.unwrap();
         assert_eq!(read.completeness, Completeness::Whole);
         assert_eq!(read.entries.len(), 99);
+    }
 
-        // at its limit with nothing stating a count, a whole list and a cut one look the same
-        let spotify = reading(EMBED_LIMIT, false, |_| reply(500, ""));
+    #[tokio::test(start_paused = true)]
+    async fn an_embed_longer_than_a_failed_query_is_whole_only_against_a_stated_count() {
+        // the query's first page states no count, then the query fails; the embed holds more
+        let spotify = reading_page(50, Some(page_counting(None)), |offset| match offset {
+            0 => query_counting(None, true, Some(3)),
+            _ => reply(500, ""),
+        });
         let read = spotify.retrieve(&playlist()).await.err();
         assert_eq!(read, Some(RetrieveError::Changed));
+
+        // with a count stated, the embed's rows are partial short of it and whole once they meet it
+        let spotify = reading_page(50, Some(page_counting(None)), |offset| match offset {
+            0 => query(60, true, Some(3)),
+            _ => reply(500, ""),
+        });
+        let read = spotify.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        assert_eq!(read.expected, Some(60));
+        assert_eq!(read.entries.len(), 50);
+        let spotify = reading_page(50, Some(page_counting(None)), |offset| match offset {
+            0 => query(50, true, Some(3)),
+            _ => reply(500, ""),
+        });
+        let read = spotify.retrieve(&playlist()).await.unwrap();
+        assert_eq!(read.completeness, Completeness::Whole);
     }
 
     #[tokio::test(start_paused = true)]
