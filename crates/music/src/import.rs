@@ -4,6 +4,7 @@
 //! A recording here cannot be played. It is what the matcher looks for in a playable catalog,
 //! unless the source is one Musicat already plays, when `native` names the playable song.
 
+pub mod enrich;
 mod isrc;
 mod key;
 pub mod links;
