@@ -168,7 +168,7 @@ toast-downloads-cancelled = { $count ->
     [one] Shkarkimi i { $count } kënge u anulua
    *[other] Shkarkimi i { $count } këngëve u anulua
 }
-toast-settings-broken = Rregullo rreshtin { $name } të settings.json për të ruajtur ndryshimet
+toast-settings-broken = Rregullo rreshtin { $name } të settings.toml për të ruajtur ndryshimet
 toast-tray-unavailable = Nuk ka shirit sistemi ku të vendoset ikona
 toast-link-copied = Lidhja u kopjua
 toast-lyrics-copied = Tekstet u kopjuan
@@ -180,7 +180,7 @@ toast-theme-install-failed = { $name } nuk mund të instalohet
 toast-theme-delete-failed = { $name } nuk mund të fshihet
 toast-code-copied = Kodi u kopjua
 toast-settings-save-failed = Cilësimet nuk mund të ruheshin
-toast-settings-overwritten = settings.json ndryshoi në disk, kështu që ndryshimi yt i fundit nuk u ruajt
+toast-settings-overwritten = settings.toml ndryshoi në disk, kështu që ndryshimi yt i fundit nuk u ruajt
 toast-library-scanned = { $count ->
     [one] Biblioteka u skanua, u gjet një këngë
    *[other] Biblioteka u skanua, u gjetën { $count } këngë

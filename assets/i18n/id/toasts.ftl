@@ -153,7 +153,7 @@ toast-download-cancelled = Unduhan { $name } dibatalkan
 toast-downloads-cancelled = { $count ->
    *[other] Unduhan { $count } lagu dibatalkan
 }
-toast-settings-broken = Perbaiki baris { $name } di settings.json untuk menyimpan perubahan
+toast-settings-broken = Perbaiki baris { $name } di settings.toml untuk menyimpan perubahan
 toast-tray-unavailable = Tidak ada baki sistem untuk menampilkan ikon
 toast-link-copied = Tautan disalin
 toast-share-failed = Server tidak dapat membuat tautan berbagi
@@ -166,7 +166,7 @@ toast-theme-install-failed = Tidak dapat menginstal { $name }
 toast-theme-delete-failed = Tidak dapat menghapus { $name }
 toast-code-copied = Kode disalin
 toast-settings-save-failed = Pengaturan tidak dapat disimpan
-toast-settings-overwritten = settings.json berubah di disk, jadi perubahan terakhir Anda tidak disimpan
+toast-settings-overwritten = settings.toml berubah di disk, jadi perubahan terakhir Anda tidak disimpan
 toast-library-scanned = { $count ->
     [one] Koleksi dipindai, satu lagu ditemukan
    *[other] Koleksi dipindai, { $count } lagu ditemukan
