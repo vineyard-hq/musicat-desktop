@@ -551,9 +551,9 @@ mod tests {
         assert!(held_back_by_length(&wrong_length, &nearest[..1], &Policy::default()).is_none());
 
         // a clean song offered only an explicit version says so too
-        let mut clean = wrong_length.clone();
+        let mut clean = wrong_length;
         clean.explicit = Explicit::No;
-        let mut explicit = nearest.clone();
+        let mut explicit = nearest;
         explicit[1].track.explicit = true;
         let (_, doubts) = held_back_by_length(&clean, &explicit, &Policy::default()).unwrap();
         assert!(matches!(doubts.first(), Some(Doubt::Length { .. })));

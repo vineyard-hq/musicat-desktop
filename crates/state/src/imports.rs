@@ -3199,14 +3199,14 @@ mod tests {
         looked_up(&mut entries[0], &found, TrackId::clone);
         assert_eq!(entries[0].outcome, EntryOutcome::Pending);
         let pick = entries[0].pick.clone().unwrap();
-        assert_eq!(pick.name.to_string(), "Never Gonna Give You Up");
+        assert_eq!(pick.name, "Never Gonna Give You Up");
         assert_eq!(pick.artists.to_string(), "Rick Astley");
         // updating from the same file after an earlier import put the song in, which the
         // listener may since have taken out, never puts it in again
         let before = update::Before::new(
             vec![update::Kept {
                 original: playlist.entries[0].clone(),
-                pick: pick.clone(),
+                pick: pick,
                 written: true,
             }],
             TrackId::clone,
