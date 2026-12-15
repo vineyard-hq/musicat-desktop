@@ -11,11 +11,16 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use gpui::{App, Context, Entity, Task};
 use music::features::{CommentPages, Comments as Reader, GuestCatalog};
-use music::{Comment, Page, Track, TrackId};
+use music::{Comment, Track, TrackId};
 use tokio::task::AbortHandle;
 
 use crate::library::Shelf;
 use crate::{Io, Network, Playback, Reconnected, Session, SessionEvent};
+
+/// How many pages in a row may bring no comment before a listing counts as read to its end. A
+/// service can answer a page of nothing with a way on, as YouTube does, and this keeps one that
+/// never stops from being read for ever.
+const BARREN: usize = 3;
 
 /// What the panel has to show for the song playing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +89,11 @@ pub struct Comments {
     pages: Option<CommentPages>,
     /// Whether a page beyond the first is being read.
     reading: bool,
+    /// How many pages in a row added nothing to the listing. At `BARREN` the listing ends.
+    barren: usize,
+    /// Which reading of the song's comments this is. It moves on whenever what was read is let
+    /// go, so the panel tells a listing read afresh from one read on.
+    edition: usize,
     /// Whether the pinned comments are on their way.
     pinning: bool,
     /// Whether the network went away while something was on its way, so what shows is short of
@@ -147,6 +157,8 @@ impl Comments {
             listing: Listing::default(),
             pages: None,
             reading: false,
+            barren: 0,
+            edition: 0,
             pinning: false,
             stale: false,
             load: None,
@@ -162,6 +174,13 @@ impl Comments {
     /// The song the comments belong to.
     pub fn track(&self) -> Option<&TrackId> {
         self.song.as_ref()?.id.as_ref()
+    }
+
+    /// Which reading of the song's comments the panel shows. It changes whenever what was read
+    /// is let go, as on a new song, another account or the network's return, and stays while
+    /// pages are read on.
+    pub fn edition(&self) -> usize {
+        self.edition
     }
 
     /// Whether the panel shows and so wants the comments.
@@ -255,24 +274,28 @@ impl Comments {
         let held = self.track().cloned();
         self.more = Some(Read::start(
             &self.io,
-            next_page(pages),
+            filled(pages),
             move |this: &mut Self, read, cx| {
                 if this.track() != held.as_ref() {
                     return;
                 }
                 this.reading = false;
                 match read {
-                    Ok((pages, Some(Ok(page)))) => {
-                        this.listing.take(page.items);
-                        this.pages = Some(pages);
+                    // a page of comments read already, as when a listing shifts while it is
+                    // read, adds nothing, and enough of those in a row end the listing
+                    Ok(Ok((pages, items))) => {
+                        this.barren = match this.listing.take(items) {
+                            0 => this.barren + 1,
+                            _ => 0,
+                        };
+                        this.pages = pages.filter(|_| this.barren < BARREN);
                     }
                     // the listing broke on a page; what was read stays up
-                    Ok((_, Some(Err(error)))) => {
+                    Ok(Err(error)) => {
                         if let Err(reason) = crate::settled::<()>(Err(error), cx) {
                             log::warn!("comments: cannot read more: {reason}");
                         }
                     }
-                    Ok((_, None)) => {}
                     Err(error) => log::warn!("comments: the read stopped: {error}"),
                 }
                 cx.notify();
@@ -361,10 +384,8 @@ impl Comments {
                 match crate::settled(loaded, cx) {
                     Ok((pages, first)) => {
                         this.state = CommentsState::Ready;
-                        if let Some(first) = first {
-                            this.listing.take(first.items);
-                            this.pages = Some(pages);
-                        }
+                        this.listing.take(first);
+                        this.pages = pages;
                     }
                     Err(reason) => {
                         log::warn!("comments: cannot load: {reason}");
@@ -436,12 +457,11 @@ impl Comments {
                 };
                 thread.reading = false;
                 match read.map_err(anyhow::Error::from).and_then(|read| read) {
-                    Ok((pages, Some(page))) if !page.items.is_empty() => {
-                        thread.replies.extend(page.items);
-                        thread.pages = Some(pages);
+                    // the replies end where no more pages are left
+                    Ok((pages, items)) => {
+                        thread.replies.extend(items);
+                        thread.pages = pages;
                     }
-                    // the replies ended
-                    Ok(_) => {}
                     Err(error) => {
                         log::warn!("comments: cannot read replies: {error:#}");
                         // a thread that never opened asks again the next time it opens
@@ -525,6 +545,8 @@ impl Comments {
         self.listing = Listing::default();
         self.pages = None;
         self.reading = false;
+        self.barren = 0;
+        self.edition += 1;
         self.pinning = false;
         self.stale = false;
         self.load = None;
@@ -578,14 +600,16 @@ impl Listing {
 
     /// Adds a page to what was read: a reply to its thread, any other comment to the list, and
     /// the timed ones among those to the song's order as well. A comment read twice, as when a
-    /// listing shifts while it is read, is kept once.
-    fn take(&mut self, page: Vec<Comment>) {
+    /// listing shifts while it is read, is kept once. Answers how many comments were new.
+    fn take(&mut self, page: Vec<Comment>) -> usize {
+        let mut added = 0;
         for comment in page {
             match comment.parent.clone() {
                 Some(parent) => {
                     let thread = self.threads.entry(parent).or_default();
                     if thread.replies.iter().all(|held| held.id != comment.id) {
                         thread.replies.push(comment);
+                        added += 1;
                     }
                 }
                 None if self.comments.iter().any(|held| held.id == comment.id) => {}
@@ -594,11 +618,13 @@ impl Listing {
                         self.timed.push(comment.clone());
                     }
                     self.comments.push(comment);
+                    added += 1;
                 }
             }
         }
         self.timed
             .sort_by_key(|comment| comment.at.unwrap_or(Duration::ZERO));
+        added
     }
 
     /// Takes the comments the service pins along the song, in the song's order.
@@ -608,22 +634,27 @@ impl Listing {
     }
 }
 
-/// The first page of `song`'s comments, and the listing to read the rest from.
-async fn first_page(
-    reader: Arc<dyn Reader>,
-    song: Track,
-) -> anyhow::Result<(CommentPages, Option<Page<Comment>>)> {
-    let mut pages = reader.comments(&song).await?;
-    let first = pages.next().await.transpose()?;
-    Ok((pages, first))
+/// What one read of a listing brought: the comments of the next page that holds any, and the
+/// listing to read on from, which is gone once it ended.
+type Filled = (Option<CommentPages>, Vec<Comment>);
+
+/// The first page of `song`'s comments that holds any, and the listing to read the rest from.
+async fn first_page(reader: Arc<dyn Reader>, song: Track) -> anyhow::Result<Filled> {
+    filled(reader.comments(&song).await?).await
 }
 
-/// The next page of a listing, handed back with the listing.
-async fn next_page(
-    mut pages: CommentPages,
-) -> (CommentPages, Option<anyhow::Result<Page<Comment>>>) {
-    let page = pages.next().await;
-    (pages, page)
+/// Reads `pages` on to the next page that holds comments. A page of none reads the one after
+/// it, up to `BARREN` of them in a row, after which the listing counts as ended.
+async fn filled(mut pages: CommentPages) -> anyhow::Result<Filled> {
+    for _ in 0..BARREN {
+        match pages.next().await.transpose()? {
+            None => return Ok((None, Vec::new())),
+            Some(page) if page.items.is_empty() => {}
+            Some(page) => return Ok((Some(pages), page.items)),
+        }
+    }
+    log::debug!("comments: {BARREN} pages in a row held nothing, so the listing ends");
+    Ok((None, Vec::new()))
 }
 
 /// A page of replies to a comment on `song`: the next of `pages`, or else the first of those
@@ -633,14 +664,13 @@ async fn replies_page(
     song: Track,
     pages: Option<CommentPages>,
     from: Option<String>,
-) -> anyhow::Result<(CommentPages, Option<Page<Comment>>)> {
-    let mut pages = match (pages, from) {
+) -> anyhow::Result<Filled> {
+    let pages = match (pages, from) {
         (Some(pages), _) => pages,
         (None, Some(from)) => reader.comment_replies(&song, &from).await?,
         (None, None) => anyhow::bail!("no replies to read"),
     };
-    let page = pages.next().await.transpose()?;
-    Ok((pages, page))
+    filled(pages).await
 }
 
 #[cfg(test)]
@@ -649,6 +679,7 @@ mod tests {
     use std::time::Instant;
 
     use async_trait::async_trait;
+    use music::Page;
 
     use super::*;
 
@@ -803,10 +834,10 @@ mod tests {
             .block_on(io.spawn(first_page(reader, song())))
             .unwrap()
             .unwrap();
-        assert_eq!(first.unwrap().items.len(), 1);
+        assert_eq!(first.len(), 1);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(marks.asked.load(SeqCst), 1, "no page is read ahead");
-        let started = read(&io, next_page(pages));
+        let started = read(&io, filled(pages.unwrap()));
         stops_on_drop(&io, &marks, 2, started);
     }
 
@@ -888,6 +919,70 @@ mod tests {
         assert_eq!(listing.comments.len(), 1);
         assert_eq!(listing.timed().len(), 1);
         assert_eq!(listing.replies("a").len(), 1);
+    }
+
+    /// A listing that answers `pages` in turn and then, when `endless`, empty pages for ever,
+    /// counting each page it was asked for.
+    fn scripted(pages: Vec<Vec<Comment>>, endless: bool, asked: Arc<AtomicUsize>) -> CommentPages {
+        let mut pages = pages.into_iter();
+        futures::stream::poll_fn(move |_| {
+            asked.fetch_add(1, SeqCst);
+            let items = match (pages.next(), endless) {
+                (Some(items), _) => items,
+                (None, true) => Vec::new(),
+                (None, false) => return std::task::Poll::Ready(None),
+            };
+            std::task::Poll::Ready(Some(Ok(Page { total: None, items })))
+        })
+        .boxed()
+    }
+
+    #[test]
+    fn empty_pages_with_a_way_on_read_on_to_the_comments() {
+        let io = Io::new().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let pages = scripted(
+            vec![Vec::new(), Vec::new(), vec![said("a", None, None)]],
+            false,
+            asked.clone(),
+        );
+        let (rest, items) = io.handle().block_on(filled(pages)).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(
+            rest.is_some(),
+            "the listing reads on past the comments found"
+        );
+        assert_eq!(asked.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn a_listing_of_nothing_but_empty_pages_ends() {
+        let io = Io::new().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let pages = scripted(Vec::new(), true, asked.clone());
+        let (rest, items) = io.handle().block_on(filled(pages)).unwrap();
+        assert!(items.is_empty());
+        assert!(
+            rest.is_none(),
+            "an endless run of empty pages ends the listing"
+        );
+        assert_eq!(asked.load(SeqCst), BARREN);
+
+        // a listing that runs out on an empty page ends there
+        let asked = Arc::new(AtomicUsize::new(0));
+        let pages = scripted(vec![Vec::new()], false, asked.clone());
+        let (rest, items) = io.handle().block_on(filled(pages)).unwrap();
+        assert!(items.is_empty() && rest.is_none());
+        assert_eq!(asked.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn a_page_read_again_adds_nothing() {
+        let mut listing = Listing::default();
+        let page = || vec![said("a", Some(5), None), said("r", None, Some("a"))];
+        assert_eq!(listing.take(page()), 2);
+        assert_eq!(listing.take(page()), 0);
+        assert_eq!(listing.take(vec![said("b", None, None)]), 1);
     }
 
     #[test]

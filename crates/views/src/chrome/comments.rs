@@ -140,7 +140,8 @@ impl Render for Comments {
             CommentsState::Idle => Some(t!("comments-nothing")),
             CommentsState::Unsupported => Some(t!("comments-unsupported")),
             CommentsState::Failed(_) => Some(t!("comments-failed")),
-            CommentsState::Ready if empty => Some(t!("comments-empty")),
+            // a listing with pages left stays up, so it reads on to the comments they hold
+            CommentsState::Ready if empty && !thread.has_more() => Some(t!("comments-empty")),
             CommentsState::Loading | CommentsState::Ready => None,
         };
         let content = match (vacancy, &state) {
@@ -202,8 +203,10 @@ struct CommentList {
     playback: Entity<Playback>,
     /// The rows: one for each comment with its replies, then the foot of the list.
     rows: ListState,
-    /// The song the list shows, so a new one starts at the top.
+    /// The song the list shows, and which reading of its comments, so a new one starts at the
+    /// top.
     track: Option<TrackId>,
+    edition: usize,
     /// The comments the rows hold, by id, so only what changed is laid out again.
     ids: Vec<String>,
     /// The comment to scroll into view on the next frame.
@@ -239,6 +242,7 @@ impl CommentList {
             playback: Musicat::global(cx).playback.clone(),
             rows,
             track: None,
+            edition: 0,
             ids: Vec::new(),
             revealing: None,
             lit: None,
@@ -251,19 +255,21 @@ impl CommentList {
         list
     }
 
-    /// Brings the rows in line with the comments read: a new song starts over at the top, and
-    /// otherwise only the rows that changed are laid out again, so a page read later leaves the
-    /// rest where they stand and the listener's scroll with them.
+    /// Brings the rows in line with the comments read: a new song, or the same one read afresh
+    /// as for another account, starts over at the top, and otherwise only the rows that changed
+    /// are laid out again, so a page read later leaves the rest where they stand and the
+    /// listener's scroll with them.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let thread = Musicat::global(cx).comments.read(cx);
         let track = thread.track().cloned();
+        let edition = thread.edition();
         let ids: Vec<String> = thread
             .comments()
             .iter()
             .map(|comment| comment.id.clone())
             .collect();
-        if track != self.track {
-            // a comment a pop asked for on the song before is nowhere in this one
+        if track != self.track || edition != self.edition {
+            // a comment a pop asked for on the listing before is nowhere in this one
             self.revealing = None;
             self.lit = None;
             self.unfolded.clear();
@@ -273,6 +279,7 @@ impl CommentList {
             self.rows.splice(range, count);
         }
         self.track = track;
+        self.edition = edition;
         self.ids = ids;
     }
 
@@ -334,11 +341,13 @@ impl CommentList {
         1. - ease_out_cubic(dimming.as_secs_f32() / DIM.as_secs_f32())
     }
 
-    /// Asks for the next page once the listener scrolled within `AHEAD` comments of the end,
-    /// which a short listing that fits without scrolling always is, so it finds out it has
-    /// nothing more.
+    /// Asks for the next page once the listener scrolled within `AHEAD` comments of the end, or
+    /// once the foot of the list shows, as it does when every comment read fits in a tall panel
+    /// without scrolling. The state reads one page at a time and stops at the listing's end.
     fn read_ahead(&self, cx: &mut Context<Self>) {
-        if !reads_ahead(self.rows.logical_scroll_top().item_ix, self.ids.len()) {
+        let near = reads_ahead(self.rows.logical_scroll_top().item_ix, self.ids.len());
+        let foot = self.rows.bounds_for_item(self.ids.len());
+        if !(near || in_sight(foot, self.rows.viewport_bounds())) {
             return;
         }
         let thread = Musicat::global(cx).comments.clone();
@@ -893,9 +902,10 @@ enum Step {
 /// the song pops up the same ones. It knows nothing of drawing.
 #[derive(Default)]
 struct Cue {
-    /// The song and the position the last check saw.
+    /// The song, the position and how many seeks playback had taken at the last check.
     track: Option<TrackId>,
     last: Duration,
+    seeks: u64,
     /// The moment the listener played the song from by pressing a comment's, and when, while
     /// the seek is on its way there. The pops of that moment are up already.
     landing: Option<(Duration, Instant)>,
@@ -949,8 +959,11 @@ impl Cue {
         track: Option<&TrackId>,
         timed: &[Comment],
         comment: Comment,
+        seeks: u64,
         now: Instant,
     ) -> Vec<Comment> {
+        // the seek to the comment's moment is this press's own
+        self.seeks = seeks;
         // the runs of the last song are none of this one's
         if track != self.track.as_ref() {
             self.track = track.cloned();
@@ -975,14 +988,17 @@ impl Cue {
         shown
     }
 
-    /// What playback did since the last check, now at `position` of `track`.
+    /// What playback did since the last check, now at `position` of `track` with `seeks` seeks
+    /// taken. A seek taken since passes no comment, however short it was.
     fn step(
         &mut self,
         track: Option<&TrackId>,
         timed: &[Comment],
         position: Duration,
+        seeks: u64,
         now: Instant,
     ) -> Step {
+        let sought = std::mem::replace(&mut self.seeks, seeks) != seeks;
         if track != self.track.as_ref() {
             self.track = track.cloned();
             self.last = position;
@@ -1000,6 +1016,8 @@ impl Cue {
                 }
                 Step::Still
             }
+            // a seek leaves where playback was, and its comments go with it
+            None if sought => Step::Jumped,
             None => match (
                 position.checked_sub(self.last),
                 self.last.checked_sub(position),
@@ -1083,9 +1101,10 @@ impl Pops {
         }
         let now = Instant::now();
         let thread = Musicat::global(cx).comments.read(cx);
+        let seeks = Musicat::global(cx).playback.read(cx).seeks();
         let shown = self
             .cue
-            .pressed(thread.track(), thread.timed(), comment, now);
+            .pressed(thread.track(), thread.timed(), comment, seeks, now);
         self.stack.pops.clear();
         for comment in shown {
             self.stack.put_up(comment, now);
@@ -1177,10 +1196,15 @@ impl Pops {
             }
             return;
         }
-        let position = musicat.playback.read(cx).live_position();
+        // the comments follow the song the panel shows, on another device while one is steered
+        let playback = musicat.playback.read(cx);
+        let (position, seeks) = (playback.shown_live_position(cx), playback.seeks());
         let now = Instant::now();
         let mut changed = false;
-        match self.cue.step(thread.track(), thread.timed(), position, now) {
+        match self
+            .cue
+            .step(thread.track(), thread.timed(), position, seeks, now)
+        {
             Step::Changed => {
                 self.stack.pops.clear();
                 cx.notify();
@@ -1270,6 +1294,10 @@ impl Render for Pops {
                                 .opacity(opacity)
                                 .cursor_pointer()
                                 .hover(|style| style.border_color(theme.muted_foreground))
+                                // Tab reaches it, and Enter or Space finds it in the list
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|style| style.border_color(theme.primary))
                                 .on_click(cx.listener(move |this, _, _, cx| this.reveal(key, cx))),
                         ),
                     ),
@@ -1327,6 +1355,12 @@ fn room(tall: Pixels, under: Pixels, below: Pixels) -> Pixels {
 /// Whether a list scrolled to `top` is near enough its last of `len` comments to read on.
 fn reads_ahead(top: usize, len: usize) -> bool {
     top + AHEAD >= len
+}
+
+/// Whether a row laid out at `row` shows in a list laid out at `viewport`. A row not laid out
+/// yet, as one far past the end of what shows, does not.
+fn in_sight(row: Option<Bounds<Pixels>>, viewport: Bounds<Pixels>) -> bool {
+    row.is_some_and(|row| row.top() < viewport.bottom() && row.bottom() > viewport.top())
 }
 
 /// The rows to lay out again when the comments the rows hold go from `held` to `ids`: the
@@ -1527,33 +1561,33 @@ mod tests {
         let mut cue = Cue::default();
         let now = Instant::now();
         assert_eq!(
-            cue.step(Some(&track), &listing, secs(9.), now),
+            cue.step(Some(&track), &listing, secs(9.), 0, now),
             Step::Changed
         );
         assert_eq!(
-            cue.step(Some(&track), &listing, secs(9.5), now),
+            cue.step(Some(&track), &listing, secs(9.5), 0, now),
             Step::Still
         );
         // one run starts at a and takes in b, which comes up with it
-        match cue.step(Some(&track), &listing, secs(10.2), now) {
+        match cue.step(Some(&track), &listing, secs(10.2), 0, now) {
             Step::Passed(passed) => assert_eq!(ids(&passed), ["a", "b"]),
             other => panic!("expected a pass, got {other:?}"),
         }
         // passing b alone starts no run of its own
         assert_eq!(
-            cue.step(Some(&track), &listing, secs(11.2), now),
+            cue.step(Some(&track), &listing, secs(11.2), 0, now),
             Step::Still
         );
         // a settling report a little behind passes nothing again
         assert_eq!(
-            cue.step(Some(&track), &listing, secs(10.9), now),
+            cue.step(Some(&track), &listing, secs(10.9), 0, now),
             Step::Still
         );
         let mut at = 10.9;
         let mut passed = Vec::new();
         while at < 31.5 {
             at += 1.;
-            if let Step::Passed(comments) = cue.step(Some(&track), &listing, secs(at), now) {
+            if let Step::Passed(comments) = cue.step(Some(&track), &listing, secs(at), 0, now) {
                 passed.extend(comments);
             }
         }
@@ -1566,19 +1600,86 @@ mod tests {
         let track = song("1");
         let mut cue = Cue::default();
         let now = Instant::now();
-        cue.step(Some(&track), &listing, secs(5.), now);
+        cue.step(Some(&track), &listing, secs(5.), 0, now);
         // forwards past a
         assert_eq!(
-            cue.step(Some(&track), &listing, secs(39.), now),
+            cue.step(Some(&track), &listing, secs(39.), 0, now),
             Step::Jumped
         );
         // and back to the start
         assert_eq!(
-            cue.step(Some(&track), &listing, secs(1.), now),
+            cue.step(Some(&track), &listing, secs(1.), 0, now),
             Step::Jumped
         );
         // play then carries on from where the seek landed
-        assert_eq!(cue.step(Some(&track), &listing, secs(2.), now), Step::Still);
+        assert_eq!(
+            cue.step(Some(&track), &listing, secs(2.), 0, now),
+            Step::Still
+        );
+    }
+
+    #[test]
+    fn a_short_seek_passes_nothing() {
+        let listing = [timed("a", 10), timed("b", 20)];
+        let track = song("1");
+        let mut cue = Cue::default();
+        let now = Instant::now();
+        cue.step(Some(&track), &listing, secs(9.2), 0, now);
+        // the timeline moves on a second, past a, by a seek rather than by playing
+        assert_eq!(
+            cue.step(Some(&track), &listing, secs(10.2), 1, now),
+            Step::Jumped
+        );
+        // and play carries on from there, popping up what it reaches
+        assert_eq!(
+            cue.step(Some(&track), &listing, secs(11.), 1, now),
+            Step::Still
+        );
+        match cue.step(Some(&track), &listing, secs(20.1), 1, now) {
+            Step::Jumped => {}
+            other => panic!("a long move is a jump, got {other:?}"),
+        }
+        cue.step(Some(&track), &listing, secs(19.5), 1, now);
+        cue.step(Some(&track), &listing, secs(19.9), 1, now);
+        match cue.step(Some(&track), &listing, secs(20.3), 1, now) {
+            Step::Passed(passed) => assert_eq!(ids(&passed), ["b"]),
+            other => panic!("expected a pass, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pressed_moment_is_not_taken_for_a_seek_away() {
+        let listing = [timed("a", 10), timed("b", 40)];
+        let track = song("1");
+        let mut cue = Cue::default();
+        let now = Instant::now();
+        cue.step(Some(&track), &listing, secs(1.), 0, now);
+        // pressing a's moment seeks there first, and the pops it put up stay
+        cue.pressed(Some(&track), &listing, listing[0].clone(), 1, now);
+        assert_eq!(
+            cue.step(Some(&track), &listing, secs(10.), 1, now),
+            Step::Still
+        );
+    }
+
+    #[test]
+    fn the_foot_in_sight_reads_on() {
+        let viewport = Bounds::new(
+            gpui::point(px(0.), px(100.)),
+            gpui::size(px(300.), px(800.)),
+        );
+        let row = |top: f32| {
+            Some(Bounds::new(
+                gpui::point(px(0.), px(top)),
+                gpui::size(px(300.), px(40.)),
+            ))
+        };
+        // a tall panel showing every comment read and the foot under them
+        assert!(in_sight(row(600.), viewport));
+        // the foot laid out ahead, past the panel's bottom
+        assert!(!in_sight(row(950.), viewport));
+        // or not laid out at all
+        assert!(!in_sight(None, viewport));
     }
 
     #[test]
@@ -1587,16 +1688,16 @@ mod tests {
         let second = [timed("z", 3)];
         let mut cue = Cue::default();
         let now = Instant::now();
-        cue.step(Some(&song("1")), &first, secs(9.5), now);
+        cue.step(Some(&song("1")), &first, secs(9.5), 0, now);
         assert_eq!(
-            cue.step(Some(&song("2")), &second, secs(2.5), now),
+            cue.step(Some(&song("2")), &second, secs(2.5), 0, now),
             Step::Changed
         );
-        match cue.step(Some(&song("2")), &second, secs(3.2), now) {
+        match cue.step(Some(&song("2")), &second, secs(3.2), 0, now) {
             Step::Passed(passed) => assert_eq!(ids(&passed), ["z"]),
             other => panic!("expected a pass, got {other:?}"),
         }
-        assert_eq!(cue.step(None, &[], Duration::ZERO, now), Step::Changed);
+        assert_eq!(cue.step(None, &[], Duration::ZERO, 0, now), Step::Changed);
     }
 
     #[test]
@@ -1605,22 +1706,25 @@ mod tests {
         let track = song("1");
         let mut cue = Cue::default();
         let now = Instant::now();
-        cue.step(Some(&track), &listing, secs(1.), now);
-        let shown = cue.pressed(Some(&track), &listing, listing[1].clone(), now);
+        cue.step(Some(&track), &listing, secs(1.), 0, now);
+        let shown = cue.pressed(Some(&track), &listing, listing[1].clone(), 0, now);
         assert_eq!(ids(&shown), ["a", "b"]);
         // playback still reports where it was until the seek lands
         assert_eq!(
-            cue.step(Some(&track), &listing, secs(1.1), now),
+            cue.step(Some(&track), &listing, secs(1.1), 0, now),
             Step::Still
         );
         assert_eq!(
-            cue.step(Some(&track), &listing, secs(11.), now),
+            cue.step(Some(&track), &listing, secs(11.), 0, now),
             Step::Still
         );
         assert_eq!(cue.landing, None);
         // a comment outside the listing still comes up alone
         let lone = timed("x", 70);
-        assert_eq!(ids(&cue.pressed(Some(&track), &listing, lone, now)), ["x"]);
+        assert_eq!(
+            ids(&cue.pressed(Some(&track), &listing, lone, 0, now)),
+            ["x"]
+        );
     }
 
     #[test]
