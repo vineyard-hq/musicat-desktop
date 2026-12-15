@@ -32,6 +32,9 @@
 //! player's deadline, or when the stream ends before it, or the first usable one after it. That
 //! shown sheet is locked, and compared with the best of the whole stream. A finished stream
 //! that shows nothing but confirms an instrumental counts as instrumental.
+//!
+//! Both replays exclude only missing and interrupted recordings. Failed and timed out streams
+//! keep their earlier arrivals but have no known finish time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -39,6 +42,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use lyrics::Grade;
 use music::lyrics_wire::{Event, Request, SOURCES, answers};
 use music::{Lyrics, LyricsHit, LyricsQuery};
 use rusqlite::{Connection, OptionalExtension as _, params};
@@ -75,11 +79,14 @@ struct Entry {
     query: LyricsQuery,
 }
 
-/// How a track's recording ended. `Partial` is one a run was interrupted in.
+/// How a track's recording ended. `Partial` is one a run was interrupted in. `Unanswered` is
+/// never stored: it is a finished stream whose replies kept for this replay answer nothing, as
+/// when `--core-only` drops the only optional source that found a sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
     Partial,
     Done,
+    Unanswered,
     Timeout,
     Failed,
 }
@@ -91,7 +98,7 @@ struct Recorded {
     events: Vec<(u64, &'static str, Vec<LyricsHit>)>,
 }
 
-/// The kind of sheet a hit carries, worst first.
+/// The timing shown on a sheet, independent of how closely it matches the recording.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Tier {
     None,
@@ -125,13 +132,12 @@ struct Lock {
     reason: Reason,
 }
 
-type Pick = (&'static str, Tier, bool);
+type Pick = (&'static str, Tier, Grade);
 
 /// One replayed track.
 struct Forecast {
     key: String,
     title: String,
-    complete: bool,
     first_ms: Option<u64>,
     done_ms: Option<u64>,
     lock: Option<Lock>,
@@ -216,6 +222,7 @@ impl Status {
         match self {
             Self::Partial => "partial",
             Self::Done => "done",
+            Self::Unanswered => "unanswered",
             Self::Timeout => "timeout",
             Self::Failed => "failed",
         }
@@ -407,7 +414,7 @@ fn recorded(db: &Connection, key: &str, retry: bool) -> Result<bool> {
                     .with_context(|| format!("cannot read the recording of {key}"))?
                     .is_some_and(|recorded| recorded.status == Status::Done)
         }
-        Some(Status::Timeout | Status::Failed) => !retry,
+        Some(Status::Timeout | Status::Failed | Status::Unanswered) => !retry,
         Some(Status::Partial) | None => false,
     })
 }
@@ -548,7 +555,8 @@ fn events_of(db: &Connection, key: &str) -> Result<usize> {
 
 /// A track's recording, with `core_only` leaving out the optional sources. Replies from a
 /// source this build does not know are skipped. A finished stream whose kept replies do not
-/// answer the lookup reads as failed, as Desktop would have reported it.
+/// answer the lookup reads as unanswered, with no finish time, since Desktop would have
+/// reported it as failed.
 fn load(db: &Connection, key: &str, core_only: bool) -> Result<Option<Recorded>> {
     let Some((status, done_ms)) = db
         .query_row(
@@ -592,7 +600,7 @@ fn load(db: &Connection, key: &str, core_only: bool) -> Result<Option<Recorded>>
     let mut done_ms = done_ms.map(|ms| ms as u64);
     if status == Status::Done {
         if !answered {
-            status = Status::Failed;
+            status = Status::Unanswered;
             done_ms = None;
         } else if core_only && seen.len() == SOURCES.len() {
             // With no missing core responses, completion needn't wait for an extra source.
@@ -630,10 +638,9 @@ fn replay(
             continue;
         };
         *statuses.entry(recorded.status.name()).or_default() += 1;
-        if matches!(recorded.status, Status::Partial | Status::Failed) {
+        let Some(forecast) = recorded.replay(entry, deadline) else {
             continue;
-        }
-        let forecast = forecast(entry, recorded, deadline);
+        };
         if verbose {
             print_track(&forecast);
         }
@@ -644,6 +651,14 @@ fn replay(
     }
     report(&forecasts, entries.len(), missing, &statuses, deadline);
     Ok(())
+}
+
+impl Recorded {
+    /// Exclude interrupted recordings in both arms. A failed lookup still counts, with
+    /// any useful replies that arrived before the failure.
+    fn replay(self, entry: &Entry, deadline: u64) -> Option<Forecast> {
+        (self.status != Status::Partial).then(|| forecast(entry, self, deadline))
+    }
 }
 
 /// Replays one track's arrivals as the player would see them.
@@ -679,15 +694,16 @@ fn forecast(entry: &Entry, recorded: Recorded, deadline: u64) -> Forecast {
         (
             hit.source,
             Tier::of(query, Some(hit)),
-            lyrics::excellent(query, hit),
+            lyrics::automatic_grade(query, hit),
         )
     };
+    // Showing nothing is not a pick, so a track that failed or found nothing is never the same.
     let same = match (&locked, best) {
         (Some(locked), Some(best)) => locked.source == best.source && locked.lyrics == best.lyrics,
-        (None, None) => true,
         _ => false,
     };
-    let full = Tier::of(query, best);
+    let grade = |hit: &LyricsHit| lyrics::automatic_grade(query, hit);
+    let full = best.map(grade);
     let gains = sources
         .iter()
         .copied()
@@ -697,17 +713,16 @@ fn forecast(entry: &Entry, recorded: Recorded, deadline: u64) -> Forecast {
                 .filter(|hit| hit.source != *source)
                 .cloned()
                 .collect();
-            Tier::of(
-                query,
-                lyrics::rank_with_priority(query, without, &[], true).first(),
-            ) < full
+            lyrics::rank_with_priority(query, without, &[], true)
+                .first()
+                .map(grade)
+                < full
         })
         .collect();
 
     Forecast {
         key: entry.key.clone(),
         title: format!("{} — {}", query.title, query.artist),
-        complete: recorded.status == Status::Done,
         first_ms: points.first().map(|point| point.ms),
         done_ms: recorded.done_ms,
         lock,
@@ -767,11 +782,11 @@ fn lock(points: &[Point], done: Option<u64>, deadline: u64) -> Option<Lock> {
 }
 
 fn print_track(forecast: &Forecast) {
-    let shown = |value: Option<(&str, Tier, bool)>| match value {
-        Some((source, tier, excellent)) => format!(
+    let shown = |value: Option<Pick>| match value {
+        Some((source, tier, grade)) => format!(
             "{source}/{}{}",
             tier.name(),
-            match excellent {
+            match grade == Grade::Excellent {
                 true => "*",
                 false => "",
             }
@@ -818,11 +833,6 @@ fn report(
     if replayed == 0 {
         return;
     }
-    let incomplete = forecasts.iter().filter(|f| !f.complete).count();
-    if incomplete > 0 {
-        println!("{incomplete} timed out before done; their done time is unknown");
-    }
-
     let times = |pick: &dyn Fn(&Forecast) -> Option<u64>| {
         let mut values: Vec<u64> = forecasts.iter().filter_map(pick).collect();
         values.sort_unstable();
@@ -884,7 +894,7 @@ fn report(
     let excellent = |pick: fn(&Forecast) -> Option<Pick>| {
         forecasts
             .iter()
-            .filter(|f| pick(f).is_some_and(|(_, _, excellent)| excellent))
+            .filter(|f| pick(f).is_some_and(|(_, _, grade)| grade == Grade::Excellent))
             .count()
     };
     println!(
@@ -894,15 +904,14 @@ fn report(
         excellent(|f| f.best)
     );
     let same = forecasts.iter().filter(|f| f.same).count();
+    let displayed = forecasts.iter().filter(|f| f.locked.is_some()).count();
     let worse = forecasts
         .iter()
-        .filter(|f| {
-            f.locked.map(|(_, tier, excellent)| (tier, excellent))
-                < f.best.map(|(_, tier, excellent)| (tier, excellent))
-        })
+        .filter(|f| f.locked.map(|(_, _, grade)| grade) < f.best.map(|(_, _, grade)| grade))
         .count();
     println!(
-        "locked is the final pick for {same} ({}), a lower grade than final for {worse} ({})",
+        "locked is the final pick for {same} ({}, {displayed} displayed), a lower grade than \
+         final for {worse} ({})",
         percent(same, replayed),
         percent(worse, replayed)
     );
@@ -1095,7 +1104,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             load(&db, "k", false).unwrap().unwrap().status,
-            Status::Failed
+            Status::Unanswered
         );
         for (index, source) in SOURCES.iter().enumerate() {
             let index = index as i64;
@@ -1183,7 +1192,10 @@ mod tests {
         event(&db, "k", 0, 300, "QQ Music", &reply("QQ Music", false));
         event(&db, "k", 1, 400, "Kuwo", &reply("Kuwo", false));
         let recorded = load(&db, "k", false).unwrap().unwrap();
-        assert_eq!((recorded.status, recorded.done_ms), (Status::Failed, None));
+        assert_eq!(
+            (recorded.status, recorded.done_ms),
+            (Status::Unanswered, None)
+        );
         assert!(super::recorded(&db, "k", false).unwrap());
         assert!(!super::recorded(&db, "k", true).unwrap());
         done(&db, "fine", 900);
@@ -1201,7 +1213,23 @@ mod tests {
         assert_eq!((all.status, all.done_ms), (Status::Done, Some(900)));
         assert_eq!(all.events.len(), 2);
         let core = load(&db, "k", true).unwrap().unwrap();
-        assert_eq!((core.status, core.events.len()), (Status::Failed, 0));
+        assert_eq!((core.status, core.events.len()), (Status::Unanswered, 0));
+        let entry = Entry {
+            key: "k".to_owned(),
+            query: LyricsQuery {
+                title: "Song".to_owned(),
+                artist: "Band".to_owned(),
+                ..LyricsQuery::default()
+            },
+        };
+        let shown = all.replay(&entry, DEADLINE_MS).unwrap();
+        assert_eq!(shown.locked.map(|pick| pick.0), Some("QQ Music"));
+        let missed = core.replay(&entry, DEADLINE_MS).unwrap();
+        assert!(!missed.same);
+        assert_eq!(
+            (missed.lock, missed.best, missed.done_ms),
+            (None, None, None)
+        );
     }
 
     #[test]
