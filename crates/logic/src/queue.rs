@@ -1056,9 +1056,12 @@ impl<O: Clone + PartialEq> Order<O> {
         }
         // what the save left out of the history is no edit of the listener's, unlike what was
         // already missing from it when it was saved; a queue saved without saying is taken as
-        // it comes back, so a row deleted from it later still counts
+        // it comes back, so a row deleted from it later still counts, and one that comes back
+        // with no history had nothing cut from it
+        let heard = self.heard().next().is_some();
         self.dropped = Some(match resume.history_kept {
             Some(false) => 0,
+            None if !heard => 0,
             Some(true) | None => self.history_gap().unwrap_or(0),
         });
         self.replaced = self.replaced.wrapping_add(1);
@@ -3361,6 +3364,13 @@ mod tests {
         assert_eq!(order.current().map(|t| t.name.as_str()), Some("manual"));
         assert!(order.upcoming().map(|t| t.name.as_str()).eq(["c"]));
         assert!(order.reordered());
+
+        // a save from before the history's cut was recorded still offers Reset
+        let mut resume = order.record("test").unwrap();
+        resume.history_kept = None;
+        let mut revived = super::Order::new(false);
+        revived.revive(resume);
+        assert!(revived.reordered());
     }
 
     #[test]
