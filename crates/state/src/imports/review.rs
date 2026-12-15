@@ -505,7 +505,6 @@ impl Imports {
                 })
                 .ok();
             })
-            .lasting()
     }
 
     /// Reads the section again once an import into `playlist` ended, when its page is open.

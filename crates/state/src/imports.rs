@@ -1445,6 +1445,13 @@ impl Failure {
         }
     }
 
+    /// Whether trying again later may get past it: a service that answered in a way Musicat
+    /// could not read or kept asking it to wait. A list that is gone or private, an empty one,
+    /// a deleted playlist or an account that refused it fail the same way again.
+    fn passing(self) -> bool {
+        matches!(self, Self::Changed | Self::Busy)
+    }
+
     /// The Fluent key of the line that says why.
     fn note(self) -> &'static str {
         match self {
@@ -2784,14 +2791,12 @@ fn ended_toast(job: &Job) -> Toast {
                     false => "toast-import-partial-cut",
                 }),
             }
-            .lasting()
         }
         // a full playlist is said plainly, since trying again would not help
         _ if counts.full > 0 => Toast::new(outcome, "toast-import-full")
             .name(job.name.clone())
             .count(counts.full as usize)
-            .note("toast-import-full-note")
-            .lasting(),
+            .note("toast-import-full-note"),
         _ if job.refresh => {
             let new = songs.saturating_sub(carried);
             let note = match added == new {
@@ -2820,10 +2825,10 @@ fn ended_toast(job: &Job) -> Toast {
     // every ending names the list's repeats, kept once, so no difference from the list's
     // length goes unexplained
     let toast = toast.number("repeats", counts.repeats as usize);
-    // anything short of done stays on screen until the listener has seen it
-    let toast = match outcome {
-        Outcome::Done => toast,
-        _ => toast.lasting(),
+    // only an ending that leaves the listener something to do stays until dismissed
+    let toast = match stays(job) {
+        true => toast.lasting(),
+        false => toast,
     };
     match job.created && job.phase != Phase::Failed {
         true => toast.open(
@@ -2831,6 +2836,31 @@ fn ended_toast(job: &Job) -> Toast {
             Target::Playlist(ItemId::provider(&job.playlist).as_str().to_owned().into()),
         ),
         false => toast,
+    }
+}
+
+/// Whether the toast that says how `job` ended stays until the listener dismisses it, which
+/// only an ending that leaves something to do does: songs to review, a list read only in part,
+/// a full playlist, or a failure that trying again later may get past. A stop, a complete
+/// import and an update with nothing to review close by themselves.
+fn stays(job: &Job) -> bool {
+    let counts = &job.counts;
+    match job.phase {
+        Phase::Failed => job.failure.is_none_or(Failure::passing),
+        Phase::Stopped => false,
+        _ => {
+            (job.created && review::left_out(counts) > 0)
+                || counts.full > 0
+                || !matches!(
+                    job.completeness,
+                    Completeness::Whole
+                        | Completeness::Unknown
+                        | Completeness::Partial {
+                            why: Shortfall::Rows { .. },
+                            ..
+                        }
+                )
+        }
     }
 }
 
@@ -3321,6 +3351,65 @@ mod tests {
         // a new import of the same songs says how many it added
         update.refresh = false;
         assert_eq!(ended_toast(&update).key.as_ref(), "toast-import-done");
+    }
+
+    #[test]
+    fn only_an_ending_with_something_to_do_stays_until_dismissed() {
+        let mut ended = job(1, "one");
+        ended.created = true;
+        ended.phase = Phase::Done;
+        ended.completeness = Completeness::Whole;
+        ended.counts.entries = 3;
+        ended.counts.written = 3;
+        // a complete import closes by itself, a fresh one or an update alike
+        assert!(!stays(&ended));
+        ended.refresh = true;
+        assert!(!stays(&ended));
+        // an update with songs to review stays
+        ended.counts.unresolved = 1;
+        assert!(stays(&ended));
+        ended.refresh = false;
+        assert!(stays(&ended));
+        // a stop closes by itself, even with songs left for the listener
+        ended.phase = Phase::Stopped;
+        assert!(!stays(&ended));
+        ended.phase = Phase::Done;
+        ended.counts.unresolved = 0;
+        // a full playlist stays
+        ended.counts.full = 2;
+        assert!(stays(&ended));
+        ended.counts.full = 0;
+        // a list read only in part stays, a file whose unreadable rows the card named does not
+        ended.completeness = Completeness::Partial {
+            read: 3,
+            expected: Some(10),
+            why: Shortfall::PageFailed,
+        };
+        assert!(stays(&ended));
+        ended.completeness = Completeness::Partial {
+            read: 3,
+            expected: None,
+            why: Shortfall::Rows {
+                unreadable: 1,
+                local: 0,
+            },
+        };
+        assert!(!stays(&ended));
+        // a failure stays only while trying again later may get past it
+        ended.phase = Phase::Failed;
+        ended.failure = Some(Failure::Busy);
+        assert!(stays(&ended));
+        ended.failure = Some(Failure::Changed);
+        assert!(stays(&ended));
+        ended.failure = Some(Failure::Gone);
+        assert!(!stays(&ended));
+        ended.failure = Some(Failure::Unavailable);
+        assert!(!stays(&ended));
+        // and the toast follows the rule
+        ended.failure = Some(Failure::Busy);
+        assert!(ended_toast(&ended).is_lasting());
+        ended.phase = Phase::Stopped;
+        assert!(!ended_toast(&ended).is_lasting());
     }
 
     #[test]

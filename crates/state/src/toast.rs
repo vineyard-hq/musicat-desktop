@@ -284,6 +284,11 @@ impl Toast {
         self
     }
 
+    /// Whether the toast stays until the user or the code dismisses it.
+    pub fn is_lasting(&self) -> bool {
+        self.linger.is_none()
+    }
+
     /// How long a running clock still has to go, or `None` for a toast that never expires.
     fn left(&self) -> Option<Duration> {
         let ran = self.spent + self.rest.elapsed();
