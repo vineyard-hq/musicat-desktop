@@ -162,9 +162,7 @@ fn main() -> ExitCode {
                 browser_pages,
                 Arc::new(move || {
                     let mut session = catalog.public_session();
-                    session.features = session
-                        .features
-                        .with::<dyn music::features::GuestCatalog>(soundcloud::guest());
+                    session.features = soundcloud::register(session.features);
                     session
                 }),
                 Arc::new(move |account, left, online| {

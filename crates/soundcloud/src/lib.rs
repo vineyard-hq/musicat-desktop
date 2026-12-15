@@ -43,6 +43,15 @@ pub fn guest() -> Arc<dyn GuestCatalog> {
     Arc::new(Client::new())
 }
 
+/// Offers one guest client on `features` as both the public catalog and the upload search, so
+/// the two share its application id and its link cache.
+pub fn register(features: music::Features) -> music::Features {
+    let client = Arc::new(Client::new());
+    features
+        .with::<dyn GuestCatalog>(client.clone())
+        .with::<dyn music::features::UploadSearch>(client)
+}
+
 #[derive(Clone)]
 struct Client {
     http: reqwest::Client,
@@ -375,6 +384,12 @@ impl Client {
             }
             if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
                 return Err(MissingResource.into());
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let wait = response.headers().get(reqwest::header::RETRY_AFTER);
+                return Err(
+                    music::pace::Throttled::after(wait.and_then(|v| v.to_str().ok())).into(),
+                );
             }
             let data = body(response, DOCUMENT_LIMIT).await?;
             return serde_json::from_slice(&data).context("cannot read soundcloud response");
