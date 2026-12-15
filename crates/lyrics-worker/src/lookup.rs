@@ -12,7 +12,7 @@ use futures::Stream;
 use music::{LyricsHit, LyricsProvider, LyricsQuery};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_stream::wrappers::ReceiverStream;
 
 /// How long the fallbacks wait for the timed sources before they are asked anyway.
@@ -86,9 +86,10 @@ impl Source {
     /// the source's name only, since an error can carry the song in a url.
     async fn ask(self, query: Arc<LyricsQuery>, limit: Duration) -> Option<Answer> {
         let source = self.provider.name();
+        let deadline = Instant::now() + limit;
         let asked = async {
             let _slot = self.slots.acquire().await.ok()?;
-            match self.provider.search(&query).await {
+            match self.provider.search_until(&query, deadline).await {
                 Ok(mut hits) => {
                     // Keep unrelated recordings and their lyrics off the wire.
                     hits.retain(|hit| lyrics::matched(&query, hit));
@@ -100,7 +101,7 @@ impl Source {
                 }
             }
         };
-        match timeout(limit, asked).await {
+        match timeout_at(deadline, asked).await {
             Ok(hits) => hits.map(|hits| Answer { source, hits }),
             Err(_) => {
                 log::debug!("lyrics-worker: {source} ran out of time");

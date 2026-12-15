@@ -24,6 +24,29 @@ const LANGUAGE_NAMES: &[(&str, &str)] = &[
     ("espanol", "spanish"),
 ];
 
+/// Words after an English "live" that say an album is a recording of a show, as in
+/// `Live at Wembley` or `Live in London`, rather than the verb of a name such as `Live Forever`.
+const SHOW_WORDS: &[&str] = &[
+    "at",
+    "in",
+    "from",
+    "on",
+    "aus",
+    "au",
+    "à",
+    "album",
+    "recordings",
+    "tour",
+    "concert",
+    "set",
+    "session",
+    "sessions",
+];
+
+/// Words before a closing English "live" that make it part of a name, as in `Long Live` or
+/// `Love Live!`, rather than the mark of a live record.
+const NAME_WORDS: &[&str] = &["long", "love"];
+
 /// One version a title or album names. A language version carries the language it is sung in,
 /// so a Japanese version and a Korean version are told apart.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,7 +77,16 @@ fn asked(query: &LyricsQuery) -> Vec<Named> {
 
 /// The versions a title and album name that make a different recording, in a fixed order.
 fn named(title: &str, album: Option<&str>) -> Vec<Named> {
-    let versions = version::versions(title, album.unwrap_or_default());
+    let album = album.unwrap_or_default();
+    let mut versions = version::versions(title, album);
+    // an album marks every song on it live only when it clearly is a live record, so a studio
+    // song on an album called "Live Forever" stays the studio recording
+    if versions.contains(&Version::Live)
+        && !version::versions(title, "").contains(&Version::Live)
+        && !live_record(album)
+    {
+        versions.retain(|version| *version != Version::Live);
+    }
     let has_language = versions.contains(&Version::Language);
     let mut found: Vec<Named> = versions
         .into_iter()
@@ -91,6 +123,39 @@ fn named(title: &str, album: Option<&str>) -> Vec<Named> {
     }
     found.sort();
     found
+}
+
+/// Whether an album name clearly says it is a live record: a qualifier such as `(Live)`, a word
+/// for a live recording other than the English "live", or "live" before a place, a year or the
+/// show itself, or closing the name. A name that only uses the verb, such as `Live Forever` or
+/// `Live Your Life`, says nothing about the recording.
+fn live_record(album: &str) -> bool {
+    if version::qualifiers(album)
+        .iter()
+        .any(|qualifier| version::named_by(qualifier).contains(&Version::Live))
+    {
+        return true;
+    }
+    let lowered = album.to_lowercase();
+    let words: Vec<&str> = lowered
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let clear = words.iter().enumerate().any(|(index, &word)| {
+        if word != "live" {
+            return false;
+        }
+        match words.get(index + 1) {
+            Some(next) => {
+                SHOW_WORDS.contains(next) || next.starts_with(|c: char| c.is_ascii_digit())
+            }
+            None => index
+                .checked_sub(1)
+                .is_none_or(|before| !NAME_WORDS.contains(&words[before])),
+        }
+    });
+    let others: Vec<&str> = words.into_iter().filter(|word| *word != "live").collect();
+    clear || version::named_by(&others.join(" ")).contains(&Version::Live)
 }
 
 #[cfg(test)]
@@ -133,5 +198,38 @@ mod tests {
         assert!(confirmed(&japanese, "Song (JP Version)", None));
         assert!(confirmed(&japanese, "Song (Japanese Ver.)", None));
         assert!(apart(&query("Song"), "Song (Japanese Ver.)", None));
+    }
+
+    #[test]
+    fn a_name_that_only_uses_the_verb_is_no_live_album() {
+        let studio = query("Song");
+        for album in ["Live Forever", "Live Your Life", "Long Live", "Love Live!"] {
+            assert!(!apart(&studio, "Song", Some(album)), "{album}");
+            assert!(confirmed(&studio, "Song", Some(album)), "{album}");
+        }
+        assert!(apart(&studio, "Song (Live)", Some("Live Forever")));
+    }
+
+    #[test]
+    fn a_live_album_still_marks_its_songs() {
+        let studio = query("Song");
+        for album in [
+            "Live at Wembley",
+            "Live in London",
+            "Live 1975-85",
+            "Greatest Hits (Live)",
+            "Live Forever - Live at Knebworth",
+            "MTV Unplugged",
+            "En Vivo Desde Mexico",
+            "Coldplay Live",
+            "Live",
+        ] {
+            assert!(apart(&studio, "Song", Some(album)), "{album}");
+        }
+        let mut live = query("Song");
+        live.album = Some("Live in London".to_owned());
+        assert!(confirmed(&live, "Song", Some("Live in London")));
+        assert!(confirmed(&live, "Song (Live)", None));
+        assert!(!confirmed(&live, "Song", Some("Live Forever")));
     }
 }

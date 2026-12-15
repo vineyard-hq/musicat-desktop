@@ -32,8 +32,13 @@ cargo run --locked -p probe --example lyrics_replay -- replay 50 --deadline 750
 
 The three sample sizes (10, 50 and 250) overlap. Recording resumes completed tracks
 from the same database. Use a separate `--db` path per API or experiment. The recorder
-locks the file for the run. Replay stays offline and rejects mixed API recordings.
-The ignored default database under `target/lyrics-replay` contains
-lyrics and should stay local. Display times are estimates from arrival times, with
+uses a lock file beside the database. Always use the same path to a database, since
+an alias such as a symlink can create a separate lock. Replay stays offline and
+rejects mixed API recordings.
+
+Recordings contain lyrics. Keep them local. Git ignores `lyrics-replay/replay.sqlite`
+and its sidecars under both `target` and a custom `CARGO_TARGET_DIR`. When using
+`--db`, choose a location outside the checkout or check it with `git check-ignore`.
+Display times are estimates from arrival times, with
 no rendering or romanization cost. An excellent result passes timing and recording
 checks. Accuracy against the audio still needs listening tests.

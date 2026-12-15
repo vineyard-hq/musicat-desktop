@@ -48,7 +48,7 @@ async fn serve() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {address}"))?;
     log::info!("lyrics-worker: listening on {address}");
-    let worker = server::Worker::new(sources(), server::MAX_LOOKUPS);
+    let worker = server::Worker::new(sources()?, server::MAX_LOOKUPS);
     axum::serve(listener, server::router(worker))
         .with_graceful_shutdown(stopped())
         .await
@@ -64,13 +64,19 @@ fn bind_address() -> anyhow::Result<SocketAddr> {
 }
 
 /// The sources the worker asks: the timed ones straight away, the plain fallbacks a moment later.
-fn sources() -> Sources {
+fn sources() -> anyhow::Result<Sources> {
+    // Catalogue entries provide sheet URLs. Never follow a redirect beyond the checked origin.
+    let catalogue = music::tls::preconfigure(reqwest::Client::builder())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("cannot build the lyrics catalogue client")?;
     let builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
     let http = music::tls::preconfigure(builder)
         .build()
         .unwrap_or_else(|_| music::tls::client());
     let rich: Vec<Arc<dyn LyricsProvider>> = vec![
-        Arc::new(lyric_sources::lrcred::LrcRed::new(http.clone())),
+        Arc::new(lyric_sources::lrcred::LrcRed::new(catalogue)),
         Arc::new(lyric_sources::kugou::Kugou::new(http.clone())),
         Arc::new(lyric_sources::netease::NetEase::new(http.clone())),
     ];
@@ -78,11 +84,11 @@ fn sources() -> Sources {
         Arc::new(lyric_sources::lrclib::LrcLib::new(http)),
         Arc::new(youtube::YouTubeLyrics::new()),
     ];
-    Sources::new(
+    Ok(Sources::new(
         rich.into_iter().map(Source::new).collect(),
         fallback.into_iter().map(Source::new).collect(),
         Schedule::default(),
-    )
+    ))
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM where there is one, so a container stop drains lookups.

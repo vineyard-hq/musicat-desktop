@@ -84,6 +84,10 @@ pub struct Lyrics {
     play: Play,
     following: Option<TrackId>,
     following_query: Option<LyricsQuery>,
+    /// The query the followed track's lookup was started with. Unlike `following_query`, it
+    /// stays put when playback learns the length, so a repeat only reuses a lookup that searched
+    /// for what the new play asks.
+    searched: Option<LyricsQuery>,
     /// The followed track while its lyrics wait to be asked for. A track with a sole source is
     /// only asked about once its lyrics are on screen, since the service behind that source may
     /// act on being asked.
@@ -213,6 +217,7 @@ impl Lyrics {
             play: Play::Local(0),
             following: None,
             following_query: None,
+            searched: None,
             waiting: None,
             wanted: None,
             recheck: None,
@@ -368,7 +373,9 @@ impl Lyrics {
                 }
                 // Repeating the same recording can reuse the unfinished search. Settings
                 // changes cancel it separately, before a change of permission can reach here.
-                if self.task.is_some() {
+                if self.task.is_some()
+                    && reuses(self.searched.as_ref(), &query, self.reads_file(id))
+                {
                     self.play = play;
                     if self.locked
                         && self
@@ -495,6 +502,7 @@ impl Lyrics {
     /// Shows what is held for the followed track when that covers every source, and looks it
     /// up otherwise.
     fn start(&mut self, id: TrackId, track: Track, query: &LyricsQuery, cx: &mut Context<Self>) {
+        self.searched = Some(query.clone());
         // A file's own lyrics are never cached, so an edit to its tags shows on the next play.
         let shown = self.shown_sources(query.track.as_ref());
         if !self.reads_file(&id)
@@ -963,6 +971,7 @@ impl Lyrics {
         self.task = None;
         self.following = None;
         self.following_query = None;
+        self.searched = None;
         self.waiting = None;
         self.wanted = None;
         self.recheck = None;
@@ -991,6 +1000,10 @@ impl Lyrics {
             Some(ahead) => PATIENCE.saturating_sub(ahead.started.elapsed()),
             None => PATIENCE,
         };
+        self.searched = Some(match &ahead {
+            Some(ahead) => ahead.query.clone(),
+            None => query.clone(),
+        });
         self.due = remaining.is_zero();
         self.deadline = (!self.due).then(|| self.wait(id.clone(), remaining, cx));
         cx.notify();
@@ -1517,6 +1530,13 @@ fn rank(query: &LyricsQuery, hits: Vec<LyricsHit>, romanizer: &mut Romanizer) ->
     ordered_with_romanizer(query, hits, &[], true, romanizer)
 }
 
+/// Whether a new play of the followed track may keep the lookup still running from the last
+/// one: only one that `searched` for what the new play asks, and never for a file, whose tags
+/// and sidecar are read again on every play.
+fn reuses(searched: Option<&LyricsQuery>, query: &LyricsQuery, reads_file: bool) -> bool {
+    !reads_file && searched.is_some_and(|searched| searched.asks_same(query))
+}
+
 /// Whether two queries ask about the same song and differ at most in its length.
 fn same_song(left: &LyricsQuery, right: &LyricsQuery) -> bool {
     left.title == right.title
@@ -1564,7 +1584,7 @@ mod tests {
     use lyrics::romanize::Scripts;
     use music::{Lyrics as Sheet, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery};
 
-    use super::{Found, Offer, Verdict, merge};
+    use super::{Found, Offer, Verdict, merge, reuses, same_song};
 
     fn hit(source: &'static str, lyrics: Sheet) -> LyricsHit {
         LyricsHit {
@@ -1712,5 +1732,28 @@ mod tests {
         };
         let asked: Vec<Arc<dyn LyricsProvider>> = vec![Arc::new(Named("Musicat Online"))];
         assert_eq!(found.pending(asked, &query(), &["Kugou"], false).len(), 1);
+    }
+
+    #[test]
+    fn a_repeat_reuses_only_a_lookup_that_searched_for_its_length() {
+        let started = LyricsQuery {
+            duration: Duration::from_secs(180),
+            ..query()
+        };
+        // playback learned the length during the first play, which moved the followed query
+        let learned = LyricsQuery {
+            duration: Duration::from_secs(210),
+            ..query()
+        };
+        assert!(same_song(&started, &learned));
+        assert!(!reuses(Some(&started), &learned, false));
+        assert!(reuses(Some(&learned), &learned, false));
+        assert!(!reuses(None, &learned, false));
+    }
+
+    #[test]
+    fn a_repeated_file_reads_its_tags_and_sidecar_again() {
+        assert!(!reuses(Some(&query()), &query(), true));
+        assert!(reuses(Some(&query()), &query(), false));
     }
 }

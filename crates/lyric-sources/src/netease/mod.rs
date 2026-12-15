@@ -204,18 +204,29 @@ fn hit(song: &Song, sheet: &Sheet) -> Option<LyricsHit> {
         .filter_map(|artist| artist.name.clone())
         .collect();
     // each sheet is checked for heading another song before the two are weighed, so a wrong
-    // line-timed sheet never displaces a word-timed one that is right
-    let headed = |mut lines: Vec<LyricsLine>| {
-        (lyrics::sheet::headed(&mut lines, &song.name, &artists) && !lines.is_empty())
-            .then_some(lines)
+    // line-timed sheet never displaces a word-timed one that is right, and the credits of a
+    // sheet that heads another song are dropped with it
+    let vetted = |lines: Option<Vec<LyricsLine>>| match lines {
+        Some(mut lines) => {
+            let right = lyrics::sheet::headed(&mut lines, &song.name, &artists);
+            (
+                right.then_some(lines).filter(|lines| !lines.is_empty()),
+                right,
+            )
+        }
+        None => (None, true),
     };
-    let worded = lyric(&sheet.yrc)
-        .map(|yrc| parse_yrc(&yrc))
-        .filter(|lines| !lines.is_empty());
-    let timed = lyric(&sheet.lrc)
-        .map(|text| lrc::parse(&text))
-        .filter(|lines| !lines.is_empty());
-    let lines = fuller(worded.and_then(headed), timed.and_then(headed));
+    let (worded, worded_right) = vetted(
+        lyric(&sheet.yrc)
+            .map(|yrc| parse_yrc(&yrc))
+            .filter(|lines| !lines.is_empty()),
+    );
+    let (timed, timed_right) = vetted(
+        lyric(&sheet.lrc)
+            .map(|text| lrc::parse(&text))
+            .filter(|lines| !lines.is_empty()),
+    );
+    let lines = fuller(worded, timed);
     let quiet = sheet.pure_music || lines.as_deref().is_some_and(lyrics::sheet::instrumental);
     let lyrics = match (lines, quiet) {
         (_, true) => lyrics::plain(""),
@@ -234,9 +245,10 @@ fn hit(song: &Song, sheet: &Sheet) -> Option<LyricsHit> {
         artist: song.artist(),
         album: song.album.as_ref().and_then(|album| album.name.clone()),
         duration: song.length(),
-        writers: [&sheet.yrc, &sheet.lrc]
+        writers: [(&sheet.yrc, worded_right), (&sheet.lrc, timed_right)]
             .into_iter()
-            .filter_map(lyric)
+            .filter(|(_, right)| *right)
+            .filter_map(|(verse, _)| lyric(verse))
             .flat_map(|text| writers(&text))
             .fold(Vec::new(), |mut writers, name| {
                 if !writers.contains(&name) {
@@ -487,6 +499,58 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_sheet_takes_its_credits_with_it() {
+        let song = Song {
+            id: 1,
+            name: "Blinding Lights".to_owned(),
+            duration: 200_000,
+            artists: vec![Named {
+                name: Some("The Weeknd".to_owned()),
+            }],
+            album: None,
+        };
+        let verse = |text: &str| {
+            Some(Verse {
+                lyric: Some(text.to_owned()),
+            })
+        };
+        let right = "{\"t\":0,\"c\":[{\"tx\":\"作词: \"},{\"tx\":\"Right Writer\"}]}\n";
+        let wrong = "{\"t\":0,\"c\":[{\"tx\":\"作词: \"},{\"tx\":\"Wrong Writer\"}]}\n";
+        let yrc = |credit: &str, heading: &str| {
+            verse(&format!(
+                "{credit}{heading}[10000,2000](10000,500,0)one\n[170000,4000](170000,2000,0)three\n"
+            ))
+        };
+        let lrc = |credit: &str, heading: &str| {
+            verse(&format!(
+                "{credit}{heading}[00:10.00]one\n[03:30.00]three\n"
+            ))
+        };
+        let other = "[00:01.00]The Weeknd - Save Your Tears\n";
+        let other_yrc = "[1000,500](1000,500,0)The Weeknd - Save Your Tears\n";
+
+        let sheet = Sheet {
+            yrc: yrc(right, ""),
+            lrc: lrc(wrong, other),
+            pure_music: false,
+        };
+        let found = hit(&song, &sheet).expect("the yrc is kept");
+        assert_eq!(found.writers, vec!["Right Writer".to_owned()]);
+
+        let sheet = Sheet {
+            yrc: yrc(wrong, other_yrc),
+            lrc: lrc(right, ""),
+            pure_music: false,
+        };
+        let found = hit(&song, &sheet).expect("the lrc is kept");
+        let Lyrics::Synced { lines } = &found.lyrics else {
+            panic!("the sheet is synced");
+        };
+        assert!(lines.iter().all(|line| line.words.is_none()));
+        assert_eq!(found.writers, vec!["Right Writer".to_owned()]);
+    }
+
+    #[test]
     fn a_live_album_song_never_takes_a_shortlist_place() {
         let song = |id: u64, album: &str| Song {
             id,
@@ -507,14 +571,14 @@ mod tests {
         };
         let songs = (0..CANDIDATES as u64)
             .map(|id| song(id, "Live at SoFi Stadium"))
-            .chain([song(9, "After Hours")]);
+            .chain([song(9, "After Hours"), song(10, "Live Forever")]);
 
         let songs = songs.filter(|song| song.is(&query)).collect();
         let ids: Vec<u64> = shortlist(songs, query.duration)
             .iter()
             .map(|song| song.id)
             .collect();
-        assert_eq!(ids, vec![9]);
+        assert_eq!(ids, vec![9, 10]);
     }
 
     #[test]

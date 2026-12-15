@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
+use tokio::time::{Instant, timeout_at};
 
 use lyrics::ttml;
 use music::{LyricsHit, LyricsProvider, LyricsQuery};
@@ -71,10 +72,7 @@ impl LrcRed {
         Ok(found.results)
     }
 
-    async fn sheet(&self, url: &str) -> Result<String> {
-        if !url.starts_with("https://") {
-            anyhow::bail!("the apple lyrics catalogue offered an insecure sheet");
-        }
+    async fn sheet(&self, url: reqwest::Url) -> Result<String> {
         let response = self
             .http
             .get(url)
@@ -165,6 +163,21 @@ impl LyricsProvider for LrcRed {
     }
 
     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
+        self.lookup(query, None).await
+    }
+
+    async fn search_until(&self, query: &LyricsQuery, deadline: Instant) -> Result<Vec<LyricsHit>> {
+        self.lookup(query, Some(deadline)).await
+    }
+}
+
+impl LrcRed {
+    /// Try further sheets while leaving time for the worker to return a usable fallback.
+    async fn lookup(
+        &self,
+        query: &LyricsQuery,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<LyricsHit>> {
         let album = query.album.as_deref().filter(|album| !album.is_empty());
         let mut found = openable(query, self.find(query, album).await?);
         if found.is_empty() && album.is_some() {
@@ -175,8 +188,17 @@ impl LyricsProvider for LrcRed {
         // Keep the fallbacks, but stop downloading as soon as an excellent sheet is in hand.
         let mut hits = Vec::new();
         let mut failure = None;
-        for (found, url) in &found {
-            let sheet = match self.sheet(url).await.and_then(|xml| ttml::parse(&xml)) {
+        let mut improve_until = None;
+        for (found, url) in found {
+            let fetch = self.sheet(url);
+            let result = match improve_until {
+                Some(end) => match timeout_at(end, fetch).await {
+                    Ok(result) => result,
+                    Err(_) => break,
+                },
+                None => fetch.await,
+            };
+            let sheet = match result.and_then(|xml| ttml::parse(&xml)) {
                 Ok(sheet) => sheet,
                 Err(error) => {
                     log::warn!("lyrics: an apple catalogue sheet could not be read");
@@ -192,6 +214,14 @@ impl LyricsProvider for LrcRed {
             if complete {
                 break;
             }
+            if improve_until.is_none()
+                && let Some(limit) = deadline
+            {
+                let Some(end) = improvement_deadline(Instant::now(), limit) else {
+                    break;
+                };
+                improve_until = Some(end);
+            }
         }
         match (hits.is_empty(), failure) {
             (true, Some(error)) => Err(error),
@@ -202,12 +232,12 @@ impl LyricsProvider for LrcRed {
 
 /// The catalogue matches that are the queried track and carry a sheet, worded ones first and at
 /// most [`TRIES`] of them. Mismatches are dropped before the cap so they never take a place.
-fn openable(query: &LyricsQuery, found: Vec<Match>) -> Vec<(Match, String)> {
-    let mut found: Vec<(Match, String)> = found
+fn openable(query: &LyricsQuery, found: Vec<Match>) -> Vec<(Match, reqwest::Url)> {
+    let mut found: Vec<_> = found
         .into_iter()
         .filter(|found| found.is(query))
         .filter_map(|found| {
-            let url = found.lyrics_url.clone()?;
+            let url = sheet_url(found.lyrics_url.as_deref()?)?;
             Some((found, url))
         })
         .collect();
@@ -216,9 +246,52 @@ fn openable(query: &LyricsQuery, found: Vec<Match>) -> Vec<(Match, String)> {
     found
 }
 
+/// Spend at most half a second improving a fallback, including all remaining candidates.
+fn improvement_deadline(now: Instant, limit: Instant) -> Option<Instant> {
+    let last = limit.checked_sub(Duration::from_millis(50))?;
+    (now < last).then(|| last.min(now + Duration::from_millis(500)))
+}
+
+/// The catalogue supplies links, but only its own sheet endpoint is a valid destination.
+fn sheet_url(raw: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && url.host_str() == Some("lrc.red")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().starts_with("/s/"))
+    .then_some(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn improvement_leaves_time_to_return_the_fallback() {
+        let now = Instant::now();
+        let later = |ms| now + Duration::from_millis(ms);
+        assert_eq!(improvement_deadline(now, later(8000)), Some(later(500)));
+        assert_eq!(improvement_deadline(now, later(200)), Some(later(150)));
+        assert_eq!(improvement_deadline(now, later(45)), None);
+    }
+
+    #[test]
+    fn catalogue_cannot_choose_another_destination() {
+        for url in [
+            "https://example.org/s/a",
+            "https://lrc.red.example.org/s/a",
+            "https://lrc.red@example.org/s/a",
+            "https://user@lrc.red/s/a",
+            "https://lrc.red:8443/s/a",
+            "http://lrc.red/s/a",
+            "https://lrc.red/s/../api/v1",
+        ] {
+            assert!(sheet_url(url).is_none());
+        }
+        assert!(sheet_url("https://lrc.red/s/ABC.ttml").is_some());
+    }
 
     fn found(track: &str, artist: &str, timing: &str, url: Option<&str>) -> Match {
         Match {
@@ -245,19 +318,24 @@ mod tests {
         let picked = openable(
             &query(),
             vec![
-                found("Other Song", "Someone", "word", Some("https://a")),
-                found("Blinding Lights", "The Weeknd", "line", Some("https://b")),
+                found("Other Song", "Someone", "word", Some("https://lrc.red/s/a")),
+                found(
+                    "Blinding Lights",
+                    "The Weeknd",
+                    "line",
+                    Some("https://lrc.red/s/b"),
+                ),
                 found("Blinding Lights", "The Weeknd", "word", None),
                 found(
                     "Blinding Lights",
                     "The Weeknd",
                     "syllable",
-                    Some("https://c"),
+                    Some("https://lrc.red/s/c"),
                 ),
             ],
         );
         let urls: Vec<&str> = picked.iter().map(|(_, url)| url.as_str()).collect();
-        assert_eq!(urls, vec!["https://c", "https://b"]);
+        assert_eq!(urls, vec!["https://lrc.red/s/c", "https://lrc.red/s/b"]);
     }
 
     #[test]
@@ -267,12 +345,17 @@ mod tests {
             ..found("Blinding Lights", "The Weeknd", "word", Some(&url))
         };
         let many = (0..TRIES)
-            .map(|index| on("Live at SoFi Stadium", format!("https://live{index}")))
-            .chain([on("After Hours", "https://right".to_owned())])
+            .map(|index| {
+                on(
+                    "Live at SoFi Stadium",
+                    format!("https://lrc.red/s/live{index}"),
+                )
+            })
+            .chain([on("After Hours", "https://lrc.red/s/right".to_owned())])
             .collect();
         let picked = openable(&query(), many);
         let urls: Vec<&str> = picked.iter().map(|(_, url)| url.as_str()).collect();
-        assert_eq!(urls, vec!["https://right"]);
+        assert_eq!(urls, vec!["https://lrc.red/s/right"]);
     }
 
     #[test]
@@ -283,7 +366,7 @@ mod tests {
                     "Blinding Lights",
                     "The Weeknd",
                     "line",
-                    Some(&format!("https://{index}")),
+                    Some(&format!("https://lrc.red/s/{index}")),
                 )
             })
             .collect();
@@ -294,9 +377,14 @@ mod tests {
     fn a_native_ttml_sheet_keeps_its_timing_and_credits() {
         let xml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal"><head><metadata><iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal"><songwriters><songwriter>Abel Tesfaye</songwriter></songwriters></iTunesMetadata></metadata></head><body><div><p begin="10.000" end="12.000"><span begin="10.000" end="10.500">I</span> <span begin="10.500" end="12.000">said</span></p></div></body></tt>"#;
         let sheet = ttml::parse(xml).expect("the sheet parses");
-        let hit = found("Blinding Lights", "The Weeknd", "word", Some("https://a"))
-            .hit(sheet)
-            .expect("the sheet holds lyrics");
+        let hit = found(
+            "Blinding Lights",
+            "The Weeknd",
+            "word",
+            Some("https://lrc.red/s/a"),
+        )
+        .hit(sheet)
+        .expect("the sheet holds lyrics");
 
         assert_eq!(hit.source, SOURCE);
         assert_eq!(hit.trust, TRUST);
