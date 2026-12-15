@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::Either;
 use logic::matching::{Candidate, Catalog, Lookup, Upload};
 use music::features::{RecordingHit, RecordingSearch, UploadKind, UploadSearch};
 use music::pace::{Host, Pace, Throttled};
@@ -21,6 +22,12 @@ const BACKOFF: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
+/// The longest wait a lookup sits through before trying again itself. A service that asks for
+/// longer has the lookup handed back, so the job waits and goes again under its own retries,
+/// which count towards setting it aside.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+/// How often a lookup waiting for its turn or its next try checks whether Stop was pressed.
+const TICK: Duration = Duration::from_millis(100);
 
 /// The matcher's view of the signed-in session's catalogs. Build it with [`MatchCatalog::of`]
 /// from the streaming shelf's features and hand it to `logic::matching::Import::new`.
@@ -63,9 +70,10 @@ impl MatchCatalog {
     }
 
     /// Runs `call` on `pace`, trying a request that failed for a passing reason up to three
-    /// more times, after the service's own wait or 1, 2 and 4 seconds. Nothing is sent once
-    /// `stop` is set. The flag is checked only here, between calls: a call already under way
-    /// runs the YouTube Music or SoundCloud client's own retries, which are bounded, to its end.
+    /// more times, after the service's own wait or 1, 2 and 4 seconds, and never after a wait
+    /// longer than [`LONGEST_WAIT`]. Nothing is sent once `stop` is set, and a wait for the
+    /// pace or the next try ends as soon as it is. A call already under way runs the YouTube
+    /// Music or SoundCloud client's own retries, which are bounded, to its end.
     async fn ask<T, F, Fut>(
         pace: &Pace,
         stop: Option<&AtomicBool>,
@@ -77,7 +85,9 @@ impl MatchCatalog {
     {
         let mut tries = 0;
         loop {
-            let turn = pace.turn().await;
+            let Some(turn) = unless_stopped(stop, pace.turn()).await else {
+                return Err(Lookup::Offline);
+            };
             if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                 return Err(Lookup::Offline);
             }
@@ -102,7 +112,12 @@ impl MatchCatalog {
                 return Err(fault.lookup);
             };
             tries += 1;
-            tokio::time::sleep(wait).await;
+            if unless_stopped(stop, tokio::time::sleep(wait))
+                .await
+                .is_none()
+            {
+                return Err(Lookup::Offline);
+            }
         }
     }
 
@@ -261,18 +276,37 @@ fn fault(error: &anyhow::Error) -> Fault {
 }
 
 /// How long to wait before another try of a request that failed `tries` times before with
-/// `fault`, or `None` when it is not tried again.
+/// `fault`, or `None` when it is not tried again here: a lasting failure, a fourth one, or a
+/// service asking for a wait longer than [`LONGEST_WAIT`].
 fn retry_wait(fault: Fault, tries: usize) -> Option<Duration> {
     if !fault.passing {
         return None;
     }
     let backoff = *BACKOFF.get(tries)?;
-    Some(match fault.lookup {
+    let wait = match fault.lookup {
         Lookup::Throttled {
             retry_after: Some(wait),
         } => wait,
         _ => backoff,
-    })
+    };
+    (wait <= LONGEST_WAIT).then_some(wait)
+}
+
+/// Waits for `work` until `stop` is set, `None` once it is. Without a stop it simply waits.
+async fn unless_stopped<T>(stop: Option<&AtomicBool>, work: impl Future<Output = T>) -> Option<T> {
+    let Some(stop) = stop else {
+        return Some(work.await);
+    };
+    let mut work = std::pin::pin!(work);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let tick = std::pin::pin!(tokio::time::sleep(TICK));
+        if let Either::Left((value, _)) = futures::future::select(work.as_mut(), tick).await {
+            return Some(value);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -386,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn a_passing_failure_is_tried_three_more_times_with_growing_waits() {
+    fn a_passing_failure_is_tried_three_more_times_only_after_short_waits() {
         let offline = Fault {
             lookup: Lookup::Offline,
             passing: true,
@@ -401,14 +435,17 @@ mod tests {
                 None
             ]
         );
-        let named = Fault {
+        let named = |seconds| Fault {
             lookup: Lookup::Throttled {
-                retry_after: Some(Duration::from_secs(30)),
+                retry_after: Some(Duration::from_secs(seconds)),
             },
             passing: true,
         };
-        assert_eq!(retry_wait(named, 0), Some(Duration::from_secs(30)));
-        assert_eq!(retry_wait(named, 3), None);
+        assert_eq!(retry_wait(named(5), 0), Some(Duration::from_secs(5)));
+        assert_eq!(retry_wait(named(5), 3), None);
+        // a longer wait is the job's to sit out, not the lookup's
+        assert_eq!(retry_wait(named(6), 0), None);
+        assert_eq!(retry_wait(named(30), 0), None);
         let lasting = Fault {
             lookup: Lookup::Failed,
             passing: false,
