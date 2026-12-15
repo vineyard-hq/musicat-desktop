@@ -107,6 +107,25 @@ Quit Desktop and check the same profile, including hidden files.
 If any remain, leave them intact and reopen the current build to retry. If you cannot
 read a folder, you cannot confirm cleanup.
 
+## Settings file
+
+Preferences live in `settings.toml` in the instance’s config folder, and runtime state such
+as the window frame lives in `state.sqlite`. The file keeps only settings that differ from their
+defaults, grouped into commented tables such as `[playback]` and `[lyrics]`, so a later default
+reaches everyone who never changed it. A save edits the file already on disk, keeping your
+comments and any default you wrote out. Deleting a line restores that default. Before each
+save, the previous valid file is copied to `settings.backup.toml`.
+[`file.rs`](../crates/state/src/settings/file.rs) maps each setting to its table.
+
+The first launch that finds an older `settings.json` and no `settings.toml` moves the settings
+over once and renames the old file, byte for byte, to `settings.json.old`. If that name is
+taken, Musicat adds a number. If `settings.json` cannot be read or parsed, Musicat leaves it in
+place, writes nothing and keeps settings from saving. Fix the file and restart to try again.
+If `settings.toml` cannot be written, Musicat uses the settings it read and keeps
+`settings.json` until a later save succeeds. Once `settings.toml` exists, Musicat ignores
+`settings.json`. Older builds read only `settings.json`, so to go back to one, copy
+`settings.json.old` back to `settings.json` first.
+
 ## Local development
 
 Debug builds use a separate `dev` profile. To test account features locally, set

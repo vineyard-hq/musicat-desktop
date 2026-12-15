@@ -158,7 +158,7 @@ toast-downloads-cancelled = { $count ->
     [one] 已取消下載 { $count } 首歌曲
    *[other] 已取消下載 { $count } 首歌曲
 }
-toast-settings-broken = 請修正 settings.json 的第 { $name } 行以儲存更改
+toast-settings-broken = 請修正 settings.toml 的第 { $name } 行以儲存更改
 toast-tray-unavailable = 沒有可放置圖示的系統匣
 toast-link-copied = 連結已複製
 toast-lyrics-copied = 歌詞已複製
@@ -170,7 +170,7 @@ toast-theme-install-failed = 無法安裝 { $name }
 toast-theme-delete-failed = 無法刪除 { $name }
 toast-code-copied = 代碼已複製
 toast-settings-save-failed = 設定無法儲存
-toast-settings-overwritten = settings.json 已在磁碟上被修改，因此你的上一次更改未儲存
+toast-settings-overwritten = settings.toml 已在磁碟上被修改，因此你的上一次更改未儲存
 toast-library-scanned = { $count ->
     [one] 音樂資料庫掃描完成，找到 { $count } 首歌曲
    *[other] 音樂資料庫掃描完成，找到 { $count } 首歌曲

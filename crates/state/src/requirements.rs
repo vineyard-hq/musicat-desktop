@@ -19,7 +19,7 @@ pub enum Requirement {
 }
 
 impl Requirement {
-    /// The name `settings.json` keeps a silenced requirement under.
+    /// The name `settings.toml` keeps a silenced requirement under.
     pub fn slug(self) -> &'static str {
         match self {
             Self::AudioBridge(_) => "audio-bridge",
