@@ -1,8 +1,10 @@
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, Render, ScrollHandle, SharedString, Window, div};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Entity, Render, ScrollHandle, SharedString, Window, div,
+};
 use i18n::t;
 use music::Track;
-use state::{History, HistoryState, Playback, Sonora};
+use state::{History, HistoryState, Network, Playback, Sonora};
 use ui::{
     ActiveTheme as _, Button, Label, Listing as _, Modal, Scrollbar, TableDelegate, TableEvent,
     TableState, runtime,
@@ -130,19 +132,24 @@ impl HistoryView {
         let note = match history.state() {
             HistoryState::Loading => return None,
             HistoryState::Failed => {
-                // the reason tells a lost connection from any other failure
+                // the reason tells a lost connection from any other failure. Offline mode reads
+                // the history kept on this computer, so its failure stays one to try again.
                 let reason = history.error().unwrap_or_default().to_owned();
                 let history = self.history.clone();
-                return Some(
-                    trouble::lost(
+                let retry = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    history.update(cx, |history, cx| history.reload(cx))
+                };
+                let failure = match Network::offline(cx) {
+                    true => trouble::local_failure("history-lost", retry),
+                    false => trouble::lost(
                         "history-lost",
                         t!("history-not-loaded"),
                         Some(&reason),
-                        move |_, _, cx| history.update(cx, |history, cx| history.reload(cx)),
+                        retry,
                         cx,
-                    )
-                    .into_any_element(),
-                );
+                    ),
+                };
+                return Some(failure.into_any_element());
             }
             _ if self.table.row_count(cx) > 0 => return None,
             _ if self.table.filtering(cx) => t!("library-no-matches"),
