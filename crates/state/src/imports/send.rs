@@ -148,10 +148,11 @@ mod tests {
     }
 
     fn song() -> Placed {
-        let mut track = Track::default();
-        track.id = Some(TrackId::Provider("song".to_owned()));
         Placed {
-            track,
+            track: Track {
+                id: Some(TrackId::Provider("song".to_owned())),
+                ..Track::default()
+            },
             after: Vec::new(),
             before: Vec::new(),
         }

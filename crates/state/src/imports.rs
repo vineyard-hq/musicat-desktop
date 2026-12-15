@@ -2951,7 +2951,7 @@ mod tests {
         assert!(taken.is_empty());
         // the very song the playlist holds is there already
         let mut again = Entry::pending(SourceRecording::new(10, "Viva La Vida"), None);
-        let pick = Candidate::song(album.clone());
+        let pick = Candidate::song(album);
         settle(
             &mut again,
             Match::Confident { pick },
