@@ -48,7 +48,8 @@ pub(crate) struct Powerbar {
     hits: Vec<Hit>,
     cursor: Option<usize>,
     restore: Option<FocusHandle>,
-    /// What the quick-search overlay tracks, so Tab walks the overlay alone while it is open.
+    /// What the bar tracks around its field, its buttons and its suggestions. The quick-search
+    /// overlay holds the keyboard with it, so Tab walks the overlay alone while it is open.
     scope: FocusHandle,
     scroll: ScrollHandle,
     /// The results' scrollbar, which drives `scroll`.
@@ -179,8 +180,10 @@ impl Powerbar {
                 cx.notify();
             })
             .detach();
-            let field = input.read(cx).focus_handle(cx);
-            cx.on_blur(&field, window, |this: &mut Powerbar, _, cx| {
+            // Tab walks from the field to the buttons beside and below it, so the suggestions
+            // close only once focus leaves the whole bar.
+            let scope = cx.focus_handle();
+            cx.on_focus_out(&scope, window, |this: &mut Powerbar, _, _, cx| {
                 if this.open {
                     this.open = false;
                     this.restore = None;
@@ -209,7 +212,7 @@ impl Powerbar {
                 hits: Vec::new(),
                 cursor: None,
                 restore: None,
-                scope: cx.focus_handle(),
+                scope,
                 scroll,
                 scrollbar,
                 cascade: Cascade::default(),
@@ -786,7 +789,7 @@ impl Render for Powerbar {
             });
 
         if !overlay {
-            return field.into_any_element();
+            return field.track_focus(&self.scope).into_any_element();
         }
 
         ui::Modal::hold_keyboard(OVERLAY_ID, &self.scope, window, cx);
