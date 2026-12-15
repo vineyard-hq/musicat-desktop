@@ -14,8 +14,8 @@ mod update;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -372,17 +372,25 @@ struct Hold {
     until: Instant,
 }
 
-/// A Stop pressed whose save has not reached the disk yet: the account it was let in under and
-/// the job. It belongs to the run it was pressed in.
+/// A Stop pressed whose save has not reached the disk yet: the account it was let in under, the
+/// job, and the run of the job it was pressed in, which a reopening of the job ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UnkeptStop {
     scope: store::Admitted,
     job: String,
+    run: u64,
 }
 
-/// The Stops whose save has not reached the disk yet, which the app saves again as it quits.
+/// The Stops whose save has not reached the disk yet, which the app saves again as it quits,
+/// with the run each reopened job is on. Shared with the reopening off the app thread, which
+/// ends a job's run under the same lock as the save at quit reads it, so once a reopening
+/// committed the Stops of the runs before are gone for that save.
 #[derive(Debug, Default)]
-struct UnkeptStops(Vec<UnkeptStop>);
+struct UnkeptStops {
+    stops: Vec<UnkeptStop>,
+    /// The run each job reopened in this process is on; a job never reopened is on run 0.
+    runs: HashMap<String, u64>,
+}
 
 /// What one run of a job needs, gathered on the app thread.
 #[derive(Clone)]
@@ -449,7 +457,7 @@ pub struct Imports {
     /// The Stops pressed whose save has not reached the disk yet, saved again as the app quits,
     /// so an exit while one waits behind earlier saves never lets the job carry on as ordinary
     /// work at the next start.
-    unkept_stops: UnkeptStops,
+    unkept_stops: Arc<Mutex<UnkeptStops>>,
     /// The songs a playlist's page offers for review, and the choices being applied to them.
     review: review::Review,
     /// The loading toast each import posted as it started, by batch, which the end of its last
@@ -490,11 +498,13 @@ impl Imports {
         })
         .detach();
         cx.on_app_quit(|this, _| {
-            let (database, stops) = (this.database.clone(), this.unkept_stops.take());
+            let (database, unkept) = (this.database.clone(), this.unkept_stops.clone());
             // Each Stop is kept on its own, so one the store refuses (its account's imports were
             // forgotten) never keeps another account's Stop from being saved.
             let saved = this.io.spawn_blocking(move || {
-                for stop in &stops {
+                // held while saving, so a reopening never commits between the read and the save
+                let unkept = lock(&unkept);
+                for stop in &unkept.stops {
                     if let Err(error) = store::ask_stop(&database, &stop.scope, &stop.job) {
                         log::warn!("imports: cannot keep that an import was stopped: {error:#}");
                     }
@@ -533,7 +543,7 @@ impl Imports {
             retry_task: None,
             revisit_task: None,
             keep_task: None,
-            unkept_stops: UnkeptStops::default(),
+            unkept_stops: Arc::default(),
             review: review::Review::default(),
             toasts: HashMap::new(),
             queued_toasts: HashSet::new(),
@@ -1096,7 +1106,8 @@ impl Imports {
         // reopened once a Stop on its way is on disk, so the reopening clears it
         let saved = self.after_saves(cx);
         let io = self.io.clone();
-        let read = move || reopen_jobs(&database, &scope, MATCHER, &id);
+        let unkept = self.unkept_stops.clone();
+        let read = move || reopen_jobs(&database, &scope, MATCHER, &id, &unkept);
         let scope = self.scope.clone();
         self.revisit_task = Some(cx.spawn(async move |this, cx| {
             saved.await.ok();
@@ -1117,11 +1128,6 @@ impl Imports {
         scope: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        // an unsaved Stop of the run before would settle a reopened run at quit, and only a
-        // committed reopening cleared it, so only the jobs it answers let theirs go
-        if let Ok((ids, _)) = &reopened {
-            self.unkept_stops.reopened(ids.iter().map(String::as_str));
-        }
         match reopened.map(|(_, jobs)| jobs) {
             Ok(jobs) if self.scope.as_deref() == scope => {
                 for mut job in jobs {
@@ -1507,11 +1513,7 @@ impl Imports {
             return;
         };
         let (database, io) = (self.database.clone(), self.io.clone());
-        let unkept = UnkeptStop {
-            scope: scope.clone(),
-            job: id.clone(),
-        };
-        self.unkept_stops.hold(unkept.clone());
+        let unkept = lock(&self.unkept_stops).hold(scope.clone(), id.clone());
         let before = self.keep_task.take();
         self.keep_task = Some(cx.spawn(async move |this, cx| {
             if let Some(before) = before {
@@ -1520,7 +1522,7 @@ impl Imports {
             let saved = join(io.spawn_blocking(move || store::ask_stop(&database, &scope, &id)));
             match saved.await {
                 Ok(()) => {
-                    this.update(cx, |this, _| this.unkept_stops.kept(&unkept))
+                    this.update(cx, |this, _| lock(&this.unkept_stops).kept(&unkept))
                         .ok();
                 }
                 Err(error) => {
@@ -1717,25 +1719,29 @@ impl Retries {
 }
 
 impl UnkeptStops {
-    /// Holds `stop` until its save reaches the disk.
-    fn hold(&mut self, stop: UnkeptStop) {
-        self.0.push(stop);
+    /// Holds a Stop of `scope`'s job `job`, in the run it is on now, until its save reaches the
+    /// disk.
+    fn hold(&mut self, scope: store::Admitted, job: String) -> UnkeptStop {
+        let run = self.runs.get(&job).copied().unwrap_or_default();
+        let stop = UnkeptStop { scope, job, run };
+        self.stops.push(stop.clone());
+        stop
     }
 
     /// The save of `stop` reached the disk.
     fn kept(&mut self, stop: &UnkeptStop) {
-        self.0.retain(|held| held != stop);
+        self.stops.retain(|held| held != stop);
     }
 
-    /// Lets go of the Stops of the jobs `reopened`, whose reopening cleared Stop.
+    /// The jobs `reopened` were reopened, which cleared their Stop on disk: each starts a new
+    /// run, and the Stops of its runs before are let go, while one asked in the new run stays.
     fn reopened<'a>(&mut self, reopened: impl IntoIterator<Item = &'a str>) {
-        let reopened: HashSet<&str> = reopened.into_iter().collect();
-        self.0.retain(|held| !reopened.contains(held.job.as_str()));
-    }
-
-    /// Every Stop still to save, for the save at quit.
-    fn take(&mut self) -> Vec<UnkeptStop> {
-        std::mem::take(&mut self.0)
+        for job in reopened {
+            *self.runs.entry(job.to_owned()).or_default() += 1;
+        }
+        let runs = &self.runs;
+        self.stops
+            .retain(|held| runs.get(&held.job).copied().unwrap_or_default() == held.run);
     }
 }
 
@@ -3329,8 +3335,16 @@ pub(crate) fn forget(database: Database, scope: String) -> impl FnOnce() + Send 
     }
 }
 
-/// Reopens the ended imports into `playlist` decided under a matcher older than `matcher`, and
-/// answers the ids of the jobs the reopening committed with those of them read back. A read
+/// The pending Stops, whatever a panic elsewhere left them as.
+fn lock(unkept: &Mutex<UnkeptStops>) -> std::sync::MutexGuard<'_, UnkeptStops> {
+    unkept
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Reopens the ended imports into `playlist` decided under a matcher older than `matcher`, ending
+/// the runs of the jobs it reopened in `unkept`, and answers the ids of the jobs the reopening
+/// committed with those of them read back. A read
 /// that fails after the reopening committed still answers its ids, with no jobs, which the next
 /// sign-in reads.
 fn reopen_jobs(
@@ -3338,8 +3352,16 @@ fn reopen_jobs(
     scope: &store::Admitted,
     matcher: u32,
     playlist: &str,
+    unkept: &Mutex<UnkeptStops>,
 ) -> Result<(Vec<String>, Vec<Job>)> {
-    let reopened = store::reopen(database, scope, matcher, playlist)?;
+    // the runs before end as the reopening commits, under the lock the save at quit holds, so
+    // that save never writes a Stop of them over the run the reopening began
+    let reopened = {
+        let mut unkept = lock(unkept);
+        let reopened = store::reopen(database, scope, matcher, playlist)?;
+        unkept.reopened(reopened.iter().map(String::as_str));
+        reopened
+    };
     if reopened.is_empty() {
         return Ok((reopened, Vec::new()));
     }
@@ -3703,33 +3725,48 @@ mod tests {
         assert_eq!(retries.after(busy(90), true, true), Next::Stop);
     }
 
-    /// A late Stop whose save failed while the run finished anyway, then Try again reopens the
-    /// job and the app quits: the old Stop is not saved over the new run, once the reopening
-    /// committed. A Stop pressed during the new run still is, and so is another job's.
+    /// The pending Stops across reopenings: a Stop of an ended run is never saved over the run
+    /// a committed reopening began (R2-1), a reopening that failed or reopened nothing lets no
+    /// Stop go (N5, P2), and a Stop asked in the new run stays until its own save (P1).
     #[test]
-    fn an_unsaved_stop_of_an_ended_run_is_not_saved_over_its_reopened_run() {
+    fn a_pending_stop_belongs_to_the_run_it_was_asked_in() {
         let scope = store::admit("youtube:one");
-        let stop = |job: &str| UnkeptStop {
-            scope: scope.clone(),
-            job: job.to_owned(),
+        let jobs = |unkept: &UnkeptStops| -> Vec<(String, u64)> {
+            unkept
+                .stops
+                .iter()
+                .map(|stop| (stop.job.clone(), stop.run))
+                .collect()
         };
+        // R2-1: the Stop save fails, the run completes, Try again reopens it, the app quits
         let mut unkept = UnkeptStops::default();
-        // the Stop save fails, so it stays held, and the run completes
-        unkept.hold(stop("a"));
-        unkept.hold(stop("b"));
-        // a reopening that failed or reopened nothing lets no Stop go
-        unkept.reopened(std::iter::empty());
-        assert_eq!(unkept.0.len(), 2);
-        // Try again reopened the job
+        unkept.hold(scope.clone(), "a".to_owned());
+        unkept.hold(scope.clone(), "b".to_owned());
         unkept.reopened(["a"]);
-        assert_eq!(unkept.take(), vec![stop("b")]);
-        // a Stop during the retry is saved at quit
-        unkept.hold(stop("a"));
-        assert_eq!(unkept.take(), vec![stop("a")]);
-        // a saved one is let go
-        unkept.hold(stop("d"));
-        unkept.kept(&stop("d"));
-        assert!(unkept.take().is_empty());
+        assert_eq!(jobs(&unkept), vec![("b".to_owned(), 0)]);
+        // N5 and P2: both saves failed and the job is still under way on disk, so the reopening
+        // of its playlist fails or reopens nothing, and the Stop stays for the save at quit
+        let mut unkept = UnkeptStops::default();
+        unkept.hold(scope.clone(), "a".to_owned());
+        unkept.reopened(std::iter::empty());
+        unkept.reopened(["other"]);
+        assert_eq!(jobs(&unkept), vec![("a".to_owned(), 0)]);
+        // P1: a Stop asked in the reopened run stays until its own save, which an older run's
+        // save never stands in for
+        let mut unkept = UnkeptStops::default();
+        let old = unkept.hold(scope.clone(), "a".to_owned());
+        unkept.reopened(["a"]);
+        let new = unkept.hold(scope.clone(), "a".to_owned());
+        assert_eq!(new.run, 1);
+        unkept.kept(&old);
+        assert_eq!(jobs(&unkept), vec![("a".to_owned(), 1)]);
+        // a Stop asked during the retry is saved at quit, and let go once its save succeeds
+        unkept.kept(&new);
+        assert!(unkept.stops.is_empty());
+        // a second reopening ends the second run's Stop too
+        unkept.hold(scope.clone(), "a".to_owned());
+        unkept.reopened(["a"]);
+        assert!(unkept.stops.is_empty());
     }
 
     #[test]

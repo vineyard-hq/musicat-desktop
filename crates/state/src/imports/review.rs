@@ -500,7 +500,8 @@ impl Imports {
         let saved = self.after_saves(cx);
         let io = self.io.clone();
         // every entry counts as decided by an older matcher, so all of them go again
-        let read = move || super::reopen_jobs(&database, &scope, u32::MAX, &id);
+        let unkept = self.unkept_stops.clone();
+        let read = move || super::reopen_jobs(&database, &scope, u32::MAX, &id, &unkept);
         let scope = self.scope.clone();
         self.review.retry_task = Some(cx.spawn(async move |this, cx| {
             saved.await.ok();
