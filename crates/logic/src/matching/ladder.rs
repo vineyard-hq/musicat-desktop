@@ -107,13 +107,21 @@ impl<'a> Import<'a> {
     /// as is one the listener confirmed before.
     pub async fn recording(&mut self, source: &SourceRecording) -> Matched {
         let mut requests = Vec::new();
+        let keys = source.keys();
         if let Some(id) = &source.native {
+            let outcome = native(source, id);
+            // a song the source plays is this recording's, so another recording landing on it
+            // later is in doubt
+            if let Outcome::Confident { pick } = &outcome
+                && let Some(id) = &pick.track.id
+            {
+                self.taken.take(id.clone(), keys);
+            }
             return Matched {
-                verdict: Verdict::Decided(Box::new(native(source, id))),
+                verdict: Verdict::Decided(Box::new(outcome)),
                 requests,
             };
         }
-        let keys = source.keys();
         if let Some(pick) = self.memory.confirmed(source).cloned() {
             if let Some(id) = &pick.track.id {
                 self.taken.take(id.clone(), keys);
@@ -225,7 +233,9 @@ impl<'a> Import<'a> {
         Ok(Some(answer))
     }
 
-    /// Adds the candidates of `fresh` that are new and not rejected to `found`. Whether any was.
+    /// Adds the candidates of `fresh` that play, are new and are not rejected to `found`, and
+    /// fills the album of one already found when a later listing of the same song names it, as
+    /// an album's track list does. Whether `found` changed.
     fn gather(
         &self,
         keys: &[music::import::SourceKey],
@@ -233,13 +243,25 @@ impl<'a> Import<'a> {
         fresh: Vec<Candidate>,
     ) -> bool {
         let mut added = false;
-        for candidate in fresh {
+        // a row that cannot be played is never proposed, so it must not hide one that can
+        for candidate in fresh
+            .into_iter()
+            .filter(|candidate| candidate.track.playable)
+        {
             let Some(id) = &candidate.track.id else {
                 continue;
             };
-            if self.memory.rejected_under(keys, id)
-                || found.iter().any(|seen| seen.track.id.as_ref() == Some(id))
+            if self.memory.rejected_under(keys, id) {
+                continue;
+            }
+            if let Some(seen) = found
+                .iter_mut()
+                .find(|seen| seen.track.id.as_ref() == Some(id))
             {
+                if seen.track.album.is_empty() && !candidate.track.album.is_empty() {
+                    seen.track.album = candidate.track.album.clone();
+                    added = true;
+                }
                 continue;
             }
             found.push(candidate);
@@ -671,5 +693,72 @@ mod tests {
             })
         );
         assert_eq!(catalog.calls(), 0);
+    }
+
+    #[test]
+    fn a_song_the_source_plays_is_taken_for_later_recordings() {
+        let catalog = Scripted {
+            songs: vec![song("a", "Song")],
+            ..Scripted::default()
+        };
+        let mut matching = import(&catalog, Memory::default());
+        let mut native = recording("Song", "s1");
+        native.native = Some(TrackId::Provider("a".to_owned()));
+        assert_eq!(picked(&block_on(matching.recording(&native))), Some("a"));
+        let other = block_on(matching.recording(&recording("Song - Remastered", "s2")));
+        let Some(Outcome::Ambiguous { doubts, .. }) = other.outcome() else {
+            panic!("a different recording on a song the source plays is ambiguous");
+        };
+        assert_eq!(doubts, &[Doubt::SameSongTaken]);
+
+        // a song the source says is gone takes nothing
+        let mut matching = import(&catalog, Memory::default());
+        native.availability = Availability::Unavailable;
+        block_on(matching.recording(&native));
+        let other = block_on(matching.recording(&recording("Song - Remastered", "s2")));
+        assert_eq!(picked(&other), Some("a"));
+    }
+
+    #[test]
+    fn an_unplayable_row_never_hides_a_playable_one() {
+        let mut gone = song("a", "Song");
+        gone.track.playable = false;
+        for songs in [
+            vec![gone.clone(), song("a", "Song")],
+            vec![song("a", "Song"), gone.clone()],
+        ] {
+            let catalog = Scripted {
+                songs,
+                ..Scripted::default()
+            };
+            let matched =
+                block_on(import(&catalog, Memory::default()).recording(&recording("Song", "s1")));
+            assert_eq!(picked(&matched), Some("a"));
+        }
+    }
+
+    #[test]
+    fn an_album_listing_fills_the_album_a_search_left_out() {
+        let mut bare = song("a", "Song");
+        bare.track.duration = Duration::ZERO;
+        // the ladder names a listed song's album after the album it opened
+        let listed = bare.clone();
+        let catalog = Scripted {
+            songs: vec![bare],
+            albums: vec![Album {
+                id: ItemId::provider("album0"),
+                name: "Album".to_owned(),
+                ..Album::default()
+            }],
+            ..Scripted::default()
+        }
+        .with(
+            Request::AlbumTracks(ItemId::provider("album0")),
+            Ok(vec![listed]),
+        );
+        let mut source = recording("Song", "s1");
+        source.album = Some("Album".to_owned());
+        let matched = block_on(import(&catalog, Memory::default()).recording(&source));
+        assert_eq!(picked(&matched), Some("a"));
     }
 }
