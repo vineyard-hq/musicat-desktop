@@ -118,13 +118,15 @@ impl Spacing {
     }
 
     /// Checks a start booked after `refusals` refusals once it comes at `now`: when the host has
-    /// refused since and asked for a wait that has not passed, the start is booked again after
-    /// it, keeping the spacing; otherwise `None`, and the start stands.
+    /// refused since, the start is booked again under the widened spacing, after any wait the
+    /// host asked for and after the starts booked again before it; otherwise, or when that
+    /// still leaves it free to start at `now`, `None`, and the start stands.
     pub fn recheck(&mut self, refusals: u64, now: Instant) -> Option<Instant> {
-        if self.refusals == refusals || self.held.is_none_or(|until| until <= now) {
+        if self.refusals == refusals {
             return None;
         }
-        Some(self.book(now))
+        let start = self.book(now);
+        (start > now).then_some(start)
     }
 
     /// The time between two request starts now.
@@ -282,6 +284,22 @@ mod tests {
         // with no refusal since, or once the hold passed, the start stands
         assert_eq!(spacing.recheck(spacing.refusals(), again), None);
         assert_eq!(spacing.recheck(before, at + Duration::from_secs(31)), None);
+    }
+
+    #[test]
+    fn a_start_booked_before_a_refusal_keeps_the_widened_spacing_once_the_hold_passed() {
+        let at = Instant::now();
+        let mut spacing = Spacing::new(4.0);
+        let booked: Vec<Instant> = (0..4).map(|_| spacing.book(at)).collect();
+        let before = spacing.refusals();
+        // the first start is refused with no named wait: the gap is 500 ms, held until 510 ms
+        spacing.throttled(at + ms(10), None);
+        let second = spacing.recheck(before, booked[1]).unwrap();
+        let third = spacing.recheck(before, booked[2]).unwrap();
+        // the hold has passed by the fourth start's time, which still waits its turn
+        let fourth = spacing.recheck(before, booked[3]).unwrap();
+        assert!(third >= second + ms(500));
+        assert!(fourth >= third + ms(500));
     }
 
     #[test]
