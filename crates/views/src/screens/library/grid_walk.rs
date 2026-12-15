@@ -326,6 +326,17 @@ impl Layout {
     }
 }
 
+/// How many rows of tiles a page key walks: those `view` shows whole, tiles `tile` tall with
+/// `gap` between rows, and at least one.
+pub(super) fn page_rows(view: Pixels, tile: Pixels, gap: Pixels) -> usize {
+    let stride = tile + gap;
+    match stride > Pixels::ZERO {
+        // the last row whole in view needs no gap after it
+        true => (((view + gap) / stride).floor() as usize).max(1),
+        false => 1,
+    }
+}
+
 /// The tile, by its place in the listing, that `walk` takes the keyboard to from the tile at
 /// `from`. Up and Down keep the column, landing on the last tile of a shorter row, and cross the
 /// headings between groups. Left and Right go through the tiles in reading order, so they run on
@@ -711,5 +722,16 @@ mod tests {
         // only a grid the pointer focused hands them on
         keys.click();
         assert_eq!(keys.press(), Press::Pass);
+    }
+
+    #[test]
+    fn a_page_counts_the_rows_in_view_without_a_gap_after_the_last() {
+        let (tile, gap) = (px(100.), px(10.));
+        // two rows and the gap between them fill 210 pixels exactly
+        assert_eq!(page_rows(px(210.), tile, gap), 2);
+        assert_eq!(page_rows(px(209.), tile, gap), 1);
+        assert_eq!(page_rows(px(320.), tile, gap), 3);
+        // a view shorter than a row still walks one
+        assert_eq!(page_rows(px(50.), tile, gap), 1);
     }
 }

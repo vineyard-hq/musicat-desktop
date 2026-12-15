@@ -1718,12 +1718,7 @@ impl LibraryView {
 
     /// How many rows of tiles a page key walks: those the view shows whole, and at least one.
     fn page_rows(&self, window: &Window, cx: &App) -> usize {
-        let view = self.grid_view(cx);
-        let row = self.card_tile + deck_gap(window);
-        match row > Pixels::ZERO {
-            true => ((view / row).floor() as usize).max(1),
-            false => 1,
-        }
+        grid_walk::page_rows(self.grid_view(cx), self.card_tile, deck_gap(window))
     }
 
     /// How tall the part of the grid's page is that the player bar leaves uncovered.
