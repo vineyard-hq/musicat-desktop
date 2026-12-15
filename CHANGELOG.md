@@ -178,6 +178,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SoundCloud asks again briefly when it is busy instead of failing at once.
 - Hide details on Discord now also keeps the title and artist out of the status name.
 - Adding a song back to a playlist right after removing it now keeps it, even when it comes back as a YouTube song or under a local file's old name.
+- On macOS, VoiceOver can press Musicat's menu bar icon, just as a click does.
 - A radio station keeps going through a short outage of the music video check instead of ending, and autoplay waits at most a few seconds for it.
 - Starting a radio during a short outage of the music video check waits up to about 15 seconds for it instead of saying nothing is available.
 - A radio still waiting out that outage no longer replaces a song you queue meanwhile, nor Next, Previous or a command-line play while another device has playback, and it waits about 15 seconds in all rather than on every page.
