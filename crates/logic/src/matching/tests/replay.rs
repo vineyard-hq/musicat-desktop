@@ -672,7 +672,9 @@ impl Bench {
             .entries
             .iter()
             .zip(scored)
-            .filter(|(entry, scored)| part.holds(entry, &self.entries) && scored.kind == Kind::Wrong)
+            .filter(|(entry, scored)| {
+                part.holds(entry, &self.entries) && scored.kind == Kind::Wrong
+            })
             .map(|(entry, _)| entry.key.as_str())
             .collect();
         let _ = writeln!(out, "incorrect automatic matches: {wrong:?}");

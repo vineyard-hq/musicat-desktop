@@ -725,7 +725,7 @@ mod tests {
         gone.track.playable = false;
         for songs in [
             vec![gone.clone(), song("a", "Song")],
-            vec![song("a", "Song"), gone.clone()],
+            vec![song("a", "Song"), gone],
         ] {
             let catalog = Scripted {
                 songs,

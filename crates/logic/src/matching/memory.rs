@@ -164,7 +164,7 @@ mod tests {
         });
         let mut memory = Memory::default();
         memory.reject(key.clone(), id.clone());
-        memory.confirm(key.clone(), pick.clone());
+        memory.confirm(key.clone(), pick);
         assert!(memory.confirmed(&source).is_some());
         assert!(!memory.rejects(&source, &id));
         memory.reject(key, id.clone());

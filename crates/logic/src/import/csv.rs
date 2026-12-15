@@ -192,7 +192,7 @@ fn recording(
     let id = ids
         .iter()
         .find(|id| id.native().is_some())
-        .or(ids.first())
+        .or_else(|| ids.first())
         .cloned();
     let native = id.as_ref().and_then(|id| id.native());
     let title = text(layout.title).unwrap_or_default();

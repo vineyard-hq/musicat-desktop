@@ -122,12 +122,6 @@ impl Name {
         })
     }
 
-    /// Whether this name and `other` agree: the same act, or one of them a name joined in the
-    /// other.
-    pub fn meets(&self, other: &Self) -> bool {
-        self.same(other) || self.within(other) || other.within(self)
-    }
-
     /// Whether this name and `other` name the same act, or one is a credit that joins the other
     /// with names that are all in `listed`, as "Lil Nas X, Billy Ray Cyrus" joins "Lil Nas X"
     /// when "Billy Ray Cyrus" is listed too. "Prince" never joins "Prince and the Revolution"
@@ -333,6 +327,11 @@ fn chunks(text: &str) -> Vec<&str> {
 mod tests {
     use super::*;
 
+    /// Whether two names agree: the same act, or one of them a name joined in the other.
+    fn meets(one: &Name, other: &Name) -> bool {
+        one.same(other) || one.within(other) || other.within(one)
+    }
+
     fn names(texts: &[&str]) -> Vec<(String, Name)> {
         texts
             .iter()
@@ -342,9 +341,9 @@ mod tests {
 
     #[test]
     fn a_short_name_never_matches_inside_a_longer_one() {
-        assert!(!Name::new("Eve").meets(&Name::new("Steve Lacy")));
-        assert!(!Name::new("Eve").meets(&Name::new("Eve 6")));
-        assert!(!Name::new("Drake").meets(&Name::new("Drake Bell")));
+        assert!(!meets(&Name::new("Eve"), &Name::new("Steve Lacy")));
+        assert!(!meets(&Name::new("Eve"), &Name::new("Eve 6")));
+        assert!(!meets(&Name::new("Drake"), &Name::new("Drake Bell")));
         assert_eq!(
             agree(&names(&["Eve"]), &names(&["Steve Lacy"]), &[]),
             Agreement::None
@@ -366,8 +365,8 @@ mod tests {
     fn a_name_with_a_comma_stays_whole() {
         let tyler = Name::new("Tyler, The Creator");
         assert!(tyler.same(&Name::new("Tyler, The Creator")));
-        assert!(!Name::new("Tyler").meets(&tyler));
-        assert!(!Name::new("Creator").meets(&tyler));
+        assert!(!meets(&Name::new("Tyler"), &tyler));
+        assert!(!meets(&Name::new("Creator"), &tyler));
         assert_eq!(
             agree(
                 &names(&["Tyler, The Creator"]),
