@@ -6,7 +6,8 @@
 //! Request budget: reading the section never asks the network. A request goes out only when the
 //! listener presses Accept or Use this (one read and one write of the playlist), searches in
 //! Find another (one song search), or presses Try again (the matcher's own paced lookups).
-//! Previews play through `Playback` like any other song.
+//! Previews play through `Playback::preview`, which leaves the queue alone, counts as no listen
+//! and puts back whatever the listener had loaded once the preview is over.
 
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;

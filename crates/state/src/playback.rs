@@ -166,8 +166,11 @@ use crate::{
 };
 
 mod classification;
+mod preview;
 mod sync;
 mod together;
+
+use preview::{End, Held, Preview, PutBack};
 
 pub(crate) use together::Hold;
 
@@ -1477,6 +1480,9 @@ pub struct Playback {
     deferred_advance: Option<DeferredAdvance>,
     /// A selected file waiting for verification before the engine can load it.
     deferred_load: Option<TrackId>,
+    /// The song previewed on its own, as the import review does, with what the listener had
+    /// loaded put aside until it is over.
+    preview: Option<Preview>,
 }
 
 impl EventEmitter<PlaybackEvent> for Playback {}
@@ -1840,6 +1846,7 @@ impl Playback {
             pending_deletions: PendingDeletions::default(),
             deferred_advance: None,
             deferred_load: None,
+            preview: None,
         };
         // Start the local engine at startup so files can play before the first scan.
         if let Some(factory) = playback.session.read(cx).local_playback() {
@@ -2139,6 +2146,182 @@ impl Playback {
     /// Plays a track the user picked, from its start.
     pub fn play(&mut self, track: &Track, cx: &mut Context<Self>) {
         self.load_after(track, Start::Pick, cx);
+    }
+
+    /// Plays `track` on its own from its start as a preview, as the import review offers its
+    /// songs. The queue stays as it is, and what was loaded is put aside with its place and
+    /// whether it played, to come back when [`Self::stop_preview`] is called or the preview ends.
+    /// A preview replacing another keeps what the first put aside. Nothing of a preview counts
+    /// as a listen: history, scrobbling, Discord, the other devices, cross-device sync and the
+    /// saved session never hear of it. A song that cannot be played is turned down with the
+    /// toast a picked song gets, and whatever was playing carries on.
+    pub fn preview(&mut self, track: &Track, cx: &mut Context<Self>) {
+        let Some(id) = track.id.clone() else {
+            return;
+        };
+        if self.previewing() == Some(&id) {
+            return;
+        }
+        if let Err(rejection) = self.check_load(track, cx) {
+            return self.reject_start_load(track, rejection, cx);
+        }
+        if Lane::of(&id) == Lane::Outside && !self.ensure_outside(&id, cx) {
+            return Self::toast_outside_rejected(track, "toast-track-unplayable", cx);
+        }
+        let earlier = self.preview.take();
+        let replacing = earlier.is_some();
+        let preview = Preview::begin(earlier, id.clone(), || self.holding());
+        self.preview = Some(preview);
+        // the listener's own track is not being heard, so nothing reports it meanwhile
+        self.on_sync_stopped();
+        let loaded = self.load_track(track, Duration::ZERO, Start::Pick, cx);
+        let current = self.track.as_ref().and_then(|track| track.id.as_ref());
+        if !loaded && current != Some(&id) {
+            // the listener's own track was never stopped, unless an earlier preview stands in it
+            match replacing {
+                true => self.end_preview(End::Failed, cx),
+                false => self.preview = None,
+            }
+        }
+    }
+
+    /// Ends the preview, if one plays, and puts back what it put aside: the same track at the
+    /// same place, playing again if it was playing and paused otherwise, or nothing if nothing
+    /// was loaded. Putting it back counts as no new play. The import review calls this when the
+    /// listener stops a preview and when the review goes away.
+    pub fn stop_preview(&mut self, cx: &mut Context<Self>) {
+        self.end_preview(End::Stopped, cx);
+    }
+
+    /// The song being previewed, while one is, so a preview button can show that it plays.
+    pub fn previewing(&self) -> Option<&TrackId> {
+        self.preview.as_ref().map(|preview| &preview.id)
+    }
+
+    /// Ends the preview, if one plays, as another device takes playback over: what it put aside
+    /// comes back paused, so nothing starts here.
+    pub(crate) fn release_preview(&mut self, cx: &mut Context<Self>) {
+        self.end_preview(End::Halted, cx);
+    }
+
+    /// What is loaded now, to put back after a preview.
+    fn holding(&self) -> Held {
+        match self.track.clone() {
+            None => Held::Nothing,
+            Some(track) => Held::Track {
+                at: self.live_position(),
+                playing: self.wants_playing(),
+                track: Box::new(track),
+            },
+        }
+    }
+
+    /// Ends the preview, if one plays, for `end`, and puts back what it put aside as that end
+    /// asks.
+    fn end_preview(&mut self, end: End, cx: &mut Context<Self>) {
+        let Some(preview) = self.preview.take() else {
+            return;
+        };
+        match preview.finish(end) {
+            PutBack::Leave => return,
+            PutBack::Empty => {
+                self.halt();
+                self.track = None;
+                self.state = PlaybackState::Idle;
+                self.position = Duration::ZERO;
+                self.clock.reset(Duration::ZERO, false);
+                self.intent = Intent::Pause;
+                self.pressed = None;
+                self.resume_at = None;
+                self.resume_ready = false;
+                self.seek_in_flight = None;
+                self.seek_next = None;
+                self.seek_target = None;
+            }
+            PutBack::Track { track, at, resume } => self.put_back(*track, at, resume, cx),
+        }
+        cx.notify();
+    }
+
+    /// Loads `track` again at `at` after a preview, held paused the way a restored session is,
+    /// and plays it on when `resume` says so. The play it was is carried on, never begun again.
+    /// A track that cannot be held stays paused there until play loads it.
+    fn put_back(&mut self, track: Track, at: Duration, resume: bool, cx: &mut Context<Self>) {
+        self.halt();
+        self.track = Some(track);
+        self.intent = Intent::Pause;
+        self.pressed = None;
+        self.state = PlaybackState::Paused;
+        self.paused_at = None;
+        self.position = at;
+        self.clock.reset(at, false);
+        self.resume_at = Some(at);
+        self.resume_ready = false;
+        self.seek_in_flight = None;
+        self.seek_next = None;
+        self.seek_target = None;
+        self.prepare_resume(cx);
+        if resume {
+            // the track was playing here, so it plays on here whichever device is steered
+            self.locally(cx, |this, cx| this.resume(cx));
+        }
+    }
+
+    /// Handles what the engine says of the previewed song once it is over or cannot play: the
+    /// listener hears why, the way any failed song says so, and their own track comes back.
+    /// Returns whether `event` was such a word.
+    fn preview_event(&mut self, event: &BackendEvent, cx: &mut Context<Self>) -> bool {
+        if self.preview.is_none() {
+            return false;
+        }
+        let provider = || {
+            self.session
+                .read(cx)
+                .provider_name()
+                .unwrap_or("this provider")
+                .to_owned()
+        };
+        let end = match event {
+            BackendEvent::Ended { .. } => End::Ended,
+            BackendEvent::Unavailable { timed_out, .. } => {
+                if let Some(track) = self.track.as_ref() {
+                    let key = match timed_out {
+                        true => "toast-track-timed-out",
+                        false => "toast-track-unplayable",
+                    };
+                    log::warn!("playback: the previewed song failed to load");
+                    let toast = Toast::new(Outcome::Failed, key)
+                        .name(track.name.clone())
+                        .target(song_target(track));
+                    Toasts::post(toast, cx);
+                }
+                End::Failed
+            }
+            BackendEvent::Throttled { .. } => {
+                Toasts::about(Outcome::Failed, "toast-throttled", provider(), cx);
+                End::Failed
+            }
+            BackendEvent::Blocked => {
+                Toasts::about(Outcome::Failed, "toast-network-blocked", provider(), cx);
+                End::Failed
+            }
+            // the account turned playback down, so the held track comes back paused, and play
+            // finds the refusal as it would have
+            BackendEvent::Gated => {
+                self.refused = Some(Refusal::SignIn);
+                self.toast_refusal(Refusal::SignIn, cx);
+                End::Halted
+            }
+            BackendEvent::Unsubscribed { upgrade } => {
+                self.refused = Some(Refusal::Plan(upgrade));
+                self.toast_refusal(Refusal::Plan(upgrade), cx);
+                End::Halted
+            }
+            _ => return false,
+        };
+        self.play_request = None;
+        self.end_preview(end, cx);
+        true
     }
 
     /// The engine a track id belongs to: local files have their own, and so do the songs of an
@@ -2499,10 +2682,25 @@ impl Playback {
         Toasts::post(toast, cx);
     }
 
+    /// Loads a track to play from `at`, after the debounce `start` asks for. Whatever a preview
+    /// put aside is let go, since what loads now is the listener's choice. Returns whether a
+    /// load was scheduled.
+    fn load_from(
+        &mut self,
+        track: &Track,
+        at: Duration,
+        start: Start,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.end_preview(End::Overridden, cx);
+        self.load_track(track, at, start, cx)
+    }
+
     /// Loads a track to play from `at`, after the debounce `start` asks for. The state reads
     /// Loading from here until the engine reports audio; a refusal or an unplayable track fails
-    /// without reaching the engine. Returns whether a load was scheduled.
-    fn load_from(
+    /// without reaching the engine. A preview under way is kept. Returns whether a load was
+    /// scheduled.
+    fn load_track(
         &mut self,
         track: &Track,
         at: Duration,
@@ -2620,8 +2818,17 @@ impl Playback {
                 let Some(engine) = this.engine_for(&id) else {
                     return;
                 };
-                this.line_up(engine, cx);
-                engine.within(this.collection_for(&id, cx).as_ref());
+                // a preview plays alone, so nothing of the queue is lined up behind it
+                match this.preview.is_some() {
+                    true => {
+                        engine.lineup(Vec::new());
+                        engine.within(None);
+                    }
+                    false => {
+                        this.line_up(engine, cx);
+                        engine.within(this.collection_for(&id, cx).as_ref());
+                    }
+                }
                 match engine.load(&id, at, seamless) {
                     Ok(request) => this.play_request = Some(request),
                     Err(error) => {
@@ -4157,8 +4364,16 @@ impl Playback {
         }
     }
 
-    /// Skips to the next playable track.
+    /// Skips to the next playable track. During a preview the queue goes on from the listener's
+    /// own track, and with nothing to move on to here the preview ends as a stop does.
     pub fn next(&mut self, cx: &mut Context<Self>) {
+        self.move_on(cx);
+        // a load lets the preview go, so one still on means next loaded nothing here
+        self.stop_preview(cx);
+    }
+
+    /// Skips to the next playable track, or has the device that has playback skip.
+    fn move_on(&mut self, cx: &mut Context<Self>) {
         self.call_off_retry();
         if self.steer_shown(
             |devices, remote, cx| devices.skip_device(&remote.device.id, true, cx),
@@ -4698,6 +4913,10 @@ impl Playback {
     /// Asks the engine to fetch the next track, borrowing it from the queue.
     /// With `segue` it also queues that track for gapless playback near the end of the current track.
     fn preload_upcoming(&mut self, segue: bool, cx: &Context<Self>) {
+        // a preview plays alone, and the queue goes on from the listener's own track
+        if self.preview.is_some() {
+            return;
+        }
         let Some(next) = self.following(cx) else {
             self.preloaded = None;
             return;
@@ -5433,7 +5652,12 @@ impl Playback {
         self.lead_in = lead_in;
     }
 
+    /// Goes back to the start of the track or to the one before. During a preview it goes back
+    /// to the listener's own track instead, as a stop does.
     pub fn previous(&mut self, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            return self.stop_preview(cx);
+        }
         self.call_off_retry();
         if self.steer_shown(
             |devices, remote, cx| {
@@ -5502,6 +5726,10 @@ impl Playback {
             return;
         };
         let position = match pick {
+            // the current row is the listener's own track, which a preview put aside
+            QueuePick::ToggleCurrent if self.preview.is_some() => {
+                return self.end_preview(End::Resumed, cx);
+            }
             QueuePick::ToggleCurrent => return self.toggle_play(cx),
             QueuePick::Unavailable(track) => return self.unavailable(Some(&track), cx),
             QueuePick::Unreachable(reason) => {
@@ -5622,14 +5850,15 @@ impl Playback {
         self.reload(&track, at, Start::Pick, cx);
     }
 
-    /// Loads the track already taken up again, as `load_from` does, keeping the occurrence it
+    /// Loads the track already taken up again, as `load_track` does, keeping the occurrence it
     /// plays as: the queue's cursor may since sit on another copy of it, after a skip refused
     /// before it loaded, or on the same entry renamed by a queue edit. That holds for a reload
     /// that waits on a lookup too, while a reload turned down that passes over to another queue
-    /// entry, another copy of the same song included, takes up that entry's own occurrence.
+    /// entry, another copy of the same song included, takes up that entry's own occurrence. It is
+    /// the same track again, so a preview it is stays one.
     fn reload(&mut self, track: &Track, at: Duration, start: Start, cx: &mut Context<Self>) {
         self.reloading = true;
-        self.load_from(track, at, start, cx);
+        self.load_track(track, at, start, cx);
     }
 
     /// Has the engine fetch the restored track and hold it paused at `resume_at`, so the first
@@ -6022,8 +6251,9 @@ impl Playback {
 
     /// Writes the position to settings for resuming, every few seconds or when `force`d.
     fn remember(&mut self, force: bool, cx: &mut Context<Self>) {
-        // the listener's own place was put aside with its queue, and comes back with it
-        if self.together {
+        // the listener's own place was put aside with its queue, and comes back with it, and a
+        // preview's place is never the listener's to come back to
+        if self.together || self.preview.is_some() {
             return;
         }
         // a station has no place to come back to, so the next launch tunes in afresh
@@ -7056,6 +7286,7 @@ impl Playback {
                 retire(self.outside_engine.take().map(|engine| engine.player));
             }
         }
+        // the same track again, so a preview it is stays one
         if let Some(track) = current
             && playing == Some(true)
         {
@@ -7275,6 +7506,9 @@ impl Playback {
         if !accepts_event(&event, current_id, self.play_request) {
             return;
         }
+        if self.preview_event(&event, cx) {
+            return;
+        }
         if matches!(
             event,
             BackendEvent::Ended { .. } | BackendEvent::Unavailable { .. }
@@ -7348,7 +7582,7 @@ impl Playback {
                     self.clock
                         .landed(at, &mut self.seek_target, pending.is_some(), true);
                 if started {
-                    cx.emit(PlaybackEvent::StartedPlayback);
+                    self.tell(PlaybackEvent::StartedPlayback, cx);
                 }
                 self.on_sync_playing(cx);
                 self.follow_up_seek(cx);
@@ -7362,7 +7596,7 @@ impl Playback {
                 self.position = at;
                 self.clock.reset(at, false);
                 self.remember(true, cx);
-                cx.emit(PlaybackEvent::Paused);
+                self.tell(PlaybackEvent::Paused, cx);
                 self.on_sync_paused(cx);
                 self.follow_up_seek(cx);
             }
@@ -7372,7 +7606,7 @@ impl Playback {
                     self.clock
                         .landed(at, &mut self.seek_target, pending.is_some(), running);
                 self.remember(true, cx);
-                cx.emit(PlaybackEvent::Seeked);
+                self.tell(PlaybackEvent::Seeked, cx);
                 self.on_sync_seeked(cx);
                 self.follow_up_seek(cx);
             }
@@ -7432,7 +7666,7 @@ impl Playback {
                 self.position = Duration::ZERO;
                 self.clock.reset(Duration::ZERO, false);
                 self.on_sync_stopped();
-                cx.emit(PlaybackEvent::EndedPlayback);
+                self.tell(PlaybackEvent::EndedPlayback, cx);
                 match self.sleep == Some(Sleep::EndOfTrack) {
                     true => self.doze(cx),
                     false => {
@@ -7456,7 +7690,7 @@ impl Playback {
                 self.position = Duration::ZERO;
                 self.clock.reset(Duration::ZERO, false);
                 self.on_sync_stopped();
-                cx.emit(PlaybackEvent::EndedPlayback);
+                self.tell(PlaybackEvent::EndedPlayback, cx);
                 if let Some(track) = self.queue.update(cx, |queue, cx| queue.previous(cx)) {
                     self.load_after(&track, Start::Segue, cx);
                 }
@@ -7521,7 +7755,7 @@ impl Playback {
                         self.failed_toast = lasting.then_some(id);
                     }
                 }
-                cx.emit(PlaybackEvent::EndedPlayback);
+                self.tell(PlaybackEvent::EndedPlayback, cx);
                 match self.intent.after_failure(exhausted, self.repeat) {
                     AfterFailure::HoldNext => self.hold_next(cx),
                     AfterFailure::Again => self.segue_queue(cx),
@@ -7531,21 +7765,29 @@ impl Playback {
             BackendEvent::Gated => {
                 self.gate(cx);
                 self.on_sync_stopped();
-                cx.emit(PlaybackEvent::EndedPlayback);
+                self.tell(PlaybackEvent::EndedPlayback, cx);
             }
             BackendEvent::Unsubscribed { upgrade } => {
                 self.unsubscribed(upgrade, cx);
                 self.on_sync_stopped();
-                cx.emit(PlaybackEvent::EndedPlayback);
+                self.tell(PlaybackEvent::EndedPlayback, cx);
             }
             BackendEvent::Blocked => self.network_blocked(cx),
         }
         cx.notify();
     }
 
+    /// Tells the rest of the app of `event`, unless a preview plays, which counts as no listen.
+    fn tell(&self, event: PlaybackEvent, cx: &mut Context<Self>) {
+        if preview::told(self.preview.as_ref()) {
+            cx.emit(event);
+        }
+    }
+
     /// Drops the streaming engine and everything derived from its session on sign-out. A local
-    /// track keeps playing.
+    /// track keeps playing, and a local track a preview put aside comes back paused.
     fn teardown(&mut self, cx: &mut Context<Self>) {
+        let preview = self.preview.take();
         self.forget_queue_work();
         self.forget_sync(cx);
         self.task = None;
@@ -7563,6 +7805,15 @@ impl Playback {
             self.stored = Duration::ZERO;
             self.sleep = None;
             self.sleep_task = None;
+        }
+        // the account's songs went with it, so only a local track a preview put aside comes back
+        if let Some(mut preview) = preview {
+            let local = |track: &Track| track.id.as_ref().is_some_and(TrackId::is_local);
+            if !matches!(&preview.held, Held::Track { track, .. } if local(track)) {
+                preview.held = Held::Nothing;
+            }
+            self.preview = Some(preview);
+            self.end_preview(End::Halted, cx);
         }
         cx.notify();
     }
@@ -7643,7 +7894,7 @@ impl Playback {
         self.position = Duration::ZERO;
         self.clock.reset(Duration::ZERO, false);
         self.failures = self.failures.saturating_add(1);
-        cx.emit(PlaybackEvent::EndedPlayback);
+        self.tell(PlaybackEvent::EndedPlayback, cx);
         match start == Start::Pick || self.failures >= FAILURE_LIMIT {
             true => self.hold_next(cx),
             false => self.advance(Some(track.clone()), cx),

@@ -139,6 +139,10 @@ impl Playback {
         let Some(track) = revived else {
             return;
         };
+        // the listener's own queue comes back in place of whatever a preview put aside
+        if self.preview.take().is_some() {
+            self.halt();
+        }
         match taken {
             Some((id, uid)) if track.id.as_ref() == Some(&id) => self.loaded = Some(uid),
             _ => self.take_up_occurrence(&track, cx),
