@@ -1,9 +1,21 @@
 //! The search ladder: progressively broader catalog lookups for one recording, each query asked
 //! once per import, within a request budget, stopping at the first confident result.
+//!
+//! Several recordings are matched at once without changing what is decided. Each recording is
+//! climbed twice. The first climb, the look, runs alongside the next few recordings' and only
+//! gathers answers: it treats every query an earlier recording has not yet settled as its own,
+//! so it never asks more than the decision will. The second climb, the decision, runs in source
+//! order over those answers, asking the catalog only for what the look did not reach, and is
+//! exactly the one-at-a-time ladder: the same outcome and the same requests counted against the
+//! same budget, so the "same song twice" rule and the per-recording budget hold as they would
+//! one recording at a time.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use music::import::{Availability, SourceKind, SourceRecording};
+use futures::future::{BoxFuture, FutureExt as _, Shared};
+use futures::{Stream, StreamExt as _, stream};
+use music::import::{Availability, SourceKey, SourceKind, SourceRecording};
 use music::{SOUNDCLOUD, Track, TrackId};
 
 use super::catalog::{Answer, Candidate, Catalog, Lookup, Request, RequestKey, Upload};
@@ -13,16 +25,47 @@ use super::memory::{Memory, Taken};
 use super::policy::Policy;
 use super::script;
 
+/// One catalog answer, shared by every climb that asks for it, whether it has arrived or not.
+type Asked<'a> = Shared<BoxFuture<'a, Result<Answer, Lookup>>>;
+
 /// One import's matching: the catalog, the listener's earlier decisions, the answers every
-/// query got so far and the songs already taken. Recordings are matched one at a time, in list
-/// order, so the "same song twice" rule sees the earlier ones.
+/// query got so far and the songs already taken. Recordings are decided in list order, so the
+/// "same song twice" rule sees the earlier ones, while [`Import::matches`] looks several up at
+/// once.
 pub struct Import<'a> {
     catalog: &'a dyn Catalog,
     memory: Memory,
     policy: Policy,
-    /// Every answer of this import, by endpoint and folded query, so a query is asked once.
-    memo: HashMap<RequestKey, Answer>,
+    /// Every answer of this import, asked or arrived, by endpoint and folded query, so a query
+    /// goes to the catalog once. A failure stays until [`Import::forget_failures`].
+    answers: Mutex<HashMap<RequestKey, Asked<'a>>>,
+    /// What the recordings decided so far have settled.
+    settled: Mutex<Settled>,
+}
+
+/// What the decisions so far leave for the next one: the queries they asked, whose answers come
+/// free to every later recording, and the songs they took.
+#[derive(Default)]
+struct Settled {
+    asked: HashSet<RequestKey>,
     taken: Taken,
+}
+
+/// Which climb of a recording is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// Gathers answers ahead of the decision, alongside other recordings, and decides nothing.
+    Look,
+    /// Decides, in source order, and settles what it asked and took.
+    Decide,
+}
+
+/// One climb's own record: the queries it asked and the requests counted against its budget.
+struct Climb {
+    pass: Pass,
+    budget: u32,
+    asked: HashSet<RequestKey>,
+    requests: Vec<Request>,
 }
 
 /// The result of matching one recording, with the requests it cost.
@@ -98,45 +141,81 @@ impl<'a> Import<'a> {
             catalog,
             memory,
             policy,
-            memo: HashMap::new(),
-            taken: Taken::default(),
+            answers: Mutex::default(),
+            settled: Mutex::default(),
         }
     }
 
-    /// Matches one recording. A recording the source plays itself is decided without a search,
-    /// as is one the listener confirmed before.
-    pub async fn recording(&mut self, source: &SourceRecording) -> Matched {
-        let mut requests = Vec::new();
+    /// Matches `sources` in their order, looking up to `in_flight` of them up at once, and
+    /// yields each with its result in that same order. What is decided, and the requests each
+    /// is charged, are the same as [`Import::recording`] one at a time would give.
+    pub fn matches<'s>(
+        &'s self,
+        sources: impl IntoIterator<Item = SourceRecording> + 's,
+        in_flight: usize,
+    ) -> impl Stream<Item = (SourceRecording, Matched)> + 's {
+        stream::iter(sources)
+            .map(move |source| async move {
+                self.climb(&source, Pass::Look).await;
+                source
+            })
+            .buffered(in_flight.max(1))
+            .then(move |source| async move {
+                let matched = self.climb(&source, Pass::Decide).await;
+                (source, matched)
+            })
+    }
+
+    /// Matches one recording, after every recording matched before it. A recording the source
+    /// plays itself is decided without a search, as is one the listener confirmed before.
+    pub async fn recording(&self, source: &SourceRecording) -> Matched {
+        self.climb(source, Pass::Decide).await
+    }
+
+    /// Lets the lookups that failed be asked again, before a deferred recording is retried.
+    pub fn forget_failures(&self) {
+        lock(&self.answers).retain(|_, asked| !matches!(asked.peek(), Some(Err(_))));
+    }
+
+    /// Climbs the ladder for `source` once. A look's result is thrown away: only the answers it
+    /// gathered count.
+    async fn climb(&self, source: &SourceRecording, pass: Pass) -> Matched {
+        let decide = pass == Pass::Decide;
+        let mut climb = Climb {
+            pass,
+            budget: match self.catalog.has_soundcloud() {
+                true => self.policy.budget_with_soundcloud,
+                false => self.policy.budget,
+            },
+            asked: HashSet::new(),
+            requests: Vec::new(),
+        };
         let keys = source.keys();
         if let Some(id) = &source.native {
             let outcome = native(source, id);
             // a song the source plays is this recording's, so another recording landing on it
             // later is in doubt
-            if let Outcome::Confident { pick } = &outcome
+            if decide
+                && let Outcome::Confident { pick } = &outcome
                 && let Some(id) = &pick.track.id
             {
-                self.taken.take(id.clone(), keys);
+                lock(&self.settled).taken.take(id.clone(), keys);
             }
             return Matched {
                 verdict: Verdict::Decided(Box::new(outcome)),
-                requests,
+                requests: climb.requests,
             };
         }
         if let Some(pick) = self.memory.confirmed(source).cloned() {
-            if let Some(id) = &pick.track.id {
-                self.taken.take(id.clone(), keys);
+            if decide && let Some(id) = &pick.track.id {
+                lock(&self.settled).taken.take(id.clone(), keys);
             }
             return Matched {
                 verdict: Verdict::Decided(Box::new(Outcome::Confident { pick })),
-                requests,
+                requests: climb.requests,
             };
         }
         let form = Form::source(source);
-        let budget = match self.catalog.has_soundcloud() {
-            true => self.policy.budget_with_soundcloud,
-            false => self.policy.budget,
-        };
-        let mut asked = HashSet::new();
         let mut found: Vec<Candidate> = Vec::new();
         let mut outcome = Outcome::NoMatch {
             nearest: Vec::new(),
@@ -147,13 +226,13 @@ impl<'a> Import<'a> {
             }
             let mut fresh = Vec::new();
             for request in queries(tier, source, &form) {
-                match self.ask(request, &mut asked, &mut requests, budget).await {
+                match self.ask(request, &mut climb).await {
                     Ok(Some(Answer::Candidates(candidates))) => fresh.extend(candidates),
                     Ok(Some(Answer::Albums(albums))) => {
                         // the track lists of the first hits, each with its album's name
                         for album in albums.into_iter().take(self.policy.album_hits) {
                             let request = Request::AlbumTracks(album.id.clone());
-                            match self.ask(request, &mut asked, &mut requests, budget).await {
+                            match self.ask(request, &mut climb).await {
                                 Ok(Some(Answer::Candidates(tracks))) => {
                                     fresh.extend(tracks.into_iter().map(|mut candidate| {
                                         if candidate.track.album.is_empty() {
@@ -163,33 +242,39 @@ impl<'a> Import<'a> {
                                     }));
                                 }
                                 Ok(_) => {}
-                                Err(why) => return deferred(why, requests),
+                                Err(why) => return deferred(why, climb.requests),
                             }
                         }
                     }
                     Ok(Some(Answer::Tracks(_)) | None) => {}
-                    Err(why) => return deferred(why, requests),
+                    Err(why) => return deferred(why, climb.requests),
                 }
             }
             if !self.gather(&keys, &mut found, fresh) {
                 continue;
             }
             outcome = {
-                let taken = &self.taken;
-                judge(&form, &found, &self.policy, &|id| taken.by_other(id, &keys))
+                // a look sees only the songs recordings before it took so far, which can make
+                // it confident too soon but never too late, so it stops no later than the
+                // decision and asks nothing the decision would not
+                let settled = lock(&self.settled);
+                judge(&form, &found, &self.policy, &|id| {
+                    settled.taken.by_other(id, &keys)
+                })
             };
             if matches!(outcome, Outcome::Confident { .. }) {
                 break;
             }
         }
-        if let Outcome::Confident { pick } = &outcome
+        if decide
+            && let Outcome::Confident { pick } = &outcome
             && let Some(id) = &pick.track.id
         {
-            self.taken.take(id.clone(), keys);
+            lock(&self.settled).taken.take(id.clone(), keys);
         }
         Matched {
             verdict: Verdict::Decided(Box::new(outcome)),
-            requests,
+            requests: climb.requests,
         }
     }
 
@@ -207,30 +292,40 @@ impl<'a> Import<'a> {
         }
     }
 
-    /// The answer to `request`: from the memo when the import asked it before, else from the
-    /// catalog when the budget allows. `None` when this recording already asked it or the
-    /// budget is spent.
-    async fn ask(
-        &mut self,
-        request: Request,
-        asked: &mut HashSet<RequestKey>,
-        requests: &mut Vec<Request>,
-        budget: u32,
-    ) -> Result<Option<Answer>, Lookup> {
+    /// The answer to `request`: free when a recording decided before asked it, else counted
+    /// against the climb's budget. `None` when this climb already asked it or the budget is
+    /// spent. A look counts every query no earlier decision settled, so it never spends less
+    /// of its budget than the decision will and never goes further.
+    async fn ask(&self, request: Request, climb: &mut Climb) -> Result<Option<Answer>, Lookup> {
         let key = request.key();
-        if !asked.insert(key.clone()) {
+        if !climb.asked.insert(key.clone()) {
             return Ok(None);
         }
-        if let Some(answer) = self.memo.get(&key) {
-            return Ok(Some(answer.clone()));
+        let settled = lock(&self.settled).asked.contains(&key);
+        if settled {
+            return self.answer(request, key).await.map(Some);
         }
-        if requests.len() >= budget as usize {
+        if climb.requests.len() >= climb.budget as usize {
             return Ok(None);
         }
-        requests.push(request.clone());
-        let answer = request.send(self.catalog).await?;
-        self.memo.insert(key, answer.clone());
+        climb.requests.push(request.clone());
+        let answer = self.answer(request, key.clone()).await?;
+        if climb.pass == Pass::Decide {
+            lock(&self.settled).asked.insert(key);
+        }
         Ok(Some(answer))
+    }
+
+    /// The catalog's answer to `request`, sent once however many climbs ask for it.
+    async fn answer(&self, request: Request, key: RequestKey) -> Result<Answer, Lookup> {
+        let asked = lock(&self.answers)
+            .entry(key)
+            .or_insert_with(|| {
+                let catalog = self.catalog;
+                async move { request.send(catalog).await }.boxed().shared()
+            })
+            .clone();
+        asked.await
     }
 
     /// Adds the candidates of `fresh` that play, are new and are not rejected to `found`, and
@@ -238,7 +333,7 @@ impl<'a> Import<'a> {
     /// an album's track list does. Whether `found` changed.
     fn gather(
         &self,
-        keys: &[music::import::SourceKey],
+        keys: &[SourceKey],
         found: &mut Vec<Candidate>,
         fresh: Vec<Candidate>,
     ) -> bool {
@@ -335,6 +430,11 @@ fn joined(parts: &[Option<&str>]) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Locks `mutex`, carrying on with what it holds if a panic poisoned it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A recording deferred by a failed lookup.
@@ -591,7 +691,7 @@ mod tests {
             songs: vec![song("a", "Song")],
             ..Scripted::default()
         };
-        let mut import = import(&catalog, Memory::default());
+        let import = import(&catalog, Memory::default());
         let first = block_on(import.recording(&recording("Song", "s1")));
         let mut repeat = recording("Song", "s1");
         repeat.position = 1;
@@ -657,7 +757,7 @@ mod tests {
             songs: vec![song("a", "Song")],
             ..Scripted::default()
         };
-        let mut import = import(&catalog, Memory::default());
+        let import = import(&catalog, Memory::default());
         assert_eq!(
             picked(&block_on(import.recording(&recording("Song", "s1")))),
             Some("a")
@@ -678,7 +778,7 @@ mod tests {
         let catalog = Scripted::default();
         let mut source = recording("Song", "s1");
         source.native = Some(TrackId::outside(music::YOUTUBE, "dQw4w9WgXcQ"));
-        let mut import = import(&catalog, Memory::default());
+        let import = import(&catalog, Memory::default());
         let matched = block_on(import.recording(&source));
         let Some(Outcome::Confident { pick }) = matched.outcome() else {
             panic!("a native recording is confident");
@@ -701,7 +801,7 @@ mod tests {
             songs: vec![song("a", "Song")],
             ..Scripted::default()
         };
-        let mut matching = import(&catalog, Memory::default());
+        let matching = import(&catalog, Memory::default());
         let mut native = recording("Song", "s1");
         native.native = Some(TrackId::Provider("a".to_owned()));
         assert_eq!(picked(&block_on(matching.recording(&native))), Some("a"));
@@ -712,7 +812,7 @@ mod tests {
         assert_eq!(doubts, &[Doubt::SameSongTaken]);
 
         // a song the source says is gone takes nothing
-        let mut matching = import(&catalog, Memory::default());
+        let matching = import(&catalog, Memory::default());
         native.availability = Availability::Unavailable;
         block_on(matching.recording(&native));
         let other = block_on(matching.recording(&recording("Song - Remastered", "s2")));
@@ -760,5 +860,156 @@ mod tests {
         source.album = Some("Album".to_owned());
         let matched = block_on(import(&catalog, Memory::default()).recording(&source));
         assert_eq!(picked(&matched), Some("a"));
+    }
+
+    /// A catalog whose answers take as many polls as `delay` says for their query, so lookups
+    /// started later can finish first, and which notes how many were under way at once.
+    struct Staggered {
+        delay: fn(&str) -> usize,
+        answer: Vec<Candidate>,
+        calls: Mutex<Vec<String>>,
+        running: Mutex<(usize, usize)>,
+    }
+
+    /// A future that is ready after `left` more polls, waking itself each time.
+    struct Polls {
+        left: usize,
+    }
+
+    impl std::future::Future for Polls {
+        type Output = ();
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            if self.left == 0 {
+                return std::task::Poll::Ready(());
+            }
+            self.left -= 1;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+
+    #[async_trait]
+    impl Catalog for Staggered {
+        fn has_soundcloud(&self) -> bool {
+            false
+        }
+
+        async fn songs(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+            self.calls.lock().unwrap().push(query.to_owned());
+            {
+                let mut running = self.running.lock().unwrap();
+                running.0 += 1;
+                running.1 = running.1.max(running.0);
+            }
+            Polls {
+                left: (self.delay)(query),
+            }
+            .await;
+            self.running.lock().unwrap().0 -= 1;
+            Ok(self.answer.clone())
+        }
+
+        async fn videos(&self, _query: &str) -> Result<Vec<Candidate>, Lookup> {
+            Ok(Vec::new())
+        }
+
+        async fn albums(&self, _query: &str) -> Result<Vec<Album>, Lookup> {
+            Ok(Vec::new())
+        }
+
+        async fn album_tracks(&self, _album: &ItemId) -> Result<Vec<Candidate>, Lookup> {
+            Ok(Vec::new())
+        }
+
+        async fn soundcloud(&self, _query: &str) -> Result<Vec<Candidate>, Lookup> {
+            Ok(Vec::new())
+        }
+
+        async fn tracks(&self, _ids: &[TrackId]) -> Result<Vec<Track>, Lookup> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn looking_ahead_decides_in_source_order_as_one_at_a_time_would() {
+        // the later recordings' lookups finish first, and two different recordings land on one
+        // song, so only an ordered decision gives the first one the song
+        let staggered = || Staggered {
+            delay: |query| match query {
+                "Song Artist" => 40,
+                "Song - Remastered Artist" => 1,
+                _ => 10,
+            },
+            answer: vec![song("a", "Song")],
+            calls: Mutex::default(),
+            running: Mutex::default(),
+        };
+        let mut sources = vec![
+            recording("Song", "s1"),
+            recording("Song - Remastered", "s2"),
+            recording("Song", "s1"),
+            recording("Other (feat. Guest)", "s3"),
+        ];
+        for (at, source) in sources.iter_mut().enumerate() {
+            source.position = at as u32;
+        }
+
+        let alone = staggered();
+        let import = Import::new(&alone, Memory::default(), Policy::default());
+        let one_at_a_time: Vec<Matched> = sources
+            .iter()
+            .map(|source| block_on(import.recording(source)))
+            .collect();
+
+        let ahead = staggered();
+        let import = Import::new(&ahead, Memory::default(), Policy::default());
+        let looked_ahead: Vec<(SourceRecording, Matched)> =
+            block_on(import.matches(sources.clone(), 4).collect());
+
+        let positions: Vec<u32> = looked_ahead
+            .iter()
+            .map(|(source, _)| source.position)
+            .collect();
+        assert_eq!(positions, [0, 1, 2, 3]);
+        let looked_ahead: Vec<Matched> = looked_ahead.into_iter().map(|(_, m)| m).collect();
+        assert_eq!(looked_ahead, one_at_a_time);
+        assert_eq!(picked(&looked_ahead[0]), Some("a"));
+        let Some(Outcome::Ambiguous { doubts, .. }) = looked_ahead[1].outcome() else {
+            panic!("the second recording on the song is ambiguous");
+        };
+        assert_eq!(doubts, &[Doubt::SameSongTaken]);
+        assert_eq!(picked(&looked_ahead[2]), Some("a"));
+        // the lookups ran side by side, and none went to the catalog twice or beyond what one
+        // recording at a time asked
+        assert!(ahead.running.lock().unwrap().1 > 1);
+        let mut asked = ahead.calls.lock().unwrap().clone();
+        let mut alone_asked = alone.calls.lock().unwrap().clone();
+        asked.sort();
+        alone_asked.sort();
+        assert_eq!(asked, alone_asked);
+    }
+
+    #[test]
+    fn looking_ahead_keeps_a_song_the_source_plays_taken() {
+        let catalog = Scripted {
+            songs: vec![song("a", "Song")],
+            ..Scripted::default()
+        };
+        let mut native = recording("Song", "s1");
+        native.native = Some(TrackId::Provider("a".to_owned()));
+        let mut other = recording("Song - Remastered", "s2");
+        other.position = 1;
+        let import = import(&catalog, Memory::default());
+        let matched: Vec<(SourceRecording, Matched)> =
+            block_on(import.matches(vec![native, other], 4).collect());
+        assert_eq!(picked(&matched[0].1), Some("a"));
+        let Some(Outcome::Ambiguous { doubts, .. }) = matched[1].1.outcome() else {
+            panic!("a different recording on a song the source plays is ambiguous");
+        };
+        assert_eq!(doubts, &[Doubt::SameSongTaken]);
     }
 }

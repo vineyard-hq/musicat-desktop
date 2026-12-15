@@ -293,7 +293,7 @@ async fn measure(live: &Live, mut entries: Vec<Entry>) -> Result<()> {
         live,
         asked: AtomicU32::new(0),
     };
-    let mut import = Import::new(&catalog, Memory::default(), Policy::default());
+    let import = Import::new(&catalog, Memory::default(), Policy::default());
     let started = Instant::now();
     let mut counts = Vec::new();
     let mut outcomes = [0usize; 4];
