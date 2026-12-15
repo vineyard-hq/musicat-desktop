@@ -49,7 +49,7 @@ use crate::shared::tracks::{
 use crate::shared::{cards, local, text, trouble};
 use albums::{AlbumField, AlbumSource};
 use artists::{ArtistField, ArtistSource};
-use grid_walk::Walk;
+use grid_walk::{Reach, Walk};
 use playlists::{Awaited, PlaylistField, PlaylistSource};
 
 impl From<LibraryTab> for Section {
@@ -91,19 +91,7 @@ enum DeckRow {
     Cards(Vec<(usize, usize)>),
 }
 
-/// The tile the keys reached in the library's grid.
 #[derive(Clone, Debug)]
-struct GridMark {
-    /// What the tile stands for, which finds it again however the listing changes.
-    item: ItemId,
-    /// Its place in the listing as the deck was last laid out.
-    display: usize,
-    /// Whether it is in view, which it must be for a screen reader to hear it as the focused
-    /// tile and for Enter or Space to open it.
-    shown: bool,
-    /// Whether it has been in view since the keys reached it. One scrolled out of view after
-    /// that is let go, and the next key starts again from the first tile in view.
-    seen: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,15 +285,8 @@ pub struct LibraryView {
     album_tiles: Rc<RefCell<AlbumTiles>>,
     /// The focus of the grid of tiles, one stop for Tab however many tiles it holds.
     grid_focus: FocusHandle,
-    /// The tile the keys reached in the grid. A grid the keyboard enters starts it at the first
-    /// tile in view.
-    grid_mark: Option<GridMark>,
-    /// Whether the pointer focused the grid, which then waits for a key before it marks a tile,
-    /// and hands Space on to play and pause.
-    grid_clicked: bool,
-    /// Whether the marked tile scrolled out of view while the grid held the focus, so no tile is
-    /// marked until the next key, which starts from the first tile in view.
-    grid_parked: bool,
+    /// The tile the keys reached in the grid, by the item it stands for.
+    grid_keys: grid_walk::Keys<ItemId>,
     card_scrollbar: Entity<Scrollbar>,
     scrollbar: Entity<Scrollbar>,
     songs: Entity<TableState<TrackSource>>,
@@ -366,8 +347,9 @@ impl LibraryView {
         }
     }
 
-    /// Starts the page at the top when navigation returns to it.
-    pub(crate) fn scroll_to_top(&self, cx: &mut Context<Self>) {
+    /// Starts the page at the top when navigation returns to it, the grid's keyboard with it.
+    pub(crate) fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
+        self.grid_keys.reset();
         for table in self.tables() {
             table.deselect(cx);
         }
@@ -622,9 +604,7 @@ impl LibraryView {
             unqueried: [false; 4],
             album_tiles: Rc::new(RefCell::new(AlbumTiles::new("library-album"))),
             grid_focus: cx.focus_handle().tab_stop(true),
-            grid_mark: None,
-            grid_clicked: false,
-            grid_parked: false,
+            grid_keys: grid_walk::Keys::default(),
             card_scrollbar,
             scrollbar,
             songs,
@@ -911,7 +891,7 @@ impl LibraryView {
                 .scroll()
                 .set_offset(Point::default());
             self.cards_dirty = true;
-            self.grid_mark = None;
+            self.grid_keys.reset();
         }
         self.section = section;
         self.freshen(cx);
@@ -1536,8 +1516,7 @@ impl LibraryView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.grid_clicked = true;
-                    this.grid_mark = None;
+                    this.grid_keys.click();
                     cx.notify();
                 }),
             )
@@ -1583,11 +1562,8 @@ impl LibraryView {
     }
 
     /// Keeps the keyboard's mark on its tile as the deck is drawn, answering the place of the
-    /// tile a screen reader hears as focused. A deck laid out anew finds the tile again by what
-    /// it stands for. The mark holds while the grid shows its tile, a grid the keyboard enters
-    /// starts it at the first tile in view, and one the pointer focused waits for a key. A
-    /// marked tile scrolled out of view is let go, so nothing unseen is heard or opened, and the
-    /// next key starts again from the first tile in view.
+    /// tile a screen reader hears as focused, see `grid_walk::Keys`. A deck laid out anew finds
+    /// the tile again by what it stands for.
     fn mark_grid(
         &mut self,
         rebuilt: bool,
@@ -1598,53 +1574,30 @@ impl LibraryView {
         cx: &App,
     ) -> Option<usize> {
         let focused = self.grid_focus.is_focused(window);
-        if !focused {
-            self.grid_clicked = false;
-            self.grid_parked = false;
-        }
-        if rebuilt && let Some(mark) = self.grid_mark.take() {
-            let display = grid_walk::settle(&self.card_rows, &mark.item, mark.display, |at| {
-                self.tile_item(at, cx)
-            });
-            self.grid_mark = display.and_then(|display| {
-                let item = self.tile_item(display, cx)?;
-                Some(GridMark {
-                    item,
-                    display,
-                    ..mark
-                })
+        let mut keys = std::mem::take(&mut self.grid_keys);
+        let rows = self.card_rows.clone();
+        if rebuilt {
+            keys.relocate(|item, was| {
+                let display = grid_walk::settle(&rows, item, was, |at| self.tile_item(at, cx))?;
+                Some((self.tile_item(display, cx)?, display))
             });
         }
         let depth = (scrolled(self.card_scrollbar.read(cx).scroll()) - lead).max(Pixels::ZERO);
-        if self.grid_mark.is_none() && focused && !self.grid_clicked && !self.grid_parked {
-            let (top, into) = Deck::at(heights, gap, depth);
-            self.grid_mark = grid_walk::entry(&self.card_rows, top, into > Pixels::ZERO)
-                .and_then(|display| self.mark_at(display, cx));
-        }
         let view = self.grid_view(cx);
-        let shown = self.grid_mark.as_ref().map(|mark| {
-            deck_row(&self.card_rows, DeckKey::Card(mark.display))
-                .is_some_and(|index| in_view(heights, gap, index, depth, view))
-        })?;
-        let mark = self.grid_mark.as_mut()?;
-        if mark.seen && !shown {
-            self.grid_mark = None;
-            self.grid_parked = focused;
-            return None;
-        }
-        mark.shown = shown;
-        mark.seen |= shown;
-        (focused && shown).then_some(mark.display)
-    }
-
-    /// A fresh mark on the tile at `display`, not yet in view.
-    fn mark_at(&self, display: usize, cx: &App) -> Option<GridMark> {
-        Some(GridMark {
-            item: self.tile_item(display, cx)?,
-            display,
-            shown: false,
-            seen: false,
-        })
+        let caret = keys.draw(
+            focused,
+            || {
+                let (top, into) = Deck::at(heights, gap, depth);
+                let display = grid_walk::entry(&rows, top, into > Pixels::ZERO)?;
+                Some((self.tile_item(display, cx)?, display))
+            },
+            |display| {
+                deck_row(&rows, DeckKey::Card(display))
+                    .is_some_and(|index| in_view(heights, gap, index, depth, view))
+            },
+        );
+        self.grid_keys = keys;
+        caret
     }
 
     /// What the tile at `display` of the shown grid stands for, which keeps the keyboard's mark
@@ -1680,30 +1633,23 @@ impl LibraryView {
     }
 
     /// Takes the keyboard one `walk` through the grid and brings the tile it reaches into view,
-    /// gliding there when `glide`. The first key into a grid with no tile marked marks the first
-    /// tile in view rather than moving on from it. A grid the pointer focused hands the keys on,
-    /// so the arrows keep setting the volume and seeking for someone using the mouse.
+    /// gliding there when `glide`, see `grid_walk::Keys::reach`. A grid the pointer focused
+    /// hands the arrows on, so they keep setting the volume and seeking for someone using the
+    /// mouse.
     fn walk_grid(&mut self, walk: Walk, glide: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.grid_clicked {
-            cx.propagate();
-            return;
-        }
-        self.grid_parked = false;
-        let reached = self
-            .grid_mark
-            .as_ref()
-            .and_then(|mark| grid_walk::walk(&self.card_rows, mark.display, walk))
-            .or_else(|| self.entry_tile(window, cx));
-        let Some(mark) = reached.and_then(|display| self.mark_at(display, cx)) else {
+        let entry = self.entry_tile(window, cx);
+        let display = match self.grid_keys.reach(&self.card_rows, walk, entry) {
+            Reach::Pass => {
+                cx.propagate();
+                return;
+            }
+            Reach::Nowhere => return,
+            Reach::To(display) => display,
+        };
+        let Some(item) = self.tile_item(display, cx) else {
             return;
         };
-        let display = mark.display;
-        // a key that leaves the mark where it is, at an end of the grid, keeps what it knew
-        let kept = self
-            .grid_mark
-            .take()
-            .filter(|held| held.item == mark.item && held.display == display);
-        self.grid_mark = Some(kept.unwrap_or(mark));
+        self.grid_keys.mark(item, display);
         self.reveal_tile(display, glide, window, cx);
         cx.notify();
     }
@@ -1711,16 +1657,15 @@ impl LibraryView {
     /// Opens the tile the keys reached, as a click on it would, answering whether there was one.
     /// Only a tile in view opens, so a key never opens one the listener cannot see.
     fn open_tile(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(mark) = self
-            .grid_mark
-            .as_ref()
-            .filter(|mark| mark.shown && !self.grid_clicked)
+        let Some((item, display)) = self
+            .grid_keys
+            .opens()
+            .map(|(item, display)| (item.clone(), display))
         else {
             return false;
         };
-        let display = mark.display;
         // the listing changed since the deck was laid out, and the next frame finds the tile again
-        if self.tile_item(display, cx).as_ref() != Some(&mark.item) {
+        if self.tile_item(display, cx).as_ref() != Some(&item) {
             return true;
         }
         match self.section {
@@ -1886,7 +1831,7 @@ impl Searchable for LibraryView {
     /// filters and sorts one list rather than all four.
     fn search(&mut self, query: &str, cx: &mut Context<Self>) {
         self.cards_dirty = true;
-        self.grid_mark = None;
+        self.grid_keys.reset();
         query.clone_into(&mut self.query);
         let shown = self.section;
         for section in Section::ALL {
