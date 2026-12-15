@@ -84,8 +84,8 @@ pub(crate) fn same_take(query: &LyricsQuery, title: &str, album: Option<&str>) -
 }
 
 /// Drop generic labels already supplied by the album and compare qualifiers in any order.
-/// Use the album to identify each take the title leaves unspecified. A named remix, for
-/// example, still needs the concert name when it appears on a live album.
+/// Keep the concert or session album even when a mix name includes "live". A title
+/// can identify the mix without identifying the performance it came from.
 fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
     let mut labels = version::qualifiers(title)
         .into_iter()
@@ -119,11 +119,12 @@ fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
         _ => true,
     });
     if let Some(album) = album
-        && performed.iter().any(|kind| {
-            !labels
-                .iter()
-                .any(|label| version::named_by(label).contains(kind))
-        })
+        && (performed.contains(&Version::Live)
+            || performed.contains(&Version::Session)
+            || (performed.contains(&Version::Remix)
+                && !labels
+                    .iter()
+                    .any(|label| version::named_by(label).contains(&Version::Remix))))
     {
         labels.push(music::text::key(&version::plain(album)));
         for part in version::qualifiers(album) {
@@ -358,6 +359,18 @@ mod tests {
         assert!(same_mix("Song (Club Remix)", "Live in Paris"));
         assert!(!same_mix("Song (Dub Remix)", "Live in Paris"));
         assert!(!same_mix("Song (Club Remix)", "Live in London"));
+        let concert = on("Song (Live) (Live Club Remix)", "Live in Paris");
+        let same_concert = |album| {
+            crate::same_recording(
+                &concert,
+                "Song (Live Club Remix)",
+                "Artist",
+                Some(album),
+                None,
+            )
+        };
+        assert!(same_concert("Live in Paris (Deluxe Edition)"));
+        assert!(!same_concert("Live in London"));
         let duration = std::time::Duration::from_secs(210);
         let mut timed = live;
         timed.duration = duration;
