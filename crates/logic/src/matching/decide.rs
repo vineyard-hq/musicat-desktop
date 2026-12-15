@@ -202,7 +202,11 @@ fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
     if evidence.qualifiers == QualifierMatch::Differ {
         doubts.push(Doubt::Qualifier);
     }
-    if evidence.title == TitleMatch::Near && !evidence.title_romanised && !release {
+    // an equal album does not back a near title, since one release holds songs one letter apart
+    if evidence.title == TitleMatch::Near
+        && !evidence.title_romanised
+        && evidence.isrc != IsrcMatch::Equal
+    {
         doubts.push(Doubt::NearTitle);
     }
     match (evidence.length, evidence.lengths) {
@@ -632,11 +636,14 @@ mod tests {
     }
 
     #[test]
-    fn a_near_title_needs_the_album_or_the_code() {
+    fn a_near_title_needs_the_code() {
         let mut tender = source("Love Me Tender Now", "Artist", 200);
-        let near = song("near", "Love Me Tender Not", "Artist", "Album", 200);
+        let mut near = song("near", "Love Me Tender Not", "Artist", "Album", 200);
         assert!(!confident(&decided(&tender, std::slice::from_ref(&near))));
-        tender.album = Some("Album".to_owned());
+        near.track
+            .meta
+            .edit(|meta| meta.isrc = Some("USAAA0000001".to_owned()));
+        tender.isrc = Isrc::new("USAAA0000001");
         assert_eq!(picked(&decided(&tender, &[near])), Some("near"));
     }
 
@@ -717,6 +724,15 @@ mod tests {
             200,
         );
         assert_eq!(picked(&decided(&live, &[same])), Some("same"));
+    }
+
+    #[test]
+    fn a_near_title_on_the_same_album_still_needs_the_code() {
+        let mut tender = source("Love Me Tender Now", "Artist", 200);
+        tender.album = Some("Album".to_owned());
+        let near = song("near", "Love Me Tender Not", "Artist", "Album", 200);
+        let outcome = decided(&tender, std::slice::from_ref(&near));
+        assert_eq!(doubts_of(&outcome), [Doubt::NearTitle]);
     }
 
     #[test]
