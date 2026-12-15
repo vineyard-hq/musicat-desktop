@@ -47,9 +47,11 @@ impl ImportLine {
         self
     }
 
-    /// Lets screen readers read the line without announcing it, for a stand-in the playlist's
-    /// own line soon replaces. Every line drawn is announced as it appears, so a stand-in that
-    /// announced as well would say the same stage twice.
+    /// Lets screen readers read the line without announcing that the import is reading or
+    /// adding songs, for a stand-in the playlist's own line soon replaces and announces. Every
+    /// line drawn is announced as it appears, so a stand-in that announced the ordinary start as
+    /// well would say it twice. A stand-in still announces an import that waits, is paused or
+    /// is stopping, since that may go on before the playlist's own line is drawn.
     pub fn quiet(mut self) -> Self {
         self.quiet = true;
         self
@@ -119,7 +121,7 @@ impl RenderOnce for ImportLine {
             .child(
                 Announcement::new("import-progress-said", stage.announced())
                     .when(stage.counts(), |said| said.detail(stage.text(false)))
-                    .when(quiet, Announcement::quiet)
+                    .when(quiet && stage.running(), Announcement::quiet)
                     .flex_1()
                     .min_w_0()
                     .truncate()
@@ -187,6 +189,12 @@ impl Stage {
         }
     }
 
+    /// Whether the import is going on as it ordinarily does, reading the list or adding songs,
+    /// rather than waiting, paused or stopping.
+    fn running(self) -> bool {
+        matches!(self, Self::Reading | Self::Adding { .. })
+    }
+
     /// Whether the line gives numbers that `announced` leaves out.
     fn counts(self) -> bool {
         matches!(self, Self::Adding { .. })
@@ -251,6 +259,14 @@ mod tests {
     #[test]
     fn a_list_still_being_read_gives_no_numbers() {
         assert_eq!(Stage::of(progress(0, 0, false), false), Stage::Reading);
+    }
+
+    #[test]
+    fn only_the_ordinary_start_is_left_to_the_playlists_own_line() {
+        assert!(Stage::Reading.running());
+        assert!(Stage::Adding { added: 3, total: 9 }.running());
+        assert!(!Stage::Queued.running() && !Stage::Paused.running());
+        assert!(!Stage::Stopping.running());
     }
 
     #[test]
