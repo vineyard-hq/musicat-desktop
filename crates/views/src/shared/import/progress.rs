@@ -93,4 +93,3 @@ fn progress_text(progress: ImportProgress) -> SharedString {
         ),
     }
 }
-
