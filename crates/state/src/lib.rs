@@ -25,6 +25,7 @@ mod links;
 mod listening;
 mod logging;
 mod lyrics;
+pub mod match_catalog;
 mod mosaic;
 mod network;
 mod outline;

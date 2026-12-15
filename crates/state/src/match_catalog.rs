@@ -1,0 +1,313 @@
+//! The live catalog the playlist import matcher searches: the current session's recording search
+//! and, when the session offers it, SoundCloud's upload search. Every request waits its turn on
+//! its host's shared [`Pace`], a request that fails for a passing reason is tried again, and a
+//! failure is always handed to the matcher as a [`Lookup`], never as an empty answer.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use logic::matching::{Candidate, Catalog, Lookup, Upload};
+use music::features::{RecordingHit, RecordingSearch, UploadKind, UploadSearch};
+use music::pace::{Host, Pace, Throttled};
+use music::{Album, Features, ItemId, Track, TrackId, trouble};
+
+/// The waits before each further try of a request that failed for a passing reason, when the
+/// service named no wait of its own.
+const BACKOFF: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// The matcher's view of the signed-in session's catalogs. Build it with [`MatchCatalog::of`]
+/// from the streaming shelf's features and hand it to `logic::matching::Import::new`.
+pub struct MatchCatalog {
+    recordings: Arc<dyn RecordingSearch>,
+    uploads: Option<Arc<dyn UploadSearch>>,
+    youtube: Arc<Pace>,
+    soundcloud: Arc<Pace>,
+}
+
+/// Why a request failed, and whether trying again may help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fault {
+    lookup: Lookup,
+    passing: bool,
+}
+
+impl MatchCatalog {
+    /// The catalog over `features`, the streaming shelf's, as `Session::features_of` gives
+    /// them. `None` when the session offers no recording search, so nothing can be matched.
+    pub fn of(features: &Features) -> Option<Self> {
+        Some(Self {
+            recordings: features.get::<dyn RecordingSearch>()?,
+            uploads: features.get::<dyn UploadSearch>(),
+            youtube: Host::YouTubeMusic.pace(),
+            soundcloud: Host::SoundCloud.pace(),
+        })
+    }
+
+    /// Runs `call` on `pace`, trying a request that failed for a passing reason up to three
+    /// more times, after the service's own wait or 1, 2 and 4 seconds.
+    async fn ask<T, F, Fut>(pace: &Pace, mut call: F) -> Result<T, Lookup>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
+        let mut tries = 0;
+        loop {
+            let turn = pace.turn().await;
+            let error = match call().await {
+                Ok(answer) => {
+                    turn.succeeded();
+                    return Ok(answer);
+                }
+                Err(error) => error,
+            };
+            let fault = fault(&error);
+            if let Lookup::Throttled { retry_after } = fault.lookup {
+                turn.throttled(retry_after);
+            } else {
+                drop(turn);
+            }
+            let Some(wait) = retry_wait(fault, tries) else {
+                log::warn!(
+                    "imports: a catalog lookup failed: {}",
+                    trouble::log_category(&error)
+                );
+                return Err(fault.lookup);
+            };
+            tries += 1;
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn hits<F, Fut>(&self, call: F) -> Result<Vec<Candidate>, Lookup>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = anyhow::Result<Vec<RecordingHit>>>,
+    {
+        let hits = Self::ask(&self.youtube, call).await?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| Candidate::new(hit.track, upload(hit.kind)))
+            .collect())
+    }
+}
+
+#[async_trait]
+impl Catalog for MatchCatalog {
+    fn has_soundcloud(&self) -> bool {
+        self.uploads.is_some()
+    }
+
+    async fn songs(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+        self.hits(|| self.recordings.songs(query)).await
+    }
+
+    async fn videos(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+        self.hits(|| self.recordings.videos(query)).await
+    }
+
+    async fn albums(&self, query: &str) -> Result<Vec<Album>, Lookup> {
+        Self::ask(&self.youtube, || self.recordings.albums(query)).await
+    }
+
+    async fn album_tracks(&self, album: &ItemId) -> Result<Vec<Candidate>, Lookup> {
+        self.hits(|| self.recordings.album_tracks(album.as_str()))
+            .await
+    }
+
+    async fn soundcloud(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+        let Some(uploads) = &self.uploads else {
+            return Err(Lookup::Failed);
+        };
+        let hits = Self::ask(&self.soundcloud, || uploads.uploads(query)).await?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| Candidate::new(hit.track, Upload::SoundCloud))
+            .collect())
+    }
+
+    async fn tracks(&self, ids: &[TrackId]) -> Result<Vec<Track>, Lookup> {
+        let catalog: Vec<&str> = ids.iter().filter_map(TrackId::provider).collect();
+        let outside: Vec<String> = match &self.uploads {
+            Some(uploads) => ids
+                .iter()
+                .filter(|id| id.service() == Some(uploads.service()))
+                .filter_map(|id| id.inside()?.into_provider())
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut tracks = Vec::new();
+        if !catalog.is_empty() {
+            tracks = Self::ask(&self.youtube, || self.recordings.tracks(&catalog)).await?;
+        }
+        if let Some(uploads) = &self.uploads
+            && !outside.is_empty()
+        {
+            let outside: Vec<&str> = outside.iter().map(String::as_str).collect();
+            tracks.extend(Self::ask(&self.soundcloud, || uploads.uploads_by_id(&outside)).await?);
+        }
+        Ok(tracks)
+    }
+}
+
+/// The matcher's kind for an upload kind the provider read.
+fn upload(kind: UploadKind) -> Upload {
+    match kind {
+        UploadKind::OfficialAudio => Upload::Song,
+        UploadKind::OfficialVideo => Upload::OfficialVideo,
+        UploadKind::FanUpload => Upload::FanVideo,
+    }
+}
+
+/// What a provider's failure means to the matcher. A refusal to go faster, a lost connection
+/// and a server error pass; a refused network and anything else do not.
+fn fault(error: &anyhow::Error) -> Fault {
+    if let Some(throttled) = error.downcast_ref::<Throttled>() {
+        return Fault {
+            lookup: Lookup::Throttled {
+                retry_after: throttled.retry_after,
+            },
+            passing: true,
+        };
+    }
+    let reason = format!("{error:#}");
+    if trouble::busy(&reason) {
+        return Fault {
+            lookup: Lookup::Throttled { retry_after: None },
+            passing: true,
+        };
+    }
+    if trouble::blocked(&reason) {
+        return Fault {
+            lookup: Lookup::Failed,
+            passing: false,
+        };
+    }
+    if trouble::offline(&reason) {
+        return Fault {
+            lookup: Lookup::Offline,
+            passing: true,
+        };
+    }
+    let reason = reason.to_lowercase();
+    Fault {
+        lookup: Lookup::Failed,
+        passing: ["500 internal server error", "502 bad gateway"]
+            .iter()
+            .any(|status| reason.contains(status)),
+    }
+}
+
+/// How long to wait before another try of a request that failed `tries` times before with
+/// `fault`, or `None` when it is not tried again.
+fn retry_wait(fault: Fault, tries: usize) -> Option<Duration> {
+    if !fault.passing {
+        return None;
+    }
+    let backoff = *BACKOFF.get(tries)?;
+    Some(match fault.lookup {
+        Lookup::Throttled {
+            retry_after: Some(wait),
+        } => wait,
+        _ => backoff,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::anyhow;
+
+    use super::*;
+
+    #[test]
+    fn upload_kinds_become_the_matchers_kinds() {
+        assert_eq!(upload(UploadKind::OfficialAudio), Upload::Song);
+        assert_eq!(upload(UploadKind::OfficialVideo), Upload::OfficialVideo);
+        assert_eq!(upload(UploadKind::FanUpload), Upload::FanVideo);
+    }
+
+    #[test]
+    fn provider_failures_map_to_lookups() {
+        let named = anyhow::Error::new(Throttled {
+            retry_after: Some(Duration::from_secs(9)),
+        })
+        .context("cannot search SoundCloud uploads");
+        assert_eq!(
+            fault(&named),
+            Fault {
+                lookup: Lookup::Throttled {
+                    retry_after: Some(Duration::from_secs(9))
+                },
+                passing: true
+            }
+        );
+        let lookup = |text: &str| fault(&anyhow!(text.to_owned()));
+        assert_eq!(
+            lookup("search failed with status 429 Too Many Requests").lookup,
+            Lookup::Throttled { retry_after: None }
+        );
+        assert_eq!(
+            lookup("cannot reach search: error sending request").lookup,
+            Lookup::Offline
+        );
+        assert_eq!(
+            lookup(
+                "search answered 403 with google's sorry page: youtube refuses requests from this network"
+            ),
+            Fault {
+                lookup: Lookup::Failed,
+                passing: false
+            }
+        );
+        assert_eq!(
+            lookup("search failed (500 Internal Server Error): oops"),
+            Fault {
+                lookup: Lookup::Failed,
+                passing: true
+            }
+        );
+        assert_eq!(
+            fault(&anyhow!("missing field").context("cannot decode SoundCloud response")),
+            Fault {
+                lookup: Lookup::Failed,
+                passing: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_passing_failure_is_tried_three_more_times_with_growing_waits() {
+        let offline = Fault {
+            lookup: Lookup::Offline,
+            passing: true,
+        };
+        let waits: Vec<_> = (0..4).map(|tries| retry_wait(offline, tries)).collect();
+        assert_eq!(
+            waits,
+            [
+                Some(Duration::from_secs(1)),
+                Some(Duration::from_secs(2)),
+                Some(Duration::from_secs(4)),
+                None
+            ]
+        );
+        let named = Fault {
+            lookup: Lookup::Throttled {
+                retry_after: Some(Duration::from_secs(30)),
+            },
+            passing: true,
+        };
+        assert_eq!(retry_wait(named, 0), Some(Duration::from_secs(30)));
+        assert_eq!(retry_wait(named, 3), None);
+        let lasting = Fault {
+            lookup: Lookup::Failed,
+            passing: false,
+        };
+        assert_eq!(retry_wait(lasting, 0), None);
+    }
+}
