@@ -1512,3 +1512,85 @@ async fn quiet_announcement_reads_its_text_without_announcing_it(cx: &mut TestAp
         "a quiet announcement is live or unreadable: {lines:?}"
     );
 }
+
+/// A section that reads a list, then shows what came of it, the way the New playlist dialog
+/// does: whatever it draws, one announcement lies over it under one id.
+struct ChangingSection {
+    said: &'static str,
+}
+
+impl Render for ChangingSection {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let drawn = match self.said {
+            "Reading the list…" => div().id("reading").child(self.said),
+            _ => div()
+                .id("found")
+                .child(self.said)
+                .child(Button::new("clear").label("Remove file")),
+        };
+        div().size_full().child(
+            div()
+                .relative()
+                .child(drawn)
+                .child(Announcement::new("said", self.said).absolute().inset_0()),
+        )
+    }
+}
+
+#[gpui::test]
+async fn a_section_changing_what_it_says_keeps_one_announcing_node(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (view, cx) = cx.add_window_view(|_, _| ChangingSection {
+        said: "Reading the list…",
+    });
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    // the live nodes the last frame sent, as (node id, value)
+    let live = |cx: &mut gpui::VisualTestContext| -> Vec<(String, String)> {
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a frame drawn with a screen reader connected sends its tree");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+        tree["nodes"]
+            .as_object()
+            .expect("the tree lists its nodes")
+            .values()
+            .filter(|node| matches!(node["aria"]["live"].as_str(), Some("Polite" | "Assertive")))
+            .map(|node| {
+                (
+                    node["accesskit_id"].as_str().unwrap_or_default().to_owned(),
+                    node["aria"]["value"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .collect()
+    };
+    let reading = live(cx);
+    assert_eq!(reading.len(), 1, "{reading:?}");
+    assert_eq!(reading[0].1, "Reading the list…");
+
+    view.update(cx, |section, cx| {
+        section.said = "test, Exportify file · 3 songs, From test.csv";
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let found = live(cx);
+    // the same node takes the new words, so the adapters raise one change, not an arrival
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, reading[0].0, "the announcing node changed id");
+    assert_eq!(found[0].1, "test, Exportify file · 3 songs, From test.csv");
+
+    // a frame that changes nothing it says sends no new words
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let again = live(cx);
+    assert!(
+        again.is_empty() || again == found,
+        "a redraw changed what is announced: {again:?}"
+    );
+}

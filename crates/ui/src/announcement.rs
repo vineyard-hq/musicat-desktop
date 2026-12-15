@@ -18,23 +18,6 @@ pub struct Announcement {
     live: Option<Live>,
 }
 
-/// Makes an element announce itself the way [`Announcement`] does, for one that draws more than
-/// a line of text, such as a notice or a card.
-pub trait Announced: StatefulInteractiveElement + Sized {
-    /// Has screen readers announce `said` when the element appears and whenever `said` changes,
-    /// at once when `urgent`. The element becomes static text, so it holds no buttons.
-    fn announced(self, said: impl Into<SharedString>, urgent: bool) -> Self {
-        self.role(Role::Label)
-            .aria_value(said)
-            .aria_live(match urgent {
-                true => Live::Assertive,
-                false => Live::Polite,
-            })
-    }
-}
-
-impl<E: StatefulInteractiveElement> Announced for E {}
-
 impl Announcement {
     /// Announces `said`, resolved by the caller in its render, under `id`.
     pub fn new(id: impl Into<ElementId>, said: impl Into<SharedString>) -> Self {
@@ -91,14 +74,12 @@ impl RenderOnce for Announcement {
             live,
         } = self;
         // it draws no style of its own, so the caller's styles stay on the base as given
-        let text = base.id(id);
-        match live {
-            Some(Live::Assertive) => text.announced(said, true),
-            Some(_) => text.announced(said, false),
-            None => text.role(Role::Label).aria_value(said),
-        }
-        .when_some(detail, |announcement, detail| {
-            announcement.aria_description(detail)
-        })
+        base.id(id)
+            .role(Role::Label)
+            .aria_value(said)
+            .when_some(live, |text, live| text.aria_live(live))
+            .when_some(detail, |announcement, detail| {
+                announcement.aria_description(detail)
+            })
     }
 }

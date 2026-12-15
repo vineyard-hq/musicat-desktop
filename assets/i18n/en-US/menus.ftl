@@ -193,6 +193,10 @@ playlist-import-placeholder = Paste a playlist link
 playlist-import-sign-in = Sign in to import playlists
 playlist-import-offline = You're offline
 playlist-import-reading = Reading the list…
+# the group around a found list's card, which a screen reader names apart from what the card says
+playlist-import-preview-name = Playlist preview
+# a problem as a screen reader hears it, the problem first and then what to do about it
+playlist-import-problem-said = { $title }. { $hint }
 playlist-import-start = Import
 playlist-import-update = Update playlist
 playlist-import-new = Import as new

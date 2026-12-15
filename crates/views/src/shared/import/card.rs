@@ -10,8 +10,8 @@ use i18n::t;
 use music::import::{ListKind, SourceKind};
 use state::{Found, ImportFileFormat, ImportProblem, Musicat};
 use ui::{
-    ActiveTheme as _, Announced as _, Announcement, Artwork, Button, ClippedText, InfoCard, Label,
-    Notice, PinKind, Skeleton, Spinner, Text,
+    ActiveTheme as _, Artwork, Button, ClippedText, InfoCard, Label, Notice, PinKind, Skeleton,
+    Spinner, Text,
 };
 
 use crate::shared::format::relative_stamp;
@@ -54,24 +54,23 @@ impl ImportCard {
         self.clear = Some(Rc::new(handler));
         self
     }
-}
 
-impl Styled for ImportCard {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.base.style()
+    /// What a screen reader hears of the card as it appears: the list's name, its kind and
+    /// count, and the file it comes from.
+    pub fn said(&self) -> SharedString {
+        Summary::of(&self.found).said
     }
 }
 
-impl RenderOnce for ImportCard {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self {
-            mut base,
-            found,
-            clear,
-            looks_up,
-        } = self;
-        let theme = *cx.theme();
-        let overrides = std::mem::take(base.style());
+/// The lines a found list's card draws under its name, and the whole of what is said of it.
+struct Summary {
+    line: SharedString,
+    from: Option<SharedString>,
+    said: SharedString,
+}
+
+impl Summary {
+    fn of(found: &Found) -> Self {
         let preview = &found.preview;
         let service = service_name(preview.kind);
         let line = match (&found.file, preview.expected) {
@@ -100,6 +99,46 @@ impl RenderOnce for ImportCard {
             ),
             None => line,
         };
+        let from = found
+            .file
+            .as_ref()
+            .map(|file| t!("playlist-import-file-name", file = file.name.as_str()));
+        let said = [
+            Some(preview.name.clone().into()),
+            Some(line.clone()),
+            from.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<SharedString>>()
+        .join(", ")
+        .into();
+        Self { line, from, said }
+    }
+}
+
+impl Styled for ImportCard {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl RenderOnce for ImportCard {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            mut base,
+            found,
+            clear,
+            looks_up,
+        } = self;
+        let theme = *cx.theme();
+        let overrides = std::mem::take(base.style());
+        let preview = &found.preview;
+        let Summary {
+            line,
+            from,
+            said: _,
+        } = Summary::of(&found);
         let parts = (found.parts > 1).then(|| t!("playlist-import-parts", count = found.parts));
         // The note names the playlist Update would touch, as it is called now, with how many songs
         // the library shows in it and when that import ran, which together tell it from other
@@ -155,10 +194,6 @@ impl RenderOnce for ImportCard {
                 (None, _) => t!("playlist-import-earlier", when = when.as_ref()),
             }
         });
-        let from = found
-            .file
-            .as_ref()
-            .map(|file| t!("playlist-import-file-name", file = file.name.as_str()));
         // what of a file cannot come in as it stands is said plainly before anything is
         // imported, each kind on its own line and only when there is some
         let file_notes: Vec<(&'static str, &'static str, SharedString)> = found
@@ -194,15 +229,6 @@ impl RenderOnce for ImportCard {
                 .collect()
             })
             .unwrap_or_default();
-        let spoken = [
-            Some(preview.name.clone().into()),
-            Some(line.clone()),
-            from.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<SharedString>>()
-        .join(", ");
         let small = theme.text(Text::Small);
         let detail = |text: SharedString| {
             div()
@@ -225,11 +251,12 @@ impl RenderOnce for ImportCard {
             false => PinKind::Playlist.icon(),
         };
 
-        // The list found is announced as it appears in place of the reading line. The group
-        // holds it and the Clear button and names nothing itself, which would repeat it.
+        // The dialog announces what the card says, so the group holding it and the Clear button
+        // carries a short name of its own that does not repeat it.
         let card = div()
             .id("import-preview")
             .role(Role::Group)
+            .aria_label(t!("playlist-import-preview-name"))
             .flex()
             .items_center()
             .gap(theme.metrics.pad)
@@ -242,7 +269,7 @@ impl RenderOnce for ImportCard {
                     .flex_none(),
             )
             .child(
-                Announcement::new("import-preview-said", spoken)
+                div()
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -325,19 +352,24 @@ impl Styled for ImportCardLoading {
     }
 }
 
+impl ImportCardLoading {
+    /// What a screen reader hears while the list is read.
+    pub fn said() -> SharedString {
+        t!("playlist-import-reading")
+    }
+}
+
 impl RenderOnce for ImportCardLoading {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
         let line = theme.text(Text::Small);
-        let reading = t!("playlist-import-reading");
+        let reading = Self::said();
         self.base.child(
             InfoCard::new(SharedString::default())
                 .untitled()
                 .p(theme.metrics.pad * 1.5)
                 .child(
                     div()
-                        .id("import-reading")
-                        .announced(reading.clone(), false)
                         .flex()
                         .items_center()
                         .gap(theme.metrics.pad)
@@ -397,65 +429,79 @@ impl ImportTrouble {
         self.clear = Some(Rc::new(handler));
         self
     }
+
+    /// What a screen reader hears as the notice appears: what went wrong, then what to do.
+    pub fn said(&self) -> SharedString {
+        let (title, hint) = problem_text(self.problem);
+        t!(
+            "playlist-import-problem-said",
+            title = title.as_ref(),
+            hint = hint.as_ref()
+        )
+    }
+}
+
+/// The title and the hint of the notice for `problem`.
+fn problem_text(problem: ImportProblem) -> (SharedString, SharedString) {
+    match problem {
+        ImportProblem::Unrecognised => (
+            t!("playlist-import-unrecognised"),
+            t!("playlist-import-unrecognised-hint"),
+        ),
+        ImportProblem::Mix => (t!("playlist-import-mix"), t!("playlist-import-mix-hint")),
+        ImportProblem::Elsewhere(kind) => {
+            let service = service_name(kind);
+            (
+                t!("playlist-import-elsewhere", service = service.as_ref()),
+                t!("playlist-import-elsewhere-hint", service = service.as_ref()),
+            )
+        }
+        ImportProblem::Unavailable => (
+            t!("playlist-import-unavailable"),
+            t!("playlist-import-unavailable-hint"),
+        ),
+        ImportProblem::LinkDead => (t!("playlist-import-dead"), t!("playlist-import-dead-hint")),
+        ImportProblem::Changed => (
+            t!("playlist-import-changed"),
+            t!("playlist-import-changed-hint"),
+        ),
+        ImportProblem::Empty => (
+            t!("playlist-import-empty"),
+            t!("playlist-import-empty-hint"),
+        ),
+        ImportProblem::Offline => (
+            t!("playlist-import-offline"),
+            t!("playlist-import-offline-hint"),
+        ),
+        ImportProblem::Busy => (t!("playlist-import-busy"), t!("playlist-import-busy-hint")),
+        ImportProblem::FileKind => (
+            t!("playlist-import-file-kind"),
+            t!("playlist-import-file-kind-hint"),
+        ),
+        ImportProblem::FileTooLarge => (
+            t!("playlist-import-file-large"),
+            t!("playlist-import-file-large-hint"),
+        ),
+        ImportProblem::FileUnreadable => (
+            t!("playlist-import-file-unreadable"),
+            t!("playlist-import-file-unreadable-hint"),
+        ),
+        ImportProblem::NoTitles => (
+            t!("playlist-import-no-titles"),
+            t!("playlist-import-no-titles-hint"),
+        ),
+        ImportProblem::LocalOnly => (
+            t!("playlist-import-local-only"),
+            t!("playlist-import-local-only-hint"),
+        ),
+    }
 }
 
 impl RenderOnce for ImportTrouble {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let (title, message) = match self.problem {
-            ImportProblem::Unrecognised => (
-                t!("playlist-import-unrecognised"),
-                t!("playlist-import-unrecognised-hint"),
-            ),
-            ImportProblem::Mix => (t!("playlist-import-mix"), t!("playlist-import-mix-hint")),
-            ImportProblem::Elsewhere(kind) => {
-                let service = service_name(kind);
-                (
-                    t!("playlist-import-elsewhere", service = service.as_ref()),
-                    t!("playlist-import-elsewhere-hint", service = service.as_ref()),
-                )
-            }
-            ImportProblem::Unavailable => (
-                t!("playlist-import-unavailable"),
-                t!("playlist-import-unavailable-hint"),
-            ),
-            ImportProblem::LinkDead => {
-                (t!("playlist-import-dead"), t!("playlist-import-dead-hint"))
-            }
-            ImportProblem::Changed => (
-                t!("playlist-import-changed"),
-                t!("playlist-import-changed-hint"),
-            ),
-            ImportProblem::Empty => (
-                t!("playlist-import-empty"),
-                t!("playlist-import-empty-hint"),
-            ),
-            ImportProblem::Offline => (
-                t!("playlist-import-offline"),
-                t!("playlist-import-offline-hint"),
-            ),
-            ImportProblem::Busy => (t!("playlist-import-busy"), t!("playlist-import-busy-hint")),
-            ImportProblem::FileKind => (
-                t!("playlist-import-file-kind"),
-                t!("playlist-import-file-kind-hint"),
-            ),
-            ImportProblem::FileTooLarge => (
-                t!("playlist-import-file-large"),
-                t!("playlist-import-file-large-hint"),
-            ),
-            ImportProblem::FileUnreadable => (
-                t!("playlist-import-file-unreadable"),
-                t!("playlist-import-file-unreadable-hint"),
-            ),
-            ImportProblem::NoTitles => (
-                t!("playlist-import-no-titles"),
-                t!("playlist-import-no-titles-hint"),
-            ),
-            ImportProblem::LocalOnly => (
-                t!("playlist-import-local-only"),
-                t!("playlist-import-local-only-hint"),
-            ),
-        };
-        let notice = Notice::new(title, message).announced("import-trouble");
+        let (title, message) = problem_text(self.problem);
+        // drawn only: the dialog announces it, title and hint together
+        let notice = Notice::new(title, message);
         let Some(clear) = self.clear else {
             return notice.into_any_element();
         };
