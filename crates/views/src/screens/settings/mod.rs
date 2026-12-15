@@ -46,7 +46,6 @@ mod rows;
 mod scrobbling;
 mod sound;
 mod storage;
-mod studio;
 mod themes;
 
 use layout::section_title;
@@ -95,10 +94,6 @@ enum Slot {
     /// Logs the Musicat account out, as the account button's menu does.
     SignOut,
     Folders,
-    /// The row that opens the owner's uploads, saying what waits there.
-    UploadsLink,
-    /// The uploads page: the queue by album with its buttons.
-    Uploads,
     Theme,
     Adaptive,
     Icons,
@@ -330,8 +325,6 @@ pub struct SettingsView {
     updates: Entity<Updates>,
     /// Turns the icon of the button that checks for updates while the check runs.
     update_spin: RefCell<Spin>,
-    /// The upload queue's albums as last worked out, for its page.
-    upload_albums: RefCell<Option<studio::UploadAlbums>>,
 }
 
 impl SettingsView {
@@ -368,10 +361,6 @@ impl SettingsView {
         let trail = router::trail(cx);
         cx.observe(&trail, |this, _, cx| this.poll_storage(cx))
             .detach();
-        cx.observe(&Musicat::global(cx).uploads.clone(), |this, _, cx| {
-            this.remeasure(cx)
-        })
-        .detach();
         cx.observe(&Scan::global(cx), |this, _, cx| this.remeasure(cx))
             .detach();
         let chrome = Chrome::entity(cx);
@@ -434,7 +423,6 @@ impl SettingsView {
             session,
             updates,
             update_spin: RefCell::default(),
-            upload_albums: RefCell::default(),
             storage: None,
             retired_player: Vec::new(),
             playback,
@@ -809,8 +797,6 @@ impl SettingsView {
             SettingsPage::About => self.about_groups(),
             SettingsPage::Keybinds => self.keybinds_groups(),
             SettingsPage::MusicFolders => self.music_folders_groups(),
-            SettingsPage::ManageLibrary => self.manage_library_groups(cx),
-            SettingsPage::Uploads => self.uploads_groups(cx),
         }
     }
 
@@ -954,8 +940,7 @@ impl SettingsView {
     /// of searches.
     fn slot_meta(&self, slot: Slot, cx: &App) -> Option<(SharedString, SharedString)> {
         let meta = match slot {
-            Slot::Folders | Slot::Uploads => return None,
-            Slot::UploadsLink => (t!("settings-uploads"), t!("settings-uploads-detail")),
+            Slot::Folders => return None,
             Slot::Startup => (t!("settings-startup"), t!("settings-startup-detail")),
             Slot::LaunchAtLogin => (
                 t!("settings-launch-at-login"),
@@ -1305,8 +1290,6 @@ impl SettingsView {
             Slot::PlaybackSync => self.playback_sync_row(cx),
             Slot::SignOut => self.sign_out_row(cx),
             Slot::Folders => self.folders(cx),
-            Slot::UploadsLink => self.uploads_link_row(cx),
-            Slot::Uploads => self.uploads(cx),
             Slot::Theme | Slot::Icons | Slot::Corners => div().into_any_element(),
             Slot::Adaptive => self.adaptive_row(cx),
             Slot::Ambient => self.ambient_row(cx),
@@ -1933,7 +1916,6 @@ fn titled(page: SettingsPage) -> bool {
             | SettingsPage::Storage
             | SettingsPage::Discord
             | SettingsPage::Scrobbling
-            | SettingsPage::ManageLibrary
     )
 }
 
