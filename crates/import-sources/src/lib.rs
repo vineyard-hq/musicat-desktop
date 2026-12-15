@@ -10,6 +10,7 @@ use music::import::Source;
 
 pub mod apple;
 pub mod deezer;
+pub mod enrich;
 mod http;
 mod read;
 pub mod spotify;
