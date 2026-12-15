@@ -36,6 +36,18 @@ pub enum HistoryState {
     Failed,
 }
 
+impl HistoryState {
+    /// Where the history stands once a play is added to the list, new or put back by Undo. A
+    /// failed load stays failed, since the older plays are still missing, until a load succeeds
+    /// or the history is reset.
+    fn with_play(&self) -> Self {
+        match self {
+            Self::Failed => Self::Failed,
+            Self::Loading | Self::Ready => Self::Ready,
+        }
+    }
+}
+
 /// The play under way, timed until it has played long enough to count, by the same rule the
 /// scrobbler uses. Only then does it reach the history and the provider, so a track skipped
 /// early leaves no trace.
@@ -981,7 +993,7 @@ impl History {
         self.entries.insert(at, entry);
         self.entries.truncate(HISTORY_LIMIT);
         self.tracks.truncate(HISTORY_LIMIT);
-        self.state = HistoryState::Ready;
+        self.state = self.state.with_play();
     }
 
     /// Replaces the in-memory UUID of a restored synced entry when Undo minted a new one.
@@ -1152,7 +1164,7 @@ impl History {
             self.pending.push(entry.clone());
         }
         self.entries.insert(0, entry);
-        self.state = HistoryState::Ready;
+        self.state = self.state.with_play();
         cx.notify();
 
         self.report(&track_id, playlist, cx);
@@ -1361,7 +1373,7 @@ mod tests {
 
     use music::{Track, TrackId};
 
-    use super::{Listen, PlayKey};
+    use super::{HistoryState, Listen, PlayKey};
 
     fn key(occurrence: &str) -> PlayKey {
         PlayKey {
@@ -1369,6 +1381,13 @@ mod tests {
             track: TrackId::from("song"),
             occurrence: Some(occurrence.to_owned()),
         }
+    }
+
+    #[test]
+    fn a_play_added_after_a_failed_load_keeps_it_failed() {
+        assert_eq!(HistoryState::Failed.with_play(), HistoryState::Failed);
+        assert_eq!(HistoryState::Loading.with_play(), HistoryState::Ready);
+        assert_eq!(HistoryState::Ready.with_play(), HistoryState::Ready);
     }
 
     #[test]
