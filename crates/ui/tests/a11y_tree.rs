@@ -30,7 +30,9 @@
 //! `Vacancy` and `Kbd` return an `AnyElement` once `spoken` gives them an id,
 //! so they are manual passes too.
 //! The Expand and Collapse a `Popover` face answers sit on that nested trigger too, so they are
-//! a manual pass, while a `Button` that opens something is covered below.
+//! a manual pass, while a `Button` that opens something is covered below, and so is `Expands`,
+//! the helper the face and every hand-made expandable control are built with. A menu item with a
+//! submenu answers them from inside `Menu`, so it is a manual pass as well.
 //! `Scrollbar` draws as an entity of its own and returns an `AnyElement` as well, so its
 //! ScrollBar role, the name `labelled` gives it and the Increment and Decrement actions that
 //! page it are a manual pass too.
@@ -45,9 +47,9 @@ use gpui::{
     prelude::FluentBuilder as _,
 };
 use ui::{
-    Button, Card, Checkbox, DraggedPin, Field, Form, Glowing as _, Hint, Input, Label, OptionCard,
-    OtpInput, Pin, PinKind, Pinnable as _, Radio, RangeScrubber, RangeState, Scrubber,
-    ScrubberState, Spot, Theme, Toast,
+    Button, Card, Checkbox, DraggedPin, Expands as _, Field, Form, Glowing as _, Hint, Input,
+    Label, OptionCard, OtpInput, Pin, PinKind, Pinnable as _, Radio, RangeScrubber, RangeState,
+    Scrubber, ScrubberState, Spot, Theme, Toast,
 };
 
 /// Formats what the frame builder would put in the tree for `element`.
@@ -778,6 +780,73 @@ async fn screen_reader_expands_and_collapses_a_button_that_opens_a_panel(cx: &mu
     assert!(
         disabled.contains("expand=false") && disabled.contains("collapse=false"),
         "a disabled panel button still offers to expand: {disabled}"
+    );
+}
+
+#[gpui::test]
+async fn screen_reader_expands_and_collapses_a_hand_made_control(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |_, _| {
+        let control = |label: &str, open: bool| {
+            let element = div()
+                .id("pins-toggle")
+                .role(Role::Button)
+                .aria_label("Pinned")
+                .expands(open, |_, _, _| {})
+                .into_element();
+            snapshot(label, &element)
+        };
+        [control("closed", false), control("open", true)].join("\n")
+    });
+    let lines = rendered(&lines, "hand-made-expand");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [closed, open] = lines[..] else {
+        panic!("expected one line per control: {lines:?}");
+    };
+    // a div that only listens for a click loses its invoke on Windows once it says it is
+    // expanded or collapsed, so the helper answers the expand or collapse that fits its state
+    assert!(
+        closed.contains("expanded=Some(false)")
+            && closed.contains("click=true")
+            && closed.contains("expand=true")
+            && closed.contains("collapse=false"),
+        "a closed hand-made control cannot be expanded by a screen reader: {closed}"
+    );
+    assert!(
+        open.contains("expanded=Some(true)")
+            && open.contains("click=true")
+            && open.contains("expand=false")
+            && open.contains("collapse=true"),
+        "an open hand-made control cannot be collapsed by a screen reader: {open}"
+    );
+}
+
+#[gpui::test]
+async fn screen_reader_shows_and_hides_a_panel_beside_a_button(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let mut button = |label: &str, shown: bool| {
+            let element = Button::new("sidebar-toggle")
+                .icon("icons/panel-left-close.svg")
+                .tooltip("play")
+                .reveals(shown)
+                .on_click(|_, _, _| {})
+                .render(window, cx)
+                .into_element();
+            snapshot(label, &element)
+        };
+        [button("hidden", false), button("shown", true)].join("\n")
+    });
+    let lines = rendered(&lines, "reveals");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [hidden, shown] = lines[..] else {
+        panic!("expected one line per button: {lines:?}");
+    };
+    assert!(
+        hidden.contains("name=Some(") && hidden.contains("expand=true"),
+        "a sidebar toggle cannot show its sidebar from a screen reader: {hidden}"
+    );
+    assert!(
+        shown.contains("name=Some(") && shown.contains("collapse=true"),
+        "a sidebar toggle cannot hide its sidebar from a screen reader: {shown}"
     );
 }
 

@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use ui::{
-    ActiveTheme as _, Card, Deck, DraggedPin, Edge, Label, MenuItem, Panel, Picker, Pin, PinKind,
-    Pinnable as _, Popup, SNUG, Scroller, Shield, Side, Spot, Text, Vacancy, drop_gap, drop_into,
-    drop_marker,
+    ActiveTheme as _, Card, Deck, DraggedPin, Edge, Expands as _, Label, MenuItem, Panel, Picker,
+    Pin, PinKind, Pinnable as _, Popup, SNUG, Scroller, Shield, Side, Spot, Text, Vacancy,
+    drop_gap, drop_into, drop_marker,
 };
 
 use gpui::accesskit::Role;
@@ -465,7 +465,7 @@ impl SidebarLeft {
                 },
                 theme.sidebar_accent,
             )
-            .aria_expanded(open)
+            .reveals(open)
             .on_click(cx.listener(|this, _, _, cx| this.flip_pins(cx)))
             .into_any_element(),
             false => self.pins_toggle(cx),
@@ -526,7 +526,7 @@ impl SidebarLeft {
             .id("sidebar-pins-toggle")
             .role(Role::Button)
             .aria_label(i18n::lookup("nav-pinned", None))
-            .aria_expanded(open)
+            .expands(open, cx.listener(|this, _, _, cx| this.flip_pins(cx)))
             .flex()
             .flex_1()
             .min_w_0()
@@ -546,7 +546,6 @@ impl SidebarLeft {
                     .min_w_0()
                     .truncate(),
             )
-            .on_click(cx.listener(|this, _, _, cx| this.flip_pins(cx)))
             .into_any_element()
     }
 

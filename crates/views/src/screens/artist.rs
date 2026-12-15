@@ -1639,7 +1639,7 @@ fn credits(
                         .trailing(chevron(open))
                         .small()
                         .ghost()
-                        .aria_expanded(open)
+                        .expanded(open)
                         .on_click(toggle),
                 ),
             )

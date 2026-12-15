@@ -79,7 +79,7 @@ pub use artwork::{
     marked, prefetch, prefetching, set_artwork_variants,
 };
 pub use badge::Badge;
-pub use button::{Button, PRESSABLE_CONTEXT, SMALL_INSET};
+pub use button::{Button, Expands, PRESSABLE_CONTEXT, SMALL_INSET};
 pub use card::CARD_GROUP;
 pub use card::Card;
 pub use checkbox::Checkbox;

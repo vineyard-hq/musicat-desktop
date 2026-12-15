@@ -141,6 +141,19 @@ impl SubmenuState {
         self.open.get()
     }
 
+    /// Opens or closes the submenu at a screen reader's expand or collapse. Those bring no
+    /// pointer that would hold it open, so it stays as they leave it until the pointer comes
+    /// near it or the menu closes.
+    fn set_open(&self, open: bool, cx: &mut App) {
+        if self.open.replace(open) == open {
+            return;
+        }
+        if !open {
+            self.flip.set(None);
+        }
+        cx.refresh_windows();
+    }
+
     fn touched(&self) -> bool {
         self.near.get().iter().any(|there| *there)
     }
@@ -986,6 +999,7 @@ impl RenderOnce for Menu {
                 false => releasing(press, &row_searches),
             });
             let submenu_state = submenu.as_ref().map(|submenu| submenu.state.clone());
+            let spoken_submenu = submenu_state.clone();
             let expanded = submenu.as_ref().map(|submenu| submenu.state.is_open());
             let has_artwork = artwork.is_some();
             let leading = leading.filter(|_| !has_artwork && icon.is_none());
@@ -1031,6 +1045,14 @@ impl RenderOnce for Menu {
                     this.aria_toggled(gpui::accesskit::Toggled::True)
                 })
                 .when_some(expanded, |this, open| this.aria_expanded(open))
+                // UI Automation offers an item with a submenu only its expand and collapse
+                .when_some(spoken_submenu, |this, state| {
+                    let (action, open) = match state.is_open() {
+                        true => (gpui::accesskit::Action::Collapse, false),
+                        false => (gpui::accesskit::Action::Expand, true),
+                    };
+                    this.on_a11y_action(action, move |_, _, cx| state.set_open(open, cx))
+                })
                 .when_else(
                     disabled,
                     |this| this.text_color(theme.muted_foreground).cursor_default(),

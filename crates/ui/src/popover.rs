@@ -7,7 +7,7 @@ use gpui::{
     AnyElement, App, ClickEvent, Div, MouseButton, SharedString, StyleRefinement, Window, div,
 };
 
-use crate::button::Button;
+use crate::button::{Button, Expands as _};
 use crate::long_press::{self, LongPress};
 use crate::menu::{Menu, Trigger};
 
@@ -200,32 +200,19 @@ impl RenderOnce for Popover {
         let head = head(trigger.clone())
             .when_some(press, |head, press| long_press::track(head, press, on_open));
         let head = match (face, button) {
-            (Some(face), _) => {
-                // UI Automation offers a face that opens a menu only its expand and collapse, so
-                // the one that fits the menu's state toggles it as a click does
-                let spoken = toggle.clone();
-                let action = match open {
-                    true => gpui::accesskit::Action::Collapse,
-                    false => gpui::accesskit::Action::Expand,
-                };
-                Some(
-                    head.max_w_full().child(
-                        div()
-                            .id(key)
-                            .role(gpui::accesskit::Role::Button)
-                            .aria_expanded(open)
-                            .when_some(name, |this, name| this.aria_label(name))
-                            .max_w_full()
-                            .cursor_pointer()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |event, window, cx| toggle(event, window, cx))
-                            .on_a11y_action(action, move |_, window, cx| {
-                                spoken(&gpui::ClickEvent::default(), window, cx)
-                            })
-                            .child(face),
-                    ),
-                )
-            }
+            (Some(face), _) => Some(
+                head.max_w_full().child(
+                    div()
+                        .id(key)
+                        .role(gpui::accesskit::Role::Button)
+                        .when_some(name, |this, name| this.aria_label(name))
+                        .max_w_full()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .expands(open, move |event, window, cx| toggle(event, window, cx))
+                        .child(face),
+                ),
+            ),
             (None, Some(button)) => Some(
                 head.child(
                     button
