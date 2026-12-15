@@ -35,8 +35,8 @@ pub(super) enum End {
     Ended,
     /// It could not be loaded or played.
     Failed,
-    /// Another device took playback over, the account was signed out or it turned playback
-    /// down, so nothing starts here again.
+    /// Another device took playback over, a listen together session began, the account was
+    /// signed out or it turned playback down, so nothing starts here again.
     Halted,
     /// The listener asked for their own track back, which plays whether or not it played.
     Resumed,
@@ -173,6 +173,21 @@ mod tests {
                 resume: false,
             }
         );
+    }
+
+    #[test]
+    fn a_session_beginning_puts_the_track_back_paused_where_it_stood() {
+        // joining or starting a session settles a preview as a halt before the queue and its
+        // place are put aside, so the place held is the listener's own and nothing plays on
+        assert_eq!(
+            preview(held(true)).finish(End::Halted),
+            PutBack::Track {
+                track: Box::new(song("own")),
+                at: Duration::from_secs(42),
+                resume: false,
+            }
+        );
+        assert_eq!(preview(Held::Nothing).finish(End::Halted), PutBack::Empty);
     }
 
     #[test]

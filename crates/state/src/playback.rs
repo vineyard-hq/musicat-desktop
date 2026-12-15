@@ -2154,11 +2154,16 @@ impl Playback {
     /// A preview replacing another keeps what the first put aside. Nothing of a preview counts
     /// as a listen: history, scrobbling, Discord, the other devices, cross-device sync and the
     /// saved session never hear of it. A song that cannot be played is turned down with the
-    /// toast a picked song gets, and whatever was playing carries on.
+    /// toast a picked song gets, and whatever was playing carries on. Nothing is previewed while
+    /// a listen together session drives playback, since everything played here is the room's.
     pub fn preview(&mut self, track: &Track, cx: &mut Context<Self>) {
         let Some(id) = track.id.clone() else {
             return;
         };
+        if self.together {
+            log::info!("playback: no preview while a listen together session plays here");
+            return;
+        }
         if self.previewing() == Some(&id) {
             return;
         }
