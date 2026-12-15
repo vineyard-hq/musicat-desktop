@@ -262,9 +262,14 @@ impl Element for Text {
         // A drag that began in the field follows the pointer anywhere in the window until the
         // button comes up, as native text fields do, so overflowing text can be selected past
         // the field's edges.
+        // Only the focused field follows, so one that missed the button coming up while hidden
+        // never takes over a drag that starts elsewhere later.
         let input = self.input.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-            if phase == DispatchPhase::Capture && event.dragging() {
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && event.dragging()
+                && input.read(cx).focus_handle.is_focused(window)
+            {
                 input.update(cx, |input, cx| input.drag_to(event.position, cx));
             }
         });
