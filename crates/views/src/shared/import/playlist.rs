@@ -27,6 +27,7 @@ pub(crate) struct PlaylistReview {
     base: Div,
     playlist: ItemId,
     exit: Option<FocusHandle>,
+    end: Option<FocusHandle>,
     reveal: Option<Reveal>,
 }
 
@@ -37,6 +38,7 @@ impl PlaylistReview {
             base: div(),
             playlist,
             exit: None,
+            end: None,
             reveal: None,
         }
     }
@@ -44,6 +46,12 @@ impl PlaylistReview {
     /// Where Tab goes past the section's last control, such as the page's song list.
     pub(crate) fn exit(mut self, exit: FocusHandle) -> Self {
         self.exit = Some(exit);
+        self
+    }
+
+    /// The empty stop after the section's last control, see [`ImportReview::end`].
+    pub(crate) fn end(mut self, end: FocusHandle) -> Self {
+        self.end = Some(end);
         self
     }
 
@@ -90,6 +98,7 @@ impl RenderOnce for PlaylistReview {
             mut base,
             playlist,
             exit,
+            end,
             reveal,
         } = self;
         let overrides = std::mem::take(base.style());
@@ -120,6 +129,7 @@ impl RenderOnce for PlaylistReview {
                         .retrying(retrying)
                         .choosing(choosing)
                         .when_some(exit, ImportReview::exit)
+                        .when_some(end, ImportReview::end)
                         .handlers(handlers),
                 )
             })
@@ -202,19 +212,24 @@ fn preview(imports: &Entity<Imports>, playback: &Entity<Playback>, track: &Track
 fn review_entry(entry: &Unresolved, previewing: Option<&TrackId>) -> ReviewEntry {
     let candidate = |found: &Found| candidate(&found.track, previewing);
     let original = original(entry.original());
+    let proposal = entry.proposal().as_ref().and_then(candidate);
+    // the matcher's list can name one song more than once, as can a search's answer
+    let shown = proposal.iter().map(|proposal| proposal.track.clone());
     ReviewEntry {
         id: EntryId::new(entry.key().token()),
         source: entry.source(),
         query: entry.query().unwrap_or_else(|| original.query()).into(),
         original,
-        proposal: entry.proposal().as_ref().and_then(candidate),
         doubt: doubt(entry.left(), entry.doubts()),
-        alternatives: entry.others().iter().filter_map(candidate).collect(),
+        alternatives: distinct(entry.others().iter().filter_map(candidate), shown),
         search: match entry.search() {
             Searched::Idle => Search::Idle,
             Searched::Searching => Search::Searching,
-            Searched::Found(found) => Search::Found(found.iter().filter_map(candidate).collect()),
+            Searched::Found(found) => {
+                Search::Found(distinct(found.iter().filter_map(candidate), None))
+            }
         },
+        proposal,
         busy: entry.busy(),
     }
 }
@@ -246,6 +261,44 @@ fn candidate(track: &Track, previewing: Option<&TrackId>) -> Option<Candidate> {
     })
 }
 
+/// `candidates` with each song once, leaving out the songs in `shown` already: a later copy of a
+/// track id, or of a line that reads the same (title, artists and length to the second), gives
+/// way to the first, unless the later one is the song a preview holds, or has a cover where the
+/// first has none.
+fn distinct(
+    candidates: impl IntoIterator<Item = Candidate>,
+    shown: impl IntoIterator<Item = TrackId>,
+) -> Vec<Candidate> {
+    let shown: Vec<TrackId> = shown.into_iter().collect();
+    let mut kept: Vec<Candidate> = Vec::new();
+    for candidate in candidates {
+        if shown.contains(&candidate.track) {
+            continue;
+        }
+        let reads = |song: &Song| {
+            (
+                song.title.to_lowercase(),
+                song.artists.to_lowercase(),
+                song.length.map(|length| length.as_secs()),
+            )
+        };
+        let twin = kept.iter_mut().find(|kept| {
+            kept.track == candidate.track || reads(&kept.song) == reads(&candidate.song)
+        });
+        match twin {
+            Some(twin) => {
+                // the copy a preview holds stays, so its Stop button does
+                let covered = twin.song.artwork.is_none() && candidate.song.artwork.is_some();
+                if candidate.previewing || (covered && !twin.previewing) {
+                    *twin = candidate;
+                }
+            }
+            None => kept.push(candidate),
+        }
+    }
+    kept
+}
+
 /// The recording as its source gave it.
 fn original(recording: &SourceRecording) -> Song {
     Song {
@@ -260,5 +313,77 @@ fn original(recording: &SourceRecording) -> Song {
         length: recording.duration.filter(|length| *length > Duration::ZERO),
         artwork: recording.artwork.clone(),
         explicit: recording.explicit == music::import::Explicit::Yes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(id: &str, title: &str, secs: u64, artwork: bool) -> Candidate {
+        Candidate {
+            track: TrackId::from(id),
+            song: Song {
+                title: title.to_owned().into(),
+                artists: "aimyon".into(),
+                length: Some(Duration::from_secs(secs)),
+                artwork: artwork.then(|| "cover".to_owned()),
+                explicit: false,
+            },
+            previewing: false,
+        }
+    }
+
+    fn ids(candidates: &[Candidate]) -> Vec<String> {
+        candidates.iter().map(|it| it.track.to_string()).collect()
+    }
+
+    #[test]
+    fn a_track_listed_twice_is_shown_once() {
+        let kept = distinct(
+            [
+                song("a", "Marigold", 307, true),
+                song("a", "Marigold", 307, true),
+            ],
+            None,
+        );
+        assert_eq!(ids(&kept), ["a"]);
+    }
+
+    #[test]
+    fn two_tracks_that_read_the_same_are_shown_once_with_a_cover() {
+        let kept = distinct(
+            [
+                song("bare", "Marigold", 307, false),
+                song("other", "Hello", 200, true),
+                song("covered", "marigold", 307, true),
+            ],
+            None,
+        );
+        assert_eq!(ids(&kept), ["covered", "other"]);
+    }
+
+    #[test]
+    fn songs_that_differ_in_length_both_stay() {
+        let kept = distinct(
+            [
+                song("a", "Marigold", 307, true),
+                song("b", "Marigold", 98, true),
+            ],
+            None,
+        );
+        assert_eq!(ids(&kept), ["a", "b"]);
+    }
+
+    #[test]
+    fn the_proposal_is_not_offered_again() {
+        let kept = distinct(
+            [
+                song("a", "Marigold", 307, true),
+                song("b", "Hello", 200, true),
+            ],
+            [TrackId::from("a")],
+        );
+        assert_eq!(ids(&kept), ["b"]);
     }
 }
