@@ -56,20 +56,61 @@ struct Named {
     language: Option<String>,
 }
 
-/// Whether a hit names a version the queried track does not, such as a live take for a studio
-/// track or a sped-up upload, so its timing belongs to another recording. A hit that names no
-/// version is never apart, since sources often drop the label.
-pub(crate) fn apart(query: &LyricsQuery, title: &str, album: Option<&str>) -> bool {
-    let asked = asked(query);
-    named(title, album)
-        .into_iter()
-        .any(|version| !asked.contains(&version))
+/// A named performance can be a fallback for a less specific listing of the same kind.
+/// An extra song part or unfamiliar version always needs an explicit match.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Detail {
+    Performance(Version, String),
+    Variant(String),
 }
 
-/// Whether a hit names exactly the versions the queried track does, so it is known to be the
-/// same recording rather than merely not another one.
+impl Detail {
+    fn conflicts(&self, wanted: &[Self]) -> bool {
+        let Self::Performance(kind, name) = self else {
+            return !wanted.contains(self);
+        };
+        let mut named = false;
+        for other in wanted {
+            if let Self::Performance(version, label) = other
+                && version == kind
+            {
+                named = true;
+                let prefix = |a: &str, b: &str| {
+                    a.strip_prefix(b)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                };
+                if prefix(name, label) || prefix(label, name) {
+                    return false;
+                }
+            }
+        }
+        named
+    }
+}
+
+/// Whether a hit names a version the queried track does not, such as a live take for a studio
+/// track or a sped-up upload, so its timing belongs to another recording. A hit is apart too when
+/// it names another concert, session or mix than the track, or a version the vocabulary does not
+/// know, such as `(Mochapella Version)`. A hit that names no version is never apart, since sources
+/// often drop the label.
+pub(crate) fn apart(query: &LyricsQuery, title: &str, album: Option<&str>) -> bool {
+    let asked = asked(query);
+    let found = named(title, album);
+    if found.iter().any(|version| !asked.contains(version)) {
+        return true;
+    }
+    let wanted = distinctions(&query.title, query.album.as_deref(), &asked);
+    let offered = distinctions(title, album, &found);
+    offered.iter().any(|label| label.conflicts(&wanted))
+}
+
+/// A source can omit the name of a performance and still supply a fallback, but only the
+/// named performance can establish a match for immediate display.
 pub(crate) fn confirmed(query: &LyricsQuery, title: &str, album: Option<&str>) -> bool {
-    named(title, album) == asked(query)
+    let asked = asked(query);
+    named(title, album) == asked
+        && distinctions(title, album, &asked)
+            == distinctions(&query.title, query.album.as_deref(), &asked)
 }
 
 fn asked(query: &LyricsQuery) -> Vec<Named> {
@@ -103,7 +144,7 @@ fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
                 )
             })
         })
-        .map(|label| music::text::key(&label))
+        .map(|label| take_key(&label))
         .collect::<Vec<_>>();
     let performed = album.map_or_else(Vec::new, |album| {
         named("", Some(album))
@@ -126,7 +167,7 @@ fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
                     .iter()
                     .any(|label| version::named_by(label).contains(&Version::Remix))))
     {
-        let release = music::text::key(&version::plain(album));
+        let release = take_key(&version::plain(album));
         if !labels
             .iter()
             .any(|label| names_performance(label, &release))
@@ -138,13 +179,38 @@ fn take_labels(title: &str, album: Option<&str>) -> Vec<String> {
                 .iter()
                 .any(|v| matches!(v, Version::Live | Version::Session | Version::Remix))
             {
-                labels.push(music::text::key(&part));
+                labels.push(take_key(&part));
             }
         }
     }
     labels.sort();
     labels.dedup();
     labels
+}
+
+/// Discard a separate mastering suffix before folding away punctuation. A year in
+/// the performance name itself still identifies the recording.
+fn take_key(label: &str) -> String {
+    let name = label
+        .rsplit_once([',', '-', '–', '—'])
+        .filter(|(_, suffix)| {
+            let suffix = suffix.trim().to_lowercase();
+            version::named_by(&suffix) == [Version::Remaster]
+                && suffix.split_whitespace().all(|word| {
+                    matches!(word, "remaster" | "remastered")
+                        || (word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit()))
+                })
+        })
+        .map_or(label, |(name, _)| name);
+    music::text::key(name)
+}
+
+/// Takes can be identified on the single release instead of the track itself.
+fn names_take(label: &str) -> bool {
+    label
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == "take")
+        && version::named_by(label).contains(&Version::Alternate)
 }
 
 /// A compilation may repeat a performance name in the song title with extra detail,
@@ -167,13 +233,111 @@ fn names_performance(label: &str, release: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
+/// Keep the names of performances and mixes, even when moved between title and album.
+/// Other unfamiliar qualifiers matter here only when they explicitly name a version or part.
+fn distinctions(title: &str, album: Option<&str>, versions: &[Named]) -> Vec<Detail> {
+    let mut labels = Vec::new();
+    if versions.iter().any(|part| {
+        matches!(
+            part.version,
+            Version::Live | Version::Session | Version::Remix
+        )
+    }) {
+        for label in take_labels(title, album) {
+            let kinds = version::named_by(&label);
+            let Some(kind) = [Version::Remix, Version::Session, Version::Live]
+                .into_iter()
+                .find(|kind| kinds.contains(kind))
+            else {
+                continue;
+            };
+            if kinds.contains(&Version::Language) {
+                continue;
+            }
+            let name = label
+                .split_whitespace()
+                .filter(|word| {
+                    !matches!(
+                        *word,
+                        "official"
+                            | "music"
+                            | "video"
+                            | "audio"
+                            | "performance"
+                            | "ver"
+                            | "version"
+                            | "remaster"
+                            | "remastered"
+                    )
+                })
+                .map(|word| match word {
+                    "mix" | "rmx" => "remix",
+                    "sessions" => "session",
+                    _ => word,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !matches!(name.as_str(), "live" | "remix" | "session") {
+                labels.push(Detail::Performance(kind, name));
+            }
+        }
+    }
+    for part in version::qualifiers(album.unwrap_or_default()) {
+        if names_take(&part) {
+            labels.push(Detail::Variant(take_key(&part)));
+        }
+    }
+    for label in version::qualifiers(title) {
+        if names_take(&label) {
+            labels.push(Detail::Variant(take_key(&label)));
+            continue;
+        }
+        if !version::named_by(&label).is_empty() {
+            continue;
+        }
+        let key = music::text::key(&label);
+        if let Some(name) = key
+            .strip_suffix(" version")
+            .or_else(|| key.strip_suffix(" ver"))
+        {
+            if !matches!(
+                name,
+                "original"
+                    | "single"
+                    | "explicit"
+                    | "studio"
+                    | "album"
+                    | "mono"
+                    | "stereo"
+                    | "lp"
+                    | "main"
+                    | "standard"
+                    | "dirty"
+            ) {
+                labels.push(Detail::Variant(name.to_owned()));
+            }
+        } else if key.starts_with("recorded at ") || key.starts_with("recorded in ") {
+            labels.push(Detail::Variant(key));
+        } else if key.starts_with("part ") || key.starts_with("pt ") {
+            labels.push(Detail::Variant(key.replacen("pt ", "part ", 1)));
+        }
+    }
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
 /// The versions a title and album name that make a different recording, in a fixed order.
 fn named(title: &str, album: Option<&str>) -> Vec<Named> {
     let album = album.unwrap_or_default();
     let mut versions = version::versions(title, album);
+    let parts = version::qualifiers(album);
+    if !versions.contains(&Version::Alternate) && parts.iter().any(|part| names_take(part)) {
+        versions.push(Version::Alternate);
+    }
     // Single releases can name the remix only in the album's qualifier.
     if !versions.contains(&Version::Remix)
-        && version::qualifiers(album).iter().any(|part| {
+        && parts.iter().any(|part| {
             part.split(|c: char| !c.is_alphanumeric())
                 .any(|word| matches!(word, "remix" | "rmx"))
         })
@@ -492,7 +656,101 @@ mod tests {
         let mut live = query("Song");
         live.album = Some("Live in London".to_owned());
         assert!(confirmed(&live, "Song", Some("Live in London")));
-        assert!(confirmed(&live, "Song (Live)", None));
+        assert!(!apart(&live, "Song (Live)", None));
+        assert!(!confirmed(&live, "Song (Live)", None));
         assert!(!confirmed(&live, "Song", Some("Live Forever")));
+    }
+
+    #[test]
+    fn numbered_takes_are_distinct() {
+        let first = query("Song (Take 1)");
+        assert!(apart(&first, "Song (Take 2)", None));
+        assert!(confirmed(&first, "Song (Take 1)", None));
+        let mut album = query("Song");
+        album.album = Some(first.title.clone());
+        assert!(apart(&album, "Song", Some("Song (Take 2)")));
+        assert!(confirmed(&album, &first.title, None));
+    }
+
+    #[test]
+    fn a_mastering_year_does_not_replace_a_concert_year() {
+        let paris = query("Song (Live in Paris 1998)");
+        assert!(confirmed(
+            &paris,
+            "Song (Live in Paris 1998, 2024 Remaster)",
+            None
+        ));
+        assert!(confirmed(
+            &paris,
+            "Song (Live in Paris 1998 - 2011 Remaster)",
+            None
+        ));
+        assert!(apart(
+            &paris,
+            "Song (Live in Paris 1999 - 2011 Remaster)",
+            None
+        ));
+    }
+
+    #[test]
+    fn named_performances_and_mixes_must_agree() {
+        for (wanted, found) in [
+            ("Live in Paris", "Live in London"),
+            ("Club Remix", "Dub Remix"),
+            ("A Remix", "B Remix"),
+            ("Part One", "Part Two"),
+            ("Recorded at Studio A", "Recorded at Studio B"),
+        ] {
+            let song = query(&format!("Song ({wanted})"));
+            assert!(apart(&song, &format!("Song ({found})"), None), "{wanted}");
+        }
+        let live = query("Song (Live)");
+        assert!(!apart(&live, "Song (Live in Paris)", None));
+        assert!(!confirmed(&live, "Song (Live in Paris)", None));
+        assert!(confirmed(&live, "Song (Live Version)", None));
+        assert!(confirmed(&live, "Song (Live - Remastered)", None));
+        let paris = query("Song (Live in Paris)");
+        assert!(apart(&paris, "Song", Some("Live in London")));
+        assert!(confirmed(
+            &paris,
+            "Song [Live in Paris] (Official Live Video)",
+            None
+        ));
+        let club = query("Song (Club Remix)");
+        assert!(!apart(&club, "Song (Remix)", None));
+        assert!(confirmed(&club, "Song (Club Mix)", None));
+        assert!(apart(&club, "Song", Some("Song (Dub Remix)")));
+    }
+
+    #[test]
+    fn an_unfamiliar_named_version_is_another_recording() {
+        let plain = query("Song");
+        for title in [
+            "Song (Mochapella Version)",
+            "Song - Film Ver.",
+            "Song (Short Version)",
+        ] {
+            assert!(apart(&plain, title, Some("Song EP")), "{title}");
+            assert!(!confirmed(&plain, title, Some("Song EP")), "{title}");
+        }
+        let named = query("Song (Mochapella Version)");
+        assert!(!apart(&named, "Song", None));
+        assert!(!confirmed(&named, "Song", None));
+        assert!(confirmed(&named, "Song (Mochapella Ver.)", None));
+        assert!(apart(&named, "Song (Film Version)", None));
+        for title in [
+            "Song (Album Version)",
+            "Song (Original Version)",
+            "Song (LP Version)",
+            "Song (Explicit Version)",
+            "Song (Single Version)",
+            "Song - 2011 Remaster",
+            "Song (feat. Guest)",
+            "Song (Official Music Video)",
+            "Song (Explicit)",
+        ] {
+            assert!(!apart(&plain, title, Some("Now Hits 2024")), "{title}");
+            assert!(confirmed(&plain, title, Some("Now Hits 2024")), "{title}");
+        }
     }
 }

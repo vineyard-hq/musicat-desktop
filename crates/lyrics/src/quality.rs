@@ -14,6 +14,8 @@ const LEAST_LINES: usize = 4;
 const COVERED: f64 = 0.9;
 /// How far a word may start before the line or lane that holds it.
 const EARLY: Duration = Duration::from_secs(1);
+/// How far a word may start after the end of the line or lane that holds it.
+const LATE: Duration = Duration::from_secs(1);
 /// How long one word may be held, past which its end is a stamp of something else.
 const LONGEST_WORD: Duration = Duration::from_secs(20);
 /// How far a word may start before the one ahead of it, for rounding in the source.
@@ -45,19 +47,20 @@ pub(crate) fn native(lyrics: &Lyrics, duration: Duration) -> bool {
     let Lyrics::Synced { lines } = lyrics else {
         return false;
     };
-    let sung: Vec<&LyricsLine> = lines.iter().filter(|line| lettered(&line.text)).collect();
-    if sung.len() < LEAST_LINES {
+    let sung = lines.iter().filter(|line| lettered(&line.text)).count();
+    if sung < LEAST_LINES {
         return false;
     }
     if overruns(lines, duration) {
         return false;
     }
-    let timed: Vec<&LyricsLine> = sung
+    let timed: Vec<&LyricsLine> = lines
         .iter()
-        .copied()
-        .filter(|line| credible_line(line))
+        .enumerate()
+        .filter(|(i, line)| lettered(&line.text) && credible_line(line, line_end(lines, *i)))
+        .map(|(_, line)| line)
         .collect();
-    if (timed.len() as f64) < COVERED * sung.len() as f64 {
+    if (timed.len() as f64) < COVERED * sung as f64 {
         return false;
     }
 
@@ -77,13 +80,35 @@ pub(crate) fn native(lyrics: &Lyrics, duration: Duration) -> bool {
         return false;
     }
 
-    let judged: Vec<Vec<&LyricsWord>> = timed
-        .iter()
-        .map(|line| visible(line.words.as_deref()))
-        .filter(|words| words.len() >= JUDGED_WORDS)
-        .collect();
-    let even = judged.iter().filter(|words| filled_in(words)).count();
-    judged.len() < JUDGED_LINES || even as f64 <= EVEN_LINES * judged.len() as f64
+    let mut spacing = Spacing::default();
+    for line in timed {
+        spacing.check(&visible(line.words.as_deref()));
+    }
+    !spacing.interpolated()
+}
+
+/// Count evenly split lines separately for lead and background vocals. One regular
+/// phrase is not enough evidence to discard its timing.
+#[derive(Default)]
+struct Spacing {
+    judged: usize,
+    even: usize,
+}
+
+impl Spacing {
+    fn check(&mut self, words: &[&LyricsWord]) -> bool {
+        if words.len() < JUDGED_WORDS {
+            return false;
+        }
+        self.judged += 1;
+        let even = filled_in(words);
+        self.even += usize::from(even);
+        even
+    }
+
+    fn interpolated(&self) -> bool {
+        self.judged >= JUDGED_LINES && self.even as f64 > EVEN_LINES * self.judged as f64
+    }
 }
 
 /// Even a single vocal past the end may indicate a longer recording.
@@ -96,25 +121,68 @@ fn overruns(lines: &[LyricsLine], duration: Duration) -> bool {
             .any(|end| end > duration.saturating_add(OVERRUN))
 }
 
-/// A partial sheet may have genuine timing on just a few lines. Keep those words, but
-/// fall back to line highlighting where individual spans or the text are unusable.
+/// LRC fills missing ends from the next start, which can overlap a different voice.
+/// Such a boundary cannot prove that the preceding voice has stopped.
+fn line_end(lines: &[LyricsLine], i: usize) -> Option<Duration> {
+    lines[i]
+        .end
+        .filter(|end| lines.get(i + 1).is_none_or(|next| next.start != *end))
+}
+
+/// Drop bad spans only from the ranked copy. On an interpolated sheet keep phrases
+/// with independent timing. Short spans alone cannot rule out interpolation.
 pub(super) fn clean(lyrics: &mut Lyrics, duration: Duration) {
     let Lyrics::Synced { lines } = lyrics else {
         return;
     };
-    // Removing just the outlying word could promote the rest of a different recording
-    // to excellent. Keep the original in the cache, and use line timing for this play.
+    // A single vocal beyond the track can mean the whole sheet belongs to a longer take.
     let overrun = overruns(lines, duration);
-    let usable = |words: Option<&[LyricsWord]>, text: &str, start: Duration| {
-        !overrun && credible_words(words, text, start)
-    };
-    for line in std::sync::Arc::make_mut(lines) {
-        if line.worded() && !usable(line.words.as_deref(), &line.text, line.start) {
-            line.words = None;
+    let mut lead = Spacing::default();
+    let mut background = Spacing::default();
+    let mut drops = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let mut inspect = |lane, words: Option<&[LyricsWord]>, text: &str, start, end| {
+            let Some(words) = words.filter(|words| !words.is_empty()) else {
+                return;
+            };
+            let words = visible(Some(words));
+            let invalid = overrun || !credible_words(&words, text, start, end);
+            let spacing = match lane {
+                None => &mut lead,
+                Some(_) => &mut background,
+            };
+            if invalid || (words.len() < JUDGED_WORDS && touching(&words)) || spacing.check(&words)
+            {
+                drops.push((index, lane, invalid));
+            }
+        };
+        inspect(
+            None,
+            line.words.as_deref(),
+            &line.text,
+            line.start,
+            line_end(lines, index),
+        );
+        for (i, lane) in line.secondary.iter().enumerate() {
+            inspect(
+                Some(i),
+                lane.words.as_deref(),
+                &lane.text,
+                lane.start,
+                lane.end,
+            );
         }
-        for lane in &mut line.secondary {
-            if lane.worded() && !usable(lane.words.as_deref(), &lane.text, lane.start) {
-                lane.words = None;
+    }
+    for (index, lane, invalid) in drops {
+        let filled = match lane {
+            None => lead.interpolated(),
+            Some(_) => background.interpolated(),
+        };
+        if invalid || filled {
+            let line = &mut std::sync::Arc::make_mut(lines)[index];
+            match lane {
+                None => line.words = None,
+                Some(i) => line.secondary[i].words = None,
             }
         }
     }
@@ -122,28 +190,47 @@ pub(super) fn clean(lyrics: &mut Lyrics, duration: Duration) {
 
 /// Whether a sung line is timed word by word with stamps that hold together, and every
 /// background lane timed with it does too. A lane with no word timing of its own is left be.
-fn credible_line(line: &LyricsLine) -> bool {
-    credible_words(line.words.as_deref(), &line.text, line.start)
+fn credible_line(line: &LyricsLine, end: Option<Duration>) -> bool {
+    // A provider can time two long phrases accurately. Keep them on screen, but
+    // only count finer timing toward word coverage.
+    let worded = |words: Option<&[LyricsWord]>, text: &str, start, end| {
+        let words = visible(words);
+        words.len() * 3 >= units(text) && credible_words(&words, text, start, end)
+    };
+    worded(line.words.as_deref(), &line.text, line.start, end)
         && line
             .secondary
             .iter()
             .filter(|lane| lane.worded())
-            .all(|lane| credible_words(lane.words.as_deref(), &lane.text, lane.start))
+            .all(|lane| worded(lane.words.as_deref(), &lane.text, lane.start, lane.end))
 }
 
 /// Whether `words` time `text` credibly: each in order and none held for ages, not piled on one
 /// stamp or all instant, enough of them for the line's length, and together spelling the line
-/// out.
-fn credible_words(words: Option<&[LyricsWord]>, text: &str, start: Duration) -> bool {
-    let words = visible(words);
+/// out. A word that starts well after the end the line or lane gives itself times something
+/// else.
+fn credible_words(
+    words: &[&LyricsWord],
+    text: &str,
+    start: Duration,
+    end: Option<Duration>,
+) -> bool {
     let Some(first) = words.first() else {
         return false;
     };
     if first.start.saturating_add(EARLY) < start {
         return false;
     }
+    let close = end.filter(|end| *end > start);
+    if close.is_some_and(|end| {
+        words
+            .iter()
+            .any(|word| word.start > end.saturating_add(LATE))
+    }) {
+        return false;
+    }
     let mut previous: Option<Duration> = None;
-    for word in &words {
+    for word in words {
         if word.end < word.start || word.end - word.start > LONGEST_WORD {
             return false;
         }
@@ -162,8 +249,7 @@ fn credible_words(words: Option<&[LyricsWord]>, text: &str, start: Duration) -> 
     if count >= 3 && starts.len() * 3 < count * 2 {
         return false;
     }
-    let units = units(text);
-    if units >= 2 && (count < 2 || count * 3 < units) {
+    if count < 2 && units(text) >= 2 {
         return false;
     }
 
@@ -174,10 +260,7 @@ fn credible_words(words: Option<&[LyricsWord]>, text: &str, start: Duration) -> 
 /// Whether a line's words look spread across it afterwards: each meeting the next, with lengths
 /// that split the line evenly or by letter count.
 fn filled_in(words: &[&LyricsWord]) -> bool {
-    let touching = words
-        .windows(2)
-        .all(|pair| pair[1].start.abs_diff(pair[0].end) <= TOUCHING);
-    if !touching {
+    if !touching(words) {
         return false;
     }
     let lengths: Vec<f64> = words
@@ -200,6 +283,13 @@ fn filled_in(words: &[&LyricsWord]) -> bool {
         .zip(&letters)
         .all(|(length, letters)| near(*length, rate * letters));
     even || lettered
+}
+
+/// A clear gap rules out contiguous interpolation even in a two-word phrase.
+fn touching(words: &[&LyricsWord]) -> bool {
+    words
+        .windows(2)
+        .all(|pair| pair[1].start.abs_diff(pair[0].end) <= TOUCHING)
 }
 
 /// Whether `spelled`, a line's words run together, holds the same letters as `line`, give or

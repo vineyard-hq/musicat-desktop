@@ -58,6 +58,13 @@ The core replay finishes at the last core reply if all five arrived. If any are
 missing it keeps the recorded finish time because the stream gives no failure
 timestamps. Both replays share the same network conditions and resource contention.
 
+Both replays count the same tracks. Only unrecorded tracks and interrupted recordings
+(`partial`) are excluded. A finished stream with no qualifying reply counts as
+`unanswered`, for example when `--core-only` removes the only source that found a sheet.
+Failed and timed out streams keep earlier replies. Their finish time is unknown, so
+replay estimates fallback display using the deadline. An empty result never counts
+as displaying the final pick.
+
 Recordings contain lyrics. Keep them local. The trial probe defaults to
 `lyrics-replay/replay.sqlite.v2` to keep the older probe's database separate.
 Older probes cannot replay trial sources. Use a fresh path for trial recordings

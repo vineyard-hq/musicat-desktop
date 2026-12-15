@@ -51,10 +51,11 @@ struct Found {
 impl Found {
     /// Whether this is the queried track, judged as the lookup judges the hit built from it.
     fn is(&self, query: &LyricsQuery) -> bool {
-        lyrics::matches(
+        lyrics::released(
             query,
             self.track_name.as_deref().unwrap_or_default(),
             self.artist_name.as_deref().unwrap_or_default(),
+            self.album_name.as_deref().filter(|name| !name.is_empty()),
             self.length(),
         )
     }
@@ -199,22 +200,22 @@ fn agrees(filed: &[LyricsLine], synced: &[LyricsLine]) -> bool {
         .map(|line| (folded(&line.text), line.start))
         .filter(|(key, _)| !key.is_empty())
         .collect();
-    let mut gaps: Vec<i128> = filed
+    let mut gaps: Vec<Duration> = filed
         .iter()
         .filter_map(|line| {
             let key = folded(&line.text);
             keyed
                 .iter()
                 .filter(|(other, _)| *other == key)
-                .map(|(_, start)| line.start.as_millis() as i128 - start.as_millis() as i128)
-                .min_by_key(|gap| gap.unsigned_abs())
+                .map(|(_, start)| line.start.abs_diff(*start))
+                .min()
         })
         .collect();
     if gaps.len() < SHARED {
         return true;
     }
     gaps.sort_unstable();
-    gaps[gaps.len() / 2].unsigned_abs() <= DRIFT.as_millis()
+    gaps[gaps.len() / 2] <= DRIFT
 }
 
 /// A line folded for comparison: its letters and digits, lowercased.
@@ -329,5 +330,12 @@ mod tests {
         let lyrics = hit(found).unwrap().lyrics;
         assert!(lyrics.synced());
         assert!(!lyrics.worded());
+    }
+
+    #[test]
+    fn drift_either_way_does_not_cancel_out() {
+        let synced = lrc::parse("[00:10]a\n[00:20]b\n[00:30]c\n[00:40]d\n[00:50]e");
+        let filed = lrc::parse("[00:05]a\n[00:15]b\n[00:30]c\n[00:45]d\n[00:55]e");
+        assert!(!agrees(&filed, &synced));
     }
 }
