@@ -218,6 +218,14 @@ impl DetailView {
         cx.observe(&detail, |this, detail, cx| {
             let shown = detail.read(cx).id().cloned();
             if this.shown != shown {
+                // a playlist an import filled gets a second look at the songs it left out
+                if let Some(id) = shown
+                    .as_ref()
+                    .filter(|_| detail.read(cx).playlist().is_some())
+                {
+                    let imports = Musicat::global(cx).imports.clone();
+                    imports.update(cx, |imports, cx| imports.revisit(id, cx));
+                }
                 this.shown = shown;
                 this.moved = None;
                 this.scrollbar

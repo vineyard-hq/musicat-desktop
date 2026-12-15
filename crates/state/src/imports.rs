@@ -7,22 +7,27 @@
 mod read;
 mod store;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use futures::{SinkExt as _, StreamExt as _};
 use gpui::{App, AsyncApp, Context, Entity, Task, WeakEntity};
+use logic::matching::{
+    Candidate, Doubt, Import, Lookup, MATCHER, Outcome as Match, Policy, Verdict,
+};
 use music::features::{GuestCatalog, Placed, PlaylistImport, SongIdentity};
 use music::import::{
     Availability, Completeness, Preview, RetrieveError, Source, SourceRecording, SourceRef, plan,
 };
-use music::{Gone, ItemId, SignInFailure, Track, TrackId, trouble};
+use music::{Gone, ItemId, RefusedWrite, SignInFailure, Track, TrackId, trouble};
 use serde::{Deserialize, Serialize};
 use storage::Database;
 
 use crate::history::RETRY_BACKOFF;
+use crate::match_catalog::MatchCatalog;
 use crate::{
     Io, Library, Network, Outcome, Reconnected, Session, SessionEvent, Shelf, Target, Toast,
     Toasts, join,
@@ -34,6 +39,9 @@ use read::Reach;
 /// How many times in a row a job may fail for a reason other than a lost connection before it
 /// gives up.
 const TRIES: usize = 6;
+/// How many recordings the matcher looks up at once. Their requests still queue on each host's
+/// pace, so this bounds the work under way, not the rate.
+const IN_FLIGHT: usize = 4;
 
 /// What the dialog shows for the link being typed or pasted.
 #[derive(Clone)]
@@ -115,6 +123,9 @@ enum EntryOutcome {
     Pending,
     /// The song goes in.
     Confident,
+    /// A likely song was found, but not surely enough to go in without the listener. It keeps
+    /// its place and its candidates for a later look.
+    Ambiguous,
     /// The source cannot play it, so there is nothing to bring over.
     Unavailable,
     /// The same song as the entry at `of`, which a playlist holds only once.
@@ -132,8 +143,16 @@ struct Entry {
     position: u32,
     original: SourceRecording,
     outcome: EntryOutcome,
+    /// The song that goes in, or the likeliest one while the entry is ambiguous.
     pick: Option<Track>,
     written: bool,
+    /// Why an ambiguous pick did not go in on its own.
+    doubts: Vec<Doubt>,
+    /// The candidates kept for the listener, best first: the proposal and up to four others
+    /// for an ambiguous entry, the nearest ones for an entry nothing matched.
+    alternatives: Vec<Candidate>,
+    /// The matcher version that decided the entry, when the matcher did.
+    matcher: Option<u32>,
 }
 
 /// What a job's entries add up to.
@@ -168,6 +187,9 @@ struct Job {
     failure: Option<Failure>,
     started_at: i64,
     counts: Counts,
+    /// Whether the job was reopened for entries an older matcher could not settle, which ends
+    /// without a toast of its own.
+    revisit: bool,
 }
 
 /// How a job's run ended.
@@ -187,6 +209,8 @@ struct Run {
     reach: Reach,
     feature: Arc<dyn PlaylistImport>,
     identity: Option<Arc<dyn SongIdentity>>,
+    /// The catalogs the matcher searches, when the session has any.
+    catalog: Option<Arc<MatchCatalog>>,
     database: Database,
     io: Io,
     scope: String,
@@ -220,6 +244,7 @@ pub struct Imports {
     load_task: Option<Task<()>>,
     run_task: Option<Task<()>>,
     retry_task: Option<Task<()>>,
+    revisit_task: Option<Task<()>>,
 }
 
 impl Imports {
@@ -259,6 +284,7 @@ impl Imports {
             load_task: None,
             run_task: None,
             retry_task: None,
+            revisit_task: None,
         };
         imports.load(cx);
         imports
@@ -425,6 +451,7 @@ impl Imports {
                     failure: None,
                     started_at: started_at + i64::from(part) - 1,
                     counts: Counts::default(),
+                    revisit: false,
                 }
             })
             .collect();
@@ -491,6 +518,65 @@ impl Imports {
         cx.notify();
     }
 
+    /// Looks again for the songs an earlier import into `playlist` left for the listener when
+    /// they were decided under an older matcher, as the playlist's page opens.
+    pub fn revisit(&mut self, playlist: &ItemId, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        if self.load_task.is_some()
+            || self
+                .jobs
+                .iter()
+                .any(|job| ItemId::provider(&job.playlist) == *playlist)
+        {
+            return;
+        }
+        let (database, id) = (self.database.clone(), playlist.as_str().to_owned());
+        let read = self.io.spawn_blocking(move || {
+            let reopened = store::reopen(&database, &scope, MATCHER, Some(&id))?;
+            match reopened.is_empty() {
+                true => Ok(Vec::new()),
+                false => Ok(store::jobs(&database, &scope)?
+                    .into_iter()
+                    .filter(|job| reopened.contains(&job.id))
+                    .collect()),
+            }
+        });
+        let scope = self.scope.clone();
+        self.revisit_task = Some(cx.spawn(async move |this, cx| {
+            let reopened = join(read).await;
+            this.update(cx, |this, cx| {
+                this.revisit_task = None;
+                this.taken_in(reopened, scope.as_deref(), cx)
+            })
+            .ok();
+        }));
+    }
+
+    /// Adds the jobs a second look reopened, unless the account changed meanwhile.
+    fn taken_in(
+        &mut self,
+        reopened: Result<Vec<Job>>,
+        scope: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        match reopened {
+            Ok(jobs) if self.scope.as_deref() == scope => {
+                for mut job in jobs {
+                    if self.jobs.iter().all(|held| held.id != job.id) {
+                        job.revisit = true;
+                        self.jobs.push(job);
+                    }
+                }
+                self.run(cx);
+                cx.notify();
+            }
+            Ok(_) => {}
+            Err(error) => log::warn!("imports: cannot look at an earlier import: {error:#}"),
+        }
+    }
+
     fn feature(&self, cx: &App) -> Option<Arc<dyn PlaylistImport>> {
         self.session
             .read(cx)
@@ -530,17 +616,22 @@ impl Imports {
         self.close(cx);
         self.scope = Some(scope.clone());
         let database = self.database.clone();
-        let read = self
-            .io
-            .spawn_blocking(move || store::jobs(&database, &scope));
+        // songs an older matcher could not settle are looked for again as the account comes in
+        let read = self.io.spawn_blocking(move || {
+            let reopened = store::reopen(&database, &scope, MATCHER, None)?;
+            Ok((store::jobs(&database, &scope)?, reopened))
+        });
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let loaded = join(read).await;
             this.update(cx, |this, cx| {
                 this.load_task = None;
                 match loaded {
-                    Ok(jobs) => {
+                    Ok((mut jobs, reopened)) => {
                         if !jobs.is_empty() {
                             log::info!("imports: an earlier run left {} to finish", jobs.len());
+                        }
+                        for job in &mut jobs {
+                            job.revisit = reopened.contains(&job.id);
                         }
                         this.jobs = jobs;
                         this.run(cx);
@@ -570,6 +661,7 @@ impl Imports {
         self.load_task = None;
         self.run_task = None;
         self.retry_task = None;
+        self.revisit_task = None;
         cx.notify();
     }
 
@@ -612,6 +704,8 @@ impl Imports {
                 .read(cx)
                 .features_of(Shelf::Streaming)
                 .get::<dyn SongIdentity>(),
+            catalog: MatchCatalog::of(self.session.read(cx).features_of(Shelf::Streaming))
+                .map(Arc::new),
             database: self.database.clone(),
             io: self.io.clone(),
             scope,
@@ -661,7 +755,10 @@ impl Imports {
                 job.failure = Some(failure);
                 self.keep(&job);
             }
-            Toasts::post(ended_toast(&job), cx);
+            // a second look at songs left for the listener changes the playlist quietly
+            if !job.revisit || job.phase == Phase::Failed {
+                Toasts::post(ended_toast(&job), cx);
+            }
             if job.created {
                 self.changed(&job.playlist, false, cx);
             }
@@ -784,7 +881,7 @@ impl Counts {
                 EntryOutcome::Unavailable => counts.unavailable += 1,
                 EntryOutcome::Repeat { .. } => counts.repeats += 1,
                 EntryOutcome::Refused => counts.refused += 1,
-                EntryOutcome::Unresolved => counts.unresolved += 1,
+                EntryOutcome::Ambiguous | EntryOutcome::Unresolved => counts.unresolved += 1,
                 EntryOutcome::Pending => {}
             }
             counts.written += u32::from(entry.written);
@@ -833,86 +930,175 @@ async fn carry(
     cx: &mut AsyncApp,
 ) -> std::result::Result<(), Halt> {
     let mut entries = match job.phase {
+        Phase::Retrieving if job.source.kind.is_file() => {
+            // a file is read once, when it is chosen; its entries are saved before the job is
+            return Err(Halt::Fail(Failure::Changed));
+        }
         Phase::Retrieving => retrieve(job, run, this, cx).await?,
         _ => {
             let (database, id) = (run.database.clone(), job.id.clone());
             blocking(run, move || store::entries(&database, &id)).await?
         }
     };
+    let mut writer = Writer::new();
     if job.phase == Phase::Matching {
-        for entry in entries
-            .iter_mut()
-            .filter(|entry| entry.outcome == EntryOutcome::Pending)
-        {
-            entry.outcome = decide(entry);
+        if matching(job, run, &mut entries, &mut writer, this, cx).await? {
+            return stopped(job, run, &entries, this, cx).await;
         }
-        save_entries(run, job, &entries).await?;
         job.phase = Phase::Saving;
         save_job(run, job).await?;
     }
     publish(job, &entries, this, cx)?;
-    if !job.created {
-        // nothing has been made yet, so a stop or a list with no song to bring leaves no trace
-        if run.stop.load(Ordering::Relaxed) {
-            job.phase = Phase::Stopped;
-            save_job(run, job).await?;
-            return Ok(());
-        }
-        if job.counts.wanted == 0 {
-            return Err(Halt::Fail(Failure::Empty));
-        }
-        let (feature, id, name) = (run.feature.clone(), job.playlist.clone(), job.name.clone());
-        network(run, async move { feature.create_with_id(&id, &name).await }).await?;
-        job.created = true;
-        save_job(run, job).await?;
-        this.update(cx, |this, cx| {
-            this.report(job, cx);
-            this.changed(&job.playlist, true, cx);
-        })
-        .map_err(|_| Halt::Gone)?;
+    if writer.flush(job, run, &mut entries, true, this, cx).await? {
+        return stopped(job, run, &entries, this, cx).await;
     }
-
-    // a write whose answer was lost may have gone in: what the playlist holds counts as written
-    let held = {
-        let (feature, id) = (run.feature.clone(), job.playlist.clone());
-        network(run, async move { feature.held(&id).await }).await?
+    let counts = Counts::of(&entries);
+    job.phase = match job.completeness.is_short() || counts.refused + counts.unresolved > 0 {
+        true => Phase::NeedsAttention,
+        false => Phase::Done,
     };
-    let held: Vec<TrackId> = held.iter().map(|id| key(run, id)).collect();
-    let wanted = entries
-        .iter()
-        .filter(|entry| entry.outcome == EntryOutcome::Confident && !entry.written)
-        .filter_map(|entry| Some((entry.position, key(run, entry.pick.as_ref()?.id.as_ref()?))));
-    let found: HashSet<u32> = plan::written(wanted, &held).into_iter().collect();
-    if !found.is_empty() {
-        let mut changed = Vec::new();
-        for entry in entries
-            .iter_mut()
-            .filter(|entry| found.contains(&entry.position))
-        {
-            entry.written = true;
-            changed.push(entry.clone());
+    save_job(run, job).await?;
+    publish(job, &entries, this, cx)
+}
+
+/// Ends a job the listener stopped. What was written stays.
+async fn stopped(
+    job: &mut Job,
+    run: &Run,
+    entries: &[Entry],
+    this: &WeakEntity<Imports>,
+    cx: &mut AsyncApp,
+) -> std::result::Result<(), Halt> {
+    job.phase = Phase::Stopped;
+    save_job(run, job).await?;
+    publish(job, entries, this, cx)
+}
+
+/// Writes a job's decided songs into its playlist in growing batches, making the playlist
+/// first when the job has not yet.
+struct Writer {
+    writes: usize,
+    /// When the last write went, or the writer was made.
+    since: Instant,
+    /// Whether what the playlist already holds was read back this run, so a write whose answer
+    /// was lost counts as written.
+    reconciled: bool,
+}
+
+impl Writer {
+    fn new() -> Self {
+        Self {
+            writes: 0,
+            since: Instant::now(),
+            reconciled: false,
         }
-        save_entries(run, job, &changed).await?;
     }
 
-    let mut writes = 0;
-    loop {
+    /// Writes what is due: everything decided when `settled`, else a batch once it is big or
+    /// old enough. Answers whether the listener stopped the job.
+    async fn flush(
+        &mut self,
+        job: &mut Job,
+        run: &Run,
+        entries: &mut [Entry],
+        settled: bool,
+        this: &WeakEntity<Imports>,
+        cx: &mut AsyncApp,
+    ) -> std::result::Result<bool, Halt> {
         if run.stop.load(Ordering::Relaxed) {
-            job.phase = Phase::Stopped;
+            return Ok(true);
+        }
+        if !job.created {
+            let counts = Counts::of(entries);
+            let ready = (counts.wanted - counts.written) as usize;
+            if !settled && !plan::due(ready, self.writes, self.since.elapsed(), false) {
+                return Ok(false);
+            }
+            // songs left for the listener need the playlist too: they are reviewed on its page
+            if settled && counts.wanted == 0 && counts.unresolved == 0 {
+                return Err(Halt::Fail(Failure::Empty));
+            }
+            let (feature, id, name) = (run.feature.clone(), job.playlist.clone(), job.name.clone());
+            network(run, async move { feature.create_with_id(&id, &name).await }).await?;
+            job.created = true;
             save_job(run, job).await?;
-            publish(job, &entries, this, cx)?;
-            return Ok(());
+            this.update(cx, |this, cx| {
+                this.report(job, cx);
+                this.changed(&job.playlist, true, cx);
+            })
+            .map_err(|_| Halt::Gone)?;
         }
-        let ready: Vec<usize> = entries
+        if !self.reconciled {
+            self.reconcile(job, run, entries).await?;
+        }
+        loop {
+            if run.stop.load(Ordering::Relaxed) {
+                return Ok(true);
+            }
+            let ready: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.outcome == EntryOutcome::Confident && !entry.written)
+                .map(|(index, _)| index)
+                .take(plan::batch(self.writes))
+                .collect();
+            if !plan::due(ready.len(), self.writes, self.since.elapsed(), settled) {
+                return Ok(false);
+            }
+            self.write(job, run, entries, ready).await?;
+            self.writes += 1;
+            self.since = Instant::now();
+            publish(job, entries, this, cx)?;
+            let id = job.playlist.clone();
+            this.update(cx, |this, cx| this.changed(&id, false, cx))
+                .map_err(|_| Halt::Gone)?;
+        }
+    }
+
+    /// Marks written every entry whose song the playlist already holds, since a write whose
+    /// answer was lost may have gone in.
+    async fn reconcile(
+        &mut self,
+        job: &Job,
+        run: &Run,
+        entries: &mut [Entry],
+    ) -> std::result::Result<(), Halt> {
+        let held = {
+            let (feature, id) = (run.feature.clone(), job.playlist.clone());
+            network(run, async move { feature.held(&id).await }).await?
+        };
+        let held: Vec<TrackId> = held.iter().map(|id| key(run, id)).collect();
+        let wanted = entries
             .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.outcome == EntryOutcome::Confident && !entry.written)
-            .map(|(index, _)| index)
-            .take(plan::batch(writes))
-            .collect();
-        if !plan::due(ready.len(), writes, Duration::ZERO, true) {
-            break;
+            .filter(|entry| entry.outcome == EntryOutcome::Confident && !entry.written)
+            .filter_map(|entry| {
+                Some((entry.position, key(run, entry.pick.as_ref()?.id.as_ref()?)))
+            });
+        let found: HashSet<u32> = plan::written(wanted, &held).into_iter().collect();
+        if !found.is_empty() {
+            let mut changed = Vec::new();
+            for entry in entries
+                .iter_mut()
+                .filter(|entry| found.contains(&entry.position))
+            {
+                entry.written = true;
+                changed.push(entry.clone());
+            }
+            save_entries(run, job, &changed).await?;
         }
+        self.reconciled = true;
+        Ok(())
+    }
+
+    /// Places the entries at `ready` beside their written neighbours, and keeps which of them
+    /// the account took.
+    async fn write(
+        &self,
+        job: &Job,
+        run: &Run,
+        entries: &mut [Entry],
+        ready: Vec<usize>,
+    ) -> std::result::Result<(), Halt> {
         let mut placed_list: Vec<(u32, TrackId)> = entries
             .iter()
             .filter(|entry| entry.written)
@@ -959,20 +1145,208 @@ async fn carry(
             }
             changed.push(entry.clone());
         }
-        save_entries(run, job, &changed).await?;
-        writes += 1;
-        publish(job, &entries, this, cx)?;
-        let id = job.playlist.clone();
-        this.update(cx, |this, cx| this.changed(&id, false, cx))
-            .map_err(|_| Halt::Gone)?;
+        save_entries(run, job, &changed).await
     }
-    let counts = Counts::of(&entries);
-    job.phase = match job.completeness.is_short() || counts.refused + counts.unresolved > 0 {
-        true => Phase::NeedsAttention,
-        false => Phase::Done,
+}
+
+/// Decides every pending entry: a song of a service Musicat plays passes straight through, one
+/// its source cannot play has nothing to bring over, and every other goes to the matcher, which
+/// looks a few up at once and hands back their outcomes in source order. Each outcome is on
+/// disk before the next is taken, and songs are written as they are decided. A recording whose
+/// lookups failed stays pending and the job goes again later. Answers whether the listener
+/// stopped the job.
+async fn matching(
+    job: &mut Job,
+    run: &Run,
+    entries: &mut [Entry],
+    writer: &mut Writer,
+    this: &WeakEntity<Imports>,
+    cx: &mut AsyncApp,
+) -> std::result::Result<bool, Halt> {
+    let mut passed = Vec::new();
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| entry.outcome == EntryOutcome::Pending)
+    {
+        let outcome = match (&entry.pick, entry.original.availability) {
+            (Some(_), _) => EntryOutcome::Confident,
+            (None, Availability::Unavailable) if own_song(&entry.original) => {
+                EntryOutcome::Unavailable
+            }
+            (None, _) => continue,
+        };
+        entry.outcome = outcome;
+        passed.push(entry.clone());
+    }
+    if !passed.is_empty() {
+        save_entries(run, job, &passed).await?;
+    }
+    let wanted: Vec<SourceRecording> = entries
+        .iter()
+        .filter(|entry| entry.outcome == EntryOutcome::Pending)
+        .map(|entry| entry.original.clone())
+        .collect();
+    publish(job, entries, this, cx)?;
+    if wanted.is_empty() {
+        return Ok(false);
+    }
+    let catalog = run.catalog.clone().ok_or(Halt::Retry)?;
+    // an update leaves out what an earlier import into the same playlist wrote
+    let before: HashSet<TrackId> = {
+        let (database, playlist, id) = (run.database.clone(), job.playlist.clone(), job.id.clone());
+        blocking(run, move || {
+            store::written_before(&database, &playlist, &id)
+        })
+        .await?
+        .iter()
+        .map(|id| key(run, id))
+        .collect()
     };
-    save_job(run, job).await?;
-    publish(job, &entries, this, cx)
+    let memory = {
+        let (database, scope) = (run.database.clone(), run.scope.clone());
+        blocking(run, move || store::memory(&database, &scope)).await?
+    };
+    // the songs already going in, so a later entry landing on one is a repeat
+    let mut taken: HashMap<TrackId, u32> = HashMap::new();
+    for entry in entries.iter() {
+        if entry.outcome == EntryOutcome::Confident
+            && let Some(id) = entry.pick.as_ref().and_then(|track| track.id.as_ref())
+        {
+            taken.entry(key(run, id)).or_insert(entry.position);
+        }
+    }
+
+    // the matcher runs on tokio and hands each outcome over in order, at most a few ahead
+    let (mut sender, mut outcomes) = futures::channel::mpsc::channel::<(u32, Verdict)>(IN_FLIGHT);
+    let stop = run.stop.clone();
+    let matcher = run.io.spawn(async move {
+        let mut memory = memory;
+        memory.check_playable(catalog.as_ref()).await?;
+        let import = Import::new(catalog.as_ref(), memory, Policy::default());
+        let mut matches = std::pin::pin!(import.matches(wanted, IN_FLIGHT));
+        while let Some((source, matched)) = matches.next().await {
+            if stop.load(Ordering::Relaxed)
+                || sender
+                    .send((source.position, matched.verdict))
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+        }
+        Ok::<(), Lookup>(())
+    });
+    let mut deferred: Option<Lookup> = None;
+    while let Some((position, verdict)) = outcomes.next().await {
+        let Some(entry) = entries.iter_mut().find(|entry| entry.position == position) else {
+            continue;
+        };
+        let outcome = match verdict {
+            Verdict::Decided(outcome) => *outcome,
+            Verdict::Deferred(why) => {
+                deferred = Some(worse(deferred, why));
+                continue;
+            }
+        };
+        settle(entry, outcome, &mut taken, &before, run);
+        let saved = entry.clone();
+        let (database, id) = (run.database.clone(), job.id.clone());
+        blocking(run, move || store::save_outcome(&database, &id, &saved)).await?;
+        publish(job, entries, this, cx)?;
+        if writer.flush(job, run, entries, false, this, cx).await? {
+            matcher.abort();
+            return Ok(true);
+        }
+    }
+    match matcher.await {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => deferred = Some(worse(deferred, why)),
+        Err(error) => {
+            log::warn!("imports: the matcher stopped: {error}");
+            return Err(Halt::Retry);
+        }
+    }
+    if run.stop.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
+    match deferred {
+        None => Ok(false),
+        Some(why) => {
+            log::info!("imports: some songs could not be looked up ({why}), trying again later");
+            // what was decided goes in before the wait
+            if writer.flush(job, run, entries, false, this, cx).await? {
+                return Ok(true);
+            }
+            Err(match why {
+                Lookup::Offline | Lookup::Throttled { .. } => Halt::Wait,
+                Lookup::Failed => Halt::Retry,
+            })
+        }
+    }
+}
+
+/// Takes in the matcher's outcome for `entry`. A sure song goes in, unless an earlier entry
+/// brought the same song already, or an earlier import into the same playlist wrote it. Anything
+/// less keeps its place and its candidates and is never written.
+fn settle(
+    entry: &mut Entry,
+    outcome: Match,
+    taken: &mut HashMap<TrackId, u32>,
+    before: &HashSet<TrackId>,
+    run: &Run,
+) {
+    entry.matcher = Some(MATCHER);
+    entry.doubts.clear();
+    entry.alternatives.clear();
+    match outcome {
+        Match::Confident { pick } => {
+            let id = pick.track.id.as_ref().map(|id| key(run, id));
+            entry.pick = Some(pick.track);
+            entry.outcome = EntryOutcome::Confident;
+            let Some(id) = id else {
+                return;
+            };
+            if before.contains(&id) {
+                entry.written = true;
+                return;
+            }
+            match taken.get(&id) {
+                Some(&of) if of != entry.position => entry.outcome = EntryOutcome::Repeat { of },
+                _ => {
+                    taken.insert(id, entry.position);
+                }
+            }
+        }
+        Match::Ambiguous {
+            best,
+            others,
+            doubts,
+        } => {
+            entry.outcome = EntryOutcome::Ambiguous;
+            entry.pick = Some(best.track.clone());
+            entry.doubts = doubts;
+            entry.alternatives = std::iter::once(best).chain(others).collect();
+        }
+        Match::NoMatch { nearest } => {
+            entry.outcome = EntryOutcome::Unresolved;
+            entry.pick = None;
+            entry.alternatives = nearest;
+        }
+    }
+}
+
+/// Whether the recording is one of a service Musicat plays, so its source's word that it is
+/// gone settles it.
+fn own_song(original: &SourceRecording) -> bool {
+    original.native.is_some() || original.id.as_ref().is_some_and(|id| id.native().is_some())
+}
+
+/// The failure that waits longest of `one` and `other`: a lasting failure over a passing one.
+fn worse(one: Option<Lookup>, other: Lookup) -> Lookup {
+    match (one, other) {
+        (Some(Lookup::Failed), _) | (_, Lookup::Failed) => Lookup::Failed,
+        _ => other,
+    }
 }
 
 /// Reads the job's list, keeps the part this job fills and decides which entries repeat an
@@ -1020,6 +1394,9 @@ async fn retrieve(
             outcome: EntryOutcome::Pending,
             pick,
             written: false,
+            doubts: Vec::new(),
+            alternatives: Vec::new(),
+            matcher: None,
         })
         .collect();
     if entries.is_empty() {
@@ -1066,17 +1443,6 @@ async fn retrieve(
     Ok(entries)
 }
 
-/// What the import makes of one entry before saving. This is where the matcher plugs in: a song
-/// of a service Musicat plays is taken as it is, one the source cannot play has nothing to
-/// bring over, and a recording of another service waits, kept in its place, for the matcher.
-fn decide(entry: &Entry) -> EntryOutcome {
-    match (&entry.pick, entry.original.availability) {
-        (Some(_), _) => EntryOutcome::Confident,
-        (None, Availability::Unavailable) => EntryOutcome::Unavailable,
-        (None, _) => EntryOutcome::Unresolved,
-    }
-}
-
 impl Imports {
     /// Queues the jobs for the further parts of a list found too long for one playlist once it
     /// was read, unless they are queued already.
@@ -1103,6 +1469,7 @@ impl Imports {
                 failure: None,
                 started_at: first.started_at + i64::from(part) - 1,
                 counts: Counts::default(),
+                revisit: false,
                 ..first.clone()
             };
             self.keep(&job);
@@ -1151,7 +1518,7 @@ async fn network<T: Send + 'static>(
                 || trouble::offline(&text)
             {
                 Err(Halt::Wait)
-            } else if text.contains("400 Bad Request") {
+            } else if RefusedWrite::of(&error) {
                 Err(Halt::Fail(Failure::Refused))
             } else {
                 Err(Halt::Retry)
@@ -1279,6 +1646,9 @@ mod tests {
             outcome,
             pick: None,
             written,
+            doubts: Vec::new(),
+            alternatives: Vec::new(),
+            matcher: None,
         }
     }
 

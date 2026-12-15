@@ -1,8 +1,11 @@
 //! The import tables of `state.sqlite`: each job, and each entry with the recording exactly as
 //! its source gave it. Every function blocks, so callers run them on a blocking thread.
 
+use std::collections::HashMap;
+
 use anyhow::{Context as _, Result};
-use music::import::{Completeness, ListKind, SourceKind, SourceRecording, SourceRef};
+use logic::matching::{Candidate, Doubt, Memory};
+use music::import::{Completeness, ListKind, SourceKey, SourceKind, SourceRecording, SourceRef};
 use music::{Track, TrackId};
 use rusqlite::{OptionalExtension as _, params};
 use storage::Database;
@@ -13,6 +16,10 @@ use super::{Entry, EntryOutcome, Failure, Job, Phase};
 const UNDER_WAY: &str = "('retrieving', 'matching', 'saving')";
 /// The phases of a job that made its playlist and ended, as stored.
 const ENDED: &str = "('done', 'needs-attention', 'stopped')";
+/// The outcomes of entries left for the listener, as stored.
+const UNSETTLED: &str = "('\"ambiguous\"', '\"unresolved\"')";
+/// How `import_decisions.verdict` stores a confirmed pick; a rejected one is `0`.
+const CONFIRMED: i64 = 1;
 
 /// The jobs of `scope` still under way, oldest first.
 pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
@@ -76,6 +83,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                     failure: halt.as_deref().and_then(Failure::read),
                     started_at,
                     counts: Default::default(),
+                    revisit: false,
                 })
             },
         )
@@ -138,11 +146,11 @@ pub(super) fn save_entries(database: &Database, job: &str, entries: &[Entry]) ->
     Ok(())
 }
 
-/// The job's entries in source order.
+/// The job's entries in source order, each with the candidates kept for it.
 pub(super) fn entries(database: &Database, job: &str) -> Result<Vec<Entry>> {
     let connection = database.open()?;
     let mut statement = connection.prepare(
-        "SELECT position, original, outcome, pick, written FROM import_entries
+        "SELECT position, original, outcome, pick, written, doubts, matcher FROM import_entries
          WHERE job = ?1 ORDER BY position",
     )?;
     let rows = statement
@@ -153,24 +161,141 @@ pub(super) fn entries(database: &Database, job: &str) -> Result<Vec<Entry>> {
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, bool>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<u32>>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut alternatives = alternatives(&connection, job)?;
     Ok(rows
         .into_iter()
-        .filter_map(|(position, original, outcome, pick, written)| {
-            let original: SourceRecording = serde_json::from_str(&original)
-                .inspect_err(|error| log::warn!("imports: a saved entry cannot be read: {error}"))
-                .ok()?;
-            Some(Entry {
-                position,
-                original,
-                outcome: serde_json::from_str(&outcome).unwrap_or(EntryOutcome::Pending),
-                pick: pick.and_then(|pick| serde_json::from_str::<Track>(&pick).ok()),
-                written,
-            })
-        })
+        .filter_map(
+            |(position, original, outcome, pick, written, doubts, matcher)| {
+                let original: SourceRecording = serde_json::from_str(&original)
+                    .inspect_err(|error| {
+                        log::warn!("imports: a saved entry cannot be read: {error}")
+                    })
+                    .ok()?;
+                Some(Entry {
+                    position,
+                    original,
+                    outcome: serde_json::from_str(&outcome).unwrap_or(EntryOutcome::Pending),
+                    pick: pick.and_then(|pick| serde_json::from_str::<Track>(&pick).ok()),
+                    written,
+                    doubts: doubts
+                        .and_then(|doubts| serde_json::from_str::<Vec<Doubt>>(&doubts).ok())
+                        .unwrap_or_default(),
+                    alternatives: alternatives.remove(&position).unwrap_or_default(),
+                    matcher,
+                })
+            },
+        )
         .collect())
+}
+
+/// Saves what the matcher decided for `entry`, with the candidates kept for it, in one
+/// transaction, so a decision is on disk whole or not at all.
+pub(super) fn save_outcome(database: &Database, job: &str, entry: &Entry) -> Result<()> {
+    let mut connection = database.open()?;
+    let transaction = connection.transaction()?;
+    write_entries(&transaction, job, std::slice::from_ref(entry))?;
+    transaction.execute(
+        "DELETE FROM import_alternatives WHERE job = ?1 AND position = ?2",
+        params![job, entry.position],
+    )?;
+    for (rank, candidate) in entry.alternatives.iter().enumerate() {
+        let track = serde_json::to_string(candidate).context("cannot write a candidate")?;
+        transaction.execute(
+            "INSERT INTO import_alternatives (job, position, rank, track) VALUES (?1, ?2, ?3, ?4)",
+            params![job, entry.position, rank as u32, track],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// What the listener decided for recordings of `scope`'s imports before: the picks they
+/// confirmed and the songs they rejected, by the recording's key. Each row's `track` is a
+/// matcher candidate as JSON.
+pub(super) fn memory(database: &Database, scope: &str) -> Result<Memory> {
+    let connection = database.open()?;
+    let mut statement = connection.prepare(
+        "SELECT source_key, track_id, verdict, track FROM import_decisions
+         WHERE scope = ?1 ORDER BY decided_at",
+    )?;
+    let rows = statement
+        .query_map([scope], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut memory = Memory::default();
+    for (key, id, verdict, track) in rows {
+        let Some(key) = SourceKey::read(&key) else {
+            log::warn!("imports: a remembered decision has a key that cannot be read");
+            continue;
+        };
+        match verdict {
+            CONFIRMED => match serde_json::from_str::<Candidate>(&track) {
+                Ok(pick) => memory.confirm(key, pick),
+                Err(error) => log::warn!("imports: a remembered pick cannot be read: {error}"),
+            },
+            _ => memory.reject(key, TrackId::from(id.as_str())),
+        }
+    }
+    Ok(memory)
+}
+
+/// Sends the entries of `scope`'s finished imports that the listener still has to look at
+/// back to the matcher when they were decided under a matcher older than `matcher`, and the
+/// jobs they belong to back to matching. Only the jobs into `playlist` when one is named.
+/// Answers the ids of the jobs reopened.
+pub(super) fn reopen(
+    database: &Database,
+    scope: &str,
+    matcher: u32,
+    playlist: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut connection = database.open()?;
+    let transaction = connection.transaction()?;
+    let stale =
+        format!("outcome IN {UNSETTLED} AND written = 0 AND (matcher IS NULL OR matcher < ?2)");
+    let jobs: Vec<String> = {
+        let mut statement = transaction.prepare(&format!(
+            "SELECT id FROM import_jobs WHERE scope = ?1 AND created = 1 AND phase IN {ENDED}
+                 AND phase != 'stopped' AND (?3 IS NULL OR playlist_id = ?3)
+                 AND EXISTS (SELECT 1 FROM import_entries WHERE job = import_jobs.id AND {stale})"
+        ))?;
+        statement
+            .query_map(params![scope, matcher, playlist], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for job in &jobs {
+        transaction.execute(
+            &format!(
+                "DELETE FROM import_alternatives WHERE job = ?1 AND position IN
+                     (SELECT position FROM import_entries WHERE job = ?1 AND {stale})"
+            ),
+            params![job, matcher],
+        )?;
+        transaction.execute(
+            &format!(
+                "UPDATE import_entries SET outcome = '\"pending\"', pick = NULL, doubts = NULL,
+                     matcher = NULL WHERE job = ?1 AND {stale}"
+            ),
+            params![job, matcher],
+        )?;
+        transaction.execute(
+            "UPDATE import_jobs SET phase = 'matching', halt = NULL, updated_at = ?2 WHERE id = ?1",
+            params![job, super::now()],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(jobs)
 }
 
 /// The playlist and start of the latest import of the same list in `scope` that made a
@@ -251,15 +376,53 @@ fn write_entries(transaction: &rusqlite::Transaction, job: &str, entries: &[Entr
             .map(serde_json::to_string)
             .transpose()
             .context("cannot write an imported song")?;
+        let doubts = match entry.doubts.is_empty() {
+            true => None,
+            false => Some(serde_json::to_string(&entry.doubts).context("cannot write doubts")?),
+        };
         transaction.execute(
-            "INSERT INTO import_entries (job, position, original, outcome, pick, written)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO import_entries (job, position, original, outcome, pick, doubts, written,
+                 matcher)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (job, position) DO UPDATE SET outcome = excluded.outcome,
-                 pick = excluded.pick, written = excluded.written",
-            params![job, entry.position, original, outcome, pick, entry.written],
+                 pick = excluded.pick, doubts = excluded.doubts, written = excluded.written,
+                 matcher = excluded.matcher",
+            params![
+                job,
+                entry.position,
+                original,
+                outcome,
+                pick,
+                doubts,
+                entry.written,
+                entry.matcher
+            ],
         )?;
     }
     Ok(())
+}
+
+/// The candidates kept for each entry of `job`, best first, by position.
+fn alternatives(
+    connection: &rusqlite::Connection,
+    job: &str,
+) -> Result<HashMap<u32, Vec<Candidate>>> {
+    let mut statement = connection.prepare(
+        "SELECT position, track FROM import_alternatives WHERE job = ?1 ORDER BY position, rank",
+    )?;
+    let rows = statement
+        .query_map([job], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut kept: HashMap<u32, Vec<Candidate>> = HashMap::new();
+    for (position, track) in rows {
+        match serde_json::from_str::<Candidate>(&track) {
+            Ok(candidate) => kept.entry(position).or_default().push(candidate),
+            Err(error) => log::warn!("imports: a kept candidate cannot be read: {error}"),
+        }
+    }
+    Ok(kept)
 }
 
 fn list_key(list: ListKind) -> &'static str {
@@ -273,6 +436,9 @@ fn list_key(list: ListKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use logic::matching::Upload;
     use music::import::{Completeness, ListKind, SourceKind, SourceRecording, SourceRef};
     use music::{Track, TrackId};
     use storage::Database;
@@ -302,6 +468,7 @@ mod tests {
             failure: None,
             started_at: 1,
             counts: Counts::default(),
+            revisit: false,
         }
     }
 
@@ -316,6 +483,9 @@ mod tests {
                 ..Track::default()
             }),
             written,
+            doubts: Vec::new(),
+            alternatives: Vec::new(),
+            matcher: None,
         }
     }
 
@@ -374,5 +544,109 @@ mod tests {
                 .is_none()
         );
         assert!(entries(&database, "a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_decision_reads_back_whole_and_an_older_matchers_doubts_are_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        save_job(&database, SCOPE, &job("a", Phase::Saving, true)).unwrap();
+        replace_entries(
+            &database,
+            "a",
+            &[entry(0, "one", true), entry(1, "two", false)],
+        )
+        .unwrap();
+        let candidate = |id: &str, upload| {
+            Candidate::new(
+                Track {
+                    id: Some(TrackId::Provider(id.to_owned())),
+                    name: id.to_owned(),
+                    playable: true,
+                    ..Track::default()
+                },
+                upload,
+            )
+        };
+        let mut doubted = entry(1, "two", false);
+        doubted.outcome = EntryOutcome::Ambiguous;
+        doubted.pick = Some(candidate("best", Upload::OfficialVideo).track);
+        doubted.doubts = vec![
+            Doubt::VideoOnly,
+            Doubt::Length {
+                source: Duration::from_secs(200),
+                found: Duration::from_secs(215),
+            },
+        ];
+        doubted.alternatives = vec![
+            candidate("best", Upload::OfficialVideo),
+            candidate("other", Upload::Song),
+        ];
+        doubted.matcher = Some(1);
+        save_outcome(&database, "a", &doubted).unwrap();
+
+        let read = entries(&database, "a").unwrap();
+        assert_eq!(read[1].outcome, EntryOutcome::Ambiguous);
+        assert_eq!(read[1].pick, doubted.pick);
+        assert_eq!(read[1].doubts, doubted.doubts);
+        assert_eq!(read[1].alternatives, doubted.alternatives);
+        assert_eq!(read[1].matcher, Some(1));
+        assert!(read[0].alternatives.is_empty());
+
+        // a job still under way is left alone, and so is an entry of the current matcher
+        assert_eq!(reopen(&database, SCOPE, 2, None).unwrap().len(), 0);
+        save_job(&database, SCOPE, &job("a", Phase::NeedsAttention, true)).unwrap();
+        assert_eq!(reopen(&database, SCOPE, 1, None).unwrap().len(), 0);
+        assert_eq!(
+            reopen(&database, SCOPE, 2, Some("elsewhere"))
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            reopen(&database, SCOPE, 2, Some("playlist-of-a")).unwrap(),
+            ["a"]
+        );
+        let reopened = jobs(&database, SCOPE).unwrap();
+        assert_eq!(reopened[0].phase, Phase::Matching);
+        let read = entries(&database, "a").unwrap();
+        assert_eq!(read[1].outcome, EntryOutcome::Pending);
+        assert!(read[1].alternatives.is_empty() && read[1].doubts.is_empty());
+        assert!(read[0].written);
+    }
+
+    #[test]
+    fn remembered_picks_and_rejections_reach_the_matcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        let mut source = SourceRecording::new(0, "Song");
+        source.id = Some(music::import::RecordingId::new(SourceKind::Spotify, "s1"));
+        let key = source.keys()[0].write();
+        let pick = Candidate::song(Track {
+            id: Some(TrackId::Provider("mine".to_owned())),
+            ..Track::default()
+        });
+        let connection = database.open().unwrap();
+        for (id, verdict, track) in [
+            ("mine", CONFIRMED, serde_json::to_string(&pick).unwrap()),
+            ("wrong", 0, "{}".to_owned()),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO import_decisions (scope, source_key, track_id, verdict, track,
+                         decided_at) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                    params![SCOPE, key, id, verdict, track],
+                )
+                .unwrap();
+        }
+        let remembered = memory(&database, SCOPE).unwrap();
+        assert_eq!(remembered.confirmed(&source), Some(&pick));
+        assert!(remembered.rejects(&source, &TrackId::Provider("wrong".to_owned())));
+        assert!(
+            memory(&database, "musicat:someone-else")
+                .unwrap()
+                .confirmed(&source)
+                .is_none()
+        );
     }
 }
