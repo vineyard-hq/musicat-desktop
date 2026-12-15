@@ -160,7 +160,13 @@ impl PlaylistSource {
     }
 
     fn folder<'a>(&self, row: usize, cx: &'a App) -> Option<&'a Folder> {
-        let before = self.playlists(cx).len() + self.arrivals(cx).len();
+        // a playlist row is answered before the arrivals are gathered, which a search asks of
+        // every row
+        let playlists = self.playlists(cx).len();
+        if row < playlists {
+            return None;
+        }
+        let before = playlists + self.arrivals(cx).len();
         let id = self.tops(cx).get(row.checked_sub(before)?)?;
         self.library.read(cx).outline(Shelf::of(id)).folder(id)
     }
