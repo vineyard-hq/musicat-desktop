@@ -141,7 +141,7 @@ impl Transcoding {
 
 impl Client {
     async fn recording(&self, id: u64) -> Result<Recording> {
-        let track: crate::catalog::WireTrack = self.get(&format!("/tracks/{id}"), &[]).await?;
+        let track: crate::catalog::WireTrack = self.get_once(&format!("/tracks/{id}"), &[]).await?;
         self.verified_recording(id, track)
     }
 
@@ -169,7 +169,7 @@ impl Client {
 
     async fn locate(&self, id: u64, rendition: &Transcoding, grant: Option<&str>) -> Result<Url> {
         let request_url = locator_url(id, &rendition.url, grant)?;
-        let location: Location = self.get(request_url.as_str(), &[]).await?;
+        let location: Location = self.get_once(request_url.as_str(), &[]).await?;
         let url = Url::parse(&location.url)?;
         ensure!(media_url(&url), "invalid soundcloud media address");
         Ok(url)
