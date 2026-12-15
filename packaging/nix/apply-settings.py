@@ -13,8 +13,12 @@ import tempfile
 import tomllib
 
 import tomlkit
+from tomlkit.items import InlineTable
 
 FOLDER = "musicat"
+# Names the Musicat instance a launch runs as. Any but the person's own keeps its folder apart.
+INSTANCE = "MUSICAT_INSTANCE"
+OWN_INSTANCE = ("", "default")
 SETTINGS = "settings.toml"
 LEGACY = "settings.json"
 BACKUP = "settings.backup.toml"
@@ -27,6 +31,13 @@ def config_home():
     xdg = os.environ.get("XDG_CONFIG_HOME", "")
     base = xdg if os.path.isabs(xdg) else os.path.join(os.path.expanduser("~"), ".config")
     return os.path.join(base, FOLDER)
+
+
+def named_instance():
+    """The instance this launch runs as when it is not the person's own Musicat, whose
+    settings.toml lives in a folder of its own, or None."""
+    name = os.environ.get(INSTANCE, "").strip()
+    return None if name in OWN_INSTANCE else name
 
 
 def resolve(path):
@@ -100,12 +111,28 @@ def merge(table, wanted):
             continue
         if held is not None and same(plain(held), value):
             continue
-        item = tomlkit.item(value)
+        item = inline(value) if isinstance(table, InlineTable) else tomlkit.item(value)
         trivia = getattr(held, "trivia", None)
         if trivia is not None and trivia.comment and hasattr(item, "trivia"):
             item.trivia.comment_ws = trivia.comment_ws
             item.trivia.comment = trivia.comment
         table[key] = item
+
+
+def inline(value):
+    """`value` as an item an inline table can hold, which no table under it may be written
+    as a section of its own."""
+    if isinstance(value, list):
+        items = tomlkit.array()
+        for inner in value:
+            items.append(inline(inner))
+        return items
+    if not isinstance(value, dict):
+        return tomlkit.item(value)
+    table = tomlkit.inline_table()
+    for key, inner in value.items():
+        table[key] = inline(inner)
+    return table
 
 
 def apply(generated, folder):
@@ -164,6 +191,13 @@ def merged(wanted, folder, path):
 
 
 def main():
+    instance = named_instance()
+    if instance is not None:
+        print(
+            f"musicat: the Nix settings apply only to your own Musicat, not the {instance} instance",
+            file=sys.stderr,
+        )
+        return
     folder = config_home()
     try:
         apply(sys.argv[1], folder)

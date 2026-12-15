@@ -151,6 +151,39 @@ class Merge(unittest.TestCase):
         self.assertIn("gapless = false # off for live albums\n", text)
         self.assertIn('[appearance]\ntheme = "dark"\n', text)
 
+    def test_a_table_added_inside_an_inline_table_stays_inline(self):
+        self.write(self.path, 'appearance = { theme = "dark" } # mine\n')
+        self.run_apply('[appearance.theme_overrides]\nbackground = "#000000"\n\n[appearance]\nicons = ["a", "b"]\n')
+        text = self.read(self.path)
+        self.assertEqual(
+            apply_settings.tomllib.loads(text),
+            {"appearance": {"theme": "dark", "theme_overrides": {"background": "#000000"}, "icons": ["a", "b"]}},
+        )
+        self.assertIn("# mine", text)
+        self.assertNotIn("[appearance", text)
+
+    def test_a_named_instance_leaves_the_own_settings_alone(self):
+        self.write(self.path, APP_FILE)
+        source = os.path.join(self.root, "generated.toml")
+        self.write(source, '[playback]\ngapless = true\n')
+        errors = io.StringIO()
+        environment = dict(os.environ)
+        try:
+            os.environ["XDG_CONFIG_HOME"] = os.path.join(self.root, "config")
+            os.environ["MUSICAT_INSTANCE"] = "review"
+            sys.argv = ["musicat-apply-settings", source]
+            with redirect_stderr(errors):
+                apply_settings.main()
+            self.assertEqual(self.read(self.path), APP_FILE)
+            self.assertIn("review", errors.getvalue())
+            os.environ["MUSICAT_INSTANCE"] = "default"
+            with redirect_stderr(errors):
+                apply_settings.main()
+            self.assertIn("gapless = true", self.read(self.path))
+        finally:
+            os.environ.clear()
+            os.environ.update(environment)
+
     def test_a_table_set_empty_on_purpose_is_written(self):
         self.write(self.path, APP_FILE)
         self.run_apply("[panels]\n")
