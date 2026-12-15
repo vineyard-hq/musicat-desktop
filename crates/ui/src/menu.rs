@@ -1379,7 +1379,9 @@ impl RenderOnce for Menu {
             })
             .id("menu-panel")
             .role(gpui::accesskit::Role::Menu)
-            .set_size(choices)
+            // a menu of custom content alone has no items to count, and a size of 0 would
+            // reach whatever the header holds
+            .when(choices > 0, |this| this.set_size(choices))
             .when_some(name, |this, name| this.aria_label(name))
             .flex()
             .flex_col()

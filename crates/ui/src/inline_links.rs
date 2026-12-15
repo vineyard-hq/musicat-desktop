@@ -7,7 +7,6 @@ use gpui::{
     Stateful, Style, StyleRefinement, Window, div, px,
 };
 
-use crate::InSet as _;
 use crate::pin::{Pin, Pinnable};
 use crate::tooltip::{ClippedText, Perch, Tipped as _};
 
@@ -486,8 +485,9 @@ fn link(
         false => label.into_any_element(),
     };
     let item = div()
+        // no place in a set: the line has no list node of its own, so a place here would take
+        // the count of a table or grid the line sits in
         .id(ElementId::NamedInteger(id.clone(), index as u64))
-        .set_index(index)
         .min_w_0()
         .when(clip, |this| this.text_ellipsis());
     match value {

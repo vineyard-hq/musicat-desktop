@@ -87,7 +87,12 @@ impl DownloadsButton {
     fn list(&self, cx: &mut Context<Self>) -> AnyElement {
         let row = cx.theme().metrics.control_small;
         let height = (row * self.rows.len() as f32).min(LIST);
+        // the songs count among themselves, apart from the headings over them
         div()
+            .id("downloads-songs")
+            .role(Role::Group)
+            .aria_label(t!("downloads-active"))
+            .set_size(self.songs)
             .w_full()
             .h(height)
             .child(
