@@ -707,7 +707,9 @@ impl Scrobbling {
         let current = playback.previewing().is_none()
             && playback.track().and_then(|track| track.id.as_ref()) == self.current_track();
         let playing = current && *playback.state() == PlaybackState::Playing;
-        let submits = submits(current, playback.state());
+        // the play a preview put aside keeps the time it had, so one it had earned is sent
+        // then, before the listener moving on could replace it
+        let submits = submits(current, playback.state()) || playback.previewing().is_some();
         if current {
             self.position = playback.position();
         }
