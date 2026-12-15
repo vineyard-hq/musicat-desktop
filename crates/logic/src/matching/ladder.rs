@@ -11,7 +11,7 @@
 //! one recording at a time.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::channel::mpsc;
 use futures::future::{self, BoxFuture, FutureExt as _, Shared};
@@ -19,6 +19,7 @@ use futures::{Stream, StreamExt as _, stream};
 use music::import::enrich::Enriched;
 use music::import::{Availability, SourceKey, SourceKind, SourceRecording};
 use music::{SOUNDCLOUD, Track, TrackId};
+use tokio::sync::Semaphore;
 
 use super::catalog::{Answer, Candidate, Catalog, Lookup, Request, RequestKey, Upload};
 use super::decide::{Outcome, judge};
@@ -156,29 +157,69 @@ impl<'a> Import<'a> {
     ///
     /// The looks run beside the decisions rather than in step with them, so a decision waiting
     /// on a request of its own never holds up the lookups ahead of it. The decisions still take
-    /// the recordings one at a time, in order.
+    /// the recordings one at a time, in order. The looks run only while the stream is polled,
+    /// so a caller that awaits other requests between two results uses [`Import::ahead`].
     pub fn matches<'s>(
         &'s self,
         sources: impl IntoIterator<Item = SourceRecording> + 's,
         in_flight: usize,
     ) -> impl Stream<Item = (SourceRecording, Matched)> + 's {
-        let (looked, ready) = mpsc::channel::<SourceRecording>(0);
+        let (looks, decisions) = self.ahead(sources, in_flight);
+        stream::select(looks.map(|()| None).into_stream(), decisions.map(Some))
+            .filter_map(future::ready)
+    }
+
+    /// The two halves of [`Import::matches`]: the looks, as a future that ends once every
+    /// recording was looked up, and the decisions, yielded in source order. A decision starts
+    /// only when the stream is polled for it, so a caller may await anything between two of
+    /// them, a second look included, as long as it keeps polling the looks all the while, for
+    /// instance by joining them with its own work. A look under way holds one of its host's
+    /// request slots; left unpolled it would hold it for good, and a request the caller made
+    /// meanwhile could wait on it forever.
+    ///
+    /// A look starts at most `in_flight` recordings ahead of the decisions, and the looks never
+    /// wait for the decisions to take what they found, so one that started is always polled
+    /// to its end.
+    pub fn ahead<'s>(
+        &'s self,
+        sources: impl IntoIterator<Item = SourceRecording> + 's,
+        in_flight: usize,
+    ) -> (
+        impl Future<Output = ()> + 's,
+        impl Stream<Item = (SourceRecording, Matched)> + 's,
+    ) {
+        let in_flight = in_flight.max(1);
+        // a look may start while it is at most `in_flight` recordings past the decisions
+        let room = Arc::new(Semaphore::new(in_flight + 1));
+        let (looked, ready) = mpsc::unbounded::<SourceRecording>();
+        let window = room.clone();
         let looks = stream::iter(sources)
-            .map(move |source| async move {
-                self.climb(&source, Form::source(&source), Pass::Look).await;
-                Ok(source)
+            .map(move |source| {
+                let window = window.clone();
+                async move {
+                    if let Ok(permit) = window.acquire().await {
+                        permit.forget();
+                    }
+                    self.climb(&source, Form::source(&source), Pass::Look).await;
+                    source
+                }
             })
-            .buffered(in_flight.max(1))
-            .forward(looked)
-            .map(|_| None)
-            .into_stream();
-        let decisions = ready.then(move |source| async move {
-            let matched = self
-                .climb(&source, Form::source(&source), Pass::Decide)
-                .await;
-            Some((source, matched))
+            .buffered(in_flight)
+            .for_each(move |source| {
+                // the decisions are dropped once nobody wants them, and the looks go on
+                looked.unbounded_send(source).ok();
+                future::ready(())
+            });
+        let decisions = ready.then(move |source| {
+            room.add_permits(1);
+            async move {
+                let matched = self
+                    .climb(&source, Form::source(&source), Pass::Decide)
+                    .await;
+                (source, matched)
+            }
         });
-        stream::select(looks, decisions).filter_map(future::ready)
+        (looks, decisions)
     }
 
     /// Matches one recording, after every recording matched before it. A recording the source
