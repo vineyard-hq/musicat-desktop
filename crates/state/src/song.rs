@@ -9,7 +9,7 @@ use music::{AlbumDetail, ArtistProfile, Track, TrackId};
 use tokio::task::AbortHandle;
 
 use crate::catalog::SongPage;
-use crate::{Io, LyricsState, Musicat, Session, SessionEvent, join};
+use crate::{AppSettings, Io, LyricsState, Musicat, Network, Session, SessionEvent, join};
 
 /// How many songs the page offers to play after the open one.
 const SIMILAR_LIMIT: usize = 15;
@@ -29,7 +29,42 @@ pub struct SongDetail {
     lyrics_task: Option<Task<()>>,
     /// The songs the provider's radio plays after the open one.
     similar: Rc<Vec<Track>>,
-    similar_task: Option<Task<()>>,
+    /// The read of `similar` still out. Dropping it, as leaving the song, letting go of the
+    /// account, going offline or changing the radio's choices do, stops its work on tokio too.
+    similar_task: Option<Reading>,
+    /// The listener's choices `similar` was read under, `None` until a read starts.
+    similar_rules: Option<SimilarRules>,
+    /// Whether going offline stopped the read of `similar`, so it is read again on the way back.
+    similar_stopped: bool,
+}
+
+/// A read on tokio and the task that applies its answer. Dropping it aborts the work on tokio as
+/// well, which dropping a task alone leaves running.
+struct Reading {
+    _apply: Task<()>,
+    request: AbortHandle,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.request.abort();
+    }
+}
+
+/// The listener's radio choices that decide which songs the page offers after the open one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SimilarRules {
+    include_videos: bool,
+    skip_ai: bool,
+}
+
+impl SimilarRules {
+    fn of(settings: &AppSettings) -> Self {
+        Self {
+            include_videos: settings.include_music_videos(),
+            skip_ai: settings.skip_ai_music(),
+        }
+    }
 }
 
 impl EventEmitter<SongPageChanged> for SongDetail {}
@@ -48,14 +83,22 @@ impl SongDetail {
                 Self::page_changed(cx);
             }
             SessionEvent::WentOffline => {
-                if this.loading && this.id.as_ref().is_some_and(|id| !id.is_local()) {
-                    this.cancel_load();
-                    Self::page_changed(cx);
+                if this.id.as_ref().is_some_and(|id| !id.is_local()) {
+                    if this.similar_task.is_some() {
+                        this.stop_similar();
+                        this.similar_stopped = true;
+                        cx.notify();
+                    }
+                    if this.loading {
+                        this.cancel_load();
+                        Self::page_changed(cx);
+                    }
                 }
             }
             SessionEvent::Reconnected => {
                 if let Some(id) = this.id.clone().filter(|id| !id.is_local()) {
                     this.open(&id, cx);
+                    this.resume_similar(cx);
                 }
             }
             SessionEvent::LocalChanged => {
@@ -63,6 +106,24 @@ impl SongDetail {
                     this.clear();
                     this.open(&id, cx);
                 }
+            }
+        })
+        .detach();
+        cx.observe(&Network::global(cx), |this: &mut Self, _, cx| {
+            if !Network::lost(cx) {
+                this.resume_similar(cx);
+            }
+        })
+        .detach();
+        // a change of the radio's choices offers the songs those choices allow, and never lets
+        // an answer read under the old ones land
+        let settings = Musicat::global(cx).settings.clone();
+        cx.observe(&settings, |this: &mut Self, settings, cx| {
+            let rules = SimilarRules::of(settings.read(cx));
+            if this.page.is_some() && this.similar_rules.is_some_and(|read| read != rules) {
+                this.similar = Rc::default();
+                this.read_similar(cx);
+                cx.notify();
             }
         })
         .detach();
@@ -78,6 +139,8 @@ impl SongDetail {
             lyrics_task: None,
             similar: Rc::default(),
             similar_task: None,
+            similar_rules: None,
+            similar_stopped: false,
         }
     }
 
@@ -169,6 +232,7 @@ impl SongDetail {
 
     pub fn open(&mut self, id: &TrackId, cx: &mut Context<Self>) {
         if self.id.as_ref() == Some(id) && (self.loading || self.page.is_some()) {
+            self.resume_similar(cx);
             return;
         }
         self.clear();
@@ -251,11 +315,20 @@ impl SongDetail {
     /// Reads the start of the open song's station, which is what the page offers to play after
     /// it. The station changes from one asking to the next, so it stays out of the catalog. The
     /// songs follow the listener's choices for the radio: songs marked as made by AI are left
-    /// out while they skip those, and music videos unless they include them.
+    /// out while they skip those, and music videos unless they include them. A read still out
+    /// is stopped first, and offline nothing is asked until the network is back.
     fn read_similar(&mut self, cx: &mut Context<Self>) {
+        self.stop_similar();
         let Some(id) = self.id.clone() else {
             return;
         };
+        let settings = Musicat::global(cx).settings.read(cx);
+        let rules = SimilarRules::of(settings);
+        self.similar_rules = Some(rules);
+        if !id.is_local() && Network::lost(cx) {
+            self.similar_stopped = true;
+            return;
+        }
         let Some(shelf) = self.session.read(cx).catalog_shelf(&id) else {
             return;
         };
@@ -263,26 +336,29 @@ impl SongDetail {
         let Some(radio) = features.get::<dyn Radio>() else {
             return;
         };
-        let settings = Musicat::global(cx).settings.read(cx);
-        let include_videos = settings.include_music_videos();
-        let marks = settings
-            .skip_ai_music()
+        let include_videos = rules.include_videos;
+        let marks = rules
+            .skip_ai
             .then(|| features.get::<dyn AiMarks>())
             .flatten();
         let seed = id.clone();
-        self.similar_task = Some(self.io.load(
-            async move {
-                let (mut tracks, _) = radio.track_radio(&seed.to_string(), None).await?;
-                tracks.retain(|track| track.playable && track.id.as_ref() != Some(&seed));
-                // songs whose kind is still unknown wait on a lookup the radio makes as it
-                // plays, so the page leaves them out rather than offer a video
-                station::recommendations(&mut tracks, include_videos);
-                crate::ai_filter::drop_marked(marks, &mut tracks).await;
-                tracks.truncate(SIMILAR_LIMIT);
-                anyhow::Ok(tracks)
-            },
-            move |this: &mut Self, loaded, cx| {
-                if this.id.as_ref() != Some(&id) {
+        let request = self.io.spawn(async move {
+            let (mut tracks, _) = radio.track_radio(&seed.to_string(), None).await?;
+            tracks.retain(|track| track.playable && track.id.as_ref() != Some(&seed));
+            // songs whose kind is still unknown wait on a lookup the radio makes as it
+            // plays, so the page leaves them out rather than offer a video
+            station::recommendations(&mut tracks, include_videos);
+            crate::ai_filter::drop_marked(marks, &mut tracks).await;
+            tracks.truncate(SIMILAR_LIMIT);
+            anyhow::Ok(tracks)
+        });
+        self.similar_stopped = false;
+        let abort = request.abort_handle();
+        let apply = cx.spawn(async move |this, cx| {
+            let loaded = join(request).await;
+            this.update(cx, |this, cx| {
+                let rules = SimilarRules::of(Musicat::global(cx).settings.read(cx));
+                if this.id.as_ref() != Some(&id) || this.similar_rules != Some(rules) {
                     return;
                 }
                 this.similar_task = None;
@@ -291,9 +367,26 @@ impl SongDetail {
                     Err(error) => log::warn!("song: cannot read songs like the song: {error:#}"),
                 }
                 cx.notify();
-            },
-            cx,
-        ));
+            })
+            .ok();
+        });
+        self.similar_task = Some(Reading {
+            _apply: apply,
+            request: abort,
+        });
+    }
+
+    /// Reads the songs like the open one again when going offline cut their read short, once
+    /// the page and the network are back. Until a read starts again it stays marked as stopped.
+    fn resume_similar(&mut self, cx: &mut Context<Self>) {
+        if self.page.is_some() && self.similar_stopped && self.similar_task.is_none() {
+            self.read_similar(cx);
+        }
+    }
+
+    /// Stops the read of the songs like the open one, its work on tokio included.
+    fn stop_similar(&mut self) {
+        self.similar_task = None;
     }
 
     fn page_changed(cx: &mut Context<Self>) {
@@ -313,7 +406,9 @@ impl SongDetail {
         self.cancel_load();
         self.lyrics_task = None;
         self.similar = Rc::default();
-        self.similar_task = None;
+        self.stop_similar();
+        self.similar_rules = None;
+        self.similar_stopped = false;
         self.id = None;
         self.page = None;
         self.error = None;
@@ -323,4 +418,36 @@ impl SongDetail {
 fn empty_portraits() -> &'static HashMap<String, String> {
     static EMPTY: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
     EMPTY.get_or_init(HashMap::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gpui::Task;
+
+    use super::Reading;
+
+    /// Leaving a song, going offline or changing the radio's choices drops the read, and the
+    /// request on tokio must end with it rather than run on and ask for more.
+    #[tokio::test]
+    async fn dropping_a_read_stops_its_work_on_tokio() {
+        let (held, released) = tokio::sync::oneshot::channel::<()>();
+        let request = tokio::spawn(async move {
+            let _held = held;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        });
+        let reading = Reading {
+            _apply: Task::ready(()),
+            request: request.abort_handle(),
+        };
+
+        drop(reading);
+
+        assert!(request.await.is_err_and(|error| error.is_cancelled()));
+        assert!(
+            released.await.is_err(),
+            "the aborted work let go of what it held"
+        );
+    }
 }
