@@ -139,6 +139,12 @@ backup this move made back to `settings.json` first. That is `settings.json.old`
 numbered name the log gives when an earlier backup took it. If the move left `settings.json` in
 place, it is already the file to use.
 
+Before switching versions, close Musicat and keep copies of both profiles. If migration was
+interrupted, also inspect hidden `.settings.json.*` files for newer edits. The last logged backup
+may predate them. Before returning to a TOML build, reconcile changes made in the older JSON
+profile with `settings.toml`. Verify privacy settings such as Discord presence, scrobbling and
+SoundCloud search in the TOML file before relaunching. A newer JSON file alone cannot override it.
+
 ## Local development
 
 Debug builds use a separate `dev` profile. To test account features locally, set
