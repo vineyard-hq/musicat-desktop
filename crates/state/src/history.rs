@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// Delay schedule between failed history sync attempts before waiting for reconnect.
-const RETRY_BACKOFF: [Duration; 4] = [
+pub(crate) const RETRY_BACKOFF: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(15),
     Duration::from_secs(60),

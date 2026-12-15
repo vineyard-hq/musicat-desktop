@@ -8270,8 +8270,14 @@ impl Library {
         let before = self.held_rows.next;
         let io = self.io.clone();
         self.playlist_shelf = shelf;
+        // an import writing one of these playlists finishes its one write first
+        let gated: Vec<ItemId> = match shelf.local() {
+            true => Vec::new(),
+            false => invalidated.clone(),
+        };
         self.playlist_task = Some(cx.spawn(async move |this, cx| {
             let result = join(io.spawn(async move {
+                let _held = crate::gate::hold(&gated).await;
                 let result = mutation(client).await;
                 if let Some(catalog) = catalog {
                     stale.iter().for_each(|id| catalog.forget_ahead(id));

@@ -191,7 +191,15 @@ fn main() -> ExitCode {
             Arc::new(musicat::MusicatLyrics::new()),
             Arc::new(musicat::OnlineLyrics::new(&lyrics_api)),
         ];
-        state::init(cx, io, database, providers, local_provider, lyrics);
+        state::init(
+            cx,
+            io,
+            database,
+            providers,
+            local_provider,
+            lyrics,
+            Vec::new(),
+        );
         let settings = Musicat::global(cx).settings.clone();
         soundcloud_search.store(settings.read(cx).include_soundcloud(), Ordering::Relaxed);
         cx.observe(&settings, move |settings, cx| {

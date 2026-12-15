@@ -72,6 +72,9 @@ pub struct Toast {
     pub name: Option<SharedString>,
     /// How many things the message is about, passed as `$count` so Fluent can pick a plural.
     pub count: Option<usize>,
+    /// Further numbers the message and its note name, each passed as a Fluent variable of its
+    /// own, such as `$total` in "247 of 250 songs".
+    pub numbers: Vec<(&'static str, usize)>,
     /// A line of its own below the text, such as the error behind a failure. Not translated.
     pub detail: Option<SharedString>,
     /// The Fluent key of a line below the text that explains it. `detail` takes the line when
@@ -110,6 +113,7 @@ impl Toast {
             key: key.into(),
             name: None,
             count: None,
+            numbers: Vec::new(),
             detail: None,
             note: None,
             target: None,
@@ -137,6 +141,12 @@ impl Toast {
 
     pub fn count(mut self, count: usize) -> Self {
         self.count = Some(count);
+        self
+    }
+
+    /// Passes `value` to the message and its note as the Fluent variable `$name`.
+    pub fn number(mut self, name: &'static str, value: usize) -> Self {
+        self.numbers.push((name, value));
         self
     }
 
