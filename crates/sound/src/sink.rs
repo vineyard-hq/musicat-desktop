@@ -441,8 +441,14 @@ impl Paced {
     /// some audio back until more is written or `flush` lets it out, so that is not always the
     /// packet's length.
     pub fn write(&mut self, packet: Packet) -> Result<usize, Gone> {
+        self.write_quietly(packet).map_err(|_| self.disconnected())
+    }
+
+    /// `write`, leaving the engine untold when the output is gone, for a caller that has to
+    /// settle what was heard before it reports the loss.
+    pub fn write_quietly(&mut self, packet: Packet) -> Result<usize, Gone> {
         if self.output.failed() {
-            return Err(self.disconnected());
+            return Err(Gone);
         }
         Ok(self.queue.write(packet))
     }
@@ -517,8 +523,10 @@ impl Paced {
         })?;
         log::info!("sink: reopened the output at {} Hz", output.rate());
         let mut reopened = Self::on(output, cue, changed);
-        if play {
-            reopened.play_quietly()?;
+        // an exclusive device starts on its own thread, which reports a start that fails only
+        // after `play` has returned, so the start is waited for while the caller still owns it
+        if play && (reopened.play_quietly().is_err() || !reopened.output.await_start()) {
+            return Err(Gone);
         }
         // A stream lost before this is the caller's to report, after what was heard is settled.
         // Once the engine listens, a loss reaches it the ordinary way.

@@ -1132,6 +1132,8 @@ async fn dispatch<F: Fetch>(
     let mut sought: Option<u64> = None;
     // a first write read while a join was already waiting, published once that join settles
     let mut held: Option<u32> = None;
+    // the output was lost while a join sent before the loss still waited here
+    let mut output_lost = false;
     let (fetched, mut arrivals) = unbounded_channel::<Fetched<F>>();
     // the wait on the current track's download, so the state hears when all of it is in
     let mut watching = None;
@@ -1148,8 +1150,8 @@ async fn dispatch<F: Fetch>(
                 // `gone`. Without reading `gone` here the engine would end without telling the
                 // state to rebuild it, and playback would stay silent.
                 let Some(join) = join else {
-                    if gone.try_recv().is_ok() {
-                        events.send(PlaybackEvent::OutputChanged { heard: heard.position(&cue) }).ok();
+                    if output_lost || gone.try_recv().is_ok() {
+                        events.send(PlaybackEvent::OutputChanged { heard: lost_position(announcing.as_ref(), &heard, &cue) }).ok();
                         return;
                     }
                     break;
@@ -1178,6 +1180,10 @@ async fn dispatch<F: Fetch>(
                 }
                 if !same_active(current.as_ref(), before.as_ref()) {
                     watch_ahead(&fetch, &current, &mut ahead, &downloads, &mut watching);
+                }
+                if output_lost && joined.is_empty() {
+                    events.send(PlaybackEvent::OutputChanged { heard: lost_position(announcing.as_ref(), &heard, &cue) }).ok();
+                    return;
                 }
             }
             command = commands.recv() => {
@@ -1540,11 +1546,43 @@ async fn dispatch<F: Fetch>(
             }
             lost = gone.recv() => {
                 if lost.is_some() {
-                    events.send(PlaybackEvent::OutputChanged { heard: heard.position(&cue) }).ok();
+                    // A join the audio thread sent before it lost the output is answered first, so
+                    // the app moves on from an end it heard before it rebuilds the engine. The
+                    // audio thread sends that join before the loss, so it is already queued here.
+                    if !joined.is_empty() {
+                        output_lost = true;
+                        continue;
+                    }
+                    events.send(PlaybackEvent::OutputChanged { heard: lost_position(announcing.as_ref(), &heard, &cue) }).ok();
                 }
                 return;
             }
         }
+    }
+}
+
+/// Where playback stood when the output was lost, for the rebuild to reload: the position a seek
+/// or load not yet heard asked for, as the announcement still owed for it says, and otherwise
+/// what the output last drew. A seek clears the count of what was drawn, so the mark of the track
+/// being heard would put the reload back where that track started.
+fn lost_position(
+    announcing: Option<&PlaybackEvent>,
+    heard: &Heard,
+    cue: &Cue,
+) -> Option<(TrackId, Duration)> {
+    match announcing {
+        Some(
+            PlaybackEvent::Playing {
+                id: Some(id), at, ..
+            }
+            | PlaybackEvent::Paused {
+                id: Some(id), at, ..
+            }
+            | PlaybackEvent::Seeked {
+                id: Some(id), at, ..
+            },
+        ) => Some((id.clone(), *at)),
+        _ => heard.position(cue),
     }
 }
 
@@ -1931,6 +1969,24 @@ struct Join<F: Fetch> {
 }
 
 impl<F: Fetch> Join<F> {
+    /// Settles a join that waits on the reopen when its follower has ended cleanly before the
+    /// join was claimed, with `written` samples queued by then. A follower with any of it queued
+    /// stays, and the join is claimed as soon as its end is heard, after which the follower's
+    /// own end is read again. One with nothing queued is lost, leaving a plain end. Returns
+    /// whether the follower stays.
+    fn short_follower_ended(&mut self, written: u64) -> bool {
+        match written > self.at {
+            true => {
+                self.reopen = false;
+                true
+            }
+            false => {
+                self.lose_follower();
+                false
+            }
+        }
+    }
+
     /// Forgets the follower, which broke before any of it was heard, so the track that ended
     /// ends plainly: nothing reopens for the follower, and the claim waits only for the end to
     /// be heard.
@@ -2264,7 +2320,13 @@ fn audio_loop<F: Fetch>(
                         queued = Some((active, loaded));
                     }
                 },
-                Job::Unqueue => queued = None,
+                Job::Unqueue => {
+                    queued = None;
+                    if take_back_follower(&mut joining) {
+                        current = None;
+                        seek_gate.set(None);
+                    }
+                }
                 Job::Stop => {
                     pending_start = None;
                     pending_control = None;
@@ -2508,6 +2570,20 @@ fn audio_loop<F: Fetch>(
                 if cue.cleared() {
                     continue;
                 }
+                // A follower that ends cleanly while the join ahead of it still waits on the
+                // reopen cannot replace that join: the end ahead is settled first.
+                if error.is_none()
+                    && let Some(join) = joining.as_mut().filter(|join| join.reopen)
+                {
+                    if written <= join.at {
+                        written += paced.flush() as u64;
+                    }
+                    if !join.short_follower_ended(written) {
+                        current = None;
+                        seek_gate.set(None);
+                    }
+                    continue;
+                }
                 if let Some(reason) = &error {
                     log::warn!(
                         "playback: {} stopped early: {}",
@@ -2615,11 +2691,35 @@ fn audio_loop<F: Fetch>(
         let Some(chunk) = packet(samples, held.channels, held.rate) else {
             continue;
         };
-        match paced.write(chunk) {
+        match paced.write_quietly(chunk) {
             Ok(queued) => written += queued as u64,
-            Err(_) => return,
+            Err(_) => {
+                // an end heard ahead of a reopen that broke before its join was claimed goes to
+                // the app before the loss
+                match joining.as_ref().is_some_and(|join| join.reopen) {
+                    true => {
+                        end_before_lost_output(&mut joining, &cue, &seek_gate, &joins, &changed)
+                    }
+                    false => {
+                        changed.send(()).ok();
+                    }
+                }
+                return;
+            }
         }
     }
+}
+
+/// Takes back the follower of a join that waits on the reopen, as when the app unlines it: none of
+/// it has been heard, so the track ahead ends plainly. Returns whether it did, so the caller drops
+/// the follower's decoder. The follower of any other join is already queued behind the end and
+/// plays on, as it always has.
+fn take_back_follower<F: Fetch>(joining: &mut Option<Join<F>>) -> bool {
+    let Some(join) = joining.as_mut().filter(|join| join.reopen) else {
+        return false;
+    };
+    join.lose_follower();
+    true
 }
 
 /// Hands the app the end of a track that was heard to its last sample while the output failed to
@@ -3786,6 +3886,79 @@ mod tests {
         cue.arm();
         assert!(take_clean_join(&mut joining, 4096, &cue, &gate).is_some());
         assert!(joining.is_none());
+    }
+
+    /// A follower shorter than what the resampler holds back ends before its join is claimed. Its
+    /// samples, once let out, keep it as the follower of a join claimed at once; with none, the
+    /// track ahead ends plainly. Either way that end is never replaced by the follower's own.
+    #[test]
+    fn a_short_follower_settles_the_end_ahead_of_it() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let request = PlayRequest::fresh();
+        let next = || Some((active(2, "two", request), None));
+        for (written, follows) in [(4096 + 512, true), (4096, false)] {
+            let mut join = test_join(active(1, "one", request), next(), 4096, None);
+            join.reopen = true;
+            join.reopened = true;
+            assert_eq!(join.short_follower_ended(written), follows);
+            let mut joining = Some(join);
+            let (join, _) = take_clean_join(&mut joining, 4096, &cue, &gate).expect("the end");
+            assert_eq!(join.ended.id, TrackId::from("one"));
+            assert_eq!(join.next.is_some(), follows);
+        }
+    }
+
+    /// A follower lined up for a join that waits on the reopen is taken back by an unline, since
+    /// none of it has been heard; one queued behind an ordinary gapless join plays on.
+    #[test]
+    fn an_unline_takes_back_only_a_follower_waiting_on_the_reopen() {
+        let gate = SeekGate::default();
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let request = PlayRequest::fresh();
+        let next = || Some((active(2, "two", request), None));
+        let mut joining = Some(test_join(active(1, "one", request), next(), 4096, None));
+        assert!(!take_back_follower(&mut joining));
+        assert!(joining.as_ref().is_some_and(|join| join.next.is_some()));
+        if let Some(join) = joining.as_mut() {
+            join.reopen = true;
+        }
+        assert!(take_back_follower(&mut joining));
+        let (join, _) = take_clean_join(&mut joining, 4096, &cue, &gate).expect("a plain end");
+        assert!(join.next.is_none());
+    }
+
+    /// The output lost after a seek nobody has heard yet reloads at the seek's target, not where
+    /// the track heard before it started, which a cleared count of drawn samples would give.
+    #[test]
+    fn a_lost_output_reloads_at_a_seek_not_yet_heard() {
+        let (cue, _written) = Cue::new();
+        let heard = Heard::default();
+        heard.set(Some(Mark {
+            load: LoadId(1),
+            id: TrackId::from("one"),
+            request: PlayRequest::fresh(),
+            channels: 2,
+            rate: 48_000,
+            base: Duration::from_secs(10),
+            offset: 0,
+        }));
+        cue.clear();
+        let sought = PlaybackEvent::Seeked {
+            id: Some(TrackId::from("one")),
+            request: PlayRequest::fresh(),
+            at: Duration::from_secs(90),
+        };
+        assert_eq!(
+            lost_position(Some(&sought), &heard, &cue),
+            Some((TrackId::from("one"), Duration::from_secs(90)))
+        );
+        assert_eq!(
+            lost_position(None, &heard, &cue),
+            Some((TrackId::from("one"), Duration::from_secs(10)))
+        );
     }
 
     /// A follower that breaks after the output reopened for it, before any of it is queued,

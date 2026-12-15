@@ -2791,7 +2791,14 @@ impl Playback {
         if self.steered(cx).is_some() {
             return;
         }
+        self.clear_upcoming(cx);
+    }
+
+    /// Drops everything queued after the current track, and takes back the track the engine
+    /// lined up to join behind it, so a cleared queue never starts it.
+    pub fn clear_upcoming(&mut self, cx: &mut Context<Self>) {
         self.queue.update(cx, |queue, cx| queue.clear_upcoming(cx));
+        self.unline();
     }
 
     /// Puts tracks into the queue at `placement` without a word, or starts playing them when

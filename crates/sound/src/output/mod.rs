@@ -988,6 +988,17 @@ impl Stream {
         }
     }
 
+    /// Waits, bounded, until an exclusive stream has started the device after `play`, or has
+    /// failed, as `failed` says. Returns whether it runs. A shared stream starts as `play`
+    /// returns, so it answers at once.
+    fn await_start(&self, failed: &AtomicBool) -> bool {
+        match self {
+            Self::Shared(_) => !failed.load(Ordering::Acquire),
+            #[cfg(windows)]
+            Self::Exclusive(stream) => stream.await_start(failed),
+        }
+    }
+
     /// The rate an exclusive stream opens at when no other is wanted, or `None` for a shared one,
     /// which runs at whatever the system runs the device at.
     fn own_rate(&self) -> Option<u32> {
@@ -1019,6 +1030,12 @@ impl Output {
         let output = Self::on(Device::acquire()?, chain);
         output.device.listen(changed);
         Ok(output)
+    }
+
+    /// Waits, bounded, until the stream this output plays on has started the device after
+    /// `play`, or has failed. Returns whether the device runs, and whether a write can be heard.
+    pub fn await_start(&self) -> bool {
+        self.device.stream.await_start(&self.device.failed)
     }
 
     /// Has `changed` hear from now on when the stream this output plays on has to reopen, only

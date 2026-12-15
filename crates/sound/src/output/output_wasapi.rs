@@ -10,6 +10,7 @@ use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use rodio::mixer::{Mixer, MixerSource};
@@ -49,6 +50,13 @@ const CHANNELS: u16 = 2;
 /// stream as failed, in milliseconds.
 const EVENT_TIMEOUT: u32 = 2_000;
 
+/// How long `Exclusive::await_start` waits for the device to start before it counts the start
+/// as failed.
+const START_WAIT: Duration = Duration::from_secs(1);
+
+/// The wait between looks while `Exclusive::await_start` waits.
+const START_POLL: Duration = Duration::from_millis(2);
+
 /// What one hundred nanoseconds, WASAPI's unit of time, make a second.
 const UNITS_PER_SECOND: f64 = 10_000_000.;
 
@@ -81,6 +89,9 @@ struct Control {
     playing: AtomicBool,
     /// Set once the owner lets the stream go.
     quit: AtomicBool,
+    /// Whether the device runs, set by the render thread once it has started the device and
+    /// cleared once it has stopped it.
+    started: AtomicBool,
     /// Wakes the render thread to look at `playing` and `quit` again.
     wake: Event,
 }
@@ -138,6 +149,7 @@ impl Exclusive {
         let control = Arc::new(Control {
             playing: AtomicBool::new(false),
             quit: AtomicBool::new(false),
+            started: AtomicBool::new(false),
             wake: Event::new()?,
         });
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
@@ -235,6 +247,25 @@ impl Exclusive {
 
     pub(crate) fn pause(&self) {
         self.control.set_playing(false);
+    }
+
+    /// Waits, for as long as `START_WAIT`, until the render thread has started the device after
+    /// `play`, or the stream has failed, as `failed`, the flag it was opened with, says. Returns
+    /// whether the device runs. A device that neither starts nor fails in time counts as failed.
+    pub(crate) fn await_start(&self, failed: &AtomicBool) -> bool {
+        let deadline = Instant::now() + START_WAIT;
+        loop {
+            if failed.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.control.started.load(Ordering::Acquire) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(START_POLL);
+        }
     }
 }
 
@@ -452,8 +483,10 @@ fn render(
                         silence(&render, frames)?;
                         // SAFETY: the client is initialized with its buffer filled.
                         unsafe { audio.Start() }.context("cannot start the device")?;
+                        control.started.store(true, Ordering::Release);
                     }
                     false => {
+                        control.started.store(false, Ordering::Release);
                         // SAFETY: the client is initialized and running.
                         unsafe { audio.Stop() }.context("cannot stop the device")?;
                     }
@@ -495,6 +528,7 @@ fn render(
             unsafe { render.ReleaseBuffer(frames, 0) }.context("cannot release the buffer")?;
         }
     })();
+    control.started.store(false, Ordering::Release);
     if let Err(error) = outcome {
         log::warn!("output: exclusive output failed: {error:#}");
         failed.store(true, Ordering::Release);
