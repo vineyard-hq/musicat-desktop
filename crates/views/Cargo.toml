@@ -22,6 +22,9 @@ open.workspace = true
 dirs.workspace = true
 unicode-bidi.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 

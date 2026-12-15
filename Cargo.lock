@@ -8646,6 +8646,7 @@ dependencies = [
  "tempfile",
  "ui",
  "unicode-bidi",
+ "windows 0.62.2",
 ]
 
 [[package]]

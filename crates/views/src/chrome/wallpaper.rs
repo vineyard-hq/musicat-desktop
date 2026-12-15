@@ -217,7 +217,14 @@ fn open(path: &Path) -> Result<File, ImageCacheError> {
     use std::os::windows::ffi::OsStrExt as _;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if !on_local_drive(&wide) {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::HSTRING;
+
+    if !local_volume(&wide, |root| {
+        let volume = HSTRING::from_wide(root);
+        // SAFETY: the drive root is a valid NUL-terminated string for the call.
+        unsafe { GetDriveTypeW(&volume) }
+    }) {
         return Err(ImageCacheError::Asset(
             "the path is not a file on a local drive".into(),
         ));
@@ -229,6 +236,22 @@ fn open(path: &Path) -> Result<File, ImageCacheError> {
 #[cfg(not(any(unix, windows)))]
 fn open(path: &Path) -> Result<File, ImageCacheError> {
     Ok(OpenOptions::new().read(true).open(path)?)
+}
+
+/// Ask about the drive root alone before opening a path. Reject mapped shares and unknown
+/// drives. A link on a local volume may still lead to a remote file.
+#[cfg(any(windows, test))]
+fn local_volume(path: &[u16], drive_type: impl FnOnce(&[u16]) -> u32) -> bool {
+    if !on_local_drive(path) {
+        return false;
+    }
+    let drive = match path[1] == u16::from(b':') {
+        true => path[0],
+        false => path[4],
+    };
+    let root = [drive, u16::from(b':'), u16::from(b'\\')];
+    // GetDriveTypeW reports removable, fixed, optical and RAM drives as local.
+    matches!(drive_type(&root), 2 | 3 | 5 | 6)
 }
 
 /// Whether the Windows path in `path`, as UTF-16, names a file on a drive letter, judged from
@@ -289,7 +312,7 @@ fn is_device_name(name: &str) -> bool {
 mod tests {
     use std::fs;
 
-    use super::{bytes, on_local_drive};
+    use super::{bytes, local_volume, on_local_drive};
 
     fn local(path: &str) -> bool {
         on_local_drive(&path.encode_utf16().collect::<Vec<_>>())
@@ -319,6 +342,21 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(error.contains("regular file"), "{error}");
+    }
+
+    #[test]
+    fn mapped_or_unknown_drives_are_refused_before_opening_the_image() {
+        for path in [r"Z:\cover.png", "Z:/cover.png", r"\\?\Z:\cover.png"] {
+            let wide: Vec<_> = path.encode_utf16().collect();
+            assert!(!local_volume(&wide, |root| {
+                assert_eq!(String::from_utf16_lossy(root), "Z:\\");
+                4
+            }));
+            assert!(!local_volume(&wide, |_| 0));
+            assert!(local_volume(&wide, |_| 3));
+        }
+        let share: Vec<_> = r"\\server\share\cover.png".encode_utf16().collect();
+        assert!(!local_volume(&share, |_| panic!("unexpected volume query")));
     }
 
     #[test]
