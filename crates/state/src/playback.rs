@@ -1362,6 +1362,13 @@ pub struct Playback {
     /// The song an engine last reported playing. Only an outside song heard this way plays on, or
     /// stays paused, once the outside switch turns off; readiness says nothing of it.
     heard: Option<TrackId>,
+    /// The queue occurrence of the track last taken up to play, which tells two plays of the
+    /// same song apart by the sound rather than the queue's cursor: a skip refused before it
+    /// loads leaves it as it was, and a queue edit never changes it.
+    loaded: Option<String>,
+    /// Whether the next `load_from` reloads the track already taken up, set by [`Self::reload`]
+    /// and read once as that load begins, so a load it passes over to keeps its own occurrence.
+    reloading: bool,
     /// Whether playback stopped on a stale session and continues once it reconnects.
     awaiting_reconnect: bool,
     /// The position last written to settings for resuming.
@@ -1760,6 +1767,8 @@ impl Playback {
             pressed: None,
             resume_ready: false,
             heard: None,
+            loaded: None,
+            reloading: false,
             awaiting_reconnect: false,
             stored: Duration::ZERO,
             vetting: None,
@@ -2443,6 +2452,7 @@ impl Playback {
         start: Start,
         cx: &mut Context<Self>,
     ) -> bool {
+        let reloading = std::mem::take(&mut self.reloading);
         let id = match self.check_load(track, cx) {
             Ok(id) => id,
             Err(rejection) => {
@@ -2477,6 +2487,9 @@ impl Playback {
         if self.awaits_details(track, cx) {
             // what played before stops, so the one picked is the one paused or played
             self.halt();
+            if !reloading {
+                self.take_up_occurrence(track, cx);
+            }
             self.track = Some(track.clone());
             self.load = None;
             // the load was asked to play, so the answer plays it whatever played before
@@ -2506,6 +2519,9 @@ impl Playback {
         self.deferred_advance = None;
         self.deferred_open = None;
         self.play_request = None;
+        if !reloading {
+            self.take_up_occurrence(track, cx);
+        }
         self.track = Some(track.clone());
         self.state = PlaybackState::Loading;
         self.position = at;
@@ -5543,7 +5559,17 @@ impl Playback {
         if !reloads_without(self.lane(), self.active_engine().is_some()) {
             return;
         }
-        self.load_from(&track, at, Start::Pick, cx);
+        self.reload(&track, at, Start::Pick, cx);
+    }
+
+    /// Loads the track already taken up again, as `load_from` does, keeping the occurrence it
+    /// plays as: the queue's cursor may since sit on another copy of it, after a skip refused
+    /// before it loaded, or on the same entry renamed by a queue edit. That holds for a reload
+    /// that waits on a lookup too, while a reload turned down that passes over to another queue
+    /// entry, another copy of the same song included, takes up that entry's own occurrence.
+    fn reload(&mut self, track: &Track, at: Duration, start: Start, cx: &mut Context<Self>) {
+        self.reloading = true;
+        self.load_from(track, at, start, cx);
     }
 
     /// Has the engine fetch the restored track and hold it paused at `resume_at`, so the first
@@ -5924,6 +5950,7 @@ impl Playback {
         let Some(track) = revived else {
             return;
         };
+        self.take_up_occurrence(&track, cx);
         self.track = Some(track);
         self.state = PlaybackState::Paused;
         self.position = at;
@@ -6036,6 +6063,7 @@ impl Playback {
             self.leave_station();
             return self.finish_queue(cx);
         };
+        self.take_up_occurrence(&track, cx);
         self.track = Some(track);
         self.resume_at = Some(Duration::ZERO);
         self.remember(true, cx);
@@ -6055,7 +6083,12 @@ impl Playback {
         self.fetch = None;
         // a seek still pending on the track that failed says nothing about the next one
         self.seek_target = None;
-        self.track = self.playable_next(cx);
+        let next = self.playable_next(cx);
+        self.loaded = None;
+        if let Some(track) = &next {
+            self.take_up_occurrence(track, cx);
+        }
+        self.track = next;
         if self.track.is_some() {
             self.hold(Duration::ZERO, cx);
             self.remember(true, cx);
@@ -6245,6 +6278,24 @@ impl Playback {
     /// apart.
     pub fn occurrence<'a>(&self, cx: &'a App) -> Option<&'a str> {
         self.queue.read(cx).play_uid()
+    }
+
+    /// The queue occurrence of the track last taken up to play or held. Unlike
+    /// [`Self::occurrence`] it stays put through a skip refused before it loads, through queue
+    /// edits and through reloads, so it names the play being heard.
+    pub fn loaded_occurrence(&self) -> Option<&str> {
+        self.loaded.as_deref()
+    }
+
+    /// Notes the occurrence `track` is taken up to play or held as, before it replaces the
+    /// current track. Every path that takes up a queue entry calls it, a load or a hold alike;
+    /// one that only refreshes the track it has keeps the occurrence as it is.
+    pub(super) fn take_up_occurrence(&mut self, track: &Track, cx: &App) {
+        let queue = self.queue.read(cx);
+        let cursor = queue.current().and_then(|current| current.id.as_ref());
+        let cursor = cursor.zip(queue.current_uid());
+        let had = self.track.as_ref().and_then(|track| track.id.as_ref());
+        self.loaded = taken_up(cursor, had, track.id.as_ref(), self.loaded.take());
     }
 
     /// How many seeks the listener asked for since launch.
@@ -6920,7 +6971,7 @@ impl Playback {
         if let Some(track) = current
             && playing == Some(true)
         {
-            self.load_from(&track, at, Start::Pick, cx);
+            self.reload(&track, at, Start::Pick, cx);
         }
     }
 
@@ -7567,7 +7618,7 @@ impl Playback {
             Toasts::about(Outcome::Failed, "toast-throttled", provider, cx);
         }
         self.blocked_until = Some(Instant::now() + wait);
-        self.load_from(&track, at, Start::Retry, cx);
+        self.reload(&track, at, Start::Retry, cx);
     }
 
     /// Holds the track the provider would not load because it refuses the network the app
@@ -8485,6 +8536,22 @@ fn preserve_cast_queue(
     true
 }
 
+/// The occurrence a track `taking` is taken up as: the queue cursor's, a song and its
+/// occurrence, when the cursor is on it. A reload of the song already held, `had`, while the
+/// cursor sits on another song, as after a refused skip, keeps the occurrence it `kept`.
+fn taken_up(
+    cursor: Option<(&TrackId, &str)>,
+    had: Option<&TrackId>,
+    taking: Option<&TrackId>,
+    kept: Option<String>,
+) -> Option<String> {
+    match cursor {
+        Some((song, uid)) if Some(song) == taking => Some(uid.to_owned()),
+        _ if had.is_some() && had == taking => kept,
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -8493,6 +8560,7 @@ mod tests {
     use logic::queue::Order;
     use music::{ItemId, Track, TrackId};
 
+    use super::taken_up;
     use super::{
         AdvanceStep, AfterFailure, BeginAction, CollectionSource, DEFAULT_UNMUTE_VOLUME,
         DeferredAdvance, DeletionOwner, Intent, Lane, LibraryEvent, LiveClock, LoadRejection,
@@ -10273,5 +10341,31 @@ mod tests {
             automatic_advance_step(&order, Repeat::All, &pending, &owner),
             AdvanceStep::Stop
         );
+    }
+
+    #[test]
+    fn a_track_is_taken_up_as_the_occurrence_it_plays_as() {
+        let (a, b) = (TrackId::from("a"), TrackId::from("b"));
+        let kept = || Some("first".to_owned());
+        // a load or a hold of the cursor's entry, another copy of the song included
+        assert_eq!(
+            taken_up(Some((&a, "second")), Some(&a), Some(&a), kept()).as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            taken_up(Some((&b, "next")), None, Some(&b), None).as_deref(),
+            Some("next")
+        );
+        // a reload of the song playing while a refused skip left the cursor on another one
+        assert_eq!(
+            taken_up(Some((&b, "next")), Some(&a), Some(&a), kept()),
+            kept()
+        );
+        // a song the cursor is not on, with nothing held of it, has no occurrence to name
+        assert_eq!(
+            taken_up(Some((&b, "next")), Some(&b), Some(&a), kept()),
+            None
+        );
+        assert_eq!(taken_up(None, None, Some(&a), kept()), None);
     }
 }

@@ -24,6 +24,9 @@ pub(crate) struct Hold {
     /// Whether the account had yet to vouch for the queue when it was put aside, so it is
     /// checked before its song is prepared once it comes back.
     unvetted: bool,
+    /// The song held when the session began and the occurrence it was taken up as, which it
+    /// plays as again when it comes back, whatever a queue edit renamed its row to.
+    taken: Option<(TrackId, String)>,
 }
 
 /// The provider and account playback here belongs to.
@@ -44,6 +47,9 @@ impl Playback {
     pub(crate) fn begin_together(&mut self, clear: bool, cx: &mut Context<Self>) -> Hold {
         let position = self.live_position();
         let order = self.queue.read(cx).hold();
+        // read before `clear` stops what plays
+        let held = self.track.as_ref().and_then(|track| track.id.clone());
+        let taken = held.zip(self.loaded.clone());
         self.together = true;
         self.together_deleted.clear();
         // a check of the saved queue still out is kept, as its request runs on whether or not it
@@ -65,6 +71,7 @@ impl Playback {
             position,
             owner: self.owner(cx),
             unvetted,
+            taken,
         }
     }
 
@@ -113,6 +120,7 @@ impl Playback {
     /// the song that played went with its file, the next one waits paused at its beginning.
     fn take_back(&mut self, hold: Hold, deleted: &[(Owner, Vec<TrackId>)], cx: &mut Context<Self>) {
         let mut order = hold.order;
+        let taken = hold.taken;
         let include_videos = self.include_music_videos;
         let at = restore_order(
             &mut order,
@@ -131,6 +139,10 @@ impl Playback {
         let Some(track) = revived else {
             return;
         };
+        match taken {
+            Some((id, uid)) if track.id.as_ref() == Some(&id) => self.loaded = Some(uid),
+            _ => self.take_up_occurrence(&track, cx),
+        }
         self.track = Some(track);
         self.state = PlaybackState::Paused;
         self.position = at;

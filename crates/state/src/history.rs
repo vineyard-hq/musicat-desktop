@@ -96,6 +96,18 @@ impl Listen {
         }
     }
 
+    /// Takes up the details of a track that started with no name, restored by id alone, once
+    /// playback has them, keeping when the play started.
+    fn name(&mut self, track: &Track) {
+        if !self.track.name.is_empty() || track.name.is_empty() {
+            return;
+        }
+        self.track = Track {
+            added_at: self.track.added_at,
+            ..track.clone()
+        };
+    }
+
     /// Carries on timing this play when `key` names it, as a resume does, and says whether it
     /// did. Any other play, even of the same song, leaves this one as it stood.
     fn resume(&mut self, key: &PlayKey, now: Instant) -> bool {
@@ -1062,6 +1074,9 @@ impl History {
         if let Some(track) = current.filter(|track| !track.duration.is_zero()) {
             listen.length = track.duration;
         }
+        if let Some(track) = current {
+            listen.name(track);
+        }
         // a seek that stalls the sound parks the clock while the state stays Playing
         let playing = current.is_some() && playback.sounding();
         listen.listening(playing, Instant::now());
@@ -1421,5 +1436,22 @@ mod tests {
         listen.listening(true, at(160));
 
         assert_eq!(listen.played(at(170)), Duration::from_secs(50));
+    }
+
+    #[test]
+    fn a_bare_play_takes_its_name_once_and_keeps_its_start() {
+        let start = Instant::now();
+        let mut listen = Listen::new(key("first"), Track::default(), None, start);
+        let added_at = listen.track.added_at;
+        let named = |name: &str| Track {
+            name: name.to_owned(),
+            ..Track::default()
+        };
+
+        listen.name(&named("Song"));
+        listen.name(&named("Another"));
+
+        assert_eq!(listen.track.name, "Song");
+        assert_eq!(listen.track.added_at, added_at);
     }
 }

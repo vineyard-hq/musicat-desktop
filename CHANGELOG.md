@@ -143,6 +143,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A song removed from the queue, cleared or moved out of the next spot near the end of the song before it no longer starts playing anyway.
 - Seeking just before the output device is unplugged or switched now carries on from where you sought, not from where you were.
+- Scrobbles are no longer lost when you play the same song twice in a row, pause right as a song earns its scrobble, or play a song from a restored queue before its title loads.
 - A YouTube Music or SoundCloud song streamed as one file now carries on after its connection drops for up to about 45 seconds instead of being skipped after 20.
 - Stopping, skipping or seeking a YouTube Music song that waits on a stalled connection now takes effect at once, and a YouTube Music song whose connection breaks is reported as failed instead of ending early.
 - Pausing while a song waits on a slow connection now pauses at once and stays paused when the output device changes or the app reconnects.
