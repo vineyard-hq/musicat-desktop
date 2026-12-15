@@ -52,6 +52,7 @@ actions!(
         RestorePlayer,
         ToggleQueue,
         ToggleLyrics,
+        ToggleSidebar,
         TogglePowerbar,
         PowerbarDetails,
         PowerbarQueue,

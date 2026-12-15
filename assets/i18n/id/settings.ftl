@@ -72,6 +72,7 @@ keybind-refresh = Segarkan
 keybind-toggle-fullscreen = Sedang diputar
 keybind-toggle-queue = Tampilkan antrian
 keybind-toggle-lyrics = Tampilkan lirik
+keybind-toggle-sidebar = Tampilkan atau sembunyikan bilah sisi
 keybind-toggle-window-fullscreen = Jendela layar penuh
 keybind-increase-font-size = Teks lebih besar
 keybind-decrease-font-size = Teks lebih kecil

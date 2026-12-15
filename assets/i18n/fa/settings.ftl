@@ -72,6 +72,7 @@ keybind-refresh = تازه‌سازی
 keybind-toggle-fullscreen = در حال پخش
 keybind-toggle-queue = نمایش صف پخش
 keybind-toggle-lyrics = نمایش متن ترانه
+keybind-toggle-sidebar = نمایش یا پنهان کردن نوار کناری
 keybind-toggle-window-fullscreen = پنجرهٔ تمام‌صفحه
 keybind-increase-font-size = متن بزرگ‌تر
 keybind-decrease-font-size = متن کوچک‌تر
