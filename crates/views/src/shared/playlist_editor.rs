@@ -438,8 +438,27 @@ impl PlaylistEditor {
 
     /// Starts importing the list the link names and closes the dialog at once.
     fn import(&mut self, how: ImportStart, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.name.read(cx).text().to_owned();
+        let typed = self.name.read(cx).text().trim().to_owned();
         let imports = Musicat::global(cx).imports.clone();
+        // a name the dialog filled in that a playlist already has gets a number, so a list
+        // imported as new again stands apart from the first; a name the listener typed is theirs
+        let name = match how == ImportStart::New
+            && filled_by_dialog(&typed, self.filled_name.as_deref())
+        {
+            true => {
+                let library = Musicat::global(cx).library.read(cx);
+                let arriving = imports.read(cx).arriving(cx);
+                unused_name(&typed, |name| {
+                    library
+                        .state(Shelf::Streaming)
+                        .playlists()
+                        .iter()
+                        .any(|playlist| playlist.name.trim() == name)
+                        || arriving.iter().any(|arriving| arriving.name.trim() == name)
+                })
+            }
+            false => typed,
+        };
         if imports.update(cx, |imports, cx| imports.start(&name, how, cx)) {
             self.close(window, cx);
         }
@@ -1156,6 +1175,17 @@ fn filled_by_dialog(typed: &str, filled: Option<&str>) -> bool {
     !typed.is_empty() && filled.is_some_and(|filled| filled.trim() == typed)
 }
 
+/// `name`, or the first of "name (2)", "name (3)" and so on that no playlist has yet.
+fn unused_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_owned();
+    }
+    (2..)
+        .map(|number| format!("{name} ({number})"))
+        .find(|numbered| !taken(numbered))
+        .unwrap_or_else(|| name.to_owned())
+}
+
 /// Whether text in the name field is a link to import rather than a name: the whole text is one
 /// link an import knows, of a service Musicat reads or one it can say it cannot read yet.
 fn link_in_name(text: &str) -> bool {
@@ -1370,5 +1400,13 @@ mod tests {
         // the listener typed their own name, or changed the one filled in
         assert!(!replaceable("Mine", None));
         assert!(!replaceable("Road trip 2", Some("Road trip")));
+    }
+
+    #[test]
+    fn a_filled_name_a_playlist_already_has_gets_the_next_number() {
+        let taken = ["Chart", "Chart (2)"];
+        let has = |name: &str| taken.contains(&name);
+        assert_eq!(unused_name("Road trip", has), "Road trip");
+        assert_eq!(unused_name("Chart", has), "Chart (3)");
     }
 }
