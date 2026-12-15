@@ -636,7 +636,9 @@ impl Imports {
                 join(io.spawn_blocking(move || store::entries(&database, &job))).await?
             };
             let song = placement(&anchors(&written), entry.position, chosen.track.clone());
-            let answered = feature.place(&playlist, &[song]).await?;
+            // a listener's own choice has no Stop
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let answered = feature.place(&playlist, &[song], &never).await?;
             let wanted = song_key(identity.as_ref(), &id);
             let named = |songs: &[TrackId]| {
                 songs

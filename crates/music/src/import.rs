@@ -46,6 +46,26 @@ pub enum SourceKind {
     M3u,
 }
 
+/// An import write that saw Stop before sending anything more, so what it was asked to change
+/// stays as it was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped;
+
+impl Stopped {
+    /// Whether `error` is, or was caused by, a write that stopped before sending.
+    pub fn of(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some()
+    }
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the import was stopped before the write went out")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
 /// What kind of list a source names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

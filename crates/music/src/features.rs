@@ -350,8 +350,15 @@ pub trait PlaylistImport: Send + Sync {
     /// in the playlist, else before the nearest of its `before` songs, else at the end. A song
     /// the playlist holds already keeps its place. A song that would take the playlist past
     /// [`limit`](Self::limit) is left out rather than failing the write, so the same write is
-    /// never sent again to fail the same way.
-    async fn place(&self, playlist_id: &str, songs: &[Placed]) -> Result<Placement>;
+    /// never sent again to fail the same way. `stop` is read before every request: once it is
+    /// set no further request goes out and the answer is [`crate::import::Stopped`], so the
+    /// playlist was left as this call found it. A request already out is let finish.
+    async fn place(
+        &self,
+        playlist_id: &str,
+        songs: &[Placed],
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Placement>;
 
     /// The most songs one playlist holds.
     fn limit(&self) -> usize;

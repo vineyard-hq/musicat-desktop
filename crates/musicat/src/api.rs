@@ -22,6 +22,7 @@ use music::features::{
     ManagedPlaylistCovers, OutsideInPlaylists, Placed, Placement, PlaybackSync, PlaylistManagement,
     PlaylistOrder, PlaylistPatch, Radio, ServerShares, SongFavorites, TrackClassification,
 };
+use music::import::Stopped;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Conflict, CoverOrigin, CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail,
@@ -1496,8 +1497,13 @@ impl music::features::PlaylistImport for AccountApi {
     }
 
     /// A write the listener's own edit beat to the playlist is read and made again, a few
-    /// times, before the conflict is handed back.
-    async fn place(&self, playlist_id: &str, songs: &[Placed]) -> Result<Placement> {
+    /// times, before the conflict is handed back. Stop is heard before every read and write.
+    async fn place(
+        &self,
+        playlist_id: &str,
+        songs: &[Placed],
+        stop: &AtomicBool,
+    ) -> Result<Placement> {
         let id = playlist_uuid(playlist_id)?;
         let wanted: Vec<(Row, &Placed)> = songs
             .iter()
@@ -1515,11 +1521,17 @@ impl music::features::PlaylistImport for AccountApi {
         let mut tries = 0;
         loop {
             tries += 1;
+            if stop.load(Ordering::Relaxed) {
+                return Err(Stopped.into());
+            }
             let sheet = self.sheet(id).await?;
             let (updated, placement) = placed(sheet.tracks, &wanted);
             let Some(updated) = updated else {
                 return Ok(placement);
             };
+            if stop.load(Ordering::Relaxed) {
+                return Err(Stopped.into());
+            }
             match self.replace_tracks(id, sheet.revision, &updated).await {
                 Ok(_) => return Ok(placement),
                 Err(error) if Conflict::of(&error) && tries < PLACE_TRIES => {

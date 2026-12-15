@@ -8,6 +8,7 @@ mod file;
 mod read;
 mod review;
 mod second_look;
+mod send;
 mod store;
 mod update;
 
@@ -55,8 +56,6 @@ const IN_FLIGHT: usize = 4;
 
 /// How often a job waiting on its matcher checks whether Stop was pressed.
 const TICK: Duration = Duration::from_millis(250);
-/// How long a running job has to end once Stop is pressed before it is ended without it.
-const STOP_GRACE: Duration = Duration::from_secs(2);
 /// How long a job's matcher may go without deciding a song before the job is put aside, its
 /// undecided songs left for review, so one import can never hold the queue for good. Longer
 /// than any wait a throttling service can ask for.
@@ -381,8 +380,6 @@ pub struct Imports {
     load_task: Option<Task<()>>,
     run_task: Option<Task<()>>,
     retry_task: Option<Task<()>>,
-    /// Ends the running job as stopped should its run not hear Stop in time.
-    stop_task: Option<Task<()>>,
     revisit_task: Option<Task<()>>,
     /// The saves of jobs nothing waits on, one after another in the order they were asked for.
     /// It outlives a sign-out, so a stop is never lost to one.
@@ -447,7 +444,6 @@ impl Imports {
             load_task: None,
             run_task: None,
             retry_task: None,
-            stop_task: None,
             revisit_task: None,
             keep_task: None,
             review: review::Review::default(),
@@ -882,31 +878,10 @@ impl Imports {
             return;
         };
         if index == 0 && self.run_task.is_some() {
+            // the run ends itself: nothing more goes out, a request already out is let finish
+            // and what it may have changed is read back, and only then does the next import
+            // start, so two imports never write at once
             self.stop.store(true, Ordering::Relaxed);
-            // a run that has not heard the stop by the end of its grace is dropped, and the job
-            // ends as stopped with what it reported written
-            let (stop, playlist) = (self.stop.clone(), playlist.clone());
-            self.stop_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(STOP_GRACE).await;
-                this.update(cx, |this, cx| {
-                    this.stop_task = None;
-                    if !Arc::ptr_eq(&this.stop, &stop) || this.run_task.is_none() {
-                        return;
-                    }
-                    log::warn!(
-                        "imports: the import did not stop within {STOP_GRACE:?}, so it ends"
-                    );
-                    this.run_task = None;
-                    if let Some(index) = this
-                        .jobs
-                        .iter()
-                        .position(|job| ItemId::provider(&job.playlist) == playlist)
-                    {
-                        this.end_stopped(index, cx);
-                    }
-                })
-                .ok();
-            }));
             return;
         }
         self.end_stopped(index, cx);
@@ -928,7 +903,6 @@ impl Imports {
             self.stop.store(true, Ordering::Relaxed);
             self.run_task = None;
             self.retry_task = None;
-            self.stop_task = None;
             self.waiting = false;
             self.retries = Retries::default();
         }
@@ -1130,7 +1104,6 @@ impl Imports {
         self.load_task = None;
         self.run_task = None;
         self.retry_task = None;
-        self.stop_task = None;
         self.revisit_task = None;
         self.review = review::Review::default();
         self.toasts.clear();
@@ -1671,8 +1644,9 @@ impl Writer {
             if settled && counts.wanted == 0 && counts.unresolved == 0 {
                 return Err(Halt::Fail(Failure::Empty));
             }
-            let (feature, id, name) = (run.feature.clone(), job.playlist.clone(), job.name.clone());
-            network(run, async move { feature.create_with_id(&id, &name).await }).await?;
+            if !self.create(job, run).await? {
+                return Ok(true);
+            }
             job.created = true;
             save_job(run, job).await?;
             this.update(cx, |this, cx| {
@@ -1680,6 +1654,9 @@ impl Writer {
                 this.changed(&job.playlist, true, cx);
             })
             .map_err(|_| Halt::Gone)?;
+            if run.stop.load(Ordering::Relaxed) {
+                return Ok(true);
+            }
         }
         if !self.reconciled {
             self.reconcile(job, run, entries).await?;
@@ -1708,13 +1685,35 @@ impl Writer {
             if !plan::due(ready.len(), self.writes, self.since.elapsed(), settled) {
                 return Ok(false);
             }
-            self.write(job, run, entries, ready).await?;
+            if self.write(job, run, entries, ready).await? {
+                return Ok(true);
+            }
             self.writes += 1;
             self.since = Instant::now();
             publish(job, entries, this, cx)?;
             let id = job.playlist.clone();
             this.update(cx, |this, cx| this.changed(&id, false, cx))
                 .map_err(|_| Halt::Gone)?;
+        }
+    }
+
+    /// Makes the job's playlist unless Stop was pressed first. Answers whether it is made. A
+    /// create whose answer was lost is read back, since it may have reached the account: a
+    /// playlist that is there is kept as made, and once Stop was pressed so is one the account
+    /// could not answer for, so a playlist this job may have made is never left unrecorded.
+    async fn create(&self, job: &Job, run: &Run) -> std::result::Result<bool, Halt> {
+        let (feature, id, name) = (run.feature.clone(), job.playlist.clone(), job.name.clone());
+        let halt = match network(run, send::create(feature, id, name, run.stop.clone())).await {
+            Ok(made) => return Ok(made),
+            Err(halt) => halt,
+        };
+        let (feature, id) = (run.feature.clone(), job.playlist.clone());
+        let made = run.io.spawn(send::made(feature, id)).await.ok().flatten();
+        let stopped = run.stop.load(Ordering::Relaxed);
+        match (made, stopped) {
+            (Some(true), _) | (None, true) => Ok(true),
+            (Some(false), true) => Ok(false),
+            (_, false) => Err(halt),
         }
     }
 
@@ -1754,14 +1753,15 @@ impl Writer {
     }
 
     /// Places the entries at `ready` beside their written neighbours, and keeps which of them
-    /// the account took.
+    /// the account took. Answers whether Stop ended the write. A write whose answer was lost
+    /// is read back, so the songs it put in count as written even when Stop ends the job now.
     async fn write(
         &mut self,
         job: &Job,
         run: &Run,
         entries: &mut [Entry],
         ready: Vec<usize>,
-    ) -> std::result::Result<(), Halt> {
+    ) -> std::result::Result<bool, Halt> {
         let mut placed_list: Vec<(u32, TrackId)> = entries
             .iter()
             .filter(|entry| entry.written)
@@ -1785,13 +1785,21 @@ impl Writer {
                 before: anchors.before,
             });
         }
-        let answered = {
-            let (feature, id) = (run.feature.clone(), job.playlist.clone());
-            network(run, async move {
-                let _held = crate::gate::hold(&[ItemId::provider(&id)]).await;
-                feature.place(&id, &batch).await
-            })
-            .await?
+        let (feature, id, stop) = (run.feature.clone(), job.playlist.clone(), run.stop.clone());
+        let answered = match network(run, send::place(feature, id, batch, stop)).await {
+            Ok(Some(answered)) => answered,
+            Ok(None) => return Ok(true),
+            Err(halt) => {
+                if let Err(unread) = self.reconcile(job, run, entries).await {
+                    log::warn!(
+                        "imports: cannot read back a write whose answer was lost: {unread:?}"
+                    );
+                }
+                return match run.stop.load(Ordering::Relaxed) {
+                    true => Ok(true),
+                    false => Err(halt),
+                };
+            }
         };
         let placed: HashSet<TrackId> = answered.placed.iter().map(|id| key(run, id)).collect();
         let no_room: HashSet<TrackId> = answered.no_room.iter().map(|id| key(run, id)).collect();
@@ -1811,7 +1819,8 @@ impl Writer {
             }
             changed.push(entry.clone());
         }
-        save_entries(run, job, &changed).await
+        save_entries(run, job, &changed).await?;
+        Ok(false)
     }
 }
 
@@ -1911,7 +1920,7 @@ async fn matching(
         let import = Import::new(catalog.as_ref(), memory, Policy::default());
         decider.decide(&import, wanted, IN_FLIGHT, sender).await
     });
-    // dropping the run, as a stop that outlasts its grace does, ends the matcher with it
+    // dropping the run, as a sign-out does, ends the matcher with it
     let _matcher = Aborting(matcher.abort_handle());
     let mut deferred: Option<Lookup> = None;
     // when the matcher last handed a song over
