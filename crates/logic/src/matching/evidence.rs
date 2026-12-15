@@ -146,7 +146,9 @@ pub struct Evidence {
     pub compilation: bool,
 }
 
-/// What is observed about `candidate` as a match for `source`.
+/// What is observed about `candidate` as a match for `source`, for a benchmark that looks at
+/// one piece of evidence on its own.
+#[cfg(any(test, feature = "bench"))]
 pub fn observe(source: &SourceRecording, candidate: &Candidate, policy: &Policy) -> Evidence {
     let source = Form::source(source);
     let found = Form::candidate(candidate, &source);

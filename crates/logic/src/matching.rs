@@ -14,14 +14,16 @@ mod ladder;
 mod memory;
 mod normalise;
 mod policy;
+#[cfg(any(test, feature = "bench"))]
 pub mod recorded;
 mod script;
 
 pub use catalog::{Candidate, Catalog, Endpoint, Lookup, Request, Upload};
 pub use decide::{Doubt, Outcome, decide};
+#[cfg(any(test, feature = "bench"))]
 pub use evidence::{
-    AlbumMatch, ArtistMatch, Evidence, ExplicitMatch, Featured, IsrcMatch, Length, TitleMatch,
-    VersionMatch, YearMatch, observe,
+    AlbumMatch, ArtistMatch, Evidence, ExplicitMatch, Featured, IsrcMatch, Length, QualifierMatch,
+    TitleMatch, VersionMatch, YearMatch, observe,
 };
 pub use ladder::{Import, Matched, Verdict, every_search};
 pub use memory::Memory;

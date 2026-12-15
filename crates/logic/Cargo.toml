@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The recorded-answers format and the evidence of one candidate, for the matching benchmark's
+# recorder in `crates/probe`. Production builds leave it off.
+bench = []
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
