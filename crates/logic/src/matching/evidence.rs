@@ -145,7 +145,13 @@ pub struct Evidence {
     pub length: Length,
     /// The two lengths, when both are known.
     pub lengths: Option<(Duration, Duration)>,
+    /// Whether the source's length came only from a catalog's text search, so it ranks but
+    /// proves nothing.
+    pub length_searched: bool,
     pub album: AlbumMatch,
+    /// Whether the source's album came only from a catalog's text search, held like
+    /// [`Evidence::length_searched`].
+    pub album_searched: bool,
     pub explicit: ExplicitMatch,
     /// Whether the candidate is as explicit as the source prefers: explicit for an explicit
     /// source or one that does not say, clean for a clean source.
@@ -236,7 +242,9 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
         featured: featured(source, found),
         length,
         lengths,
+        length_searched: source.searched_length,
         album,
+        album_searched: source.searched_album,
         explicit: explicit(source.explicit, found.explicit),
         explicit_preferred: match source.explicit {
             Explicit::No => found.explicit == Explicit::No,

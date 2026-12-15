@@ -1105,6 +1105,68 @@ mod tests {
         }
     }
 
+    /// The reviewer's case: a source with no length, a studio and a live take of one song, and
+    /// a text-search catalog hit that names only the live take's length. That length ranks the
+    /// candidates but is not the source's word, so the live take is never taken on its own.
+    #[test]
+    fn a_length_only_a_text_search_gave_never_decides_on_its_own() {
+        use music::import::enrich::{Catalog, Fact, How, Origin};
+        let take = |id: &str, seconds: u64, album: &str| {
+            let mut candidate = by(song(id, "One More Time"), "Artist", album);
+            candidate.track.duration = Duration::from_secs(seconds);
+            candidate
+        };
+        let catalog = Scripted {
+            songs: vec![
+                take("studio", 320, "Discovery"),
+                take("live", 230, "Alive 2007"),
+            ],
+            ..Scripted::default()
+        };
+        let mut source = recording("One More Time", "s1");
+        source.duration = None;
+        let import = import(&catalog, Memory::default());
+        let first = block_on(import.recording(&source));
+        match first.outcome() {
+            Some(Outcome::Ambiguous { doubts, .. }) => {
+                assert!(doubts.contains(&Doubt::UnknownLength), "{doubts:?}")
+            }
+            other => panic!("expected a proposal, got {other:?}"),
+        }
+        let searched = Origin::Catalog {
+            catalog: Catalog::Deezer,
+            how: How::Search,
+        };
+        let enriched = Enriched {
+            duration: Some(Fact {
+                value: Duration::from_secs(230),
+                from: searched,
+            }),
+            ..Enriched::default()
+        };
+        let again = block_on(import.again(&source, &enriched));
+        match again.outcome() {
+            Some(Outcome::Ambiguous { best, doubts, .. }) => {
+                assert_eq!(best.track.id, Some(TrackId::Provider("live".to_owned())));
+                assert!(doubts.contains(&Doubt::UnknownLength), "{doubts:?}");
+            }
+            other => panic!("a searched length decided on its own: {other:?}"),
+        }
+        // nor does an album only that search named
+        let enriched = Enriched {
+            album: Some(Fact {
+                value: "Alive 2007".to_owned(),
+                from: searched,
+            }),
+            ..enriched
+        };
+        let again = block_on(import.again(&source, &enriched));
+        assert!(
+            !matches!(again.outcome(), Some(Outcome::Confident { .. })),
+            "{again:?}"
+        );
+    }
+
     #[test]
     fn enrichment_never_replaces_what_the_source_said_nor_trusts_a_found_isrc() {
         use music::import::Isrc;

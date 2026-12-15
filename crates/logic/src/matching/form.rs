@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use music::import::enrich::{AliasKind, Enriched, Origin};
+use music::import::enrich::{AliasKind, Enriched, How, Origin};
 use music::import::{Explicit, Isrc, Role, SourceRecording};
 use music::{Version, text, version};
 
@@ -99,6 +99,12 @@ pub(crate) struct Form {
     /// written and in comparison form. An artist agreeing only by one of these is held to the
     /// same proof as one agreeing only once romanised. Empty for a candidate.
     pub aliases: Vec<(String, Name)>,
+    /// Whether [`Form::duration`] came only from a catalog's text-search hit, which may be
+    /// another take of the song: it ranks candidates but never clears a doubt on its own.
+    pub searched_length: bool,
+    /// Whether [`Form::album`] came only from a catalog's text-search hit, held like
+    /// [`Form::searched_length`].
+    pub searched_album: bool,
 }
 
 impl Form {
@@ -160,22 +166,34 @@ impl Form {
             album_text: album.map(str::to_owned),
             album_artist: source.album_artist.clone(),
             aliases: Vec::new(),
+            searched_length: false,
+            searched_album: false,
             title,
         }
     }
 
     /// Reads a source recording with what the catalogs added in `enriched`. The source's own
-    /// length, album and year stay; a catalog's fills only a gap. An ISRC only a catalog gave is
-    /// left out, since it was found by a text search and proves nothing on its own. The main
-    /// artist's other names become [`Form::aliases`].
+    /// length, album and year stay; a catalog's fills only a gap. A length or album only a text
+    /// search gave is marked as such, since the hit may be another take. An ISRC only a catalog
+    /// gave is left out, since it was found by a text search and proves nothing on its own. The
+    /// main artist's other names become [`Form::aliases`].
     pub fn enriched(source: &SourceRecording, enriched: &Enriched) -> Self {
         let mut form = Self::source(source);
-        if form.duration.is_none() {
-            form.duration = enriched
-                .duration
-                .as_ref()
-                .map(|fact| fact.value)
-                .filter(|length| !length.is_zero());
+        let searched = |from: Origin| {
+            matches!(
+                from,
+                Origin::Catalog {
+                    how: How::Search,
+                    ..
+                }
+            )
+        };
+        if form.duration.is_none()
+            && let Some(length) = &enriched.duration
+            && !length.value.is_zero()
+        {
+            form.duration = Some(length.value);
+            form.searched_length = searched(length.from);
         }
         if form.album.is_none()
             && let Some(album) = &enriched.album
@@ -184,6 +202,7 @@ impl Form {
             form.album = Some(album_key(&album.value));
             form.compilation = compilation(&album.value);
             form.album_text = Some(album.value.clone());
+            form.searched_album = searched(album.from);
         }
         form.year = form
             .year
@@ -292,6 +311,8 @@ impl Form {
                 .filter(|artist| !artist.is_empty())
                 .map(str::to_owned),
             aliases: Vec::new(),
+            searched_length: false,
+            searched_album: false,
             title,
         }
     }
