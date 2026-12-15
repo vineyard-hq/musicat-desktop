@@ -9,8 +9,8 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, ObjectFit, Pixels, Render, ScrollHandle,
-    SharedString, Window, div, img, px, relative,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, ObjectFit, Pixels, Render,
+    ScrollHandle, SharedString, Window, div, img, px, relative,
 };
 use i18n::t;
 use music::{SignIn, SignInProblem, SignInPrompt};
@@ -46,6 +46,9 @@ pub struct WelcomeView {
     signed_here: bool,
     /// The bar of the form's column, which scrolls on a window too short for it.
     scrollbar: Entity<Scrollbar>,
+    /// What the screen tracks as a whole, so the keyboard has a place in the window before the
+    /// first click and Tab walks on from there to the screen's buttons.
+    focus: FocusHandle,
 }
 
 impl WelcomeView {
@@ -77,12 +80,18 @@ impl WelcomeView {
             opened: None,
             others,
             signed_here: false,
+            focus: cx.focus_handle(),
             scrollbar: cx.new(|_| {
                 Scrollbar::new(ScrollHandle::new())
                     .watching(id)
                     .labelled("welcome-scroll")
             }),
         }
+    }
+
+    /// The keyboard's place on the screen while nothing on it is focused.
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     /// Whether a sign-in is under way, so another does not start while it runs.
@@ -211,7 +220,12 @@ impl Render for WelcomeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         if self.slug.is_none() {
-            return self.others.clone().into_any_element();
+            return div()
+                .id("welcome")
+                .size_full()
+                .track_focus(&self.focus)
+                .child(self.others.clone())
+                .into_any_element();
         }
         // on a narrow window the artwork steps aside and the form has the window alone
         let wide = Chrome::room(window, cx).fits(Room::Wide);
@@ -221,6 +235,7 @@ impl Render for WelcomeView {
         };
         div()
             .id("welcome")
+            .track_focus(&self.focus)
             .relative()
             .flex()
             .size_full()

@@ -724,12 +724,12 @@ impl Root {
         }
     }
 
-    /// Points the keyboard's fallback at the shell on show, or at nothing under the sign-in
-    /// screen. Without focus, every shortcut and every action a button dispatches stops at the
-    /// window's root and never reaches the handlers on this view.
+    /// Points the keyboard's fallback at the shell on show, or at the sign-in screen while it
+    /// stands in for the shell. Without focus, every shortcut and every action a button
+    /// dispatches stops at the window's root and never reaches the handlers on this view.
     fn follow_focus_fallback(&self, cx: &mut App) {
         let fallback = match (self.signing_in, &self.view) {
-            (true, _) => None,
+            (true, _) => Some(self.welcome.read(cx).focus_handle()),
             (false, RootView::Workspace) => Some(self.shells.workspace.read(cx).focus_handle()),
             (false, RootView::Fullscreen) => Some(self.shells.fullscreen.read(cx).focus_handle()),
         };
@@ -1602,6 +1602,13 @@ impl Render for Root {
             Chrome::publish(Pixels::ZERO, Pixels::ZERO, Pixels::ZERO, cx);
         }
         self.follow_focus_fallback(cx);
+        // A window that opens on the sign-in screen has nothing focused, and Tab reaches only
+        // what is focused or contains focus, so the screen takes the keyboard until a click
+        // puts it elsewhere.
+        if show_sign_in && window.focused(cx).is_none() {
+            let focus = self.welcome.read(cx).focus_handle();
+            focus.focus_after_frame(window, cx);
+        }
 
         match self.pending.take() {
             Some(Focus::Search | Focus::Results) if show_sign_in => {}
