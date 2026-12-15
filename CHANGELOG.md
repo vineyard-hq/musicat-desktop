@@ -156,6 +156,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Opening another album or playlist no longer keeps the filter text from the last one.
 - Song tables hide columns the songs shown leave empty, as while searching or filtering.
 - A restored queue shows right away when Musicat starts signed in, and comes back even if the first check of its songs fails.
+- Removing a played song from the queue keeps the queue where you scrolled it.
 - Songs of a restored queue, its history included, get their names once the connection comes back, and after you leave Listen together.
 - Resetting the queue while a song plays again no longer counts it as a second play.
 - Restarting partway through a long playlist keeps the whole queue, and turning shuffle off afterwards returns to the playlist's own order.
