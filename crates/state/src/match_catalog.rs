@@ -25,6 +25,9 @@ const BACKOFF: [Duration; 3] = [
 /// The longest wait a lookup sits through before trying again itself. A service that asks for
 /// longer has the lookup handed back, so the job waits and goes again under its own retries,
 /// which count towards setting it aside.
+/// The most song ids one lookup by id asks for at once, so Stop is heard between lookups of a
+/// long file rather than after all of them.
+const IDS_AT_ONCE: usize = 50;
 const LONGEST_WAIT: Duration = Duration::from_secs(5);
 /// How often a lookup waiting for its turn or its next try checks whether Stop was pressed.
 const TICK: Duration = Duration::from_millis(100);
@@ -197,22 +200,24 @@ impl Catalog for MatchCatalog {
             None => Vec::new(),
         };
         let mut tracks = Vec::new();
-        if !catalog.is_empty() {
-            tracks = Self::ask(&self.youtube, self.stop.as_deref(), || {
-                self.recordings.tracks(&catalog)
-            })
-            .await?;
-        }
-        if let Some(uploads) = &self.uploads
-            && !outside.is_empty()
-        {
-            let outside: Vec<&str> = outside.iter().map(String::as_str).collect();
+        for chunk in catalog.chunks(IDS_AT_ONCE) {
             tracks.extend(
-                Self::ask(&self.soundcloud, self.stop.as_deref(), || {
-                    uploads.uploads_by_id(&outside)
+                Self::ask(&self.youtube, self.stop.as_deref(), || {
+                    self.recordings.tracks(chunk)
                 })
                 .await?,
             );
+        }
+        if let Some(uploads) = &self.uploads {
+            let outside: Vec<&str> = outside.iter().map(String::as_str).collect();
+            for chunk in outside.chunks(IDS_AT_ONCE) {
+                tracks.extend(
+                    Self::ask(&self.soundcloud, self.stop.as_deref(), || {
+                        uploads.uploads_by_id(chunk)
+                    })
+                    .await?,
+                );
+            }
         }
         Ok(tracks)
     }
