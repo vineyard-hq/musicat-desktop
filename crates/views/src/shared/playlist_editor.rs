@@ -614,6 +614,7 @@ impl PlaylistEditor {
                 let (link, imports) = (link.clone(), imports.clone());
                 crate::shared::local::pick_path(
                     false,
+                    Some(t!("playlist-import-choose-prompt")),
                     "imports",
                     move |path, cx| {
                         // the file takes the place of any link typed before it

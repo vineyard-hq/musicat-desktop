@@ -183,6 +183,7 @@ playlist-import-label = Or import from a link or a file
 playlist-import-link-name = Playlist link
 playlist-import-clear-file = Remove file
 playlist-import-choose = Choose file
+playlist-import-choose-prompt = Choose a playlist file
 playlist-import-placeholder = Paste a playlist link
 playlist-import-sign-in = Sign in to import playlists
 playlist-import-offline = You're offline

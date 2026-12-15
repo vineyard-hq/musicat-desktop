@@ -127,7 +127,11 @@ impl RenderOnce for CandidateLine {
             .tooltip(tip)
             .name(name)
             .toggled(candidate.previewing)
-            .tint(cx.theme().muted_foreground)
+            // the song the preview holds stands out from the rest
+            .tint(match candidate.previewing {
+                true => cx.theme().primary,
+                false => cx.theme().muted_foreground,
+            })
             .disabled(disabled)
             .on_click(move |_, window, cx| preview(&track, window, cx))
         });
