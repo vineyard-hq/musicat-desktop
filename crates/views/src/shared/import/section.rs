@@ -5,12 +5,9 @@ use std::sync::Arc;
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{
-    App, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, StyleRefinement, Window, div,
-    relative,
-};
+use gpui::{App, Div, ElementId, FocusHandle, FontWeight, StyleRefinement, Window, div, relative};
 use i18n::t;
-use ui::{ActiveTheme as _, Button, Label, Room, Separator, Text};
+use ui::{ActiveTheme as _, Button, Label, NextField, PreviousField, Room, Separator, Text};
 
 use super::entry::{EntryId, ReviewEntry, ReviewHandlers};
 use super::reveal::KeepsInView as _;
@@ -40,6 +37,28 @@ pub struct ImportReview {
 /// row that takes its place once it is accepted or skipped.
 #[derive(Clone, Copy, Default)]
 struct Held(Option<(EntryId, usize)>);
+
+/// Where one step of Tab or Shift-Tab from inside the section landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landing {
+    /// On another control of the section.
+    Inside,
+    /// On the stop after the section's last control, which draws nothing.
+    Edge,
+    /// Somewhere outside the section, including a wrap round the window.
+    Outside,
+}
+
+/// What the section does once a step has landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settle {
+    /// The focus stays where it landed.
+    Stay,
+    /// The focus goes to the exit the page gave.
+    Exit,
+    /// The focus steps once more the same way, past the empty stop.
+    Beyond,
+}
 
 impl ImportReview {
     pub fn new(id: impl Into<ElementId>, entries: Rc<Vec<ReviewEntry>>) -> Self {
@@ -256,32 +275,39 @@ impl RenderOnce for ImportReview {
             .use_keyed_state(named("end"), cx, |_, cx| cx.focus_handle().tab_stop(true))
             .read(cx)
             .clone();
+        // Tab and Shift-Tab arrive as actions, since the review's key context binds them, so the
+        // section walks its controls here rather than on the key itself
         let walk = {
-            let end = end.clone();
-            move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
-                let stroke = &event.keystroke;
-                if stroke.key != "tab" || stroke.modifiers.control || stroke.modifiers.alt {
-                    return;
-                }
-                cx.stop_propagation();
-                let back = stroke.modifiers.shift;
-                match back {
+            let (end, heading_focus, rows_held) =
+                (end.clone(), heading_focus.clone(), rows_held.clone());
+            Rc::new(move |back: bool, window: &mut Window, cx: &mut App| {
+                let step = |window: &mut Window, cx: &mut App| match back {
                     true => window.focus_prev(cx),
                     false => window.focus_next(cx),
+                };
+                step(window, cx);
+                let landing = match end.is_focused(window) {
+                    true => Landing::Edge,
+                    false
+                        if heading_focus.contains_focused(window, cx)
+                            || rows_held.iter().any(|row| row.contains_focused(window, cx)) =>
+                    {
+                        Landing::Inside
+                    }
+                    false => Landing::Outside,
+                };
+                match settle(landing, exit.is_some()) {
+                    Settle::Stay => {}
+                    Settle::Exit => {
+                        if let Some(exit) = &exit {
+                            window.focus(exit, cx);
+                        }
+                    }
+                    Settle::Beyond => step(window, cx),
                 }
-                if !end.is_focused(window) {
-                    return;
-                }
-                match &exit {
-                    Some(exit) => window.focus(exit, cx),
-                    // with nowhere to go the stop is passed over
-                    None => match back {
-                        true => window.focus_prev(cx),
-                        false => window.focus_next(cx),
-                    },
-                }
-            }
+            })
         };
+        let walk_back = walk.clone();
 
         let mut section = base
             .id(id.clone())
@@ -289,7 +315,8 @@ impl RenderOnce for ImportReview {
             .flex_col()
             .gap_1()
             .min_w_0()
-            .on_key_down(walk)
+            .on_action(move |_: &NextField, window, cx| walk(false, window, cx))
+            .on_action(move |_: &PreviousField, window, cx| walk_back(true, window, cx))
             .child(heading)
             .children(explain)
             .children(gone)
@@ -309,6 +336,19 @@ impl RenderOnce for ImportReview {
             .child(div().track_focus(&end));
         section.style().refine(&overrides);
         section.into_any_element()
+    }
+}
+
+/// What follows a step of Tab or Shift-Tab: a step onto another control of the section stays,
+/// and a step that leaves the section, past its last control or before its first, goes to the
+/// page's exit, so the keyboard never sits on the empty stop or wraps back into the section.
+/// Without an exit, the empty stop is stepped past.
+fn settle(landing: Landing, exit: bool) -> Settle {
+    match (landing, exit) {
+        (Landing::Inside, _) => Settle::Stay,
+        (Landing::Edge | Landing::Outside, true) => Settle::Exit,
+        (Landing::Edge, false) => Settle::Beyond,
+        (Landing::Outside, false) => Settle::Stay,
     }
 }
 
@@ -336,4 +376,28 @@ fn hand_on(
         window.on_next_frame(move |window, cx| window.focus(&next, cx));
     }
     held.update(cx, |held, _| held.0 = now);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_between_controls_stays_in_the_section() {
+        assert_eq!(settle(Landing::Inside, true), Settle::Stay);
+        assert_eq!(settle(Landing::Inside, false), Settle::Stay);
+    }
+
+    #[test]
+    fn a_step_past_either_end_goes_to_the_exit() {
+        // past the last control Tab meets the empty stop, before the first Shift-Tab leaves
+        assert_eq!(settle(Landing::Edge, true), Settle::Exit);
+        assert_eq!(settle(Landing::Outside, true), Settle::Exit);
+    }
+
+    #[test]
+    fn without_an_exit_the_empty_stop_is_never_left_holding_the_focus() {
+        assert_eq!(settle(Landing::Edge, false), Settle::Beyond);
+        assert_eq!(settle(Landing::Outside, false), Settle::Stay);
+    }
 }
