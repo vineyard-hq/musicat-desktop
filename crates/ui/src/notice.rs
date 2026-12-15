@@ -5,6 +5,7 @@ use gpui::{
     div, px, svg,
 };
 
+use crate::announcement::Announced as _;
 use crate::metrics::Text;
 use crate::theme::ActiveTheme as _;
 
@@ -21,6 +22,8 @@ pub struct Notice {
     centered: bool,
     /// The id under which the notice reaches screen readers, which it does only once given one.
     spoken: Option<ElementId>,
+    /// Whether screen readers announce the notice as it appears and changes.
+    announced: bool,
 }
 
 impl Notice {
@@ -33,6 +36,7 @@ impl Notice {
             failed: false,
             centered: false,
             spoken: None,
+            announced: false,
         }
     }
 
@@ -55,6 +59,15 @@ impl Notice {
     /// message, under the element id `id`. Without it both are drawn but never read.
     pub fn spoken(mut self, id: impl Into<ElementId>) -> Self {
         self.spoken = Some(id.into());
+        self
+    }
+
+    /// Has screen readers announce the notice's title as it appears and whenever it changes,
+    /// under the element id `id`, with its message read out after it, for a problem that
+    /// answers what the listener just did in place of a toast.
+    pub fn announced(mut self, id: impl Into<ElementId>) -> Self {
+        self.spoken = Some(id.into());
+        self.announced = true;
         self
     }
 }
@@ -81,6 +94,7 @@ impl RenderOnce for Notice {
             failed,
             centered,
             spoken,
+            announced,
         } = self;
 
         let theme = *cx.theme();
@@ -130,14 +144,19 @@ impl RenderOnce for Notice {
             );
 
         notice.style().refine(&overrides);
-        match spoken {
-            Some(id) => notice
+        match (spoken, announced) {
+            (Some(id), true) => notice
+                .id(id)
+                .announced(title, false)
+                .aria_description(message)
+                .into_any_element(),
+            (Some(id), false) => notice
                 .id(id)
                 .role(Role::Group)
                 .aria_label(title)
                 .aria_description(message)
                 .into_any_element(),
-            None => notice.into_any_element(),
+            (None, _) => notice.into_any_element(),
         }
     }
 }

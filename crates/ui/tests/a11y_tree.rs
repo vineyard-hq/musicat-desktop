@@ -6,10 +6,11 @@
 //! exactly what the frame builder inspects before pushing a node. Add a case
 //! here with every new primitive so CI fails when a role or name goes missing.
 //!
-//! A full `TreeUpdate` dump is not possible here: `TestWindow::a11y_init` is a
-//! no-op, so the active flag never flips and `debug_a11y_tree_json` stays
-//! `None`. The `NO NODE` lines below are the silence: no role means no node,
-//! so a screen reader falls back to announcing the whole window.
+//! The test platform never reports a screen reader, so most cases snapshot the built element
+//! alone. The `NO NODE` lines below are the silence: no role means no node, so a screen reader
+//! falls back to announcing the whole window. A case that needs the nodes below a primitive's
+//! own draws it in a window with `Window::set_a11y_active_for_test` and reads the tree from
+//! `debug_a11y_tree_json`, as the drawn toast case does.
 //!
 //! Switch has no case on purpose: its render boxes the element into
 //! `AnyElement`/`AnimationElement` before returning, and neither forwards
@@ -28,8 +29,8 @@
 //! handles of a `RangeScrubber`, the window control and rail arrow buttons, and
 //! the sort state and focused row of a `Table`. `InfoCard`, `Fact`, `Notice`,
 //! `Vacancy` and `Kbd` return an `AnyElement` once `spoken` gives them an id,
-//! so they are manual passes too. The `Announcement` a `Toast` holds sits below the card's own
-//! node, so it is covered through `Announcement` itself.
+//! so they are manual passes too. The `Announcement` a `Toast` holds is covered both on its
+//! own and in a drawn toast.
 //! The Expand and Collapse a `Popover` face answers sit on that nested trigger too, so they are
 //! a manual pass, while a `Button` that opens something is covered below.
 //! `Scrollbar` draws as an entity of its own and returns an `AnyElement` as well, so its
@@ -39,8 +40,9 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
-    App, AppContext as _, Context, Element, InteractiveElement as _, IntoElement, Render,
-    RenderOnce, StatefulInteractiveElement as _, TestAppContext, Window,
+    App, AppContext as _, Context, Element, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, RenderOnce, StatefulInteractiveElement as _, Styled as _,
+    TestAppContext, Window,
     accesskit::{Action, Node, Role},
     div,
     prelude::FluentBuilder as _,
@@ -1406,5 +1408,107 @@ async fn disabled_button_reads_its_reason_as_description(cx: &mut TestAppContext
             .iter()
             .any(|line| line.contains("description=Some(\"Turn off repeat all first\")")),
         "a button turned off drops its reason, so why it is off goes unheard: {lines:?}"
+    );
+}
+
+/// A window drawing one toast that names what it saved and can open it, with an action and a
+/// dismiss button, the way the toast stack draws one.
+struct DrawnToast;
+
+impl Render for DrawnToast {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            Toast::new("saved", "Saved to Road trip")
+                .strong("Road trip")
+                .on_open(|_, _| {})
+                .action("Undo", |_, _, _| {})
+                .on_dismiss(|_, _, _| {}),
+        )
+    }
+}
+
+#[gpui::test]
+async fn drawn_toast_holds_one_live_label_beside_its_buttons(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_view, cx) = cx.add_window_view(|_, _| DrawnToast);
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a frame drawn with a screen reader connected sends its tree");
+    let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+    let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+    let aria = |key: &str| &nodes[key]["aria"];
+    let live = |key: &str| aria(key)["live"].as_str().unwrap_or("None");
+    let status = nodes
+        .keys()
+        .find(|key| aria(key)["role"] == "Status")
+        .unwrap_or_else(|| panic!("a drawn toast is no status: {json}"));
+    // every node below the card, however deep, with what it says
+    let mut below = Vec::new();
+    let mut open = vec![status.clone()];
+    while let Some(key) = open.pop() {
+        for child in nodes[&key]["children"].as_array().into_iter().flatten() {
+            let child = child.as_str().expect("children are keys").to_owned();
+            below.push(child.clone());
+            open.push(child);
+        }
+    }
+    let announcing = below
+        .iter()
+        .filter(|key| matches!(live(key), "Polite" | "Assertive"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(live(status), "None", "the card itself is live: {json}");
+    // one node is live, and it is the label that says the message as its value
+    assert_eq!(announcing.len(), 1, "{announcing:?} are live: {json}");
+    let said = aria(announcing[0]);
+    assert_eq!(said["role"], "Label", "{json}");
+    assert_eq!(said["value"], "Saved to Road trip", "{json}");
+    assert_eq!(said["live"], "Polite", "{json}");
+    assert!(said["label"].is_null(), "{json}");
+    // the name that opens the playlist stays a node of its own, but quiet
+    assert!(
+        below.iter().any(|key| {
+            *key != *announcing[0]
+                && aria(key)["role"] == "Label"
+                && aria(key)["value"] == "Saved to Road trip"
+                && live(key) == "Off"
+        }),
+        "the clickable name inside the message is missing or announces too: {json}"
+    );
+    // the buttons sit beside the label in the card, named and quiet
+    for name in ["Undo", "Dismiss"] {
+        assert!(
+            below.iter().any(|key| aria(key)["role"] == "Button"
+                && aria(key)["label"]
+                    .as_str()
+                    .is_some_and(|label| label.contains(name))
+                && !matches!(live(key), "Polite" | "Assertive")),
+            "the toast has no quiet {name} button: {json}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn quiet_announcement_reads_its_text_without_announcing_it(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Announcement::new("stand-in", "Importing · reading the list")
+            .quiet()
+            .render(window, cx)
+            .into_element();
+        snapshot("quiet", &element)
+    });
+    let lines = each_snapshot(&lines, "quiet");
+    // a stand-in for a line drawn elsewhere would say the same stage once more
+    assert!(
+        lines.iter().any(|line| line.starts_with("quiet:")
+            && line.contains("role=Label")
+            && line.contains("text=Some(\"Importing · reading the list\")")
+            && line.contains("live=None")),
+        "a quiet announcement is live or unreadable: {lines:?}"
     );
 }

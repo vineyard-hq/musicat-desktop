@@ -74,7 +74,7 @@ mod wallpaper;
 mod waves;
 mod window_drag;
 
-pub use announcement::Announcement;
+pub use announcement::{Announced, Announcement};
 pub use arrow_ring::ArrowRing;
 pub use artwork::{
     Artwork, Avatar, PREFETCH_REACH, Prefetch, artwork_usage, clear_artwork_cache, cover_palette,
