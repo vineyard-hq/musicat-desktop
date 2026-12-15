@@ -374,6 +374,7 @@ pub fn write_date(path: &Path, value: &str, keep_dates: bool) -> Result<()> {
 fn update(path: &Path, times: Option<FileTimes>, change: impl Fn(&mut Tag)) -> Result<()> {
     // a copy could be written where the file itself may not be, so the file has to allow it
     check_writable(path)?;
+    crate::watch::own_write(path);
     let draft = match identity(path)?.links > 1 {
         true => None,
         false => Draft::beside(path)?,
@@ -389,6 +390,7 @@ fn update(path: &Path, times: Option<FileTimes>, change: impl Fn(&mut Tag)) -> R
     };
     edit_in_place(&draft.path, &change)?;
     keep_times(&draft.path, path, times)?;
+    crate::watch::own_write(path);
     draft.replace().with_context(|| {
         format!(
             "cannot save the tags of {}: the edited copy could not take its place, so it is unchanged",

@@ -179,8 +179,14 @@ impl Account {
             }
         };
 
-        let claims = provider.claims(http, &tokens.access_token).await?;
-        let me = match api::me(http, &config.api, &tokens.access_token).await {
+        // Both answers are needed and neither depends on the other, so they are asked at once. A
+        // failed userinfo still wins over the API's answer, as when they were asked in turn.
+        let (claims, me) = tokio::join!(
+            provider.claims(http, &tokens.access_token),
+            api::me(http, &config.api, &tokens.access_token),
+        );
+        let claims = claims?;
+        let me = match me {
             Ok(me) => me,
             Err(error) if Problem::of(&error) == Some(Problem::Rejected) => {
                 log::info!("identity: the Musicat API no longer accepts the kept sign-in");

@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Use Listen together with a Musicat account to share playback and a queue, then return to your own queue when you leave.
+- Undo and redo typing in text fields with Ctrl+Z and Ctrl+Y or Ctrl+Shift+Z, or Cmd+Z and Cmd+Shift+Z on macOS.
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
@@ -63,9 +64,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Listens sent to ListenBrainz from a streaming service name the service and link to the song on it, and every listen carries the credited artists, the track and disc number and the MusicBrainz release group and track when they are known.
 - Opening an M3U or M3U8 playlist file plays the music files it lists, and dropping one on the queue queues them all. Sonora shows up in Open With for playlist files as well. Dropping a folder on the queue adds all the music files directly inside it.
 - Keep a file's date when editing its tags, so it holds its place.
+- The local library picks up music other apps add, rename, retag or delete in your music folders without a Refresh.
 
 ### Changed
 
+- Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
+- Musicat opens its window sooner, loading the Korean font after it appears.
+- YouTube Music playlists full of music videos show their first songs sooner instead of waiting for the whole page.
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
@@ -126,6 +131,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A streamed song now carries on after its connection drops for up to about 45 seconds instead of being skipped after 20.
 - Pausing while a song waits on a slow connection now pauses at once, and the song carries on from the same spot when you resume.
+- Password fields no longer copy or cut their text to the clipboard.
+- Lyrics, covers and Discord cover lookups no longer wait forever on a source that stops answering.
+- `sonora play <files>` starts Musicat with local files when it is not running, as `sonora <files>` does.
+- A local scan tells you when playlist or favorite songs point to music files that are missing.
+- SoundCloud asks again briefly when it is busy instead of failing at once.
 - Hide details on Discord now also keeps the title and artist out of the status name.
 - Adding a song back to a playlist right after removing it now keeps it, even when it comes back as a YouTube song or under a local file's old name.
 - A radio station keeps going through a short outage of the music video check instead of ending, and autoplay waits at most a few seconds for it.
