@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
-use music::lyrics_wire::{Event, ONLINE, Request, answers};
-use music::{LyricsHit, LyricsProvider, LyricsQuery, TrackKey};
+use music::lyrics_wire::{Event, ONLINE, RESPONSE_LIMIT, Request, SOURCES, answers};
+use music::{LyricsHit, LyricsProvider, LyricsQuery, Streamed, TrackKey};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::{NAME, SLUG};
@@ -58,11 +58,12 @@ impl OnlineLyrics {
 
     /// One response may carry several independent answers. Only a Done event confirms the
     /// lookup completed. A dropped connection must not cache a failure as an empty answer.
+    /// Returns whether the completed answer was a saved one the server marked stale.
     async fn receive(
         &self,
         query: &LyricsQuery,
         replies: UnboundedSender<(&'static str, Vec<LyricsHit>)>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         ensure!(!query.title.trim().is_empty(), "missing lyrics title");
         let client = self
             .http
@@ -81,8 +82,8 @@ impl OnlineLyrics {
         );
         let mut stream = Stream::default();
         while let Some(chunk) = response.chunk().await? {
-            if stream.push(&chunk, &replies)? {
-                return Ok(());
+            if let Some(stale) = stream.push(&chunk, &replies)? {
+                return Ok(stale);
             }
         }
         anyhow::bail!("incomplete lyrics stream")
@@ -109,9 +110,12 @@ impl LyricsProvider for OnlineLyrics {
         &self,
         query: &LyricsQuery,
         replies: UnboundedSender<(&'static str, Vec<LyricsHit>)>,
-    ) -> Result<Vec<LyricsHit>> {
-        self.receive(query, replies).await?;
-        Ok(Vec::new())
+    ) -> Result<Streamed> {
+        let stale = self.receive(query, replies).await?;
+        Ok(Streamed {
+            hits: Vec::new(),
+            stale,
+        })
     }
 }
 
@@ -119,37 +123,41 @@ impl LyricsProvider for OnlineLyrics {
 #[derive(Default)]
 struct Stream {
     line: Vec<u8>,
+    /// Bytes received so far, counted against [`RESPONSE_LIMIT`].
+    received: usize,
     seen: HashSet<&'static str>,
     /// A core source replied, or an optional one found sheets.
     answered: bool,
 }
 
 impl Stream {
-    /// Return true at the terminal event. Limit partial lines as well as complete ones.
+    /// Return `Some(stale)` at the terminal event, where `stale` holds only for a complete
+    /// answer in which every core source replied. Limit partial lines as well as complete ones,
+    /// and the whole response as well as each line.
     fn push(
         &mut self,
         bytes: &[u8],
         replies: &UnboundedSender<(&'static str, Vec<LyricsHit>)>,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         for part in bytes.split_inclusive(|b| *b == b'\n') {
-            ensure!(
-                self.line.len() + part.len() <= 8 * 1024 * 1024,
-                "oversize lyrics answer"
-            );
+            self.received = self.received.saturating_add(part.len());
+            ensure!(self.received <= RESPONSE_LIMIT, "oversize lyrics answer");
             self.line.extend_from_slice(part);
             if !part.ends_with(b"\n") {
                 continue;
             }
-            let event =
-                serde_json::from_slice::<Event>(&self.line).context("cannot parse lyrics event")?;
+            // The parser's message can quote the line, and the line can hold lyrics.
+            let event = serde_json::from_slice::<Event>(&self.line)
+                .map_err(|_| anyhow::anyhow!("cannot parse lyrics event"))?;
             self.line.clear();
-            // A newer worker may know sources this build cannot credit yet.
-            let Ok(reply) = event.into_reply() else {
-                continue;
-            };
-            let Some((source, hits)) = reply else {
+            if let Event::Done { stale } = event {
                 ensure!(self.answered, "no core lyrics source answered");
-                return Ok(true);
+                let complete = SOURCES.iter().all(|source| self.seen.contains(source));
+                return Ok(Some(stale && complete));
+            }
+            // A newer worker may know sources this build cannot credit yet.
+            let Ok(Some((source, hits))) = event.into_reply() else {
+                continue;
             };
             ensure!(self.seen.insert(source), "duplicate lyrics answer");
             // Empty trial replies neither complete the core lookup nor supply a sheet.
@@ -161,7 +169,7 @@ impl Stream {
                     .map_err(|_| anyhow::anyhow!("lyrics lookup cancelled"))?;
             }
         }
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -180,27 +188,28 @@ mod tests {
         let mut stream = Stream::default();
         let (tx, mut rx) = mpsc::unbounded_channel();
         assert!(
-            !stream
+            stream
                 .push(&line(Event::reply("Unrecognized", vec![])), &tx)
                 .unwrap()
+                .is_none()
         );
         let first = line(Event::reply("Kugou", vec![]));
         for byte in first {
-            assert!(!stream.push(&[byte], &tx).unwrap());
+            assert!(stream.push(&[byte], &tx).unwrap().is_none());
         }
         assert_eq!(rx.try_recv().unwrap().0, "Kugou");
-        let rest = [line(Event::reply("LrcLib", vec![])), line(Event::Done)].concat();
-        assert!(stream.push(&rest, &tx).unwrap());
+        let rest = [line(Event::reply("LrcLib", vec![])), line(Event::DONE)].concat();
+        assert_eq!(stream.push(&rest, &tx).unwrap(), Some(false));
         assert_eq!(rx.try_recv().unwrap().0, "LrcLib");
     }
 
     #[test]
     fn a_failed_lookup_is_distinct_from_an_empty_answer() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        assert!(Stream::default().push(&line(Event::Done), &tx).is_err());
+        assert!(Stream::default().push(&line(Event::DONE), &tx).is_err());
         let mut stream = Stream::default();
         let batch = line(Event::reply("Kugou", vec![]));
-        assert!(!stream.push(&batch, &tx).unwrap());
+        assert!(stream.push(&batch, &tx).unwrap().is_none());
         assert!(stream.push(&batch, &tx).is_err());
     }
 
@@ -223,7 +232,7 @@ mod tests {
         let batch = [
             line(Event::reply("QQ Music", vec![])),
             line(Event::reply("Kuwo", vec![])),
-            line(Event::Done),
+            line(Event::DONE),
         ]
         .concat();
         assert!(stream.push(&batch, &tx).is_err());
@@ -237,11 +246,74 @@ mod tests {
         let batch = [
             line(Event::reply("Kuwo", vec![])),
             line(Event::reply("QQ Music", vec![sheet("QQ Music")])),
-            line(Event::Done),
+            line(Event::DONE),
         ]
         .concat();
-        assert!(stream.push(&batch, &tx).unwrap());
+        assert_eq!(stream.push(&batch, &tx).unwrap(), Some(false));
         let found = rx.try_recv().unwrap();
         assert_eq!((found.0, found.1.len()), ("QQ Music", 1));
+    }
+
+    fn every_core_reply() -> Vec<u8> {
+        SOURCES
+            .iter()
+            .flat_map(|source| line(Event::reply(source, vec![])))
+            .collect()
+    }
+
+    #[test]
+    fn a_complete_stale_answer_says_so() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let batch = [every_core_reply(), line(Event::Done { stale: true })].concat();
+        assert_eq!(Stream::default().push(&batch, &tx).unwrap(), Some(true));
+        let mut sources = Vec::new();
+        while let Ok((source, _)) = rx.try_recv() {
+            sources.push(source);
+        }
+        assert_eq!(sources, SOURCES);
+    }
+
+    #[test]
+    fn a_partial_stale_answer_is_not_called_stale() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let batch = [
+            line(Event::reply("Kugou", vec![])),
+            line(Event::Done { stale: true }),
+        ]
+        .concat();
+        assert_eq!(Stream::default().push(&batch, &tx).unwrap(), Some(false));
+        assert_eq!(rx.try_recv().unwrap().0, "Kugou");
+    }
+
+    #[test]
+    fn an_old_server_end_reads_as_fresh() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let batch = [every_core_reply(), b"{\"type\":\"done\"}\n".to_vec()].concat();
+        assert_eq!(Stream::default().push(&batch, &tx).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn a_malformed_line_fails_without_quoting_it() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let error = Stream::default()
+            .push(b"{\"type\":\"done\",\"stale\":\"secret words\"}\n", &tx)
+            .unwrap_err();
+        assert!(!format!("{error:#}").contains("secret"));
+    }
+
+    #[test]
+    fn the_whole_response_is_bounded_but_earlier_replies_stay_delivered() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut stream = Stream::default();
+        assert!(
+            stream
+                .push(&line(Event::reply("Kugou", vec![])), &tx)
+                .unwrap()
+                .is_none()
+        );
+        let filler = vec![b' '; RESPONSE_LIMIT / 2];
+        assert!(stream.push(&filler, &tx).unwrap().is_none());
+        assert!(stream.push(&filler, &tx).is_err());
+        assert_eq!(rx.try_recv().unwrap().0, "Kugou");
     }
 }

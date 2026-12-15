@@ -1230,6 +1230,25 @@ fn automatic_advance_step<O: Clone + PartialEq>(
     }
 }
 
+/// The next playable song, including a repeat-all wrap. A pending deletion holds the
+/// selection until the check finishes, just as it holds automatic advance.
+fn following_in<O: Clone + PartialEq>(
+    order: &Order<O>,
+    repeat: Repeat,
+    ends_here: bool,
+    pending: impl Fn(&Track) -> bool,
+) -> Option<&Track> {
+    if ends_here {
+        return None;
+    }
+    let next = match repeat {
+        Repeat::One => None,
+        Repeat::All if order.ahead() == 0 => order.rewind_tracks().find(|track| track.playable),
+        _ => order.upcoming().find(|track| track.playable),
+    }?;
+    (!pending(next)).then_some(next)
+}
+
 /// The tracks given up on after failing to load: how many since launch and the last one.
 #[derive(Default)]
 struct GivenUp {
@@ -5000,28 +5019,34 @@ impl Playback {
     /// ahead and line it up: `None` when nothing follows, when it waits on a lookup or a deletion
     /// check, or when it cannot be reached now.
     fn following(&self, cx: &App) -> Option<Track> {
+        self.following_track(cx)
+            .filter(|track| track.id.as_ref().is_none_or(|id| self.can_preload(id, cx)))
+            .cloned()
+    }
+
+    /// Borrow the candidate before checking its availability, so a lyrics tick with a
+    /// lookup already in hand can skip scanning the queue for unresolved entries.
+    fn following_track<'a>(&self, cx: &'a App) -> Option<&'a Track> {
+        following_in(
+            self.queue.read(cx),
+            self.repeat,
+            self.sleep == Some(Sleep::EndOfTrack),
+            |track| self.is_track_pending(track),
+        )
+    }
+
+    /// Only resolved, reachable local queue entries are ready for audio or lyrics preloading.
+    pub(crate) fn can_preload(&self, id: &TrackId, cx: &App) -> bool {
         let queue = self.queue.read(cx);
-        let next = match self.repeat {
-            // nothing plays after the track a sleep request ends on
-            _ if self.sleep == Some(Sleep::EndOfTrack) => None,
-            Repeat::One => None,
-            // the end of the queue wraps to its first playable song, which `advance` rewinds to
-            Repeat::All if queue.ahead() == 0 => queue
-                .rewind_tracks()
-                .find(|track| track.playable)
-                .filter(|track| !self.is_track_pending(track)),
-            // the first playable one, which `advance` skips to, unless a deletion check holds it
-            _ => queue
-                .upcoming()
-                .find(|track| track.playable)
-                .filter(|track| !self.is_track_pending(track)),
-        }?;
-        if next.id.as_ref().is_some_and(|id| {
-            self.reason(id, cx).is_some() || queue.is_bare(id) || queue.heard_bare(id)
-        }) {
+        self.reason(id, cx).is_none() && !queue.is_bare(id) && !queue.heard_bare(id)
+    }
+
+    /// The local queue candidate for lyrics. Previews play alone.
+    pub(crate) fn lyrics_upcoming<'a>(&self, cx: &'a App) -> Option<&'a Track> {
+        if self.preview.is_some() {
             return None;
         }
-        Some(next.clone())
+        self.following_track(cx)
     }
 
     /// Takes back the track lined up to join the current one once it is no longer the one that
@@ -9010,7 +9035,7 @@ mod tests {
         QueuePick, QueuePosition, Refusal, Repeat, Sought, StartRejection, SwitchedOff,
         Unreachable, VOLUME_STEP, Warm, automatic_advance_step, begin_action, check_load_gate,
         check_ordered_start, check_start, collection_opener, deletion_owner_on_queue_empty,
-        deletion_owner_on_sign_in, deletion_owner_on_sign_out, drop_withheld, gain,
+        deletion_owner_on_sign_in, deletion_owner_on_sign_out, drop_withheld, following_in, gain,
         invalidate_playlist_reads, is_withheld, may_request, partition_dropped_songs,
         playlist_enqueue_stale, queue_pick, reloads_after_retune, reloads_without,
         request_pending_play, resolve_collection_source, seek_target, switched_off,
@@ -10861,5 +10886,55 @@ mod tests {
         assert_eq!((given_up.count, given_up.last.as_ref()), (2, Some(&song)));
         given_up.record(None);
         assert_eq!((given_up.count, given_up.last.as_ref()), (3, None));
+    }
+
+    #[test]
+    fn lyrics_and_audio_follow_the_next_playable_song_across_edits_and_repeats() {
+        let song = |name: &str, playable| Track {
+            id: Some(TrackId::Local(name.into())),
+            name: name.into(),
+            playable,
+            ..Track::default()
+        };
+        let next = |order: &Order<&str>, repeat| {
+            following_in(order, repeat, false, |_| false).map(|t| t.name.clone())
+        };
+        let mut order = Order::new(false);
+        order.start(
+            vec![
+                song("a", true),
+                song("x", false),
+                song("b", true),
+                song("c", true),
+            ],
+            0,
+            Some("album"),
+        );
+        assert_eq!(next(&order, Repeat::Off).as_deref(), Some("b"));
+        assert_eq!(next(&order, Repeat::One), None);
+        assert!(following_in(&order, Repeat::Off, true, |_| false).is_none());
+        assert!(following_in(&order, Repeat::Off, false, |t| t.name.as_str() == "b").is_none());
+
+        order.move_upcoming_to_gap(2, 0);
+        assert_eq!(next(&order, Repeat::All).as_deref(), Some("c"));
+        order.remove_upcoming(&[TrackId::Local("c".into())]);
+        assert_eq!(next(&order, Repeat::Off).as_deref(), Some("b"));
+
+        order.start(
+            vec![song("x", false), song("a", true), song("b", true)],
+            2,
+            Some("album"),
+        );
+        assert_eq!(next(&order, Repeat::Off), None);
+        assert_eq!(next(&order, Repeat::All).as_deref(), Some("a"));
+        assert!(following_in(&order, Repeat::All, false, |t| t.name.as_str() == "a").is_none());
+
+        order.start(
+            vec![song("a", true), song("b", true), song("x", false)],
+            1,
+            Some("album"),
+        );
+        assert_eq!(next(&order, Repeat::Off), None);
+        assert_eq!(next(&order, Repeat::All).as_deref(), Some("a"));
     }
 }

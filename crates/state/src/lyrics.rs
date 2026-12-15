@@ -30,6 +30,13 @@ const SAVE_DELAY: Duration = Duration::from_millis(800);
 const EXCELLENT_RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
 /// Revisit an instrumental sooner. Any newly found lyrics wait until the next play.
 const INSTRUMENTAL_RECHECK: Duration = Duration::from_secs(15 * 60);
+/// Leave a margin over the worker's minute cooldown for delivery and clock rounding.
+const STALE_RETRY: Duration = Duration::from_secs(75);
+/// Reuse a finished online prefetch for at most the worker's shortest lifetime, even
+/// for a fallback or a confirmed miss. A recheck never inherits this grace period.
+const PREFETCH_REUSE: Duration = Duration::from_secs(5 * 60);
+/// If the worker still has no fresh publication, avoid a search on every repeat.
+const STALE_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
 /// How long to wait before each recheck of a track whose sole source is still looking, while
 /// its lyrics are on screen. Musicat's queue runs every five minutes, so the waits reach a
@@ -66,6 +73,25 @@ struct Ahead {
     started: Instant,
     offer: Option<Offer>,
     task: Task<()>,
+}
+
+impl Ahead {
+    /// Transfer the whole lookup and its remaining budget. A changed recording under the
+    /// same id cancels the old lookup, while a skip to another id leaves it for the queue.
+    fn take_for(
+        slot: &mut Option<Self>,
+        id: &TrackId,
+        query: &LyricsQuery,
+        now: Instant,
+    ) -> (Option<Self>, Duration) {
+        let ahead = slot
+            .take_if(|ahead| ahead.id == *id)
+            .filter(|ahead| ahead.query.asks_same(query));
+        let elapsed = ahead
+            .as_ref()
+            .map_or(Duration::ZERO, |ahead| now.duration_since(ahead.started));
+        (ahead, PATIENCE.saturating_sub(elapsed))
+    }
 }
 
 pub struct Lyrics {
@@ -157,7 +183,13 @@ impl Lyrics {
             this.prefetch(cx);
         })
         .detach();
-        cx.observe(&queue, |this, _, cx| this.prefetch(cx)).detach();
+        cx.observe(&queue, |this, _, cx| {
+            // Advancing the queue can notify us before the playback observer. Give the
+            // new play first claim on its lookup before replacing it with the next one.
+            this.follow(cx);
+            this.prefetch(cx);
+        })
+        .detach();
         cx.subscribe(&session, |this, _, event, cx| {
             if !matches!(event, SessionEvent::LocalChanged) {
                 return;
@@ -185,6 +217,10 @@ impl Lyrics {
                 return;
             }
             this.enabled = on;
+            if (this.offline && !offline) || (!this.local_online && local_online) {
+                this.recent
+                    .retain(|(_, found)| !found.hits.is_empty() || !found.answered.is_empty());
+            }
             this.local_online = local_online;
             this.offline = offline;
             this.task = None;
@@ -269,7 +305,7 @@ impl Lyrics {
         &self,
         id: &TrackId,
         track: &Track,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> Task<Result<music::Lyrics, LyricsState>> {
         let query = self.query(track, id, cx);
         if self.following.as_ref() == Some(id)
@@ -284,47 +320,60 @@ impl Lyrics {
         }
 
         let scripts = scripts_of(self.settings.read(cx));
-        let (enabled, asked) = self.sources(id, cx);
         let cached = match self.recent.iter().find(|(held, _)| held == id) {
             Some((_, found)) => Task::ready(Some(found.clone())),
             None => self.stored(id, track, cx),
         };
         let io = self.io.clone();
 
-        cx.background_executor().spawn(async move {
+        let id = id.clone();
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
             let cached = cached.await.unwrap_or_default();
+            // Permission can change during the disk read. Choose and start the search
+            // on the foreground executor, in the same turn as the settings check.
+            let (enabled, asked) = this
+                .update(cx, |this, cx| this.sources(&id, cx))
+                .map_err(|_| LyricsState::Idle)?;
             let providers = cached.pending(asked, &query, &enabled, false, 0);
-            let mut hits = cached.held(&enabled);
-            let all_failed = match providers.is_empty() {
-                true => false,
-                false => {
-                    let (sender, mut incoming) = tokio::sync::mpsc::unbounded_channel();
-                    let search = query.clone();
-                    let worker = io.spawn(async move { gather(providers, search, sender).await });
-                    while let Some((_, found)) = incoming.recv().await {
-                        merge(&query, &mut hits, found);
+            let lookup = (!providers.is_empty()).then(|| {
+                let (sender, incoming) = tokio::sync::mpsc::unbounded_channel();
+                let search = query.clone();
+                let worker = io.spawn(async move { gather(providers, search, sender).await });
+                (worker, incoming)
+            });
+            background
+                .spawn(async move {
+                    let mut hits = cached.held(&enabled);
+                    let all_failed = match lookup {
+                        None => false,
+                        Some((worker, mut incoming)) => {
+                            while let Some((_, found)) = incoming.recv().await {
+                                merge(&query, &mut hits, found);
+                            }
+                            let gathered = join(worker)
+                                .await
+                                .map_err(|error| LyricsState::Failed(error.to_string()))?;
+                            // a source still looking has not failed, it has nothing yet
+                            gathered.answered.is_empty() && gathered.pending.is_empty()
+                        }
+                    };
+                    if all_failed {
+                        hits = cached.held(&enabled);
                     }
-                    let gathered = join(worker)
-                        .await
-                        .map_err(|error| LyricsState::Failed(error.to_string()))?;
-                    // a source still looking has not failed, it has nothing yet
-                    gathered.answered.is_empty() && gathered.pending.is_empty()
-                }
-            };
-            if all_failed {
-                hits = cached.held(&enabled);
-            }
 
-            let instrumental = lyrics::instrumental(&query, &hits);
-            let mut romanizer = Romanizer::new(scripts);
-            let ranked = rank(&query, hits, &mut romanizer);
-            let state = state_for(&ranked, instrumental);
-            if all_failed && state == LyricsState::Missing {
-                return Err(LyricsState::Failed(
-                    "all lyrics providers failed".to_owned(),
-                ));
-            }
-            ranked.into_iter().next().map(|hit| hit.lyrics).ok_or(state)
+                    let instrumental = lyrics::instrumental(&query, &hits);
+                    let mut romanizer = Romanizer::new(scripts);
+                    let ranked = rank(&query, hits, &mut romanizer);
+                    let state = state_for(&ranked, instrumental);
+                    if all_failed && state == LyricsState::Missing {
+                        return Err(LyricsState::Failed(
+                            "all lyrics providers failed".to_owned(),
+                        ));
+                    }
+                    ranked.into_iter().next().map(|hit| hit.lyrics).ok_or(state)
+                })
+                .await
         })
     }
 
@@ -515,18 +564,22 @@ impl Lyrics {
             let refresh = !found
                 .pending(self.sources(&id, cx).1, query, &shown, true, sheets::now())
                 .is_empty();
-            // A refresh publishes the held answer first. Only a prepared ranking can
-            // be shown separately without competing with the refresh for the same task.
             if refresh {
-                if !self.looking_ahead(&id)
+                self.load(id, track, query, cx);
+                // The lookup may still be ranking the held batch. Keep its task and
+                // any better offer already adopted, but don't delay a prepared sheet.
+                if !self.locked
                     && let Some(ready) = &found.shown
                     && ready.ranking.ranks_like(&self.ranking(query.clone()))
                 {
-                    self.put(ready, cx);
-                    self.task = Some(self.fetch(id, track, true, cx));
-                    return;
+                    self.lock(
+                        ready.hits.clone(),
+                        ready.instrumental,
+                        ready.ranking.scripts,
+                        cx,
+                    );
                 }
-                return self.load(id, track, query, cx);
+                return;
             }
             if self.looking_ahead(&id) {
                 self.ahead = None;
@@ -697,6 +750,7 @@ impl Lyrics {
                 }
                 this.due = true;
                 this.decide(cx);
+                this.prefetch(cx);
             })
             .ok();
         })
@@ -856,6 +910,8 @@ impl Lyrics {
                 hits: stored.hits,
                 answered: stored.answered,
                 checked: stored.checked,
+                stale: stored.stale,
+                prefetched: None,
                 stamp: 0,
                 shown: None,
             })
@@ -881,7 +937,10 @@ impl Lyrics {
     /// The providers a lookup for `id` may ask. The file's own lyrics are read only for a local
     /// file, and the services only when its metadata may go online.
     fn asked(&self, id: &TrackId, cx: &App) -> Vec<Arc<dyn LyricsProvider>> {
-        let online = self.online(id, cx);
+        if !self.settings.read(cx).lyrics_enabled() {
+            return Vec::new();
+        }
+        let online = self.online(id, cx) && !self.offline_now(cx);
         let reads_file = self.reads_file(id);
         let asked = self
             .providers
@@ -932,11 +991,12 @@ impl Lyrics {
     /// Sources whose cached sheets may be shown and sources this lookup may contact.
     fn sources(&self, id: &TrackId, cx: &App) -> (Vec<&'static str>, Vec<Arc<dyn LyricsProvider>>) {
         let enabled = self.shown_sources(self.track_key(id, cx).as_ref());
-        let mut asked = self.asked(id, cx);
-        if crate::Network::offline(cx) {
-            asked.retain(|provider| provider.name() == LOCAL);
-        }
-        (enabled, asked)
+        (enabled, self.asked(id, cx))
+    }
+
+    /// Check both sides of an offline transition before starting a request.
+    fn offline_now(&self, cx: &App) -> bool {
+        self.settings.read(cx).offline_mode() || crate::Network::offline(cx)
     }
 
     fn query(&self, track: &Track, id: &TrackId, cx: &App) -> LyricsQuery {
@@ -994,14 +1054,7 @@ impl Lyrics {
         self.hits.clear();
         self.state = LyricsState::Loading;
         self.locked = false;
-        let ahead = self
-            .ahead
-            .take_if(|ahead| ahead.id == id)
-            .filter(|ahead| ahead.query.asks_same(query));
-        let remaining = match &ahead {
-            Some(ahead) => PATIENCE.saturating_sub(ahead.started.elapsed()),
-            None => PATIENCE,
-        };
+        let (ahead, remaining) = Ahead::take_for(&mut self.ahead, &id, query, Instant::now());
         self.searched = Some(match &ahead {
             Some(ahead) => ahead.query.clone(),
             None => query.clone(),
@@ -1017,7 +1070,7 @@ impl Lyrics {
             return;
         }
         self.offer = None;
-        self.task = Some(self.fetch(id, track, true, cx));
+        self.task = Some(self.fetch(id, track, cx));
     }
 
     fn looking_ahead(&self, id: &TrackId) -> bool {
@@ -1025,20 +1078,63 @@ impl Lyrics {
     }
 
     fn prefetch(&mut self, cx: &mut Context<Self>) {
-        if !self.enabled || (self.task.is_some() && !self.locked) || self.ahead_settled(cx) {
+        if !self.enabled {
             return;
         }
-        let queue = self.playback.read(cx).shown_queue(cx);
-        let Some(track) = queue.track(QueuePosition::Upcoming(0), cx) else {
+        let playback = self.playback.read(cx);
+        let steered = playback.steered(cx);
+        let remote;
+        let next = match &steered {
+            Some(device) if device.state.repeat == Some(crate::Repeat::One) => None,
+            Some(_) => {
+                remote = playback
+                    .shown_queue(cx)
+                    .track(QueuePosition::Upcoming(0), cx);
+                remote.as_ref()
+            }
+            None => {
+                // The cursor can move before the engine takes up the selected track.
+                if let Some(ahead) = &self.ahead
+                    && self
+                        .queue
+                        .read(cx)
+                        .current()
+                        .and_then(|track| track.id.as_ref())
+                        == Some(&ahead.id)
+                {
+                    return;
+                }
+                playback.lyrics_upcoming(cx)
+            }
+        };
+        let Some((track, id)) = next
+            .and_then(|track| track.id.as_ref().map(|id| (track, id)))
+            .filter(|(_, id)| !id.is_station() && self.following.as_ref() != Some(*id))
+        else {
+            self.ahead = None;
             return;
         };
-        let Some(id) = track.id.clone().filter(|id| !id.is_station()) else {
-            return;
-        };
-        // Consecutive copies share the current lookup and its late cache updates.
-        if self.following.as_ref() == Some(&id) || self.looking_ahead(&id) {
+        if let Some(ahead) = &self.ahead
+            && ahead.id == *id
+            && asks(
+                &ahead.query,
+                track,
+                self.session.read(cx).track_slug(id),
+                id,
+            )
+        {
             return;
         }
+        self.ahead = None;
+        // Give the current song first use of the cold budget. A missing answer should
+        // not hold up the next song for an entire provider timeout.
+        if (self.task.is_some() && !self.locked && !self.due)
+            || self.ahead_settled(track, id, cx)
+            || (steered.is_none() && !playback.can_preload(id, cx))
+        {
+            return;
+        }
+        let (track, id) = (track.clone(), id.clone());
         // a track with a sole source is asked about only once its own lyrics are on screen
         if sole(&self.providers, self.track_key(&id, cx).as_ref()).is_some() {
             return;
@@ -1057,49 +1153,31 @@ impl Lyrics {
             id: id.clone(),
             started: Instant::now(),
             offer: None,
-            task: self.fetch(id, track, false, cx),
+            task: self.fetch(id, track, cx),
         });
     }
 
-    /// Checks the local queue for an upcoming track that still needs a lookup or ranking.
-    /// Steered queues return false so [`Self::prefetch`] can read their snapshots.
-    fn ahead_settled(&self, cx: &App) -> bool {
-        if self.playback.read(cx).steered(cx).is_some() {
-            return false;
-        }
-        let Some(track) = self.queue.read(cx).upcoming().next() else {
-            return true;
-        };
-        let Some(id) = track.id.as_ref().filter(|id| !id.is_station()) else {
-            return true;
-        };
-        self.looking_ahead(id)
-            || self.recent.iter().any(|(held, found)| {
-                id == held
-                    && (found
-                        .shown
-                        .as_ref()
-                        .is_some_and(|shown| self.ranks_now(&shown.ranking, track, held, cx))
-                        || self.reads_file(held)
-                        || self
-                            .preparing
-                            .iter()
-                            .any(|(at, stamp, _)| at == held && *stamp == found.stamp))
-            })
+    /// A held answer needs no more work once ranked for this recording and these settings.
+    fn ahead_settled(&self, track: &Track, id: &TrackId, cx: &App) -> bool {
+        self.recent.iter().any(|(held, found)| {
+            id == held
+                && (found
+                    .shown
+                    .as_ref()
+                    .is_some_and(|shown| self.ranks_now(&shown.ranking, track, held, cx))
+                    || self.reads_file(held)
+                    || self
+                        .preparing
+                        .iter()
+                        .any(|(at, stamp, _)| at == held && *stamp == found.stamp))
+        })
     }
 
     /// Looks in memory and on disk before asking providers for missing answers or fresh file
     /// tags. Ranks cached and incoming sheets together in the background as replies arrive and
-    /// offers each ranking for the screen. With `refresh`, a held answer short of the best kind
-    /// is asked about again, so the next play can show something better.
-    fn fetch(
-        &mut self,
-        id: TrackId,
-        track: Track,
-        refresh: bool,
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
-        let (enabled, asked) = self.sources(&id, cx);
+    /// offers each ranking for the screen. Playback can take over at any point and recheck
+    /// a held answer for the next play.
+    fn fetch(&mut self, id: TrackId, track: Track, cx: &mut Context<Self>) -> Task<()> {
         let key = self.key(&id, &track, cx);
         let remembered = self.recall(&id);
         let stored = remembered.is_none().then(|| self.stored(&id, &track, cx));
@@ -1108,38 +1186,53 @@ impl Lyrics {
         let only = sole(&self.providers, query.track.as_ref()).is_some();
         let ranking = Arc::new(self.ranking(query.clone()));
         let io = self.io.clone();
-        let now = sheets::now();
         cx.spawn(async move |this, cx| {
             let cached = match stored {
                 Some(stored) => stored.await,
                 None => remembered,
             };
-            let mut cached = cached;
-            if let Some(found) = cached.as_mut() {
-                let (held, id, query) = (found.clone(), id.clone(), query.clone());
-                // the copy shown below has to carry the stamp, so its ranking is kept with it
-                let stamp = this.update(cx, |this, cx| {
-                    let stamp = this.hold(id.clone(), held);
+            // Holding the answer and choosing the providers happen in one update, so playback
+            // adopting this lookup either comes before the choice and makes it a play's
+            // recheck, or comes after it and is caught when the lookup completes.
+            let Ok((mut plan, providers, cached)) = this.update(cx, |this, cx| {
+                let mut cached = cached;
+                if let Some(found) = cached.as_mut() {
+                    // the copy shown below has to carry the stamp, so its ranking is kept with it
+                    found.stamp = this.hold(id.clone(), found.clone());
                     // An answer read ahead of its song is ranked for the screen at once, so a
                     // skip to it finds it ready while a source is still being asked.
                     if this.following.as_ref() != Some(&id) {
                         this.prepare(&id, &query, cx);
                     }
-                    stamp
-                });
-                if let Ok(stamp) = stamp {
-                    found.stamp = stamp;
                 }
-            }
-            let cached = cached.unwrap_or_default();
-            let providers = cached.pending(asked, &query, &enabled, refresh, now);
+                let cached = cached.unwrap_or_default();
+                let refresh = this.adopted(&id);
+                let asked = this.sources(&id, cx).1;
+                let (plan, providers) = Plan::first(
+                    &cached,
+                    asked,
+                    &query,
+                    &ranking.enabled,
+                    refresh,
+                    sheets::now(),
+                );
+                (plan, providers, cached)
+            }) else {
+                return;
+            };
             if providers.is_empty() {
                 this.update(cx, |this, cx| match this.finished(&id) {
                     true => {
                         log::debug!("lyrics: showing the stored answer");
                         this.show(&id, &cached, &query, cx);
                     }
-                    false => this.prepare(&id, &query, cx),
+                    false => {
+                        // An offline miss must not open the database again on every tick.
+                        if !this.recalls(&id) {
+                            this.hold(id.clone(), cached);
+                        }
+                        this.prepare(&id, &query, cx);
+                    }
                 })
                 .ok();
                 return;
@@ -1147,111 +1240,184 @@ impl Lyrics {
 
             // Every held sheet goes in first, as if it had just arrived, and stays until its
             // source replies with something else, so a source that fails takes nothing away.
-            let held = cached.held(&enabled);
-            let (sender, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+            let held = cached.held(&ranking.enabled);
             // Check the current file's tags and sidecar before committing to a cached answer.
             let mut reading_file = providers.iter().any(|provider| provider.name() == LOCAL);
-            let cached_sheet = !held.is_empty();
-            if cached_sheet {
-                sender.send((None, held)).ok();
-            }
-            let worker = io.spawn(async move { gather(providers, query, sender).await });
+            let cached_sheet = cached.usable(&query, &ranking.enabled);
+            let mut held = Some(held).filter(|held| !held.is_empty());
+            let mut providers = providers;
+            // what the passes before this one gathered
+            let mut earlier: Option<Gathered> = None;
             let background = cx.background_executor().clone();
             let mut romanizer = Romanizer::new(ranking.scripts);
             let mut hits = Vec::new();
             let mut offer = Offer::new(ranking.scripts);
 
-            while let Some((from, found)) = incoming.recv().await {
-                // Ranking and romanizing what survives can take milliseconds, so it never runs
-                // on the main thread. The romanizer goes along, so a sheet seen in an earlier
-                // ranking is not romanized again.
-                if from == Some(LOCAL) {
-                    reading_file = false;
+            // One pass, and a second only for a lookup playback adopted after its first pass
+            // chose its providers. Both rank into the same hits and offers.
+            loop {
+                let (sender, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+                if let Some(held) = held.take() {
+                    sender.send((None, held)).ok();
                 }
-                let (order, quick) = (ranking.clone(), offer.quick);
-                (hits, romanizer, offer) = background
-                    .spawn(async move {
-                        let mut hits = hits;
-                        merge(&order.query, &mut hits, found);
-                        let instrumental = lyrics::instrumental(&order.query, &hits);
-                        let ranked = rank(&order.query, hits.clone(), &mut romanizer);
-                        let quick = quick
-                            || (!reading_file
-                                && ((cached_sheet && (!ranked.is_empty() || instrumental))
-                                    || ranked.iter().any(|hit| {
-                                        hit.source == LOCAL || lyrics::excellent(&order.query, hit)
-                                    })));
-                        let offer = Offer {
-                            ranked,
-                            instrumental,
-                            quick,
-                            reading_file,
-                            done: false,
-                            scripts: order.scripts,
-                        };
-                        (hits, romanizer, offer)
-                    })
-                    .await;
-                let offered = offer.clone();
-                this.update(cx, |this, cx| this.offered(&id, offered, cx))
-                    .ok();
-            }
+                let search = query.clone();
+                let worker = io.spawn(async move { gather(providers, search, sender).await });
 
-            let answered = join(worker).await;
-
-            this.update(cx, |this, cx| {
-                let current = this.finished(&id);
-                let done = Offer {
-                    done: true,
-                    ..offer
-                };
-                match answered {
-                    Ok(Gathered { answered, pending }) => {
-                        crate::Network::reached(cx);
-                        let replied = !answered.is_empty();
-                        let empty = done.ranked.is_empty() && !done.instrumental;
-                        let stamp = this.keep(id.clone(), key, cached, &hits, answered, cx);
-                        // everything held now, later answers included, is ranked for the next play
-                        if stamp.is_some() && !this.reads_file(&id) {
-                            this.prepare(&id, &ranking.query, cx);
-                        }
-                        if current {
-                            this.offered(&id, done, cx);
-                        }
-                        // A sole source still looking is asked again, and one that failed is a
-                        // failure rather than a track with no lyrics. Neither is kept as an
-                        // answer, so the next look asks again.
-                        if current && only && empty {
-                            match (pending.is_empty(), replied) {
-                                (false, _) => this.pend(id.clone(), track.clone(), cx),
-                                (true, false) => {
-                                    this.state = LyricsState::Failed(
-                                        "the lyrics source did not answer".to_owned(),
-                                    );
-                                    cx.notify();
-                                }
-                                (true, true) => {}
-                            }
-                        }
+                while let Some((from, found)) = incoming.recv().await {
+                    // Ranking and romanizing what survives can take milliseconds, so it never
+                    // runs on the main thread. The romanizer goes along, so a sheet seen in an
+                    // earlier ranking is not romanized again.
+                    if from == Some(LOCAL) {
+                        reading_file = false;
                     }
-                    Err(error) => {
+                    let (order, quick) = (ranking.clone(), offer.quick);
+                    (hits, romanizer, offer) = background
+                        .spawn(async move {
+                            let mut hits = hits;
+                            merge(&order.query, &mut hits, found);
+                            let instrumental = lyrics::instrumental(&order.query, &hits);
+                            let ranked = rank(&order.query, hits.clone(), &mut romanizer);
+                            let quick = quick
+                                || (!reading_file
+                                    && ((cached_sheet && (!ranked.is_empty() || instrumental))
+                                        || ranked.iter().any(|hit| {
+                                            hit.source == LOCAL
+                                                || lyrics::excellent(&order.query, hit)
+                                        })));
+                            let offer = Offer {
+                                ranked,
+                                instrumental,
+                                quick,
+                                reading_file,
+                                done: false,
+                                scripts: order.scripts,
+                            };
+                            (hits, romanizer, offer)
+                        })
+                        .await;
+                    let offered = offer.clone();
+                    this.update(cx, |this, cx| this.offered(&id, offered, cx))
+                        .ok();
+                }
+
+                let answered = match (earlier.take(), join(worker).await) {
+                    (Some(mut first), Ok(more)) => {
+                        absorb(&mut first, more);
+                        Ok(first)
+                    }
+                    (Some(first), Err(error)) => {
                         log::warn!(
-                            "lyrics: cannot look up track: {}",
+                            "lyrics: cannot recheck an adopted lookup: {}",
                             music::trouble::log_category(&error)
                         );
-                        let reason = crate::blamed(&error, cx);
-                        if current {
-                            this.offered(&id, done, cx);
-                            if !this.locked {
-                                this.state = LyricsState::Failed(reason);
-                                cx.notify();
+                        Ok(first)
+                    }
+                    (None, answered) => answered,
+                };
+
+                // The adoption check and the end of the lookup share one update, so playback
+                // cannot adopt it in between and miss its recheck.
+                let next = this.update(cx, |this, cx| {
+                    let answered = match answered {
+                        Ok(gathered) => {
+                            let asked = this.sources(&id, cx).1;
+                            let more = plan.more(
+                                this.adopted(&id),
+                                &cached,
+                                asked,
+                                &query,
+                                &ranking.enabled,
+                                sheets::now(),
+                            );
+                            if !more.is_empty() {
+                                log::debug!("lyrics: playback adopted a lookup ahead, rechecking");
+                                return Some((more, gathered));
+                            }
+                            Ok(gathered)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let current = this.finished(&id);
+                    let done = Offer {
+                        done: true,
+                        ..offer.clone()
+                    };
+                    match answered {
+                        Ok(gathered) => {
+                            if gathered
+                                .answered
+                                .iter()
+                                .any(|source| music::lyrics_wire::source(source).is_some())
+                            {
+                                crate::Network::reached(cx);
+                            }
+                            let replied = !gathered.answered.is_empty();
+                            let looking = !gathered.pending.is_empty();
+                            let empty = done.ranked.is_empty() && !done.instrumental;
+                            let mut saved = cached.clone();
+                            saved.prefetched = (!current
+                                && !gathered.stale
+                                && gathered.answered.contains(&ONLINE))
+                            .then(|| query.clone());
+                            let stamp =
+                                this.keep(id.clone(), key.clone(), saved, &hits, gathered, cx);
+                            // everything held now, later answers included, is ranked for the next
+                            // play
+                            if stamp.is_some() && !this.reads_file(&id) {
+                                this.prepare(&id, &ranking.query, cx);
+                            }
+                            if current {
+                                this.offered(&id, done, cx);
+                            }
+                            // A sole source still looking is asked again, and one that failed is a
+                            // failure rather than a track with no lyrics. Neither is kept as an
+                            // answer, so the next look asks again.
+                            if current && only && empty {
+                                match (looking, replied) {
+                                    (true, _) => this.pend(id.clone(), track.clone(), cx),
+                                    (false, false) => {
+                                        this.state = LyricsState::Failed(
+                                            "the lyrics source did not answer".to_owned(),
+                                        );
+                                        cx.notify();
+                                    }
+                                    (false, true) => {}
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "lyrics: cannot look up track: {}",
+                                music::trouble::log_category(&error)
+                            );
+                            let reason = crate::blamed(&error, cx);
+                            if current {
+                                this.offered(&id, done, cx);
+                                if !this.locked {
+                                    this.state = LyricsState::Failed(reason);
+                                    cx.notify();
+                                }
                             }
                         }
                     }
-                }
-            })
-            .ok();
+                    None
+                });
+                let Ok(Some((more, gathered))) = next else {
+                    return;
+                };
+                providers = more;
+                earlier = Some(gathered);
+            }
         })
+    }
+
+    /// Whether playback has taken over the lookup started ahead for `id`, or started it itself.
+    fn adopted(&self, id: &TrackId) -> bool {
+        adopted(
+            self.following.as_ref(),
+            self.ahead.as_ref().map(|ahead| &ahead.id),
+            id,
+        )
     }
 
     /// Stores the same merged batches used for display, preserving unasked and failed sources.
@@ -1262,28 +1428,25 @@ impl Lyrics {
         key: String,
         mut found: Found,
         hits: &[LyricsHit],
-        answered: Vec<&'static str>,
+        gathered: Gathered,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
         // A file's own lyrics are read again on every play, so they are never kept.
         if !self.online(&id, cx) {
+            // Remember the cache read, even a miss, so a private file does not start
+            // another tag read on every tick. Only an in-flight read transfers to play.
+            self.hold(id, found);
             return None;
         }
-        let answered: Vec<&'static str> =
-            answered.into_iter().filter(|name| *name != LOCAL).collect();
+        let answered: Vec<_> = gathered
+            .answered
+            .into_iter()
+            .filter(|name| *name != LOCAL)
+            .collect();
         if !answered.is_empty() {
-            // Only a reply from every core source counts as a check, so a partial one is asked
-            // again on the next play.
-            if answered.contains(&ONLINE) {
-                found.checked = sheets::now();
-            }
+            found.record_delivery(&answered, gathered.stale, sheets::now());
             found.shown = None;
             found.hits.retain(|hit| !answered.contains(&hit.source));
-            if answered.iter().any(|source| SOURCES.contains(source)) {
-                found
-                    .answered
-                    .retain(|source| *source != music::lyrics_wire::ONLINE);
-            }
             found.hits.extend(
                 hits.iter()
                     .filter(|hit| answered.contains(&hit.source))
@@ -1300,6 +1463,7 @@ impl Lyrics {
                     &found.hits,
                     &found.answered,
                     found.checked,
+                    found.stale,
                 ));
                 self.schedule_save(cx);
             }
@@ -1340,9 +1504,12 @@ fn same(left: &LyricsHit, right: &LyricsHit) -> bool {
 struct Found {
     hits: Vec<LyricsHit>,
     answered: Vec<&'static str>,
-    /// When Musicat Online last answered for every core source, in seconds since the epoch, or
-    /// zero when it never has.
+    /// Last complete online answer that wasn't marked stale, or zero if unknown.
     checked: u64,
+    /// A complete stale reply starts a short cooldown without certifying a new check.
+    stale: Option<sheets::Stale>,
+    /// The exact query answered online ahead of playback, held in memory only.
+    prefetched: Option<LyricsQuery>,
     /// Given when the answer is held in memory, so a ranking made ahead is only kept with the
     /// answer it was made from.
     stamp: u64,
@@ -1352,6 +1519,28 @@ struct Found {
 }
 
 impl Found {
+    /// Only a whole stream can establish freshness. A partial one invalidates earlier
+    /// coverage so the next play can retry without giving up its usable sheets.
+    fn record_delivery(&mut self, answered: &[&str], stale: bool, now: u64) {
+        if answered.contains(&ONLINE) {
+            if stale {
+                self.stale = Some(sheets::Stale {
+                    at: now,
+                    repeated: self.stale.is_some(),
+                });
+            } else {
+                self.checked = now;
+                self.stale = None;
+            }
+        } else if answered
+            .iter()
+            .any(|source| music::lyrics_wire::source(source).is_some())
+        {
+            self.answered.retain(|source| *source != ONLINE);
+            self.stale = None;
+        }
+    }
+
     /// Only playback rechecks complete excellent sheets and instrumentals. Other callers
     /// can use them immediately. Never add a provider that permissions excluded.
     fn pending(
@@ -1362,23 +1551,39 @@ impl Found {
         refresh: bool,
         now: u64,
     ) -> Vec<Arc<dyn LyricsProvider>> {
+        if self
+            .prefetched
+            .as_ref()
+            .is_some_and(|prior| prior.asks_same(query))
+            && self.answered.contains(&ONLINE)
+            && self.stale.is_none()
+            && now
+                .checked_sub(self.checked)
+                .is_some_and(|age| age < PREFETCH_REUSE.as_secs())
+        {
+            asked.retain(|provider| provider.name() != ONLINE);
+        }
         let held = self.held(enabled);
         let excellent = held.iter().any(|hit| lyrics::excellent(query, hit));
-        let enough = excellent
+        // A stale replay may have only a newer worker's unrecognized trial source.
+        let enough = self.stale.is_some()
+            || excellent
             || match refresh {
                 true => lyrics::instrumental(query, &held),
                 false => self.usable(query, enabled),
             };
         if enough {
-            let interval = match excellent {
-                true => EXCELLENT_RECHECK,
-                false => INSTRUMENTAL_RECHECK,
+            let (since, interval) = match self.stale {
+                Some(replay) if replay.repeated => (replay.at, STALE_BACKOFF),
+                Some(replay) => (replay.at, STALE_RETRY),
+                None if excellent => (self.checked, EXCELLENT_RECHECK),
+                None => (self.checked, INSTRUMENTAL_RECHECK),
             };
             let recheck = refresh
                 && (!self.answered.contains(&ONLINE)
-                    || self.checked == 0
+                    || since == 0
                     || now
-                        .checked_sub(self.checked)
+                        .checked_sub(since)
                         .is_none_or(|age| age >= interval.as_secs()));
             asked.retain(|provider| match provider.name() {
                 LOCAL => true,
@@ -1508,6 +1713,55 @@ impl Offer {
     }
 }
 
+/// The providers one lookup has asked, and whether it asked as a play does. A lookup started
+/// ahead asks only what any caller needs, so when playback adopts it after its providers were
+/// chosen it owes the play's recheck, which it makes once without asking anyone twice.
+struct Plan {
+    tried: Vec<&'static str>,
+    refreshed: bool,
+}
+
+impl Plan {
+    /// The providers asked first, chosen once the held answer is read: a play's recheck with
+    /// `refresh`, which a lookup ahead passes once playback has adopted it.
+    fn first(
+        cached: &Found,
+        asked: Vec<Arc<dyn LyricsProvider>>,
+        query: &LyricsQuery,
+        enabled: &[&str],
+        refresh: bool,
+        now: u64,
+    ) -> (Self, Vec<Arc<dyn LyricsProvider>>) {
+        let providers = cached.pending(asked, query, enabled, refresh, now);
+        let plan = Self {
+            tried: providers.iter().map(|provider| provider.name()).collect(),
+            refreshed: refresh,
+        };
+        (plan, providers)
+    }
+
+    /// The services a play's recheck asks that this lookup has not, once it is `adopted`, from
+    /// the providers `asked` under the permissions that hold now. The file was read in the
+    /// first pass, and nothing is asked more than once.
+    fn more(
+        &mut self,
+        adopted: bool,
+        cached: &Found,
+        asked: Vec<Arc<dyn LyricsProvider>>,
+        query: &LyricsQuery,
+        enabled: &[&str],
+        now: u64,
+    ) -> Vec<Arc<dyn LyricsProvider>> {
+        if self.refreshed || !adopted {
+            return Vec::new();
+        }
+        self.refreshed = true;
+        let mut more = cached.pending(asked, query, enabled, true, now);
+        more.retain(|provider| provider.name() != LOCAL && !self.tried.contains(&provider.name()));
+        more
+    }
+}
+
 /// The writing systems the listener reads romanized, none while romanization is off.
 fn scripts_of(settings: &AppSettings) -> Scripts {
     match settings.romanized_lyrics() {
@@ -1607,6 +1861,19 @@ fn state_for(hits: &[LyricsHit], instrumental: bool) -> LyricsState {
     }
 }
 
+/// Whether playback owns the lookup for `id`: it follows the track and no lookup ahead for it
+/// is still waiting to be adopted.
+fn adopted(following: Option<&TrackId>, ahead: Option<&TrackId>, id: &TrackId) -> bool {
+    following == Some(id) && ahead != Some(id)
+}
+
+/// Adds what a later pass of the same lookup gathered to what the earlier one did.
+fn absorb(gathered: &mut Gathered, more: Gathered) {
+    gathered.answered.extend(more.answered);
+    gathered.pending.extend(more.pending);
+    gathered.stale |= more.stale;
+}
+
 fn query_for(track: &Track, key: Option<TrackKey>) -> LyricsQuery {
     LyricsQuery {
         title: track.name.clone(),
@@ -1630,7 +1897,9 @@ mod tests {
         Lyrics as Sheet, LyricsHit, LyricsLane, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord,
     };
 
-    use super::{Found, Offer, Verdict, merge, reuses, same_song};
+    use super::{
+        Ahead, Found, Offer, PATIENCE, Plan, Verdict, absorb, adopted, merge, reuses, same_song,
+    };
 
     const NOW: u64 = 2_000_000_000;
     const HOUR: u64 = 60 * 60;
@@ -1787,6 +2056,46 @@ mod tests {
     }
 
     #[test]
+    fn handoff_keeps_the_prefix_and_spends_only_the_remaining_cold_budget() {
+        let id = music::TrackId::from("song");
+        let started = std::time::Instant::now();
+        let lookup = || {
+            Some(Ahead {
+                id: id.clone(),
+                query: timed_query(),
+                started,
+                offer: Some(offer(vec![timed_hit("Kugou", lined())], false, false)),
+                task: gpui::Task::ready(()),
+            })
+        };
+        for (elapsed, left) in [(500, 800), (1500, 0)] {
+            let mut ahead = lookup();
+            let now = started + Duration::from_millis(elapsed);
+            let (adopted, remaining) = Ahead::take_for(&mut ahead, &id, &timed_query(), now);
+            assert!(ahead.is_none());
+            assert_eq!(remaining, Duration::from_millis(left));
+            let prefix = adopted.unwrap().offer.unwrap();
+            assert_eq!(prefix.ranked[0].source, "Kugou");
+            assert_eq!(
+                prefix.verdict(remaining.is_zero()),
+                if left == 0 {
+                    Verdict::Show
+                } else {
+                    Verdict::Wait
+                }
+            );
+        }
+        let mut ahead = lookup();
+        let different = LyricsQuery {
+            title: "other take".into(),
+            ..timed_query()
+        };
+        let (discarded, remaining) = Ahead::take_for(&mut ahead, &id, &different, started);
+        assert!(discarded.is_none() && ahead.is_none());
+        assert_eq!(remaining, PATIENCE);
+    }
+
+    #[test]
     fn a_repeat_reuses_only_a_lookup_that_searched_for_its_length() {
         let started = LyricsQuery {
             duration: Duration::from_secs(180),
@@ -1938,6 +2247,58 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_prefetch_covers_the_same_play_even_for_a_fallback_or_miss() {
+        let query = timed_query();
+        for hits in [vec![timed_hit("Kugou", lined())], Vec::new()] {
+            let mut found = complete(hits, NOW);
+            found.prefetched = Some(query.clone());
+            let pending = |found: &Found, query: &LyricsQuery, now| {
+                names(found.pending(asked(), query, &enabled(), true, now))
+            };
+            let first = pending(&found, &query, NOW + 180);
+            assert!(first.contains(&LOCAL) && !first.contains(&ONLINE));
+            assert!(pending(&found, &query, NOW + 300).contains(&ONLINE));
+            let other = LyricsQuery {
+                title: "other take".into(),
+                ..query.clone()
+            };
+            assert!(pending(&found, &other, NOW + 1).contains(&ONLINE));
+            found.record_delivery(&["Kugou"], false, NOW + 1);
+            assert!(pending(&found, &query, NOW + 2).contains(&ONLINE));
+        }
+    }
+
+    #[test]
+    fn stale_delivery_retries_after_the_worker_cooldown_then_backs_off() {
+        for sheet in [
+            timed_hit("Kugou", worded()),
+            marker("Kugou"),
+            timed_hit("Kugou", lined()),
+        ] {
+            let mut found = complete(vec![sheet], NOW - 7 * HOUR);
+            let due = |found: &Found, refresh, now| {
+                names(found.pending(asked(), &timed_query(), &enabled(), refresh, now))
+                    .contains(&ONLINE)
+            };
+            found.record_delivery(&[ONLINE], true, NOW);
+            assert_eq!(found.checked, NOW - 7 * HOUR);
+            assert!(!due(&found, true, NOW + 74));
+            assert!(!due(&found, false, NOW + 75));
+            assert!(due(&found, true, NOW + 75));
+            assert!(due(&found, true, NOW - 1));
+            found.record_delivery(&[ONLINE], true, NOW + 75);
+            assert!(!due(&found, true, NOW + 150));
+            assert!(due(&found, true, NOW + 75 + 15 * 60));
+            assert_eq!(found.checked, NOW - 7 * HOUR);
+            found.record_delivery(&[ONLINE], false, NOW + HOUR);
+            assert_eq!((found.checked, found.stale), (NOW + HOUR, None));
+            // A trial result can arrive even if every core source fails.
+            found.record_delivery(&["Kuwo"], false, NOW + HOUR + 1);
+            assert!(due(&found, true, NOW + HOUR + 1));
+        }
+    }
+
+    #[test]
     fn an_instrumental_asks_musicat_online_again_after_a_quarter_hour() {
         let pending = |checked| {
             names(complete(vec![marker("Apple Music")], checked).pending(
@@ -2034,5 +2395,131 @@ mod tests {
         merge(&query, &mut hits, vec![timed_hit("Kugou", lined())]);
         assert!(!lyrics::instrumental(&query, &hits));
         assert!(hits[0].lyrics.synced());
+    }
+
+    /// A file whose tags cannot arrive until the test has promoted the lookup.
+    #[derive(Default)]
+    struct SlowFile {
+        reading: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl LyricsProvider for SlowFile {
+        fn name(&self) -> &'static str {
+            LOCAL
+        }
+
+        async fn search(&self, _: &LyricsQuery) -> anyhow::Result<Vec<LyricsHit>> {
+            self.reading.notify_one();
+            self.release.notified().await;
+            Ok(vec![timed_hit(LOCAL, lined())])
+        }
+    }
+
+    #[tokio::test]
+    async fn adopting_a_file_lookup_during_the_read_adds_only_the_overdue_recheck() {
+        use logic::lyrics::gather;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let id = music::TrackId::Local("file".into());
+        let query = timed_query();
+        for sheet in [timed_hit("Kugou", worded()), marker("Kugou")] {
+            let cached = complete(vec![sheet], NOW - 7 * HOUR);
+            let file = Arc::new(SlowFile::default());
+            let providers =
+                || -> Vec<Arc<dyn LyricsProvider>> { vec![file.clone(), Arc::new(Named(ONLINE))] };
+            let (mut plan, first) =
+                Plan::first(&cached, providers(), &query, &enabled(), false, NOW);
+            assert_eq!(names(first.clone()), [LOCAL]);
+            let (tx, mut incoming) = unbounded_channel();
+            let task = tokio::spawn(gather(first, query.clone(), tx));
+            file.reading.notified().await;
+            let promoted = adopted(Some(&id), None, &id);
+            file.release.notify_one();
+            let mut result = task.await.unwrap().unwrap();
+            let (from, hits) = incoming.recv().await.unwrap();
+            assert_eq!(from, Some(LOCAL));
+            assert_eq!(hits[0].source, LOCAL);
+
+            let more = plan.more(promoted, &cached, providers(), &query, &enabled(), NOW);
+            assert_eq!(names(more.clone()), [ONLINE]);
+            let (tx, mut replies) = unbounded_channel();
+            absorb(&mut result, gather(more, query.clone(), tx).await.unwrap());
+            assert_eq!(replies.recv().await.unwrap().0, Some(ONLINE));
+            assert!(replies.recv().await.is_none());
+            assert!(result.answered.contains(&LOCAL));
+            assert!(
+                plan.more(promoted, &cached, providers(), &query, &enabled(), NOW)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn adoption_during_disk_read_rechecks_once_and_a_skip_does_not() {
+        let cached = complete(vec![timed_hit("Kugou", worded())], NOW - 7 * HOUR);
+        let query = timed_query();
+        let id = music::TrackId::Local("file".into());
+        let playing = adopted(Some(&id), None, &id);
+        let (mut early, first) = Plan::first(&cached, asked(), &query, &enabled(), playing, NOW);
+        assert_eq!(names(first), [LOCAL, ONLINE]);
+        assert!(
+            early
+                .more(true, &cached, asked(), &query, &enabled(), NOW)
+                .is_empty()
+        );
+        let (mut ahead, first) = Plan::first(&cached, asked(), &query, &enabled(), false, NOW);
+        assert_eq!(names(first), [LOCAL]);
+        assert!(
+            ahead
+                .more(false, &cached, asked(), &query, &enabled(), NOW)
+                .is_empty()
+        );
+
+        // An attempted cold source counts even if it failed to answer.
+        let cold = Found::default();
+        let (mut ahead, first) = Plan::first(&cold, asked(), &query, &enabled(), false, NOW);
+        assert!(names(first).contains(&ONLINE));
+        assert!(
+            ahead
+                .more(true, &cold, asked(), &query, &enabled(), NOW)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_recheck_after_adoption_follows_the_permissions_that_hold_then() {
+        let stale = complete(vec![timed_hit("Apple Music", worded())], NOW - 7 * HOUR);
+        let query = timed_query();
+        let enabled = enabled();
+        let only_file = || vec![Arc::new(Named(LOCAL)) as Arc<dyn LyricsProvider>];
+        // went offline, or stopped letting the file's metadata go online, while it was read
+        let (mut plan, first) = Plan::first(&stale, asked(), &query, &enabled, false, NOW);
+        assert_eq!(names(first), [LOCAL]);
+        assert!(
+            plan.more(true, &stale, only_file(), &query, &enabled, NOW)
+                .is_empty()
+        );
+        // came back online while the file was read
+        let (mut plan, first) = Plan::first(&stale, only_file(), &query, &enabled, false, NOW);
+        assert_eq!(names(first), [LOCAL]);
+        assert_eq!(
+            names(plan.more(true, &stale, asked(), &query, &enabled, NOW)),
+            [ONLINE]
+        );
+    }
+
+    #[test]
+    fn only_a_followed_track_without_a_lookup_waiting_ahead_is_adopted() {
+        let (id, other) = (music::TrackId::from("track"), music::TrackId::from("next"));
+        // started for playback, or taken over from the lookup ahead
+        assert!(adopted(Some(&id), None, &id));
+        assert!(adopted(Some(&id), Some(&other), &id));
+        // still ahead, or left behind by a skip, which also drops its task
+        assert!(!adopted(Some(&other), Some(&id), &id));
+        assert!(!adopted(Some(&id), Some(&id), &id));
+        assert!(!adopted(Some(&other), None, &id));
+        assert!(!adopted(None, None, &id));
     }
 }

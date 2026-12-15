@@ -184,8 +184,23 @@ impl SongDetail {
         // a change of the radio's choices offers the songs those choices allow, and never lets
         // an answer read under the old ones land
         let settings = Musicat::global(cx).settings.clone();
-        cx.observe(&settings, |this: &mut Self, settings, cx| {
-            let rules = SimilarRules::of(settings.read(cx));
+        let mut local_online = settings.read(cx).lyrics_for_local_files();
+        let mut offline = settings.read(cx).offline_mode();
+        cx.observe(&settings, move |this: &mut Self, settings, cx| {
+            let settings = settings.read(cx);
+            let rules = SimilarRules::of(settings);
+            // An on-demand lookup owns a separate task from playback. Drop it too if
+            // permission is withdrawn while it is reading the cache or streaming.
+            let revoked = !settings.lyrics_enabled()
+                || (!offline && settings.offline_mode())
+                || (local_online
+                    && !settings.lyrics_for_local_files()
+                    && this.id.as_ref().is_some_and(TrackId::is_local));
+            local_online = settings.lyrics_for_local_files();
+            offline = settings.offline_mode();
+            if revoked {
+                this.cancel_lyrics(cx);
+            }
             if this.page.is_some() && this.similar_rules.is_some_and(|read| read != rules) {
                 this.similar = Rc::default();
                 match this.gate.shown {
@@ -283,7 +298,10 @@ impl SongDetail {
         let (Some(id), Some(track)) = (self.id(), self.track()) else {
             return;
         };
-        let lookup = musicat.lyrics.read(cx).for_song(id, track, cx);
+        let lookup = musicat
+            .lyrics
+            .clone()
+            .update(cx, |lyrics, cx| lyrics.for_song(id, track, cx));
         self.lyrics_task = Some(cx.spawn(async move |this, cx| {
             let result = lookup.await;
             this.update(cx, |this, cx| {

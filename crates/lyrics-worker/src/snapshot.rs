@@ -20,7 +20,8 @@ const EXCELLENT: Duration = Duration::from_secs(24 * 60 * 60);
 const USABLE: Duration = Duration::from_secs(60 * 60);
 
 /// One complete lookup ready to serve: every core reply, any optional replies, and the closing
-/// `Done`, as one canonical NDJSON body within the relay budget.
+/// fresh `Done`, as one canonical NDJSON body. A new body leaves room to swap that line for the
+/// stale one within the relay budget.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub body: Bytes,
@@ -31,7 +32,9 @@ pub struct Snapshot {
 impl Snapshot {
     /// The snapshot of a finished lookup from its reply `lines`, one NDJSON `Reply` each with its
     /// newline and no `Done`, or `None` unless every core source answered exactly once, every
-    /// source is known, every line is well formed and the whole body fits the relay budget.
+    /// source is known, every line is well formed and the replies fit the relay budget beside
+    /// the longest closing line.
+    #[cfg(test)]
     pub fn build(query: &LyricsQuery, lines: &[Bytes]) -> Option<Self> {
         Self::refresh(query, lines, None)
     }
@@ -39,6 +42,17 @@ impl Snapshot {
     /// Only missing optional replies can come from the last publication. An explicit empty
     /// reply counts as an answer and a missing core reply always makes the refresh incomplete.
     pub fn refresh(query: &LyricsQuery, lines: &[Bytes], old: Option<&Self>) -> Option<Self> {
+        Self::assemble(query, lines, old, RESPONSE_LIMIT - reserve())
+    }
+
+    /// The snapshot of `lines` whose replies, including any carried forward from `old`, take
+    /// at most `budget` bytes.
+    fn assemble(
+        query: &LyricsQuery,
+        lines: &[Bytes],
+        old: Option<&Self>,
+        budget: usize,
+    ) -> Option<Self> {
         let mut replies: Vec<(&'static str, Bytes)> = Vec::with_capacity(lines.len());
         let mut hits: Vec<LyricsHit> = Vec::new();
         let mut seen = HashSet::new();
@@ -57,18 +71,14 @@ impl Snapshot {
         }
 
         let done = done();
-        let mut size = replies
-            .iter()
-            .map(|(_, line)| line.len())
-            .sum::<usize>()
-            .checked_add(done.len())?;
-        if size > RESPONSE_LIMIT {
+        let mut size = replies.iter().map(|(_, line)| line.len()).sum::<usize>();
+        if size > budget {
             return None;
         }
 
         if let Some(old) = old {
             for (source, line) in &old.trials {
-                if seen.contains(source) || line.len() > RESPONSE_LIMIT - size {
+                if seen.contains(source) || line.len() > budget - size {
                     continue;
                 }
                 let event: Event = serde_json::from_slice(line).ok()?;
@@ -84,7 +94,7 @@ impl Snapshot {
         };
         replies.sort_by_key(|(source, _)| (Some(*source) != winner, order(source)));
 
-        let mut body = Vec::with_capacity(size);
+        let mut body = Vec::with_capacity(size + done.len());
         for (_, line) in &replies {
             body.extend_from_slice(line);
         }
@@ -100,7 +110,9 @@ impl Snapshot {
     }
 
     /// Re-evaluate a complete stored body with today's ranking. The winning source may
-    /// have changed since the original publication.
+    /// have changed since the original publication. A body stored before the stale marker
+    /// existed may fill the whole relay budget and is still read, so a refresh keeps comparing
+    /// against it.
     pub fn read(query: &LyricsQuery, body: Bytes) -> Option<Self> {
         if body.len() > RESPONSE_LIMIT {
             return None;
@@ -117,7 +129,7 @@ impl Snapshot {
             lines.push(body.slice(start..end));
             start = end;
         }
-        Self::build(query, &lines)
+        Self::assemble(query, &lines, None, replies)
     }
 
     /// Whether this newer snapshot may take the place of `held`. A refresh never trades a sheet
@@ -155,9 +167,32 @@ fn framed(line: &[u8]) -> Option<&[u8]> {
     (!json.is_empty() && !json.contains(&b'\n')).then_some(json)
 }
 
-/// The closing line, written exactly as the server writes it.
+/// The fresh closing line, written exactly as the server writes it and as old clients read it.
 pub fn done() -> Bytes {
-    server::line(&Event::Done, RESPONSE_LIMIT).expect("the closing event fits")
+    server::line(&Event::DONE, RESPONSE_LIMIT).expect("the closing event fits")
+}
+
+/// The closing line of a replay of a stored answer that is being looked up again.
+pub fn stale() -> Bytes {
+    server::line(&Event::Done { stale: true }, RESPONSE_LIMIT).expect("the closing event fits")
+}
+
+/// The bytes every response keeps free for its closing line, whichever one it ends with.
+pub fn reserve() -> usize {
+    stale().len()
+}
+
+/// A stale replay of a stored `body`: its replies, shared rather than copied, then the stale
+/// closing line. `None` when the body does not end in the fresh closing line or was stored
+/// before the reservation and leaves no room for the longer line.
+pub fn replay(body: &Bytes) -> Option<[Bytes; 2]> {
+    let done = done();
+    let stale = stale();
+    let replies = body.len().checked_sub(done.len())?;
+    if body[replies..] != done[..] || replies + stale.len() > RESPONSE_LIMIT {
+        return None;
+    }
+    Some([body.slice(..replies), stale])
 }
 
 /// Where a source's reply goes after the winner's: core sources in their listed order, then
@@ -171,7 +206,7 @@ fn order(source: &str) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use music::{Lyrics, LyricsLine, LyricsWord, Voice};
 
     use super::*;
@@ -285,6 +320,72 @@ mod tests {
 
     fn snapshot(found: Vec<LyricsHit>) -> Snapshot {
         Snapshot::build(&query(), &lookup(found)).unwrap()
+    }
+
+    /// A reply line from `source` of exactly `size` bytes, newline included.
+    pub(crate) fn padded(source: &'static str, size: usize) -> Bytes {
+        let reply = |length| {
+            let hit = LyricsHit {
+                source,
+                title: "x".repeat(length),
+                ..Default::default()
+            };
+            server::line(&Event::reply(source, vec![hit]), RESPONSE_LIMIT).unwrap()
+        };
+        let line = reply(size - reply(0).len());
+        assert_eq!(line.len(), size);
+        line
+    }
+
+    /// Every core source answering, the first with a reply padded so the replies take `size`.
+    fn filled(size: usize) -> Vec<Bytes> {
+        let mut lines = lookup(Vec::new());
+        let rest = lines[1..].iter().map(|line| line.len()).sum::<usize>();
+        lines[0] = padded(SOURCES[0], size - rest);
+        lines
+    }
+
+    #[test]
+    fn a_new_snapshot_leaves_room_to_replay_it_as_stale() {
+        let query = query();
+        let grow = stale().len() - done().len();
+        let largest = Snapshot::build(&query, &filled(RESPONSE_LIMIT - reserve())).unwrap();
+        assert_eq!(largest.body.len() + grow, RESPONSE_LIMIT);
+        let [replies, close] = replay(&largest.body).unwrap();
+        assert_eq!(close, stale());
+        assert_eq!(replies.len() + close.len(), RESPONSE_LIMIT);
+        assert_eq!(replies.as_ptr(), largest.body.as_ptr());
+        assert!(Snapshot::build(&query, &filled(RESPONSE_LIMIT - reserve() + 1)).is_none());
+
+        let mut legacy = filled(RESPONSE_LIMIT - done().len()).concat();
+        legacy.extend_from_slice(&done());
+        let legacy = Bytes::from(legacy);
+        assert_eq!(legacy.len(), RESPONSE_LIMIT);
+        assert_eq!(Snapshot::read(&query, legacy.clone()).unwrap().body, legacy);
+        assert!(replay(&legacy).is_none());
+
+        let mut unclosed = largest.body.to_vec();
+        unclosed.truncate(largest.body.len() - done().len());
+        unclosed.extend_from_slice(&stale());
+        assert!(replay(&Bytes::from(unclosed)).is_none());
+    }
+
+    #[test]
+    fn a_kept_trial_never_takes_the_room_of_the_stale_close() {
+        let trial = line("Kuwo", vec![synced("Kuwo")]);
+        let mut original = lookup(Vec::new());
+        original.push(trial.clone());
+        let old = Snapshot::build(&query(), &original).unwrap();
+        let room = RESPONSE_LIMIT - reserve();
+
+        let crowded = filled(room - trial.len() + 1);
+        let next = Snapshot::refresh(&query(), &crowded, Some(&old)).unwrap();
+        assert_eq!(next.body, Snapshot::build(&query(), &crowded).unwrap().body);
+
+        let fits = filled(room - trial.len());
+        let next = Snapshot::refresh(&query(), &fits, Some(&old)).unwrap();
+        assert_eq!(next.body.len() + reserve() - done().len(), RESPONSE_LIMIT);
+        assert!(replay(&next.body).is_some());
     }
 
     #[test]

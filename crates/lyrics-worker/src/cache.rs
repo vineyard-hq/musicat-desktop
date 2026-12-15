@@ -76,7 +76,9 @@ impl Cache {
     }
 
     /// A stale miss cannot help this play. Stream the new search just as for a cold lookup.
-    /// For a stale sheet, close the response before starting any background work.
+    /// For a stale sheet, close the response with the stale `Done` before starting any
+    /// background work, whether or not a refresh follows. A sheet stored before the stale
+    /// marker existed and too large to carry it is looked up live instead.
     async fn answer(self, key: Key, query: LyricsQuery, out: Output) {
         let held = match &self.store {
             Some(store) => match tokio::time::timeout(READ_LIMIT, store.get(key)).await {
@@ -93,11 +95,19 @@ impl Cache {
             let fresh = now().checked_sub(entry.checked as u64).is_some_and(|age| {
                 age < entry.fresh_for.map(u64::from).unwrap_or(SHORTEST.as_secs())
             });
-            if fresh || entry.fresh_for.is_some() {
+            if fresh {
                 out.finish(entry.body.clone());
-                if fresh {
-                    return;
-                }
+                return;
+            }
+            let replay = entry
+                .fresh_for
+                .and_then(|_| crate::snapshot::replay(&entry.body));
+            if entry.fresh_for.is_some() && replay.is_none() {
+                log::debug!("lyrics-worker: a stale sheet has no room for its marker");
+            }
+            if let Some([replies, stale]) = replay {
+                out.send(replies);
+                out.finish(stale);
                 let Ok(slot) = self.refreshes.try_acquire() else {
                     return;
                 };
@@ -109,7 +119,7 @@ impl Cache {
         }
 
         let done = crate::snapshot::done();
-        let replies = server::replies(self.sources.lookup(query.clone()), &done);
+        let replies = server::replies(self.sources.lookup(query.clone()));
         tokio::pin!(replies);
         let mut lines = Vec::new();
         while let Some(line) = replies.next().await {
@@ -183,6 +193,7 @@ mod tests {
 
     use super::*;
     use crate::lookup::{Schedule, Source};
+    use crate::snapshot::{done, replay, stale};
 
     fn query() -> LyricsQuery {
         LyricsQuery {
@@ -285,6 +296,32 @@ mod tests {
         )
     }
 
+    /// What a reader of a stale `body` receives: its replies, then the stale close.
+    fn stale_replay(body: &Bytes) -> Vec<Bytes> {
+        replay(body).unwrap().to_vec()
+    }
+
+    /// The complete stored body of every core source answering, the first with `text`.
+    fn sheet(text: &str) -> Bytes {
+        let lines: Vec<_> = SOURCES
+            .iter()
+            .map(|&name| {
+                let hits = match name == SOURCES[0] {
+                    true => vec![LyricsHit {
+                        source: name,
+                        title: query().title,
+                        artist: query().artist,
+                        lyrics: lyrics::plain(text),
+                        ..Default::default()
+                    }],
+                    false => vec![],
+                };
+                server::line(&Event::reply(name, hits), RESPONSE_LIMIT).unwrap()
+            })
+            .collect();
+        Snapshot::build(&query(), &lines).unwrap().body
+    }
+
     /// Await publication without keeping a subscriber alive.
     async fn settled(cache: &Cache) {
         timeout(Duration::from_secs(5), async {
@@ -308,6 +345,7 @@ mod tests {
         let mut live = vec![early];
         live.extend(first.collect::<Vec<_>>().await);
         assert_eq!(live.len(), SOURCES.len() + 1);
+        assert_eq!(live.last(), Some(&done()));
         assert_eq!(second.collect::<Vec<_>>().await, live);
         settled(&cache).await;
         assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
@@ -329,32 +367,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
         let id = key(&query(), SOURCES);
-        let sheet = |text| {
-            let lines: Vec<_> = SOURCES
-                .iter()
-                .map(|&name| {
-                    let hits = match name == SOURCES[0] {
-                        true => vec![LyricsHit {
-                            source: name,
-                            title: query().title,
-                            artist: query().artist,
-                            lyrics: lyrics::plain(text),
-                            ..Default::default()
-                        }],
-                        false => vec![],
-                    };
-                    server::line(&Event::reply(name, hits), RESPONSE_LIMIT).unwrap()
-                })
-                .collect();
-            Snapshot::build(&query(), &lines).unwrap().body
-        };
         let before = sheet("earlier");
         store
             .put(id, None, before.clone(), 1, Some(60))
             .await
             .unwrap();
-        let (cache, gate, _) = worker(&store, false);
-        assert_eq!(cache.stream(query()).collect::<Vec<_>>().await, [before]);
+        let (cache, gate, calls) = worker(&store, false);
+        let replayed = stale_replay(&before);
+        assert_eq!(cache.stream(query()).collect::<Vec<_>>().await, replayed);
+        // A reader arriving while the refresh is pending shares it and is not held back.
+        assert_eq!(cache.stream(query()).collect::<Vec<_>>().await, replayed);
         let seen = store.get(id).await.unwrap().unwrap();
         let correction = sheet("corrected");
         let expected = Some((seen.revision, seen.checked));
@@ -366,10 +388,99 @@ mod tests {
         );
         gate.notify_one();
         settled(&cache).await;
+        assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
         assert_eq!(
             cache.stream(query()).collect::<Vec<_>>().await,
             [correction]
         );
+    }
+
+    #[tokio::test]
+    async fn a_stale_replay_is_marked_and_its_refresh_serves_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+        let id = key(&query(), SOURCES);
+        let before = sheet("earlier");
+        store
+            .put(id, None, before.clone(), 1, Some(60))
+            .await
+            .unwrap();
+        let (cache, gate, calls) = worker(&store, false);
+        gate.notify_one();
+        let replayed = cache.stream(query()).collect::<Vec<_>>().await;
+        assert_eq!(replayed, stale_replay(&before));
+        assert_eq!(replayed.last(), Some(&stale()));
+        let mut wire = replayed.concat();
+        wire.truncate(wire.len() - stale().len());
+        wire.extend_from_slice(&done());
+        assert_eq!(wire, before);
+        settled(&cache).await;
+        assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
+
+        let held = store.get(id).await.unwrap().unwrap();
+        assert_ne!(held.body, before);
+        assert!(held.body.ends_with(&done()));
+        let fresh = cache.stream(query()).collect::<Vec<_>>().await;
+        assert_eq!(fresh, [held.body]);
+        assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
+    }
+
+    #[tokio::test]
+    async fn a_stale_replay_is_marked_when_no_refresh_slot_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+        let id = key(&query(), SOURCES);
+        let before = sheet("earlier");
+        store
+            .put(id, None, before.clone(), 1, Some(60))
+            .await
+            .unwrap();
+        let (cache, _, calls) = worker(&store, false);
+        let _busy = cache
+            .refreshes
+            .clone()
+            .try_acquire_many_owned(REFRESHES as u32)
+            .unwrap();
+        assert_eq!(
+            cache.stream(query()).collect::<Vec<_>>().await,
+            stale_replay(&before)
+        );
+        settled(&cache).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.get(id).await.unwrap().unwrap().body, before);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_sheet_with_no_room_for_the_marker_is_looked_up_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+        let id = key(&query(), SOURCES);
+        let empty: Vec<_> = SOURCES[1..]
+            .iter()
+            .map(|name| server::line(&Event::reply(name, vec![]), RESPONSE_LIMIT).unwrap())
+            .collect();
+        let rest = empty.iter().map(|line| line.len()).sum::<usize>() + done().len();
+        let mut legacy = crate::snapshot::tests::padded(SOURCES[0], RESPONSE_LIMIT - rest).to_vec();
+        for line in &empty {
+            legacy.extend_from_slice(line);
+        }
+        legacy.extend_from_slice(&done());
+        assert_eq!(legacy.len(), RESPONSE_LIMIT);
+        store
+            .put(id, None, Bytes::from(legacy), 1, Some(60))
+            .await
+            .unwrap();
+
+        let (cache, gate, calls) = worker(&store, false);
+        gate.notify_one();
+        let live = cache.stream(query()).collect::<Vec<_>>().await;
+        assert_eq!(live.len(), SOURCES.len() + 1);
+        assert_eq!(live.last(), Some(&done()));
+        assert!(live.iter().map(Bytes::len).sum::<usize>() <= RESPONSE_LIMIT);
+        settled(&cache).await;
+        assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
+        let held = store.get(id).await.unwrap().unwrap();
+        assert!(replay(&held.body).is_some());
     }
 
     #[tokio::test]
@@ -403,11 +514,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(replay.as_slice(), std::slice::from_ref(&held.body));
+        assert_eq!(replay, stale_replay(&held.body));
         gate.notify_one();
         settled(&cache).await;
         assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
-        let _ = cache.stream(query()).collect::<Vec<_>>().await;
+        // The failed refresh leaves a cooldown. The replay is still marked stale.
+        assert_eq!(
+            cache.stream(query()).collect::<Vec<_>>().await,
+            stale_replay(&held.body)
+        );
         settled(&cache).await;
         assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
         let still = stale.get(id).await.unwrap().unwrap();
