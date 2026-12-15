@@ -246,6 +246,9 @@ impl Imports {
     /// Skip: leaves the entry out of the playlist for good, also when the same list is imported
     /// again, and remembers nothing about its songs. No request is made. The toast offers Undo.
     pub fn skip(&mut self, key: &ReviewKey, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
         let Some(held) = self.held_mut(key).filter(|held| !held.busy) else {
             return;
         };
@@ -256,7 +259,7 @@ impl Imports {
         let (database, job) = (self.database.clone(), kept.key.job.to_string());
         let write = self
             .io
-            .spawn_blocking(move || store::save_entries(&database, &job, &[entry]));
+            .spawn_blocking(move || store::save_entries(&database, &scope, &job, &[entry]));
         let task = cx.spawn({
             let key = key.clone();
             async move |this, cx| {
@@ -337,7 +340,7 @@ impl Imports {
         let (database, id) = (self.database.clone(), playlist.as_str().to_owned());
         let read = self.io.spawn_blocking(move || {
             // every entry counts as decided by an older matcher, so all of them go again
-            let reopened = store::reopen(&database, &scope, u32::MAX, Some(&id))?;
+            let reopened = store::reopen(&database, &scope, u32::MAX, &id)?;
             Ok(store::jobs(&database, &scope)?
                 .into_iter()
                 .filter(|job| reopened.contains(&job.id))
@@ -606,6 +609,9 @@ impl Imports {
 
     /// Undo of a skip: puts the entry back as it was, on disk first and then in the section.
     fn unskip(&mut self, kept: Unresolved, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
         let (database, job, entry) = (
             self.database.clone(),
             kept.key.job.to_string(),
@@ -613,7 +619,7 @@ impl Imports {
         );
         let write = self
             .io
-            .spawn_blocking(move || store::save_entries(&database, &job, &[entry]));
+            .spawn_blocking(move || store::save_entries(&database, &scope, &job, &[entry]));
         let key = kept.key.clone();
         let task = cx.spawn(async move |this, cx| {
             let saved = join(write).await;

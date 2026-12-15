@@ -164,7 +164,10 @@ const SCHEMA: &str = "
         halt TEXT,
         matcher INTEGER NOT NULL DEFAULT 0,
         started_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        batch TEXT,
+        refresh INTEGER NOT NULL DEFAULT 0,
+        revisit INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS import_jobs_scope
         ON import_jobs (scope, started_at);
@@ -378,7 +381,7 @@ impl Drop for Pooled {
     }
 }
 
-/// Upgrades existing download and history rows without losing queued edits.
+/// Upgrades existing download, history and import rows without losing queued edits.
 fn migrate(connection: &Connection) -> Result<()> {
     let has_track: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('downloads') WHERE name = 'track')",
@@ -387,6 +390,28 @@ fn migrate(connection: &Connection) -> Result<()> {
     )?;
     if !has_track {
         connection.execute_batch("ALTER TABLE downloads ADD COLUMN track TEXT;")?;
+    }
+    // imports kept by a build from before an import's parts shared a batch
+    let has_imports: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_jobs')",
+        [],
+        |row| row.get(0),
+    )?;
+    for (column, definition) in [
+        ("batch", "TEXT"),
+        ("refresh", "INTEGER NOT NULL DEFAULT 0"),
+        ("revisit", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let has: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('import_jobs') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if has_imports && !has {
+            connection.execute_batch(&format!(
+                "ALTER TABLE import_jobs ADD COLUMN {column} {definition};"
+            ))?;
+        }
     }
     let has_attempted: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('history_sync_pending') WHERE name = 'attempted')",
@@ -443,6 +468,29 @@ mod tests {
             let _ = std::fs::remove_file(PathBuf::from(file));
         }
         path
+    }
+
+    #[test]
+    fn imports_kept_before_parts_shared_a_batch_gain_its_columns() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE downloads (track TEXT);
+             CREATE TABLE history_sync_pending (seq INTEGER PRIMARY KEY, kind TEXT,
+                 attempted INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE import_jobs (id TEXT PRIMARY KEY);
+             INSERT INTO import_jobs (id) VALUES ('kept');",
+        )
+        .unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        let (batch, refresh, revisit): (Option<String>, bool, bool) = db
+            .query_row(
+                "SELECT batch, refresh, revisit FROM import_jobs WHERE id = 'kept'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((batch, refresh, revisit), (None, false, false));
     }
 
     #[test]

@@ -159,9 +159,11 @@ pub struct Retrieved {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Completeness {
     Whole,
+    /// Read only in part. `expected` is what the source stated, or `None` when it stated nothing
+    /// and the read stopped before the end.
     Partial {
         read: u32,
-        expected: u32,
+        expected: Option<u32>,
         why: Shortfall,
     },
     /// Nothing states the list's length, as with a file.

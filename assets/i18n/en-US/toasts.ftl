@@ -321,6 +321,20 @@ toast-import-some-repeats = { $count } of { $total } songs matched · { $repeats
 }
 toast-import-partial = Playlist partly imported
 toast-import-partial-note = { $count } of { $total } songs could be read
+toast-import-partial-cut = { $count ->
+    [one] Only the first song could be read
+   *[other] Only the first { $count } songs could be read
+}
+toast-import-updated = Playlist updated
+toast-import-updated-added = { $count ->
+    [0] No new songs to add
+    [one] { $count } new song added
+   *[other] { $count } new songs added
+}
+toast-import-updated-some = { $total ->
+    [one] { $count } of { $total } new song matched
+   *[other] { $count } of { $total } new songs matched
+}
 toast-import-stopped = Import stopped
 toast-import-stopped-note = { $count ->
     [one] The song already added stays in the playlist

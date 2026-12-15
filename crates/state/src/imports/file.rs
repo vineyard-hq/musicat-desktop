@@ -126,7 +126,7 @@ pub(super) fn read(path: &Path) -> Result<Chosen, Problem> {
         0 => Completeness::Unknown,
         _ => Completeness::Partial {
             read: rows,
-            expected: rows + left_out,
+            expected: Some(rows + left_out),
             why: Shortfall::Unreadable,
         },
     };

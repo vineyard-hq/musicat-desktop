@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use futures::{SinkExt as _, StreamExt as _};
@@ -67,8 +67,8 @@ pub struct Found {
     /// When this account last imported the same list into a playlist it still has, in seconds
     /// since the epoch.
     pub earlier: Option<i64>,
-    /// The playlist that earlier import made.
-    earlier_playlist: Option<String>,
+    /// The playlists that earlier import made, by part, as long as they are still there.
+    earlier_playlists: Vec<(u32, String)>,
     /// What the card says of a chosen file, when the list is one.
     pub file: Option<Box<FileFacts>>,
 }
@@ -150,6 +150,9 @@ enum EntryOutcome {
     Refused,
     /// The listener left it out on review. An update of the same list leaves it out again.
     Skipped,
+    /// An earlier import of the same list into the same playlist put the song in already, so
+    /// this one leaves it as the listener kept it, or took it out.
+    Earlier,
 }
 
 /// One entry of a job: the recording as the source gave it, what became of it, the song chosen
@@ -178,6 +181,8 @@ struct Counts {
     written: u32,
     /// Songs that go in, written or not.
     wanted: u32,
+    /// Songs among `wanted` and `written` that an earlier import of the same list put in.
+    carried: u32,
     unavailable: u32,
     repeats: u32,
     refused: u32,
@@ -189,6 +194,12 @@ struct Counts {
 #[derive(Clone, Debug)]
 struct Job {
     id: String,
+    /// The import this job is a part of, the same for every playlist of a list split by
+    /// position.
+    batch: String,
+    /// Whether the job brings an earlier import's playlist up to date rather than filling a new
+    /// one.
+    refresh: bool,
     source: SourceRef,
     name: String,
     artwork: Option<String>,
@@ -204,20 +215,45 @@ struct Job {
     failure: Option<Failure>,
     started_at: i64,
     counts: Counts,
-    /// Whether the job was reopened for entries an older matcher could not settle, which ends
-    /// without a toast of its own.
+    /// Whether the job was reopened for a second look at entries the listener had left, which
+    /// ends without a toast of its own.
     revisit: bool,
 }
 
 /// How a job's run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ended {
     /// It reached Done, NeedsAttention, Stopped or Failed.
     Over,
     /// It could not go on for now. It goes again later from where it got. `counted` is set
-    /// for a failure that is not a lost connection, of which a job takes only [`TRIES`].
-    Wait { counted: bool },
+    /// for a failure that is not a lost connection, of which a job takes only [`TRIES`] in a
+    /// row, and `progressed` once the run saved some progress, which starts the count again.
+    Wait { counted: bool, progressed: bool },
     /// The account went away under it.
     Gone,
+}
+
+/// What follows the end of a run, as [`Retries::after`] decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// Nothing: the account went away.
+    Nothing,
+    /// The job is over and is taken off the list.
+    Finish,
+    /// The listener stopped the job while the run went on, so it ends as stopped.
+    Stop,
+    /// The job failed too often in a row and ends as failed.
+    GiveUp,
+    /// The job goes again after `delay`.
+    Wait { delay: Duration },
+}
+
+/// The retries of the running job: how many in a row it waited for, and how many of those were
+/// for a failure other than a lost connection. Both start again whenever a run saves progress.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Retries {
+    attempt: usize,
+    tries: usize,
 }
 
 /// What one run of a job needs, gathered on the app thread.
@@ -232,6 +268,8 @@ struct Run {
     io: Io,
     scope: String,
     stop: Arc<AtomicBool>,
+    /// Set once the run saved a decision, a written song or a read list.
+    progressed: Arc<AtomicBool>,
 }
 
 /// The imports of the signed-in account. One runs at a time; the rest wait their turn.
@@ -254,16 +292,16 @@ pub struct Imports {
     stop: Arc<AtomicBool>,
     /// Set while the running job waits for a connection or a retry.
     waiting: bool,
-    /// How many retries in a row the running job has waited for.
-    attempt: usize,
-    /// How many of those were for a failure other than a lost connection.
-    tries: usize,
+    retries: Retries,
     preview_task: Option<Task<()>>,
     start_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     run_task: Option<Task<()>>,
     retry_task: Option<Task<()>>,
     revisit_task: Option<Task<()>>,
+    /// The saves of jobs nothing waits on, one after another in the order they were asked for.
+    /// It outlives a sign-out, so a stop is never lost to one.
+    keep_task: Option<Task<()>>,
     /// The songs a playlist's page offers for review, and the choices being applied to them.
     review: review::Review,
 }
@@ -299,14 +337,14 @@ impl Imports {
             file: None,
             stop: Arc::new(AtomicBool::new(false)),
             waiting: false,
-            attempt: 0,
-            tries: 0,
+            retries: Retries::default(),
             preview_task: None,
             start_task: None,
             load_task: None,
             run_task: None,
             retry_task: None,
             revisit_task: None,
+            keep_task: None,
             review: review::Review::default(),
         };
         imports.load(cx);
@@ -409,19 +447,13 @@ impl Imports {
                 this.preview_task = None;
                 this.recognition = Some(match found {
                     Ok((source, preview, parts, earlier)) => {
-                        // an earlier import counts only while its playlist is still there
-                        let earlier = earlier.filter(|(playlist, _)| {
-                            this.library
-                                .read(cx)
-                                .playlist(&ItemId::provider(playlist))
-                                .is_some()
-                        });
+                        let (earlier, earlier_playlists) = this.still_there(earlier, cx);
                         Recognition::Found(Found {
                             source,
                             preview,
                             parts,
-                            earlier: earlier.as_ref().map(|(_, at)| *at),
-                            earlier_playlist: earlier.map(|(playlist, _)| playlist),
+                            earlier,
+                            earlier_playlists,
                             file: None,
                         })
                     }
@@ -463,12 +495,7 @@ impl Imports {
                 this.preview_task = None;
                 this.recognition = Some(match read {
                     Ok((chosen, earlier)) => {
-                        let earlier = earlier.filter(|(playlist, _)| {
-                            this.library
-                                .read(cx)
-                                .playlist(&ItemId::provider(playlist))
-                                .is_some()
-                        });
+                        let (earlier, earlier_playlists) = this.still_there(earlier, cx);
                         let rows = chosen.entries.len() as u32;
                         this.file = Some(ChosenFile {
                             entries: Arc::new(chosen.entries),
@@ -478,8 +505,8 @@ impl Imports {
                             source: chosen.source,
                             preview: chosen.preview,
                             parts: plan::parts(rows, limit).len(),
-                            earlier: earlier.as_ref().map(|(_, at)| *at),
-                            earlier_playlist: earlier.map(|(playlist, _)| playlist),
+                            earlier,
+                            earlier_playlists,
                             file: Some(Box::new(chosen.facts)),
                         })
                     }
@@ -527,14 +554,18 @@ impl Imports {
         let queued = self.busy();
         let started_at = now();
         let file = self.file.clone();
+        let batch = fresh_id();
         let jobs: Vec<Job> = (1..=found.parts.max(1) as u32)
             .map(|part| {
-                let update = match (how, part, &found.earlier_playlist) {
-                    (Start::Update, 1, Some(playlist)) => Some(playlist.clone()),
-                    _ => None,
+                // an update fills every part's playlist of the import it brings up to date
+                let update = match how {
+                    Start::Update => earlier_playlist(&found.earlier_playlists, part),
+                    Start::New => None,
                 };
                 Job {
                     id: fresh_id(),
+                    batch: batch.clone(),
+                    refresh: update.is_some(),
                     source: found.source.clone(),
                     name: part_name(&name, part),
                     artwork: found.preview.artwork.clone(),
@@ -564,42 +595,34 @@ impl Imports {
         };
         Toasts::post(toast, cx);
         let database = self.database.clone();
-        let mut saved = jobs;
         let limit = feature.limit();
         let write = self.io.spawn_blocking(move || {
-            let parts = file
-                .as_ref()
-                .map(|file| plan::parts(file.entries.len() as u32, limit));
-            for job in &mut saved {
-                let Some((file, parts)) = file.as_ref().zip(parts.as_ref()) else {
-                    store::save_job(&database, &scope, job)?;
-                    continue;
-                };
-                job.completeness = file.completeness;
-                let range = parts
-                    .get(job.part as usize - 1)
-                    .cloned()
-                    .unwrap_or_default();
-                let entries: Vec<Entry> = file
-                    .entries
-                    .iter()
-                    .filter(|recording| range.contains(&recording.position))
-                    .map(|original| Entry {
-                        position: original.position,
-                        original: original.clone(),
-                        outcome: EntryOutcome::Pending,
-                        pick: None,
-                        written: false,
-                        doubts: Vec::new(),
-                        alternatives: Vec::new(),
-                        matcher: None,
-                    })
-                    .collect();
-                // the entries go first, so a job is never kept without them
-                store::replace_entries(&database, &job.id, &entries)?;
-                store::save_job(&database, &scope, job)?;
-            }
-            Ok(saved)
+            let parts: Vec<(Job, Vec<Entry>)> = match file {
+                // the entries of every part go in with the jobs, so a job is never kept without
+                // them
+                Some(file) => {
+                    let ranges = plan::parts(file.entries.len() as u32, limit);
+                    jobs.into_iter()
+                        .map(|mut job| {
+                            job.completeness = file.completeness;
+                            let range = ranges
+                                .get(job.part as usize - 1)
+                                .cloned()
+                                .unwrap_or_default();
+                            let entries = file
+                                .entries
+                                .iter()
+                                .filter(|recording| range.contains(&recording.position))
+                                .map(|original| Entry::pending(original.clone(), None))
+                                .collect();
+                            (job, entries)
+                        })
+                        .collect()
+                }
+                None => jobs.into_iter().map(|job| (job, Vec::new())).collect(),
+            };
+            store::save_parts(&database, &scope, &parts)?;
+            Ok(parts.into_iter().map(|(job, _)| job).collect::<Vec<_>>())
         });
         self.start_task = Some(cx.spawn(async move |this, cx| {
             let written = join(write).await;
@@ -635,27 +658,36 @@ impl Imports {
             self.stop.store(true, Ordering::Relaxed);
             return;
         }
+        self.end_stopped(index, cx);
+    }
+
+    /// Ends the job at `index` as the listener stopped it, keeps it so and goes on with the next.
+    fn end_stopped(&mut self, index: usize, cx: &mut Context<Self>) {
         let mut job = self.jobs.remove(index);
         job.phase = Phase::Stopped;
         if index == 0 {
             self.retry_task = None;
             self.waiting = false;
-            self.attempt = 0;
-            self.tries = 0;
+            self.retries = Retries::default();
         }
-        self.keep(&job);
+        self.keep(&job, cx);
         Toasts::post(ended_toast(&job), cx);
         self.run(cx);
         cx.notify();
     }
 
     /// Looks again for the songs an earlier import into `playlist` left for the listener when
-    /// they were decided under an older matcher, as the playlist's page opens.
+    /// they were decided under an older matcher, as the playlist's page opens. This is the only
+    /// way an older matcher's doubts are asked again, so its requests go out for one playlist
+    /// the listener is looking at, never for every import at sign-in, and never for a playlist
+    /// that is gone.
     pub fn revisit(&mut self, playlist: &ItemId, cx: &mut Context<Self>) {
         let Some(scope) = self.scope.clone() else {
             return;
         };
         if self.load_task.is_some()
+            || self.revisit_task.is_some()
+            || self.library.read(cx).playlist(playlist).is_none()
             || self
                 .jobs
                 .iter()
@@ -665,7 +697,7 @@ impl Imports {
         }
         let (database, id) = (self.database.clone(), playlist.as_str().to_owned());
         let read = self.io.spawn_blocking(move || {
-            let reopened = store::reopen(&database, &scope, MATCHER, Some(&id))?;
+            let reopened = store::reopen(&database, &scope, MATCHER, &id)?;
             match reopened.is_empty() {
                 true => Ok(Vec::new()),
                 false => Ok(store::jobs(&database, &scope)?
@@ -715,6 +747,28 @@ impl Imports {
             .get::<dyn PlaylistImport>()
     }
 
+    /// The start and the playlists of an earlier import of a list, keeping only the playlists
+    /// still there. It counts only while its first part's playlist is.
+    fn still_there(
+        &self,
+        earlier: Option<store::Earlier>,
+        cx: &App,
+    ) -> (Option<i64>, Vec<(u32, String)>) {
+        let Some(earlier) = earlier else {
+            return (None, Vec::new());
+        };
+        let library = self.library.read(cx);
+        let playlists: Vec<(u32, String)> = earlier
+            .playlists
+            .into_iter()
+            .filter(|(_, playlist)| library.playlist(&ItemId::provider(playlist)).is_some())
+            .collect();
+        match earlier_playlist(&playlists, 1) {
+            Some(_) => (Some(earlier.at), playlists),
+            None => (None, Vec::new()),
+        }
+    }
+
     fn reach(&self, cx: &App) -> Option<Reach> {
         let session = self.session.read(cx);
         Some(Reach {
@@ -747,22 +801,19 @@ impl Imports {
         self.close(cx);
         self.scope = Some(scope.clone());
         let database = self.database.clone();
-        // songs an older matcher could not settle are looked for again as the account comes in
+        // an older matcher's doubts are asked again only as their playlist's page opens
         let read = self.io.spawn_blocking(move || {
-            let reopened = store::reopen(&database, &scope, MATCHER, None)?;
-            Ok((store::jobs(&database, &scope)?, reopened))
+            store::admit(&scope);
+            store::jobs(&database, &scope)
         });
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let loaded = join(read).await;
             this.update(cx, |this, cx| {
                 this.load_task = None;
                 match loaded {
-                    Ok((mut jobs, reopened)) => {
+                    Ok(jobs) => {
                         if !jobs.is_empty() {
                             log::info!("imports: an earlier run left {} to finish", jobs.len());
-                        }
-                        for job in &mut jobs {
-                            job.revisit = reopened.contains(&job.id);
                         }
                         this.jobs = jobs;
                         this.run(cx);
@@ -785,8 +836,7 @@ impl Imports {
         self.recognition = None;
         self.text.clear();
         self.waiting = false;
-        self.attempt = 0;
-        self.tries = 0;
+        self.retries = Retries::default();
         self.preview_task = None;
         self.start_task = None;
         self.load_task = None;
@@ -842,6 +892,7 @@ impl Imports {
             io: self.io.clone(),
             scope,
             stop: self.stop.clone(),
+            progressed: Arc::new(AtomicBool::new(false)),
         };
         let id = job.id.clone();
         self.run_task = Some(cx.spawn(async move |this, cx| {
@@ -850,20 +901,23 @@ impl Imports {
         }));
     }
 
-    /// Applies how the running job's run ended and goes on with the next one.
+    /// Applies how the running job's run ended and goes on with the next one. A stop the
+    /// listener asked for while the run went on wins over a wait, so the import never carries
+    /// on writing after Stop.
     fn ended(&mut self, id: &str, ended: Ended, cx: &mut Context<Self>) {
         self.run_task = None;
-        match ended {
-            Ended::Gone => {}
-            Ended::Over => self.finish(id, None, cx),
-            Ended::Wait { counted: true } if self.tries + 1 >= TRIES => {
+        match self.retries.after(ended, self.stop.load(Ordering::Relaxed)) {
+            Next::Nothing => {}
+            Next::Finish => self.finish(id, None, cx),
+            Next::Stop => match self.jobs.iter().position(|job| job.id == id) {
+                Some(index) => self.end_stopped(index, cx),
+                None => self.run(cx),
+            },
+            Next::GiveUp => {
                 log::warn!("imports: giving up after {TRIES} failures in a row");
                 self.finish(id, Some(Failure::Changed), cx);
             }
-            Ended::Wait { counted } => {
-                self.tries += usize::from(counted);
-                let delay = RETRY_BACKOFF[self.attempt.min(RETRY_BACKOFF.len() - 1)];
-                self.attempt += 1;
+            Next::Wait { delay } => {
                 self.waiting = true;
                 log::info!("imports: waiting {delay:?} before going on");
                 self.retry_task = Some(cx.spawn(async move |this, cx| {
@@ -878,17 +932,17 @@ impl Imports {
     /// Takes the job `id` off the list once it is over, failing it first with `failure`, says
     /// how it ended and starts the next.
     fn finish(&mut self, id: &str, failure: Option<Failure>, cx: &mut Context<Self>) {
-        self.attempt = 0;
-        self.tries = 0;
+        self.retries = Retries::default();
         if let Some(index) = self.jobs.iter().position(|job| job.id == id) {
             let mut job = self.jobs.remove(index);
             if let Some(failure) = failure {
                 job.phase = Phase::Failed;
                 job.failure = Some(failure);
-                self.keep(&job);
+                self.keep(&job, cx);
             }
-            // a second look at songs left for the listener changes the playlist quietly
-            if !job.revisit || job.phase == Phase::Failed {
+            // a second look at songs left for the listener changes the playlist quietly, and
+            // says nothing when it fails, since nobody asked for it
+            if !job.revisit {
                 let toast = self.offer_review(ended_toast(&job), &job, cx);
                 Toasts::post(toast, cx);
             }
@@ -917,16 +971,22 @@ impl Imports {
         });
     }
 
-    /// Saves a job off the app thread, for a change nothing waits on.
-    fn keep(&self, job: &Job) {
+    /// Saves a job off the app thread, for a change nothing waits on, after every save asked
+    /// for before it.
+    fn keep(&mut self, job: &Job, cx: &mut Context<Self>) {
         let Some(scope) = self.scope.clone() else {
             return;
         };
-        let database = self.database.clone();
-        let job = job.clone();
-        drop(self.io.spawn_blocking(move || {
-            store::save_job(&database, &scope, &job)
-                .inspect_err(|error| log::warn!("imports: cannot save an import: {error:#}"))
+        let (database, io, job) = (self.database.clone(), self.io.clone(), job.clone());
+        let before = self.keep_task.take();
+        self.keep_task = Some(cx.spawn(async move |_, _| {
+            if let Some(before) = before {
+                before.await;
+            }
+            let saved = join(io.spawn_blocking(move || store::save_job(&database, &scope, &job)));
+            if let Err(error) = saved.await {
+                log::warn!("imports: cannot save an import: {error:#}");
+            }
         }));
     }
 }
@@ -1003,6 +1063,57 @@ impl Failure {
     }
 }
 
+impl Retries {
+    /// What follows a run that ended as `ended`, with `stopped` set when the listener pressed
+    /// Stop while it went on, counting the wait when one follows.
+    fn after(&mut self, ended: Ended, stopped: bool) -> Next {
+        let (counted, progressed) = match ended {
+            Ended::Gone => return Next::Nothing,
+            Ended::Over => {
+                *self = Self::default();
+                return Next::Finish;
+            }
+            Ended::Wait { .. } if stopped => {
+                *self = Self::default();
+                return Next::Stop;
+            }
+            Ended::Wait {
+                counted,
+                progressed,
+            } => (counted, progressed),
+        };
+        // a run that got somewhere starts the count again, so a long import outlasts hiccups
+        if progressed {
+            *self = Self::default();
+        }
+        if counted && self.tries + 1 >= TRIES {
+            *self = Self::default();
+            return Next::GiveUp;
+        }
+        self.tries += usize::from(counted);
+        let delay = RETRY_BACKOFF[self.attempt.min(RETRY_BACKOFF.len() - 1)];
+        self.attempt += 1;
+        Next::Wait { delay }
+    }
+}
+
+impl Entry {
+    /// An entry not decided yet for `original`, with the song it names when its service is one
+    /// Musicat plays.
+    fn pending(original: SourceRecording, pick: Option<Track>) -> Self {
+        Self {
+            position: original.position,
+            original,
+            outcome: EntryOutcome::Pending,
+            pick,
+            written: false,
+            doubts: Vec::new(),
+            alternatives: Vec::new(),
+            matcher: None,
+        }
+    }
+}
+
 impl Counts {
     fn of(entries: &[Entry]) -> Self {
         let mut counts = Self {
@@ -1012,6 +1123,10 @@ impl Counts {
         for entry in entries {
             match entry.outcome {
                 EntryOutcome::Confident => counts.wanted += 1,
+                EntryOutcome::Earlier => {
+                    counts.wanted += 1;
+                    counts.carried += 1;
+                }
                 EntryOutcome::Unavailable => counts.unavailable += 1,
                 EntryOutcome::Repeat { .. } => counts.repeats += 1,
                 EntryOutcome::Refused => counts.refused += 1,
@@ -1029,10 +1144,18 @@ impl Counts {
 /// playlist made and the songs written in growing batches. Every step is on disk before the
 /// next begins.
 async fn drive(mut job: Job, run: Run, this: &WeakEntity<Imports>, cx: &mut AsyncApp) -> Ended {
-    match carry(&mut job, &run, this, cx).await {
+    let carried = carry(&mut job, &run, this, cx).await;
+    let progressed = run.progressed.load(Ordering::Relaxed);
+    match carried {
         Ok(()) => Ended::Over,
-        Err(Halt::Wait) => Ended::Wait { counted: false },
-        Err(Halt::Retry) => Ended::Wait { counted: true },
+        Err(Halt::Wait) => Ended::Wait {
+            counted: false,
+            progressed,
+        },
+        Err(Halt::Retry) => Ended::Wait {
+            counted: true,
+            progressed,
+        },
         Err(Halt::Gone) => Ended::Gone,
         Err(Halt::Fail(failure)) => {
             job.phase = Phase::Failed;
@@ -1042,13 +1165,17 @@ async fn drive(mut job: Job, run: Run, this: &WeakEntity<Imports>, cx: &mut Asyn
                     this.update(cx, |this, cx| this.report(&job, cx)).ok();
                     Ended::Over
                 }
-                Err(_) => Ended::Wait { counted: true },
+                Err(_) => Ended::Wait {
+                    counted: true,
+                    progressed,
+                },
             }
         }
     }
 }
 
 /// Why a run stopped short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Halt {
     /// Offline or signed out for now.
     Wait,
@@ -1345,8 +1472,10 @@ async fn matching(
     // the songs already going in, so a later entry landing on one is a repeat
     let mut taken: HashMap<TrackId, u32> = HashMap::new();
     for entry in entries.iter() {
-        if entry.outcome == EntryOutcome::Confident
-            && let Some(id) = entry.pick.as_ref().and_then(|track| track.id.as_ref())
+        if matches!(
+            entry.outcome,
+            EntryOutcome::Confident | EntryOutcome::Earlier
+        ) && let Some(id) = entry.pick.as_ref().and_then(|track| track.id.as_ref())
         {
             taken.entry(key(run, id)).or_insert(entry.position);
         }
@@ -1386,8 +1515,12 @@ async fn matching(
         };
         settle(entry, outcome, &mut taken, &before, run);
         let saved = entry.clone();
-        let (database, id) = (run.database.clone(), job.id.clone());
-        blocking(run, move || store::save_outcome(&database, &id, &saved)).await?;
+        let (database, scope, id) = (run.database.clone(), run.scope.clone(), job.id.clone());
+        blocking(run, move || {
+            store::save_outcome(&database, &scope, &id, &saved)
+        })
+        .await?;
+        run.progressed.store(true, Ordering::Relaxed);
         publish(job, entries, this, cx)?;
         if writer.flush(job, run, entries, false, this, cx).await? {
             matcher.abort();
@@ -1443,7 +1576,9 @@ fn settle(
                 return;
             };
             if before.contains(&id) {
+                entry.outcome = EntryOutcome::Earlier;
                 entry.written = true;
+                taken.entry(id).or_insert(entry.position);
                 return;
             }
             match taken.get(&id) {
@@ -1485,8 +1620,12 @@ fn worse(one: Option<Lookup>, other: Lookup) -> Lookup {
     }
 }
 
-/// Reads the job's list, keeps the part this job fills and decides which entries repeat an
-/// earlier one, then saves the entries and moves the job on to matching.
+/// Reads the job's list once for every part of its import still waiting for its entries: each
+/// part keeps its own positions, with the entries that repeat an earlier one and those an
+/// earlier import of the list put in marked, and every part is saved with its entries in one
+/// go before any of them moves on to matching. A list found longer than the dialog thought gets
+/// its further parts here, each filling the playlist an update brings up to date when there is
+/// one.
 async fn retrieve(
     job: &mut Job,
     run: &Run,
@@ -1500,44 +1639,93 @@ async fn retrieve(
             .await
             .map_err(|_| Halt::Retry)?
     };
-    let read = match read {
-        Ok(read) => read,
-        Err(RetrieveError::Offline | RetrieveError::RateLimited { .. }) => {
-            return Err(Halt::Wait);
-        }
-        Err(error) => return Err(Halt::Fail(Failure::of(error))),
-    };
+    let read = read.map_err(read_halt)?;
     let count = read.entries.len() as u32;
-    job.expected = read.expected;
-    job.completeness = plan::completeness(read.expected, count);
-    let parts = plan::parts(count, run.feature.limit());
-    let range = parts
-        .get(job.part as usize - 1)
-        .cloned()
-        .ok_or(Halt::Fail(Failure::Empty))?;
-    if job.part == 1 && parts.len() > 1 {
-        let (total, base) = (parts.len() as u32, job.clone());
-        this.update(cx, |this, cx| this.add_parts(&base, total, cx))
+    let completeness = plan::completeness(read.expected, count, read.short);
+    let ranges = plan::parts(count, run.feature.limit());
+    let known = {
+        let (database, scope, batch) = (run.database.clone(), run.scope.clone(), job.batch.clone());
+        blocking(run, move || store::parts_in(&database, &scope, &batch)).await?
+    };
+    let earlier = match job.refresh {
+        true => {
+            let (database, scope) = (run.database.clone(), run.scope.clone());
+            let (playlist, part, batch) = (job.playlist.clone(), job.part, job.batch.clone());
+            blocking(run, move || {
+                store::earlier_parts(&database, &scope, &playlist, part, &batch)
+            })
+            .await?
+        }
+        false => Vec::new(),
+    };
+    // the other parts still waiting, and an earlier import's playlists the listener still has
+    let (waiting, earlier) = this
+        .update(cx, |this, cx| {
+            let waiting: Vec<Job> = this
+                .jobs
+                .iter()
+                .filter(|held| held.batch == job.batch && held.id != job.id)
+                .filter(|held| held.phase == Phase::Retrieving)
+                .cloned()
+                .collect();
+            let library = this.library.read(cx);
+            let earlier: Vec<(u32, String)> = earlier
+                .into_iter()
+                .filter(|(_, playlist)| library.playlist(&ItemId::provider(playlist)).is_some())
+                .collect();
+            (waiting, earlier)
+        })
+        .map_err(|_| Halt::Gone)?;
+    let added = further_parts(job, ranges.len() as u32, &known, &earlier, || {
+        run.feature.mint_id()
+    });
+    let mut entries = read.entries;
+    let mut parts = Vec::with_capacity(1 + waiting.len() + added.len());
+    for mut part in std::iter::once(job.clone()).chain(waiting).chain(added) {
+        part.expected = read.expected;
+        part.completeness = completeness;
+        part.phase = Phase::Matching;
+        let range = ranges
+            .get(part.part as usize - 1)
+            .cloned()
+            .unwrap_or_default();
+        let taken: Vec<(SourceRecording, Option<Track>)> = entries
+            .extract_if(.., |(recording, _)| range.contains(&recording.position))
+            .collect();
+        let held = part_entries(&part, taken, run).await?;
+        parts.push((part, held));
+    }
+    {
+        let (database, scope, saved) = (run.database.clone(), run.scope.clone(), parts.clone());
+        blocking(run, move || store::save_parts(&database, &scope, &saved)).await?;
+    }
+    run.progressed.store(true, Ordering::Relaxed);
+    let mut parts = parts.into_iter();
+    let (own, entries) = parts.next().ok_or(Halt::Retry)?;
+    *job = own;
+    let others: Vec<Job> = parts.map(|(part, _)| part).collect();
+    if !others.is_empty() {
+        this.update(cx, |this, cx| this.add_parts(others, cx))
             .map_err(|_| Halt::Gone)?;
     }
-    let mut entries: Vec<Entry> = read
-        .entries
-        .into_iter()
-        .filter(|(recording, _)| range.contains(&recording.position))
-        .map(|(original, pick)| Entry {
-            position: original.position,
-            original,
-            outcome: EntryOutcome::Pending,
-            pick,
-            written: false,
-            doubts: Vec::new(),
-            alternatives: Vec::new(),
-            matcher: None,
-        })
-        .collect();
     if entries.is_empty() {
         return Err(Halt::Fail(Failure::Empty));
     }
+    Ok(entries)
+}
+
+/// The entries of one part of a list read, as `taken` holds them in source order: those that
+/// repeat an earlier entry of the part are marked, and so are the songs an earlier import of
+/// the list put into the part's playlist.
+async fn part_entries(
+    part: &Job,
+    taken: Vec<(SourceRecording, Option<Track>)>,
+    run: &Run,
+) -> std::result::Result<Vec<Entry>, Halt> {
+    let mut entries: Vec<Entry> = taken
+        .into_iter()
+        .map(|(original, pick)| Entry::pending(original, pick))
+        .collect();
     let occurrences = plan::occurrences(entries.iter().map(|entry| {
         let id = entry.pick.as_ref().and_then(|track| track.id.as_ref());
         (entry.position, id.map(|id| key(run, id)))
@@ -1547,9 +1735,13 @@ async fn retrieve(
             entry.outcome = EntryOutcome::Repeat { of };
         }
     }
+    if !part.created {
+        return Ok(entries);
+    }
     // an update leaves out what an earlier import of this list put in, kept or taken out since
     let before: HashSet<TrackId> = {
-        let (database, playlist, id) = (run.database.clone(), job.playlist.clone(), job.id.clone());
+        let (database, playlist, id) =
+            (run.database.clone(), part.playlist.clone(), part.id.clone());
         blocking(run, move || {
             store::written_before(&database, &playlist, &id)
         })
@@ -1558,58 +1750,80 @@ async fn retrieve(
         .map(|id| key(run, id))
         .collect()
     };
-    if !before.is_empty() {
-        for entry in entries
-            .iter_mut()
-            .filter(|entry| entry.outcome == EntryOutcome::Pending)
-        {
-            let id = entry.pick.as_ref().and_then(|track| track.id.as_ref());
-            if id.is_some_and(|id| before.contains(&key(run, id))) {
-                entry.outcome = EntryOutcome::Confident;
-                entry.written = true;
-            }
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| entry.outcome == EntryOutcome::Pending)
+    {
+        let id = entry.pick.as_ref().and_then(|track| track.id.as_ref());
+        if id.is_some_and(|id| before.contains(&key(run, id))) {
+            entry.outcome = EntryOutcome::Earlier;
+            entry.written = true;
         }
     }
-    {
-        let (database, id, saved) = (run.database.clone(), job.id.clone(), entries.clone());
-        blocking(run, move || store::replace_entries(&database, &id, &saved)).await?;
-    }
-    job.phase = Phase::Matching;
-    save_job(run, job).await?;
     Ok(entries)
 }
 
-impl Imports {
-    /// Queues the jobs for the further parts of a list found too long for one playlist once it
-    /// was read, unless they are queued already.
-    fn add_parts(&mut self, first: &Job, total: u32, cx: &mut Context<Self>) {
-        let Some(feature) = self.feature(cx) else {
-            return;
-        };
-        let base = first.name.clone();
-        for part in 2..=total {
-            if self
-                .jobs
-                .iter()
-                .any(|job| job.source == first.source && job.part == part)
-            {
-                continue;
-            }
-            let job = Job {
+/// What a read that failed means for the job: a lost connection or a pacing service waits, a
+/// list that is gone, private or too long fails, and anything else, a page Musicat could not
+/// read or an error it does not know, is tried again a few times.
+fn read_halt(error: RetrieveError) -> Halt {
+    match error {
+        RetrieveError::Offline | RetrieveError::RateLimited { .. } => Halt::Wait,
+        RetrieveError::Changed => Halt::Retry,
+        error => Halt::Fail(Failure::of(error)),
+    }
+}
+
+/// The jobs for the parts of `first`'s import up to `total` that are not kept yet, as a read
+/// found the list longer than the dialog thought. Each fills the playlist `earlier` names for
+/// its part, as an update does, or a new one from `mint`.
+fn further_parts(
+    first: &Job,
+    total: u32,
+    known: &[u32],
+    earlier: &[(u32, String)],
+    mut mint: impl FnMut() -> String,
+) -> Vec<Job> {
+    let base = base_name(&first.name, first.part);
+    (1..=total)
+        .filter(|part| *part != first.part && !known.contains(part))
+        .map(|part| {
+            let update = earlier_playlist(earlier, part);
+            Job {
                 id: fresh_id(),
-                name: part_name(&base, part),
+                refresh: update.is_some(),
+                name: part_name(base, part),
                 part,
-                playlist: feature.mint_id(),
-                created: false,
+                created: update.is_some(),
+                playlist: update.unwrap_or_else(&mut mint),
                 phase: Phase::Retrieving,
                 failure: None,
-                started_at: first.started_at + i64::from(part) - 1,
+                started_at: first.started_at - i64::from(first.part) + i64::from(part),
                 counts: Counts::default(),
                 revisit: false,
                 ..first.clone()
-            };
-            self.keep(&job);
-            self.jobs.push(job);
+            }
+        })
+        .collect()
+}
+
+/// The playlist `earlier` names for `part`.
+fn earlier_playlist(earlier: &[(u32, String)], part: u32) -> Option<String> {
+    earlier
+        .iter()
+        .find(|(held, _)| *held == part)
+        .map(|(_, playlist)| playlist.clone())
+}
+
+impl Imports {
+    /// Takes in the parts of an import a read gave entries to, saved already: those waiting
+    /// take their place, and those found only now join the queue.
+    fn add_parts(&mut self, parts: Vec<Job>, cx: &mut Context<Self>) {
+        for part in parts {
+            match self.jobs.iter_mut().find(|held| held.id == part.id) {
+                Some(held) => *held = part,
+                None => self.jobs.push(part),
+            }
         }
         cx.notify();
     }
@@ -1679,9 +1893,16 @@ async fn save_job(run: &Run, job: &Job) -> std::result::Result<(), Halt> {
     blocking(run, move || store::save_job(&database, &scope, &job)).await
 }
 
+/// Saves what changed about `entries` of `job`, which counts as progress for the run.
 async fn save_entries(run: &Run, job: &Job, entries: &[Entry]) -> std::result::Result<(), Halt> {
-    let (database, id, entries) = (run.database.clone(), job.id.clone(), entries.to_vec());
-    blocking(run, move || store::save_entries(&database, &id, &entries)).await
+    let (database, scope) = (run.database.clone(), run.scope.clone());
+    let (id, entries) = (job.id.clone(), entries.to_vec());
+    blocking(run, move || {
+        store::save_entries(&database, &scope, &id, &entries)
+    })
+    .await?;
+    run.progressed.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 /// The toast that says how a job ended.
@@ -1700,11 +1921,31 @@ fn ended_toast(job: &Job) -> Toast {
             .count(counts.written as usize)
             .note("toast-import-stopped-note"),
         (_, Completeness::Partial { read, expected, .. }) => {
-            Toast::new(Outcome::Warning, "toast-import-partial")
-                .count(read as usize)
-                .number("total", expected as usize)
-                .note("toast-import-partial-note")
-                .lasting()
+            let toast = Toast::new(Outcome::Warning, "toast-import-partial").count(read as usize);
+            match expected {
+                Some(expected) => toast
+                    .number("total", expected as usize)
+                    .note("toast-import-partial-note"),
+                None => toast.note("toast-import-partial-cut"),
+            }
+            .lasting()
+        }
+        // an update counts only the songs it put in itself, not those carried over
+        _ if job.refresh => {
+            let added = counts.written.saturating_sub(counts.carried);
+            let new = songs.saturating_sub(counts.carried);
+            let note = match added == new {
+                true => "toast-import-updated-added",
+                false => "toast-import-updated-some",
+            };
+            let toast = Toast::new(Outcome::Done, "toast-import-updated")
+                .count(added as usize)
+                .number("total", new as usize)
+                .note(note);
+            match added == new {
+                true => toast,
+                false => toast.lasting(),
+            }
         }
         _ => {
             let note = match (counts.written == songs, counts.repeats > 0) {
@@ -1740,6 +1981,14 @@ fn part_name(name: &str, part: u32) -> String {
     match part {
         1 => name.to_owned(),
         part => format!("{name} ({part})"),
+    }
+}
+
+/// The list's own name, given `name`, the name of its part `part`.
+fn base_name(name: &str, part: u32) -> &str {
+    match part {
+        1 => name,
+        part => name.strip_suffix(&format!(" ({part})")).unwrap_or(name),
     }
 }
 
@@ -1803,6 +2052,7 @@ mod tests {
                 entries: 5,
                 written: 1,
                 wanted: 2,
+                carried: 0,
                 unavailable: 1,
                 repeats: 1,
                 refused: 1,
@@ -1816,5 +2066,196 @@ mod tests {
     fn a_split_list_names_every_part_after_the_first() {
         assert_eq!(part_name("Road trip", 1), "Road trip");
         assert_eq!(part_name("Road trip", 3), "Road trip (3)");
+        assert_eq!(base_name("Road trip (3)", 3), "Road trip");
+        assert_eq!(base_name("Road trip (3)", 1), "Road trip (3)");
+    }
+
+    fn job(part: u32, playlist: &str) -> Job {
+        Job {
+            id: format!("job-{part}"),
+            batch: "batch".to_owned(),
+            refresh: false,
+            source: SourceRef {
+                kind: music::import::SourceKind::YouTubeMusic,
+                list: music::import::ListKind::Playlist,
+                id: "PLroad".to_owned(),
+                region: None,
+            },
+            name: part_name("Road trip", part),
+            artwork: None,
+            expected: None,
+            completeness: Completeness::Unknown,
+            part,
+            playlist: playlist.to_owned(),
+            created: false,
+            phase: Phase::Retrieving,
+            failure: None,
+            started_at: 100 + i64::from(part) - 1,
+            counts: Counts::default(),
+            revisit: false,
+        }
+    }
+
+    #[test]
+    fn an_update_of_a_list_found_longer_fills_each_parts_own_playlist() {
+        let mut first = job(1, "one");
+        first.refresh = true;
+        first.created = true;
+        let earlier = [(1, "one".to_owned()), (2, "two".to_owned())];
+        let mut minted = 0;
+        // part 2 was kept already; parts 3 and 4 are new
+        let added = further_parts(&first, 4, &[1, 2], &earlier, || {
+            minted += 1;
+            format!("minted-{minted}")
+        });
+        let parts: Vec<(u32, &str, bool)> = added
+            .iter()
+            .map(|job| (job.part, job.playlist.as_str(), job.created))
+            .collect();
+        assert_eq!(parts, [(3, "minted-1", false), (4, "minted-2", false)]);
+        assert!(added.iter().all(|job| job.batch == "batch" && !job.refresh));
+        assert_eq!(added[0].name, "Road trip (3)");
+        assert_eq!(added[1].started_at, 103);
+
+        // with only its first part kept, an update fills the earlier second playlist again
+        let added = further_parts(&first, 2, &[1], &earlier, || unreachable!());
+        assert_eq!(added[0].playlist, "two");
+        assert!(added[0].created && added[0].refresh);
+        // a new import mints every playlist
+        let added = further_parts(&job(1, "one"), 2, &[1], &[], || "fresh".to_owned());
+        assert_eq!(added[0].playlist, "fresh");
+        assert!(!added[0].created);
+    }
+
+    #[test]
+    fn a_stop_pressed_while_a_run_fails_ends_the_job_rather_than_waiting() {
+        let mut retries = Retries::default();
+        let failed = Ended::Wait {
+            counted: true,
+            progressed: false,
+        };
+        let offline = Ended::Wait {
+            counted: false,
+            progressed: false,
+        };
+        assert_eq!(retries.after(failed, true), Next::Stop);
+        assert_eq!(retries.after(offline, true), Next::Stop);
+        assert_eq!(retries, Retries::default());
+        assert!(matches!(retries.after(failed, false), Next::Wait { .. }));
+        // a run that finished before it saw the stop is over as it is
+        assert_eq!(retries.after(Ended::Over, true), Next::Finish);
+        assert_eq!(retries.after(Ended::Gone, true), Next::Nothing);
+    }
+
+    #[test]
+    fn a_run_that_saved_progress_starts_the_retry_count_again() {
+        let failed = |progressed| Ended::Wait {
+            counted: true,
+            progressed,
+        };
+        let mut retries = Retries::default();
+        for _ in 0..TRIES - 1 {
+            assert!(matches!(
+                retries.after(failed(false), false),
+                Next::Wait { .. }
+            ));
+        }
+        assert_eq!(retries.tries, TRIES - 1);
+        // one more without progress would give up; with progress the count starts over
+        assert!(matches!(
+            retries.after(failed(true), false),
+            Next::Wait { .. }
+        ));
+        assert_eq!(
+            retries,
+            Retries {
+                attempt: 1,
+                tries: 1
+            }
+        );
+        // many hiccups apart from each other never add up
+        for _ in 0..TRIES * 3 {
+            assert!(matches!(
+                retries.after(failed(true), false),
+                Next::Wait { .. }
+            ));
+        }
+        for _ in 0..TRIES - 2 {
+            assert!(matches!(
+                retries.after(failed(false), false),
+                Next::Wait { .. }
+            ));
+        }
+        assert_eq!(retries.after(failed(false), false), Next::GiveUp);
+        // a lost connection never counts toward giving up
+        let mut retries = Retries::default();
+        for _ in 0..TRIES * 2 {
+            let offline = Ended::Wait {
+                counted: false,
+                progressed: false,
+            };
+            assert!(matches!(retries.after(offline, false), Next::Wait { .. }));
+        }
+    }
+
+    #[test]
+    fn a_read_error_fails_the_import_only_when_the_list_is_gone() {
+        assert_eq!(read_halt(RetrieveError::Changed), Halt::Retry);
+        assert_eq!(read_halt(RetrieveError::Offline), Halt::Wait);
+        assert_eq!(
+            read_halt(RetrieveError::RateLimited { retry_after: None }),
+            Halt::Wait
+        );
+        assert_eq!(
+            read_halt(RetrieveError::NotFound),
+            Halt::Fail(Failure::Unavailable)
+        );
+        assert_eq!(
+            read_halt(RetrieveError::Private),
+            Halt::Fail(Failure::Unavailable)
+        );
+    }
+
+    #[test]
+    fn an_update_counts_only_the_songs_it_put_in_itself() {
+        let entries = [
+            entry(0, EntryOutcome::Earlier, true),
+            entry(1, EntryOutcome::Earlier, true),
+            entry(2, EntryOutcome::Confident, true),
+            entry(3, EntryOutcome::Unresolved, false),
+        ];
+        let mut update = job(1, "one");
+        update.refresh = true;
+        update.created = true;
+        update.phase = Phase::NeedsAttention;
+        update.counts = Counts::of(&entries);
+        assert_eq!(update.counts.carried, 2);
+        assert_eq!(update.counts.written, 3);
+        let toast = ended_toast(&update);
+        assert_eq!(toast.key.as_ref(), "toast-import-updated");
+        assert_eq!(toast.count, Some(1));
+        assert!(toast.numbers.contains(&("total", 2)));
+        assert_eq!(
+            toast.note.as_ref().map(|note| note.as_ref()),
+            Some("toast-import-updated-some")
+        );
+        // a new import of the same songs says how many it added
+        update.refresh = false;
+        assert_eq!(ended_toast(&update).key.as_ref(), "toast-import-done");
+    }
+
+    #[test]
+    fn a_read_cut_short_with_no_stated_length_is_reported_partial() {
+        let mut cut = job(1, "one");
+        cut.phase = Phase::Done;
+        cut.completeness =
+            plan::completeness(None, 200, Some(music::import::Shortfall::PageFailed));
+        let toast = ended_toast(&cut);
+        assert_eq!(toast.key.as_ref(), "toast-import-partial");
+        assert_eq!(toast.count, Some(200));
+        assert_eq!(
+            toast.note.as_ref().map(|note| note.as_ref()),
+            Some("toast-import-partial-cut")
+        );
     }
 }

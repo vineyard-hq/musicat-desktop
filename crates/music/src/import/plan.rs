@@ -119,17 +119,24 @@ pub fn parts(entries: u32, limit: usize) -> Vec<Range<u32>> {
         .collect()
 }
 
-/// How much of a list was read, from what the source stated and what came back. A source that
-/// states nothing gives `Unknown`, and reading more than it stated is whole.
-pub fn completeness(expected: Option<u32>, read: u32) -> Completeness {
-    match expected {
-        Some(expected) if read < expected => Completeness::Partial {
+/// How much of a list was read, from what the source stated, what came back and why the read
+/// stopped early when it did. A read that stopped early is partial whatever the source stated,
+/// a complete read of a source that states nothing gives `Unknown`, and reading more than it
+/// stated is whole.
+pub fn completeness(expected: Option<u32>, read: u32, short: Option<Shortfall>) -> Completeness {
+    match (expected, short) {
+        (Some(expected), short) if read < expected => Completeness::Partial {
             read,
-            expected,
-            why: Shortfall::PageFailed,
+            expected: Some(expected),
+            why: short.unwrap_or(Shortfall::PageFailed),
         },
-        Some(_) => Completeness::Whole,
-        None => Completeness::Unknown,
+        (expected, Some(why)) => Completeness::Partial {
+            read,
+            expected: expected.filter(|expected| *expected > read),
+            why,
+        },
+        (Some(_), None) => Completeness::Whole,
+        (None, None) => Completeness::Unknown,
     }
 }
 
@@ -228,15 +235,37 @@ mod tests {
 
     #[test]
     fn a_list_read_short_of_its_stated_length_is_partial() {
-        assert_eq!(completeness(Some(150), 150), Completeness::Whole);
-        assert_eq!(completeness(Some(150), 151), Completeness::Whole);
-        assert_eq!(completeness(None, 12), Completeness::Unknown);
+        assert_eq!(completeness(Some(150), 150, None), Completeness::Whole);
+        assert_eq!(completeness(Some(150), 151, None), Completeness::Whole);
+        assert_eq!(completeness(None, 12, None), Completeness::Unknown);
         assert_eq!(
-            completeness(Some(150), 100),
+            completeness(Some(150), 100, None),
             Completeness::Partial {
                 read: 100,
-                expected: 150,
+                expected: Some(150),
                 why: Shortfall::PageFailed,
+            }
+        );
+    }
+
+    #[test]
+    fn a_read_that_stopped_early_is_never_whole() {
+        // nothing stated how long the list is, so only the stop tells it was cut short
+        assert_eq!(
+            completeness(None, 200, Some(Shortfall::PageFailed)),
+            Completeness::Partial {
+                read: 200,
+                expected: None,
+                why: Shortfall::PageFailed,
+            }
+        );
+        // a stated count the rows already reach does not make a cut read whole either
+        assert_eq!(
+            completeness(Some(200), 200, Some(Shortfall::SourceLimit)),
+            Completeness::Partial {
+                read: 200,
+                expected: None,
+                why: Shortfall::SourceLimit,
             }
         );
     }

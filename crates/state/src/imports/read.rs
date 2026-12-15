@@ -8,8 +8,8 @@ use std::time::Duration;
 use music::features::GuestCatalog;
 use music::import::links::{self as import_links, Pasted};
 use music::import::{
-    Availability, Credit, Explicit, Isrc, ListKind, Preview, Recognised, RecordingId,
-    RetrieveError, Source, SourceKind, SourceRecording, SourceRef,
+    Availability, Completeness, Credit, Explicit, Isrc, ListKind, Preview, Recognised, RecordingId,
+    RetrieveError, Shortfall, Source, SourceKind, SourceRecording, SourceRef,
 };
 use music::link;
 use music::{Gone, MusicApi, Throttled, Track, TrackId, trouble};
@@ -74,6 +74,8 @@ pub(super) enum Named {
 pub(super) struct Read {
     pub expected: Option<u32>,
     pub entries: Vec<(SourceRecording, Option<Track>)>,
+    /// Why the read stopped before the end of the list, when it did.
+    pub short: Option<Shortfall>,
 }
 
 /// The account's ways of reading a list: its catalogue, the public SoundCloud catalogue and the
@@ -157,8 +159,13 @@ pub(super) async fn retrieve(named: &SourceRef, reach: &Reach) -> Result<Read, R
     let kind = named.kind;
     if let Some(source) = reach.sources.iter().find(|source| source.kind() == kind) {
         let retrieved = source.retrieve(named).await?;
+        let short = match retrieved.completeness {
+            Completeness::Partial { why, .. } => Some(why),
+            Completeness::Whole | Completeness::Unknown => None,
+        };
         return Ok(Read {
             expected: retrieved.expected,
+            short,
             entries: retrieved
                 .entries
                 .into_iter()
@@ -166,24 +173,24 @@ pub(super) async fn retrieve(named: &SourceRef, reach: &Reach) -> Result<Read, R
                 .collect(),
         });
     }
-    let (expected, tracks) = match (kind, named.list) {
+    let (expected, tracks, short) = match (kind, named.list) {
         (SourceKind::SoundCloud, list) => {
             let guest = reach.guest.as_ref().ok_or(RetrieveError::Changed)?;
             match list {
                 ListKind::Track => {
                     let track = guest.track(&named.id).await.map_err(retrieve_error)?;
-                    (Some(1), vec![track])
+                    (Some(1), vec![track], None)
                 }
                 ListKind::Album => {
                     let album = guest.album(&named.id).await.map_err(retrieve_error)?;
-                    (stated(album.album.track_count), album.tracks)
+                    (stated(album.album.track_count), album.tracks, None)
                 }
                 ListKind::Playlist | ListKind::Likes => {
                     let list = guest
                         .whole_playlist(&named.id)
                         .await
                         .map_err(retrieve_error)?;
-                    (stated(list.playlist.track_count), list.tracks)
+                    (stated(list.playlist.track_count), list.tracks, None)
                 }
             }
         }
@@ -193,7 +200,7 @@ pub(super) async fn retrieve(named: &SourceRef, reach: &Reach) -> Result<Read, R
                 .track(&named.id)
                 .await
                 .map_err(retrieve_error)?;
-            (Some(1), vec![track])
+            (Some(1), vec![track], None)
         }
         (_, ListKind::Album) => {
             let album = reach
@@ -201,7 +208,7 @@ pub(super) async fn retrieve(named: &SourceRef, reach: &Reach) -> Result<Read, R
                 .album(&named.id)
                 .await
                 .map_err(retrieve_error)?;
-            (stated(album.album.track_count), album.tracks)
+            (stated(album.album.track_count), album.tracks, None)
         }
         (_, ListKind::Playlist | ListKind::Likes) => whole_list(&reach.client, &named.id).await?,
     };
@@ -214,51 +221,65 @@ pub(super) async fn retrieve(named: &SourceRef, reach: &Reach) -> Result<Read, R
             (recording, playable.then_some(track))
         })
         .collect();
-    Ok(Read { expected, entries })
+    Ok(Read {
+        expected,
+        entries,
+        short,
+    })
 }
 
 /// A YouTube list read page by page until its continuation runs out. A page that keeps failing
-/// ends the read with what came before it, which the stated count then shows to be short.
+/// while the connection is down or the service is pacing fails the read, so the import waits
+/// and reads again; any other page that keeps failing ends the read with what came before it,
+/// and says why, so the import is reported partial whatever the list's stated count.
 async fn whole_list(
     client: &Arc<dyn MusicApi>,
     id: &str,
-) -> Result<(Option<u32>, Vec<Track>), RetrieveError> {
+) -> Result<(Option<u32>, Vec<Track>, Option<Shortfall>), RetrieveError> {
     let detail = client.playlist(id).await.map_err(retrieve_error)?;
     let expected = stated(detail.playlist.track_count);
     let mut tracks = detail.tracks;
     let mut next = detail.continuation;
     let mut pages = 0;
+    let mut short = None;
     while let Some(token) = next.take() {
         pages += 1;
         if pages > PAGES {
             log::warn!("imports: a list kept going past {PAGES} pages");
+            short = Some(Shortfall::SourceLimit);
             break;
         }
         let mut tries = 0;
         let page = loop {
             tries += 1;
             match client.playlist_continuation(&token).await {
-                Ok(page) => break Some(page),
+                Ok(page) => break Ok(page),
                 Err(error) if tries < PAGE_TRIES => {
                     log::info!("imports: a page failed, again: {error:#}");
                     tokio::time::sleep(PAGE_RETRY * 2u32.pow(tries - 1)).await;
                 }
                 Err(error) => {
                     log::warn!("imports: a page kept failing: {error:#}");
-                    break None;
+                    break Err(page_stop(retrieve_error(error))?);
                 }
             }
         };
-        let Some((rows, more)) = page else {
-            break;
+        let (rows, more) = match page {
+            Ok(page) => page,
+            Err(why) => {
+                short = Some(why);
+                break;
+            }
         };
         if rows.is_empty() && more.as_deref() == Some(token.as_str()) {
+            log::warn!("imports: a list's next page kept pointing at itself");
+            short = Some(Shortfall::Changed);
             break;
         }
         tracks.extend(rows);
         next = more;
     }
-    Ok((expected, tracks))
+    Ok((expected, tracks, short))
 }
 
 async fn native_preview(named: &SourceRef, reach: &Reach) -> Result<Preview, Problem> {
@@ -427,7 +448,18 @@ fn problem(error: RetrieveError) -> Problem {
     }
 }
 
-/// Sorts a provider's error into what it means for an import.
+/// What a page that kept failing means for the read of a long list: a lost connection or a
+/// pacing service fails the read so it is tried again whole, and anything else stops it short.
+fn page_stop(error: RetrieveError) -> Result<Shortfall, RetrieveError> {
+    match error {
+        RetrieveError::Offline | RetrieveError::RateLimited { .. } => Err(error),
+        _ => Ok(Shortfall::PageFailed),
+    }
+}
+
+/// Sorts a provider's error into what it means for an import. Only a list the service says is
+/// gone or private is unavailable; any error it does not recognise may pass or comes from a
+/// changed page, so the import tries again rather than calling a working link dead.
 pub(super) fn retrieve_error(error: anyhow::Error) -> RetrieveError {
     let text = format!("{error:#}");
     log::warn!("imports: cannot read a list: {text}");
@@ -440,6 +472,37 @@ pub(super) fn retrieve_error(error: anyhow::Error) -> RetrieveError {
     } else if text.contains("not public") || text.contains("private") {
         RetrieveError::Private
     } else {
-        RetrieveError::NotFound
+        RetrieveError::Changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_read_error_is_tried_again_rather_than_called_unavailable() {
+        let unknown = retrieve_error(anyhow::anyhow!("server answered 502"));
+        assert_eq!(unknown, RetrieveError::Changed);
+        assert_eq!(problem(unknown), Problem::Changed);
+        assert_eq!(
+            retrieve_error(anyhow::anyhow!("this playlist is private")),
+            RetrieveError::Private
+        );
+        assert_eq!(
+            retrieve_error(anyhow::Error::new(Gone)),
+            RetrieveError::NotFound
+        );
+        assert_eq!(problem(RetrieveError::NotFound), Problem::Unavailable);
+    }
+
+    #[test]
+    fn a_page_that_keeps_failing_offline_waits_and_any_other_stops_the_read_short() {
+        assert_eq!(
+            page_stop(RetrieveError::Offline),
+            Err(RetrieveError::Offline)
+        );
+        assert!(page_stop(RetrieveError::RateLimited { retry_after: None }).is_err());
+        assert_eq!(page_stop(RetrieveError::Changed), Ok(Shortfall::PageFailed));
     }
 }

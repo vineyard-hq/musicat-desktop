@@ -1,9 +1,10 @@
 //! The import tables of `state.sqlite`: each job, and each entry with the recording exactly as
 //! its source gave it. Every function blocks, so callers run them on a blocking thread.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{PoisonError, RwLock};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use logic::matching::{Candidate, Doubt, Memory};
 use music::import::{Completeness, ListKind, SourceKey, SourceKind, SourceRecording, SourceRef};
 use music::{Track, TrackId};
@@ -22,12 +23,25 @@ const UNSETTLED: &str = "('\"ambiguous\"', '\"unresolved\"')";
 /// How `import_decisions.verdict` stores a confirmed pick; a rejected one is `0`.
 const CONFIRMED: i64 = 1;
 
+/// The accounts whose imports were removed while the app runs. Every write of an import holds
+/// this for reading and refuses an account in it, and [`forget`] holds it for writing, so a save
+/// still on its way when an account is removed never leaves its rows behind.
+static PURGED: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
+
+/// What an earlier import of a list left to update: when it started and the playlist of each
+/// of its parts that it made, by part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Earlier {
+    pub at: i64,
+    pub playlists: Vec<(u32, String)>,
+}
+
 /// The jobs of `scope` still under way, oldest first.
 pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
     let connection = database.open()?;
     let mut statement = connection.prepare(&format!(
         "SELECT id, source, name, artwork, expected, completeness, part, playlist_id, created,
-                phase, halt, started_at
+                phase, halt, started_at, COALESCE(batch, id), refresh, revisit
          FROM import_jobs WHERE scope = ?1 AND phase IN {UNDER_WAY}
          ORDER BY started_at, rowid"
     ))?;
@@ -46,6 +60,11 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                 row.get::<_, String>(9)?,
                 row.get::<_, Option<String>>(10)?,
                 row.get::<_, i64>(11)?,
+                (
+                    row.get::<_, String>(12)?,
+                    row.get::<_, bool>(13)?,
+                    row.get::<_, bool>(14)?,
+                ),
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -65,12 +84,15 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                 phase,
                 halt,
                 started_at,
+                (batch, refresh, revisit),
             )| {
                 let source: SourceRef = serde_json::from_str(&source)
                     .inspect_err(|error| log::warn!("imports: a saved job cannot be read: {error}"))
                     .ok()?;
                 Some(Job {
                     id,
+                    batch,
+                    refresh,
                     source,
                     name,
                     artwork,
@@ -84,7 +106,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                     failure: halt.as_deref().and_then(Failure::read),
                     started_at,
                     counts: Default::default(),
-                    revisit: false,
+                    revisit,
                 })
             },
         )
@@ -93,18 +115,23 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
 
 /// Saves the job as it is now.
 pub(super) fn save_job(database: &Database, scope: &str, job: &Job) -> Result<()> {
+    guarded(scope, || write_job(&database.open()?, scope, job))
+}
+
+fn write_job(connection: &rusqlite::Connection, scope: &str, job: &Job) -> Result<()> {
     let source = serde_json::to_string(&job.source).context("cannot write an import source")?;
     let completeness =
         serde_json::to_string(&job.completeness).context("cannot write an import's reach")?;
-    database.open()?.execute(
+    connection.execute(
         "INSERT INTO import_jobs (id, scope, source_kind, source_id, list_kind, source, name,
              artwork, expected, completeness, part, playlist_id, created, phase, halt, matcher,
-             started_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17)
+             started_at, updated_at, batch, refresh, revisit)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17,
+             ?18, ?19, ?20)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, artwork = excluded.artwork,
              expected = excluded.expected, completeness = excluded.completeness,
              created = excluded.created, phase = excluded.phase, halt = excluded.halt,
-             updated_at = excluded.updated_at",
+             updated_at = excluded.updated_at, revisit = excluded.revisit",
         params![
             job.id,
             scope,
@@ -123,28 +150,49 @@ pub(super) fn save_job(database: &Database, scope: &str, job: &Job) -> Result<()
             job.failure.map(Failure::key),
             job.started_at,
             super::now(),
+            job.batch,
+            job.refresh,
+            job.revisit,
         ],
     )?;
     Ok(())
 }
 
-/// Replaces the job's entries with `entries`, as a fresh read of its list does.
-pub(super) fn replace_entries(database: &Database, job: &str, entries: &[Entry]) -> Result<()> {
-    let mut connection = database.open()?;
-    let transaction = connection.transaction()?;
-    transaction.execute("DELETE FROM import_entries WHERE job = ?1", [job])?;
-    write_entries(&transaction, job, entries)?;
-    transaction.commit()?;
-    Ok(())
+/// Saves each job of one import with the entries a read of its list gave it, replacing any it
+/// had, in one transaction: every part of a list read once is on disk whole or not at all.
+pub(super) fn save_parts(
+    database: &Database,
+    scope: &str,
+    parts: &[(Job, Vec<Entry>)],
+) -> Result<()> {
+    guarded(scope, || {
+        let mut connection = database.open()?;
+        let transaction = connection.transaction()?;
+        for (job, entries) in parts {
+            transaction.execute("DELETE FROM import_entries WHERE job = ?1", [&job.id])?;
+            transaction.execute("DELETE FROM import_alternatives WHERE job = ?1", [&job.id])?;
+            write_entries(&transaction, &job.id, entries)?;
+            write_job(&transaction, scope, job)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    })
 }
 
-/// Saves what changed about `entries`, in one transaction.
-pub(super) fn save_entries(database: &Database, job: &str, entries: &[Entry]) -> Result<()> {
-    let mut connection = database.open()?;
-    let transaction = connection.transaction()?;
-    write_entries(&transaction, job, entries)?;
-    transaction.commit()?;
-    Ok(())
+/// Saves what changed about `entries` of `job`, in one transaction.
+pub(super) fn save_entries(
+    database: &Database,
+    scope: &str,
+    job: &str,
+    entries: &[Entry],
+) -> Result<()> {
+    guarded(scope, || {
+        let mut connection = database.open()?;
+        let transaction = connection.transaction()?;
+        write_entries(&transaction, job, entries)?;
+        transaction.commit()?;
+        Ok(())
+    })
 }
 
 /// The job's entries in source order, each with the candidates kept for it.
@@ -196,7 +244,16 @@ pub(super) fn entries(database: &Database, job: &str) -> Result<Vec<Entry>> {
 
 /// Saves what the matcher decided for `entry`, with the candidates kept for it, in one
 /// transaction, so a decision is on disk whole or not at all.
-pub(super) fn save_outcome(database: &Database, job: &str, entry: &Entry) -> Result<()> {
+pub(super) fn save_outcome(
+    database: &Database,
+    scope: &str,
+    job: &str,
+    entry: &Entry,
+) -> Result<()> {
+    guarded(scope, || write_outcome(database, job, entry))
+}
+
+fn write_outcome(database: &Database, job: &str, entry: &Entry) -> Result<()> {
     let mut connection = database.open()?;
     let transaction = connection.transaction()?;
     write_entries(&transaction, job, std::slice::from_ref(entry))?;
@@ -251,15 +308,24 @@ pub(super) fn memory(database: &Database, scope: &str) -> Result<Memory> {
     Ok(memory)
 }
 
-/// Sends the entries of `scope`'s finished imports that the listener still has to look at
-/// back to the matcher when they were decided under a matcher older than `matcher`, and the
-/// jobs they belong to back to matching. Only the jobs into `playlist` when one is named.
-/// Answers the ids of the jobs reopened.
+/// Sends the entries of `scope`'s finished import into `playlist` that the listener still has
+/// to look at back to the matcher when they were decided under a matcher older than `matcher`,
+/// and the jobs they belong to back to matching, marked as a second look that ends without a
+/// toast of its own. Answers the ids of the jobs reopened.
 pub(super) fn reopen(
     database: &Database,
     scope: &str,
     matcher: u32,
-    playlist: Option<&str>,
+    playlist: &str,
+) -> Result<Vec<String>> {
+    guarded(scope, || reopen_in(database, scope, matcher, playlist))
+}
+
+fn reopen_in(
+    database: &Database,
+    scope: &str,
+    matcher: u32,
+    playlist: &str,
 ) -> Result<Vec<String>> {
     let mut connection = database.open()?;
     let transaction = connection.transaction()?;
@@ -268,7 +334,7 @@ pub(super) fn reopen(
     let jobs: Vec<String> = {
         let mut statement = transaction.prepare(&format!(
             "SELECT id FROM import_jobs WHERE scope = ?1 AND created = 1 AND phase IN {ENDED}
-                 AND phase != 'stopped' AND (?3 IS NULL OR playlist_id = ?3)
+                 AND phase != 'stopped' AND playlist_id = ?3
                  AND EXISTS (SELECT 1 FROM import_entries WHERE job = import_jobs.id AND {stale})"
         ))?;
         statement
@@ -291,7 +357,8 @@ pub(super) fn reopen(
             params![job, matcher],
         )?;
         transaction.execute(
-            "UPDATE import_jobs SET phase = 'matching', halt = NULL, updated_at = ?2 WHERE id = ?1",
+            "UPDATE import_jobs SET phase = 'matching', halt = NULL, revisit = 1, updated_at = ?2
+             WHERE id = ?1",
             params![job, super::now()],
         )?;
     }
@@ -299,27 +366,74 @@ pub(super) fn reopen(
     Ok(jobs)
 }
 
-/// The playlist and start of the latest import of the same list in `scope` that made a
-/// playlist and ended.
+/// The latest import of the same list in `scope` whose first part made a playlist and ended,
+/// with the playlists of all its parts.
 pub(super) fn earlier(
     database: &Database,
     scope: &str,
     kind: SourceKind,
     id: &str,
-) -> Result<Option<(String, i64)>> {
+) -> Result<Option<Earlier>> {
     let connection = database.open()?;
-    Ok(connection
+    let latest: Option<(String, i64)> = connection
         .query_row(
             &format!(
-                "SELECT playlist_id, started_at FROM import_jobs
+                "SELECT COALESCE(batch, id), started_at FROM import_jobs
                  WHERE scope = ?1 AND source_kind = ?2 AND source_id = ?3 AND created = 1
                      AND part = 1 AND phase IN {ENDED}
-                 ORDER BY started_at DESC LIMIT 1"
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1"
             ),
             params![scope, kind.key(), id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?)
+        .optional()?;
+    let Some((batch, at)) = latest else {
+        return Ok(None);
+    };
+    Ok(Some(Earlier {
+        at,
+        playlists: playlists_of(&connection, scope, &batch)?,
+    }))
+}
+
+/// The playlists, by part, of the import an update brings up to date: the latest one other than
+/// the update's own `batch` that filled `playlist` as its part `part`.
+pub(super) fn earlier_parts(
+    database: &Database,
+    scope: &str,
+    playlist: &str,
+    part: u32,
+    batch: &str,
+) -> Result<Vec<(u32, String)>> {
+    let connection = database.open()?;
+    let earlier: Option<String> = connection
+        .query_row(
+            &format!(
+                "SELECT COALESCE(batch, id) FROM import_jobs
+                 WHERE scope = ?1 AND playlist_id = ?2 AND part = ?3 AND created = 1
+                     AND phase IN {ENDED} AND COALESCE(batch, id) != ?4
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1"
+            ),
+            params![scope, playlist, part, batch],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match earlier {
+        Some(earlier) => playlists_of(&connection, scope, &earlier),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The parts of the import `batch` that are kept, under way or over.
+pub(super) fn parts_in(database: &Database, scope: &str, batch: &str) -> Result<Vec<u32>> {
+    let connection = database.open()?;
+    let mut statement = connection.prepare(
+        "SELECT part FROM import_jobs WHERE scope = ?1 AND COALESCE(batch, id) = ?2 ORDER BY part",
+    )?;
+    let parts = statement
+        .query_map(params![scope, batch], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(parts)
 }
 
 /// The songs earlier jobs than `job` wrote into `playlist`, so an update leaves out what the
@@ -395,6 +509,16 @@ pub(super) fn resolve(
     entry: &Entry,
     decisions: &[Decision],
 ) -> Result<()> {
+    guarded(scope, || resolve_in(database, scope, job, entry, decisions))
+}
+
+fn resolve_in(
+    database: &Database,
+    scope: &str,
+    job: &str,
+    entry: &Entry,
+    decisions: &[Decision],
+) -> Result<()> {
     let mut connection = database.open()?;
     let transaction = connection.transaction()?;
     write_entries(&transaction, job, std::slice::from_ref(entry))?;
@@ -453,8 +577,11 @@ pub(super) fn skipped_before(
 }
 
 /// Removes every import of `scope`: its jobs, their entries and alternatives, and the decisions
-/// remembered for it.
+/// remembered for it. A save of the account's imports that comes after is refused until the
+/// account is let in again with [`admit`].
 pub(super) fn forget(database: &Database, scope: &str) -> Result<()> {
+    let mut purged = PURGED.write().unwrap_or_else(PoisonError::into_inner);
+    purged.insert(scope.to_owned());
     let mut connection = database.open()?;
     let transaction = connection.transaction()?;
     for table in ["import_entries", "import_alternatives"] {
@@ -469,6 +596,43 @@ pub(super) fn forget(database: &Database, scope: &str) -> Result<()> {
     transaction.execute("DELETE FROM import_decisions WHERE scope = ?1", [scope])?;
     transaction.commit()?;
     Ok(())
+}
+
+/// Lets the account `scope` keep imports again, as it signs in after its imports were removed.
+pub(super) fn admit(scope: &str) {
+    PURGED
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(scope);
+}
+
+/// Runs `write` unless the imports of `scope` were removed, keeping them from being removed
+/// while it runs.
+fn guarded<T>(scope: &str, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    let purged = PURGED.read().unwrap_or_else(PoisonError::into_inner);
+    if purged.contains(scope) {
+        bail!("cannot save an import of an account whose imports were removed");
+    }
+    write()
+}
+
+/// The playlists the import `batch` made, by part.
+fn playlists_of(
+    connection: &rusqlite::Connection,
+    scope: &str,
+    batch: &str,
+) -> Result<Vec<(u32, String)>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT part, playlist_id FROM import_jobs
+         WHERE scope = ?1 AND COALESCE(batch, id) = ?2 AND created = 1
+             AND phase NOT IN {UNDER_WAY}
+         ORDER BY part, started_at DESC"
+    ))?;
+    let mut playlists: Vec<(u32, String)> = statement
+        .query_map(params![scope, batch], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    playlists.dedup_by_key(|(part, _)| *part);
+    Ok(playlists)
 }
 
 fn write_entries(transaction: &rusqlite::Transaction, job: &str, entries: &[Entry]) -> Result<()> {
@@ -553,10 +717,14 @@ mod tests {
     use crate::imports::Counts;
 
     const SCOPE: &str = "musicat:listener";
+    /// An account whose imports a test removes, kept apart since removal holds for the process.
+    const LEAVING: &str = "musicat:leaving";
 
     fn job(id: &str, phase: Phase, created: bool) -> Job {
         Job {
             id: id.to_owned(),
+            batch: id.to_owned(),
+            refresh: false,
             source: SourceRef {
                 kind: SourceKind::YouTubeMusic,
                 list: ListKind::Playlist,
@@ -600,13 +768,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let database = Database::at(dir.path().join("state.sqlite"));
         save_job(&database, SCOPE, &job("a", Phase::Saving, true)).unwrap();
-        replace_entries(
+        save_entries(
             &database,
+            SCOPE,
             "a",
             &[entry(0, "one", false), entry(1, "two", false)],
         )
         .unwrap();
-        save_entries(&database, "a", &[entry(0, "one", true)]).unwrap();
+        save_entries(&database, SCOPE, "a", &[entry(0, "one", true)]).unwrap();
 
         let resumed = jobs(&database, SCOPE).unwrap();
         assert_eq!(resumed.len(), 1);
@@ -625,31 +794,106 @@ mod tests {
     fn an_update_finds_the_earlier_import_and_what_it_wrote() {
         let dir = tempfile::tempdir().unwrap();
         let database = Database::at(dir.path().join("state.sqlite"));
-        save_job(&database, SCOPE, &job("a", Phase::Done, true)).unwrap();
-        replace_entries(
+        save_job(&database, LEAVING, &job("a", Phase::Done, true)).unwrap();
+        save_entries(
             &database,
+            LEAVING,
             "a",
             &[entry(0, "one", true), entry(1, "two", false)],
         )
         .unwrap();
         // a job that never made its playlist offers nothing to update
-        save_job(&database, SCOPE, &job("b", Phase::Failed, false)).unwrap();
+        save_job(&database, LEAVING, &job("b", Phase::Failed, false)).unwrap();
 
-        let (playlist, _) = earlier(&database, SCOPE, SourceKind::YouTubeMusic, "PLroad")
+        let found = earlier(&database, LEAVING, SourceKind::YouTubeMusic, "PLroad")
             .unwrap()
             .unwrap();
-        assert_eq!(playlist, "playlist-of-a");
-        assert!(jobs(&database, SCOPE).unwrap().is_empty());
+        assert_eq!(found.playlists, [(1, "playlist-of-a".to_owned())]);
+        let playlist = found.playlists[0].1.clone();
+        assert!(jobs(&database, LEAVING).unwrap().is_empty());
         let before = written_before(&database, &playlist, "update").unwrap();
         assert_eq!(before, [TrackId::outside("youtube", "one")]);
 
-        forget(&database, SCOPE).unwrap();
+        forget(&database, LEAVING).unwrap();
+        // a save still on its way when the account was removed leaves nothing behind
+        assert!(save_job(&database, LEAVING, &job("late", Phase::Matching, false)).is_err());
+        assert!(save_entries(&database, LEAVING, "a", &[entry(0, "one", true)]).is_err());
+        assert!(jobs(&database, LEAVING).unwrap().is_empty());
         assert!(
-            earlier(&database, SCOPE, SourceKind::YouTubeMusic, "PLroad")
+            earlier(&database, LEAVING, SourceKind::YouTubeMusic, "PLroad")
                 .unwrap()
                 .is_none()
         );
         assert!(entries(&database, "a").unwrap().is_empty());
+        // the same account signing in again keeps imports again
+        admit(LEAVING);
+        save_job(&database, LEAVING, &job("again", Phase::Matching, false)).unwrap();
+        assert_eq!(jobs(&database, LEAVING).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_update_of_a_split_list_finds_the_playlist_of_every_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        let part = |id: &str, batch: &str, part: u32, playlist: &str, at: i64| {
+            let mut job = job(id, Phase::Done, true);
+            job.batch = batch.to_owned();
+            job.part = part;
+            job.playlist = playlist.to_owned();
+            job.started_at = at;
+            job
+        };
+        // the first import made three playlists, the third of which failed before it made one
+        let mut third = part("a3", "first", 3, "minted-3", 3);
+        third.phase = Phase::Failed;
+        third.created = false;
+        save_parts(
+            &database,
+            SCOPE,
+            &[
+                (part("a1", "first", 1, "one", 1), vec![entry(0, "x", true)]),
+                (
+                    part("a2", "first", 2, "two", 2),
+                    vec![entry(5000, "y", true)],
+                ),
+                (third, Vec::new()),
+            ],
+        )
+        .unwrap();
+        let found = earlier(&database, SCOPE, SourceKind::YouTubeMusic, "PLroad")
+            .unwrap()
+            .unwrap();
+        let both = [(1, "one".to_owned()), (2, "two".to_owned())];
+        assert_eq!(found.playlists, both);
+        assert_eq!(parts_in(&database, SCOPE, "first").unwrap(), [1, 2, 3]);
+
+        // an update fills the same playlists, and the update after it finds them again
+        let mut update = part("b1", "second", 1, "one", 10);
+        update.refresh = true;
+        update.phase = Phase::Retrieving;
+        save_job(&database, SCOPE, &update).unwrap();
+        assert_eq!(
+            earlier_parts(&database, SCOPE, "one", 1, "second").unwrap(),
+            both
+        );
+        save_parts(
+            &database,
+            SCOPE,
+            &[
+                (part("b1", "second", 1, "one", 10), Vec::new()),
+                (part("b2", "second", 2, "two", 11), Vec::new()),
+            ],
+        )
+        .unwrap();
+        let again = earlier(&database, SCOPE, SourceKind::YouTubeMusic, "PLroad")
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.at, 10);
+        assert_eq!(again.playlists, both);
+        assert_eq!(
+            earlier_parts(&database, SCOPE, "one", 1, "third").unwrap(),
+            both
+        );
     }
 
     #[test]
@@ -657,8 +901,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let database = Database::at(dir.path().join("state.sqlite"));
         save_job(&database, SCOPE, &job("a", Phase::Saving, true)).unwrap();
-        replace_entries(
+        save_entries(
             &database,
+            SCOPE,
             "a",
             &[entry(0, "one", true), entry(1, "two", false)],
         )
@@ -689,7 +934,7 @@ mod tests {
             candidate("other", Upload::Song),
         ];
         doubted.matcher = Some(1);
-        save_outcome(&database, "a", &doubted).unwrap();
+        save_outcome(&database, SCOPE, "a", &doubted).unwrap();
 
         let read = entries(&database, "a").unwrap();
         assert_eq!(read[1].outcome, EntryOutcome::Ambiguous);
@@ -700,21 +945,23 @@ mod tests {
         assert!(read[0].alternatives.is_empty());
 
         // a job still under way is left alone, and so is an entry of the current matcher
-        assert_eq!(reopen(&database, SCOPE, 2, None).unwrap().len(), 0);
-        save_job(&database, SCOPE, &job("a", Phase::NeedsAttention, true)).unwrap();
-        assert_eq!(reopen(&database, SCOPE, 1, None).unwrap().len(), 0);
-        assert_eq!(
-            reopen(&database, SCOPE, 2, Some("elsewhere"))
+        assert!(
+            reopen(&database, SCOPE, 2, "playlist-of-a")
                 .unwrap()
-                .len(),
-            0
+                .is_empty()
         );
-        assert_eq!(
-            reopen(&database, SCOPE, 2, Some("playlist-of-a")).unwrap(),
-            ["a"]
+        save_job(&database, SCOPE, &job("a", Phase::NeedsAttention, true)).unwrap();
+        assert!(
+            reopen(&database, SCOPE, 1, "playlist-of-a")
+                .unwrap()
+                .is_empty()
         );
+        assert!(reopen(&database, SCOPE, 2, "elsewhere").unwrap().is_empty());
+        assert_eq!(reopen(&database, SCOPE, 2, "playlist-of-a").unwrap(), ["a"]);
         let reopened = jobs(&database, SCOPE).unwrap();
         assert_eq!(reopened[0].phase, Phase::Matching);
+        // a second look ends quietly, even after a restart
+        assert!(reopened[0].revisit);
         let read = entries(&database, "a").unwrap();
         assert_eq!(read[1].outcome, EntryOutcome::Pending);
         assert!(read[1].alternatives.is_empty() && read[1].doubts.is_empty());
@@ -733,8 +980,9 @@ mod tests {
         doubted.outcome = EntryOutcome::Ambiguous;
         let mut skipped = entry(2, "other", false);
         skipped.outcome = EntryOutcome::Skipped;
-        replace_entries(
+        save_entries(
             &database,
+            SCOPE,
             "a",
             &[entry(0, "one", true), doubted.clone(), skipped],
         )
