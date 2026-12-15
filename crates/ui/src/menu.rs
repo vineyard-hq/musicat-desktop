@@ -145,13 +145,22 @@ impl SubmenuState {
     /// pointer that would hold it open, so it stays as they leave it until the pointer comes
     /// near it or the menu closes.
     fn set_open(&self, open: bool, cx: &mut App) {
+        if self.settle_open(open) {
+            cx.refresh_windows();
+        }
+    }
+
+    /// Leaves the submenu open or closed as `open` says and answers whether that changed it. Any
+    /// close the pointer leaving set off before is called off, so it cannot undo this.
+    fn settle_open(&self, open: bool) -> bool {
+        self.generation.set(self.generation.get().wrapping_add(1));
         if self.open.replace(open) == open {
-            return;
+            return false;
         }
         if !open {
             self.flip.set(None);
         }
-        cx.refresh_windows();
+        true
     }
 
     fn touched(&self) -> bool {
@@ -1614,6 +1623,22 @@ mod tests {
 
     use super::*;
     use crate::Theme;
+
+    #[test]
+    fn a_screen_reader_expand_or_collapse_calls_off_a_pending_hover_close() {
+        let state = SubmenuState::default();
+        // a close the pointer leaving set off would check this generation once its delay ran
+        let pending = state.generation.get();
+        assert!(state.settle_open(true));
+        assert!(state.is_open());
+        assert_ne!(state.generation.get(), pending);
+        // even a collapse and expand that leave it as it was call the close off again
+        let pending = state.generation.get();
+        assert!(!state.settle_open(true));
+        assert_ne!(state.generation.get(), pending);
+        assert!(state.settle_open(false));
+        assert!(!state.is_open());
+    }
 
     /// Draws a shielded menu while `shown`, and nothing once it is not.
     struct Host {
