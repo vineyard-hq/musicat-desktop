@@ -251,10 +251,13 @@ fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
 
 /// Whether two candidates are one recording on two releases, such as a single and its album
 /// copy, so they do not compete in the gap test: the same title, versions, qualifiers and
-/// artists, no two different ISRCs, and lengths known and tight. Their explicit flags may
-/// differ, since the explicit rule chooses between those.
+/// artists, no two different ISRCs, and lengths known and tight. Two live or session cuts are
+/// one recording only when they share an ISRC or name the same concert or session. Their
+/// explicit flags may differ, since the explicit rule chooses between those.
 fn same_recording(one: &Judged, other: &Judged, policy: &Policy) -> bool {
     let (one, other) = (&one.form, &other.form);
+    let shared = one.isrc.is_some() && one.isrc == other.isrc;
+    let concert = !one.performed() || shared || one.same_concert(other) == Some(true);
     let lengths = one
         .duration
         .zip(other.duration)
@@ -269,6 +272,7 @@ fn same_recording(one: &Judged, other: &Judged, policy: &Policy) -> bool {
         && one.title.unread == other.title.unread
         && featured(one, other) == Featured::Agree
         && codes
+        && concert
         && lengths
 }
 
@@ -644,6 +648,50 @@ mod tests {
         assert!(!confident(&decided(&live, std::slice::from_ref(&other))));
         let same = song("wembley", "Song (Live)", "Artist", "Live at Wembley", 200);
         assert_eq!(picked(&decided(&live, &[same])), Some("wembley"));
+    }
+
+    #[test]
+    fn two_concerts_named_in_brackets_are_different_live_albums() {
+        let mut live = source("Song (Live)", "Artist", 200);
+        live.album = Some("Live (Wembley)".to_owned());
+        let tokyo = song("tokyo", "Song (Live)", "Artist", "Live (Tokyo)", 200);
+        assert!(!confident(&decided(&live, &[tokyo])));
+        let wembley = song(
+            "wembley",
+            "Song (Live)",
+            "Artist",
+            "Live (Wembley) [Deluxe]",
+            200,
+        );
+        assert_eq!(picked(&decided(&live, &[wembley])), Some("wembley"));
+    }
+
+    #[test]
+    fn two_uncoded_concerts_alike_compete_when_the_source_names_none() {
+        let live = source("Song (Live)", "Artist", 200);
+        let outcome = decided(
+            &live,
+            &[
+                song("wembley", "Song (Live)", "Artist", "Live at Wembley", 200),
+                song("tokyo", "Song (Live)", "Artist", "Live in Tokyo", 200),
+            ],
+        );
+        assert!(doubts_of(&outcome).contains(&Doubt::CloseSecond));
+        // one concert on two releases is still one recording
+        let outcome = decided(
+            &live,
+            &[
+                song("wembley", "Song (Live)", "Artist", "Live at Wembley", 200),
+                song(
+                    "again",
+                    "Song (Live)",
+                    "Artist",
+                    "Live at Wembley (Deluxe)",
+                    200,
+                ),
+            ],
+        );
+        assert_eq!(picked(&outcome), Some("wembley"));
     }
 
     #[test]

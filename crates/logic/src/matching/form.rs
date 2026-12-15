@@ -47,6 +47,8 @@ pub(crate) struct Form {
     pub guests: Vec<(String, Name)>,
     /// The album as a comparison key with its edition folded, when known.
     pub album: Option<String>,
+    /// The album as a key that keeps what tells two concerts or sessions apart, when known.
+    pub concert: Option<String>,
     pub duration: Option<Duration>,
     pub explicit: Explicit,
     pub isrc: Option<Isrc>,
@@ -115,6 +117,7 @@ impl Form {
             artists,
             guests,
             album: album.map(album_key),
+            concert: album.map(concert_key),
             duration: source.duration.filter(|length| !length.is_zero()),
             explicit,
             isrc: source.isrc.clone(),
@@ -180,6 +183,7 @@ impl Form {
             own,
             artists,
             album: album.map(album_key),
+            concert: album.map(concert_key),
             duration: Some(track.duration).filter(|length| !length.is_zero()),
             explicit,
             isrc: track.meta.isrc.as_deref().and_then(Isrc::new),
@@ -199,6 +203,19 @@ impl Form {
     /// The recording-changing versions the title and the album name.
     pub fn versions(&self) -> &[Version] {
         &self.title.versions
+    }
+
+    /// Whether a version names a live or session recording, which only its concert or session
+    /// tells apart from another of the same kind.
+    pub fn performed(&self) -> bool {
+        self.versions()
+            .iter()
+            .any(|version| matches!(version, Version::Live | Version::Session))
+    }
+
+    /// Whether both albums name the same concert or session, `None` when either is unknown.
+    pub fn same_concert(&self, other: &Self) -> Option<bool> {
+        Some(self.concert.as_ref()? == other.concert.as_ref()?)
     }
 
     /// The artists the catalog itself lists, without one read from an upload's title.
@@ -279,6 +296,45 @@ fn album_key(album: &str) -> String {
     words.join(" ")
 }
 
+/// An album name as a key that tells two concerts or sessions apart: only qualifiers made of
+/// edition words and years and a trailing edition are taken off, so `Live (Wembley)` and `Live
+/// (Tokyo)` stay apart while `Live (Wembley) [Deluxe]` is `Live (Wembley)`.
+fn concert_key(album: &str) -> String {
+    let kept = version::qualifiers(album)
+        .into_iter()
+        .filter(|qualifier| !edition(&text::key(qualifier)));
+    let named = std::iter::once(version::plain(album))
+        .chain(kept)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let key = text::key(&named);
+    let mut words: Vec<&str> = key.split(' ').filter(|word| !word.is_empty()).collect();
+    while words.len() > 1 && words.last().is_some_and(|word| EDITIONS.contains(word)) {
+        words.pop();
+    }
+    match words.is_empty() {
+        true => album_key(album),
+        false => words.join(" "),
+    }
+}
+
+/// Whether a qualifier key names only an edition, such as `deluxe edition`, `2011 remaster` or
+/// `25th anniversary`.
+fn edition(key: &str) -> bool {
+    let year = |word: &str| word.len() == 4 && word.chars().all(|c| c.is_ascii_digit());
+    let ordinal = |word: &str| {
+        let digits = word.trim_end_matches(char::is_alphabetic);
+        !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && ["st", "nd", "rd", "th"].contains(&&word[digits.len()..])
+    };
+    let words: Vec<&str> = key.split(' ').filter(|word| !word.is_empty()).collect();
+    words.iter().any(|word| EDITIONS.contains(word))
+        && words
+            .iter()
+            .all(|word| EDITIONS.contains(word) || year(word) || ordinal(word))
+}
+
 /// Whether an album name marks a compilation.
 fn compilation(album: &str) -> bool {
     let key = text::key(album);
@@ -304,6 +360,24 @@ mod tests {
             assert_eq!(album_key(album), key, "{album}");
         }
         assert_ne!(album_key("Tusk"), key);
+    }
+
+    #[test]
+    fn a_concert_key_keeps_the_venue_and_drops_the_edition() {
+        assert_ne!(concert_key("Live (Wembley)"), concert_key("Live (Tokyo)"));
+        assert_eq!(
+            concert_key("Live (Wembley)"),
+            concert_key("Live (Wembley) [Deluxe Edition]")
+        );
+        assert_eq!(
+            concert_key("Live at Wembley"),
+            concert_key("Live at Wembley - 2011 Remaster")
+        );
+        assert_eq!(
+            concert_key("MTV Unplugged In New York"),
+            concert_key("MTV Unplugged In New York (25th Anniversary)")
+        );
+        assert_ne!(concert_key("Live (1999)"), concert_key("Live (2001)"));
     }
 
     #[test]

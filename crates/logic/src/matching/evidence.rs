@@ -3,7 +3,6 @@
 
 use std::time::Duration;
 
-use music::Version;
 use music::import::{Explicit, SourceRecording};
 
 use super::artists::{self, Agreement, Name};
@@ -263,17 +262,16 @@ fn compare(one: &str, other: &str, policy: &Policy) -> TitleMatch {
 }
 
 /// How the recording-changing versions compare. The same kinds agree when they are named in the
-/// same words, or come from the same album. Two live or session recordings on two different
-/// albums are told apart by the album, since each names its own concert.
+/// same words, or come from the same album. Two live or session
+/// recordings on two different albums are told apart by the album, venue and date included,
+/// since each names its own concert.
 fn versions(source: &Form, found: &Form, album: AlbumMatch) -> VersionMatch {
     if source.versions() != found.versions() {
         return VersionMatch::Differ;
     }
-    let performed = source
-        .versions()
-        .iter()
-        .any(|version| matches!(version, Version::Live | Version::Session));
-    if performed && album == AlbumMatch::Differ {
+    if source.performed()
+        && (album == AlbumMatch::Differ || source.same_concert(found) == Some(false))
+    {
         return VersionMatch::SameKind;
     }
     if source.versions().is_empty() || source.title.marks == found.title.marks {
