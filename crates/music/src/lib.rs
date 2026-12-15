@@ -13,6 +13,7 @@ pub mod features;
 pub mod import;
 mod item_id;
 pub mod link;
+pub mod lyrics_wire;
 mod models;
 pub mod order;
 pub mod outside;
@@ -583,6 +584,25 @@ pub trait MusicApi: Send + Sync {
 pub trait LyricsProvider: Send + Sync {
     fn name(&self) -> &'static str;
     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>>;
+
+    /// A worker can give a source its deadline so it can return partial results before
+    /// cancellation. Single-request sources need no special handling.
+    async fn search_until(
+        &self,
+        query: &LyricsQuery,
+        _deadline: tokio::time::Instant,
+    ) -> Result<Vec<LyricsHit>> {
+        self.search(query).await
+    }
+
+    /// Forward upstream answers as they arrive. Single sources return their one batch at the end.
+    async fn search_stream(
+        &self,
+        query: &LyricsQuery,
+        _replies: tokio::sync::mpsc::UnboundedSender<(&'static str, Vec<LyricsHit>)>,
+    ) -> Result<Vec<LyricsHit>> {
+        self.search(query).await
+    }
 
     /// Whether this source alone may be asked about `track`, because the track belongs to a
     /// service that decides itself where its title and artist may go. While any source says

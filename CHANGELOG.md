@@ -97,6 +97,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SoundCloud songs show a logo beside the title, and song subtitles show the artist credits.
 - Settings opens in a larger dialog with a wider sidebar and a darker backdrop.
 - Settings opens on Account, and revisited pages start at the top.
+- Musicat automatically chooses word-synced lyrics when available and keeps the same lyrics throughout playback.
 - The lyrics panel stays closed when Musicat relaunches.
 - General settings lets you include or exclude SoundCloud from search and lists your local music folders.
 - Settings simplifies the Startup, Lyrics, Debug and Account sections.

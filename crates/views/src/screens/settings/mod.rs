@@ -120,7 +120,6 @@ enum Slot {
     Romanized,
     PanelLyricsSize,
     FullscreenLyricsSize,
-    WordSyncedFirst,
     LyricsForLocal,
     Normalisation,
     Gapless,
@@ -1180,10 +1179,6 @@ impl SettingsView {
                 )
                 .into(),
             ),
-            Slot::WordSyncedFirst => (
-                t!("settings-lyrics-word-synced-first"),
-                t!("settings-lyrics-word-synced-first-detail"),
-            ),
             Slot::Lyrics => (t!("settings-lyrics"), t!("settings-lyrics-detail")),
             Slot::Karaoke => (
                 t!("settings-karaoke-lyrics"),
@@ -1334,7 +1329,6 @@ impl SettingsView {
             Slot::Buffer => self.buffer_row(cx),
             Slot::MatchRate => self.match_rate_row(cx),
             Slot::Equalizer => self.equalizer_row(cx),
-            Slot::WordSyncedFirst => self.word_synced_first_row(cx),
             Slot::Lyrics => self.lyrics_row(cx),
             Slot::Karaoke => self.karaoke_lyrics_row(cx),
             Slot::Romanized => self.romanized_lyrics_row(cx),

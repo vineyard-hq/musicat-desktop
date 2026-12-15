@@ -1065,6 +1065,17 @@ impl LyricsLine {
             || self.secondary.iter().any(LyricsLane::worded)
     }
 
+    /// Latest sung word or line start across voices. A line end can come from a blank
+    /// closing stamp, so it cannot establish how far into the track the vocals run.
+    pub fn last_vocal_stamp(&self) -> Duration {
+        let lead = last_sung_word(self.words.as_deref(), self.start).unwrap_or(self.start);
+        self.secondary
+            .iter()
+            .filter(|lane| !lane.text.trim().is_empty())
+            .map(|lane| last_sung_word(lane.words.as_deref(), lane.start).unwrap_or(lane.start))
+            .fold(lead, Duration::max)
+    }
+
     pub fn sung_end(&self) -> Option<Duration> {
         let primary = last_sung_word(self.words.as_deref(), self.start).or(self.end);
         self.secondary

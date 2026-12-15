@@ -170,7 +170,7 @@ fn hit(found: Found) -> Option<LyricsHit> {
 
 fn filed(text: &str) -> Option<Vec<LyricsLine>> {
     let file: LyricsFile = serde_saphyr::from_str(text)
-        .inspect_err(|error| log::warn!("lyrics: cannot read a lrclib lyricsfile: {error}"))
+        .inspect_err(|_| log::warn!("lyrics: cannot read a lrclib lyricsfile"))
         .ok()?;
     let mut lines: Vec<LyricsLine> = file
         .lines

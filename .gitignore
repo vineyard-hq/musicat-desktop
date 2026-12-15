@@ -1,4 +1,5 @@
 /target
+**/lyrics-replay/replay.sqlite*
 /result
 /.claude
 /.direnv

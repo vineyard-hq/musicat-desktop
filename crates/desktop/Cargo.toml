@@ -36,7 +36,6 @@ icons.workspace = true
 music.workspace = true
 musicat.workspace = true
 local.workspace = true
-lyric-sources.workspace = true
 soundcloud.workspace = true
 youtube.workspace = true
 state.workspace = true
