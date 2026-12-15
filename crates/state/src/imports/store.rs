@@ -28,8 +28,8 @@ const CONFIRMED: i64 = 1;
 /// still on its way when an account is removed never leaves its rows behind.
 static PURGED: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
 
-/// What an earlier import of a list left to update: when it started and the playlist of each
-/// of its parts that it made, by part.
+/// What an earlier import of a list left to update: when it started and the playlists made for
+/// each part by it and the imports it updated, by part, latest first within a part.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Earlier {
     pub at: i64,
@@ -367,7 +367,8 @@ fn reopen_in(
 }
 
 /// The latest import of the same list in `scope` whose first part made a playlist and ended,
-/// with the playlists of all its parts.
+/// with the playlists every import into that first playlist made for each part, so a part an
+/// update did not reach keeps its playlist for the next one.
 pub(super) fn earlier(
     database: &Database,
     scope: &str,
@@ -378,7 +379,7 @@ pub(super) fn earlier(
     let latest: Option<(String, i64)> = connection
         .query_row(
             &format!(
-                "SELECT COALESCE(batch, id), started_at FROM import_jobs
+                "SELECT playlist_id, started_at FROM import_jobs
                  WHERE scope = ?1 AND source_kind = ?2 AND source_id = ?3 AND created = 1
                      AND part = 1 AND phase IN {ENDED}
                  ORDER BY started_at DESC, rowid DESC LIMIT 1"
@@ -387,17 +388,18 @@ pub(super) fn earlier(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((batch, at)) = latest else {
+    let Some((first, at)) = latest else {
         return Ok(None);
     };
     Ok(Some(Earlier {
         at,
-        playlists: playlists_of(&connection, scope, &batch)?,
+        playlists: lineage(&connection, scope, &first, None)?,
     }))
 }
 
-/// The playlists, by part, of the import an update brings up to date: the latest one other than
-/// the update's own `batch` that filled `playlist` as its part `part`.
+/// The playlists, by part and latest first within a part, of the imports an update brings up to
+/// date: every import other than the update's own `batch` into the first playlist of the latest
+/// one that filled `playlist` as its part `part`, a part still under way included.
 pub(super) fn earlier_parts(
     database: &Database,
     scope: &str,
@@ -406,20 +408,21 @@ pub(super) fn earlier_parts(
     batch: &str,
 ) -> Result<Vec<(u32, String)>> {
     let connection = database.open()?;
-    let earlier: Option<String> = connection
+    let first: Option<String> = connection
         .query_row(
-            &format!(
-                "SELECT COALESCE(batch, id) FROM import_jobs
-                 WHERE scope = ?1 AND playlist_id = ?2 AND part = ?3 AND created = 1
-                     AND phase IN {ENDED} AND COALESCE(batch, id) != ?4
-                 ORDER BY started_at DESC, rowid DESC LIMIT 1"
-            ),
+            "SELECT first.playlist_id FROM import_jobs job
+             JOIN import_jobs first ON first.scope = job.scope
+                 AND COALESCE(first.batch, first.id) = COALESCE(job.batch, job.id)
+             WHERE job.scope = ?1 AND job.playlist_id = ?2 AND job.part = ?3
+                 AND job.created = 1 AND COALESCE(job.batch, job.id) != ?4
+                 AND first.part = 1 AND first.created = 1
+             ORDER BY job.started_at DESC, job.rowid DESC LIMIT 1",
             params![scope, playlist, part, batch],
             |row| row.get(0),
         )
         .optional()?;
-    match earlier {
-        Some(earlier) => playlists_of(&connection, scope, &earlier),
+    match first {
+        Some(first) => lineage(&connection, scope, &first, Some(batch)),
         None => Ok(Vec::new()),
     }
 }
@@ -616,22 +619,35 @@ fn guarded<T>(scope: &str, write: impl FnOnce() -> Result<T>) -> Result<T> {
     write()
 }
 
-/// The playlists the import `batch` made, by part.
-fn playlists_of(
+/// The playlists made for each part by every import whose first part filled `first`, other
+/// than the import `except`: by part, latest first within a part, each once. A part a shorter
+/// read left out keeps the playlist an earlier import made for it, and a caller takes the
+/// latest one of a part that still exists.
+fn lineage(
     connection: &rusqlite::Connection,
     scope: &str,
-    batch: &str,
+    first: &str,
+    except: Option<&str>,
 ) -> Result<Vec<(u32, String)>> {
-    let mut statement = connection.prepare(&format!(
+    let mut statement = connection.prepare(
         "SELECT part, playlist_id FROM import_jobs
-         WHERE scope = ?1 AND COALESCE(batch, id) = ?2 AND created = 1
-             AND phase NOT IN {UNDER_WAY}
-         ORDER BY part, started_at DESC"
-    ))?;
-    let mut playlists: Vec<(u32, String)> = statement
-        .query_map(params![scope, batch], |row| Ok((row.get(0)?, row.get(1)?)))?
+         WHERE scope = ?1 AND created = 1
+             AND (?3 IS NULL OR COALESCE(batch, id) != ?3)
+             AND COALESCE(batch, id) IN (SELECT COALESCE(batch, id) FROM import_jobs
+                 WHERE scope = ?1 AND part = 1 AND created = 1 AND playlist_id = ?2)
+         ORDER BY part, started_at DESC, rowid DESC",
+    )?;
+    let found: Vec<(u32, String)> = statement
+        .query_map(params![scope, first, except], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
-    playlists.dedup_by_key(|(part, _)| *part);
+    let mut playlists: Vec<(u32, String)> = Vec::with_capacity(found.len());
+    for playlist in found {
+        if !playlists.contains(&playlist) {
+            playlists.push(playlist);
+        }
+    }
     Ok(playlists)
 }
 
@@ -893,6 +909,60 @@ mod tests {
         assert_eq!(
             earlier_parts(&database, SCOPE, "one", 1, "third").unwrap(),
             both
+        );
+
+        // the list shrinks to one part: the update after it still finds the second playlist,
+        // and a part made by an import still under way counts too
+        let mut running = part("c3", "shrunk", 3, "three", 22);
+        running.phase = Phase::Saving;
+        save_parts(
+            &database,
+            SCOPE,
+            &[
+                (part("c1", "shrunk", 1, "one", 20), Vec::new()),
+                (running, Vec::new()),
+            ],
+        )
+        .unwrap();
+        let every = [
+            (1, "one".to_owned()),
+            (2, "two".to_owned()),
+            (3, "three".to_owned()),
+        ];
+        let regrown = earlier(&database, SCOPE, SourceKind::YouTubeMusic, "PLroad")
+            .unwrap()
+            .unwrap();
+        assert_eq!(regrown.at, 20);
+        assert_eq!(regrown.playlists, every);
+        // the regrown list's update fills them again, from whichever part reads the list
+        assert_eq!(
+            earlier_parts(&database, SCOPE, "one", 1, "regrown").unwrap(),
+            every
+        );
+        assert_eq!(
+            earlier_parts(&database, SCOPE, "two", 2, "regrown").unwrap(),
+            every
+        );
+        // both playlists of a part are offered newest first, so a part whose newest playlist is
+        // gone falls back to the one an older import made
+        save_parts(
+            &database,
+            SCOPE,
+            &[(part("d2", "other", 2, "two-again", 30), Vec::new())],
+        )
+        .unwrap();
+        let mut first_of_other = part("d1", "other", 1, "one", 29);
+        first_of_other.phase = Phase::Done;
+        save_job(&database, SCOPE, &first_of_other).unwrap();
+        let latest_first = earlier_parts(&database, SCOPE, "one", 1, "regrown").unwrap();
+        assert_eq!(
+            latest_first,
+            [
+                (1, "one".to_owned()),
+                (2, "two-again".to_owned()),
+                (2, "two".to_owned()),
+                (3, "three".to_owned()),
+            ]
         );
     }
 
