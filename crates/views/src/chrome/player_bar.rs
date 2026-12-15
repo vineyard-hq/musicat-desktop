@@ -178,13 +178,18 @@ impl PlayerBar {
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<ShellSwap>(|_, cx| cx.notify()).detach();
         // The bar's buttons turn into tiles while the customize page shows, and any item it holds
-        // shows or lights as sessions and listening along come and go.
+        // shows or lights as sessions, listening along and comments come and go.
         cx.observe(&router::trail(cx), |_, _, cx| cx.notify())
             .detach();
         let musicat = Musicat::global(cx);
-        let (session, listening) = (musicat.session.clone(), musicat.listening.clone());
+        let (session, listening, comments) = (
+            musicat.session.clone(),
+            musicat.listening.clone(),
+            musicat.comments.clone(),
+        );
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.observe(&listening, |_, _, cx| cx.notify()).detach();
+        cx.observe(&comments, |_, _, cx| cx.notify()).detach();
 
         let me = cx.entity_id();
         let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(me));

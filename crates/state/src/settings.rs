@@ -207,6 +207,8 @@ pub enum SideTab {
     Lyrics,
     /// The people in the listen-together session the listener is in.
     Members,
+    /// The listeners' comments on the song playing, on a service that keeps them.
+    Comments,
 }
 
 /// The writing systems lyrics romanization applies to. Only CJK are enabled by default.
@@ -281,7 +283,7 @@ impl VisualizerScreens {
             None => self.cover,
             Some(SideTab::Lyrics) => self.lyrics,
             Some(SideTab::Queue) => self.queue,
-            Some(SideTab::Members) => false,
+            Some(SideTab::Members | SideTab::Comments) => false,
         }
     }
 
@@ -290,7 +292,7 @@ impl VisualizerScreens {
             None => self.cover = shown,
             Some(SideTab::Lyrics) => self.lyrics = shown,
             Some(SideTab::Queue) => self.queue = shown,
-            Some(SideTab::Members) => {}
+            Some(SideTab::Members | SideTab::Comments) => {}
         }
     }
 }

@@ -4,6 +4,7 @@
 //! `ItemId::soundcloud(…)`). Previews, encrypted-only streams, blocked entries and private items
 //! are filtered out before returning catalog models.
 
+mod comments;
 mod links;
 mod wire;
 
@@ -15,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use futures::{StreamExt as _, TryStreamExt as _};
-use music::features::GuestCatalog;
+use music::features::{Comments, GuestCatalog};
 use music::{
     Album, AlbumDetail, Artist, ArtistRef, Found, ItemId, MediaKind, PlaybackFactory, Playlist,
     PlaylistDetail, SavedArtist, Track, calendar, share_text,
@@ -239,6 +240,10 @@ impl GuestCatalog for Client {
 
     async fn related(&self, id: &str) -> Result<Vec<Track>> {
         related(self, id).await
+    }
+
+    fn comments(&self) -> Option<Arc<dyn Comments>> {
+        Some(Arc::new(self.clone()))
     }
 }
 

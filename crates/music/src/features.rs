@@ -53,9 +53,41 @@ pub trait GuestCatalog: Send + Sync {
     async fn album(&self, id: &str) -> Result<crate::AlbumDetail>;
     async fn playlist(&self, id: &str) -> Result<crate::PlaylistDetail>;
     async fn related(&self, id: &str) -> Result<Vec<Track>>;
+    /// Reads the comments listeners left on the service's songs, where it keeps any. The songs
+    /// it is asked about carry outside ids.
+    fn comments(&self) -> Option<Arc<dyn Comments>> {
+        None
+    }
 }
 
 impl Feature for dyn GuestCatalog {}
+
+/// Listeners leave comments on songs, some at a moment of the song. Only reading is offered:
+/// nothing is posted, liked or kept, and a read asks for no credentials.
+#[async_trait]
+pub trait Comments: Send + Sync {
+    /// The comments on `track` a page at a time, in the order the service ranks them, a reply
+    /// after the comment it answers where replies are listed among them. The track is the one
+    /// the service listed, so its artists tell whose comments stand out.
+    async fn comments(&self, track: &Track) -> Result<crate::Pages<crate::Comment>>;
+
+    /// The comments the service's own player pins along `track`, read at once, which the panel
+    /// pops up as playback passes them. `None` where the service keeps no such listing apart,
+    /// and the timed comments of `comments` stand in as they are read.
+    async fn timed_comments(&self, _track: &Track) -> Result<Option<Vec<crate::Comment>>> {
+        Ok(None)
+    }
+
+    /// The replies to a comment on `track` a page at a time, oldest first. `thread` is the
+    /// comment's own, which only a service that keeps replies apart from the comments hands out.
+    async fn comment_replies(
+        &self,
+        _track: &Track,
+        _thread: &str,
+    ) -> Result<crate::Pages<crate::Comment>> {
+        anyhow::bail!("this service lists replies among the comments")
+    }
+}
 
 /// The features of one signed-in provider, keyed by type. The set is fixed when the provider
 /// signs in, and an empty one means nothing beyond listing and playing.
@@ -884,6 +916,7 @@ pub enum ServiceIds {
 }
 
 impl Feature for dyn Radio {}
+impl Feature for dyn Comments {}
 impl Feature for dyn CollectionRadio {}
 impl Feature for dyn NewReleases {}
 impl Feature for dyn EditorsPicks {}

@@ -114,6 +114,11 @@ impl TitleBar {
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         cx.observe(&Musicat::global(cx).session.clone(), |_, _, cx| cx.notify())
             .detach();
+        // a Comments item placed here shows while a song can carry them
+        cx.observe(&Musicat::global(cx).comments.clone(), |_, _, cx| {
+            cx.notify()
+        })
+        .detach();
         Self {
             navigation,
             settings,

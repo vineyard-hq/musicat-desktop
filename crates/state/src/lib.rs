@@ -4,6 +4,7 @@ mod artist;
 mod artist_cache;
 mod autostart;
 mod catalog;
+mod comments;
 mod contributors;
 mod control;
 mod cover;
@@ -58,6 +59,7 @@ pub use ahead::{Ahead, Peek, Spot};
 pub use ai_filter::AiFilter;
 pub use artist::{ArtistDetail, ArtistDetailEvent, OutsidePage, ProfileCheck};
 pub use autostart::Autostart;
+pub use comments::{Comments, CommentsState};
 pub use contributors::{Contributor, Contributors};
 pub use control::Control;
 pub use cover::Cover;
@@ -549,6 +551,8 @@ pub struct Musicat {
     pub session: Entity<Session>,
     /// Reads the page of the link the pointer rests on before it is pressed.
     pub ahead: Entity<Ahead>,
+    /// The comments on the song playing, read only while their panel is open.
+    pub comments: Entity<Comments>,
     pub control: Entity<Control>,
     pub cover: Entity<Cover>,
     pub devices: Entity<Devices>,
@@ -772,6 +776,7 @@ pub fn init(
             cx,
         )
     });
+    let comments = cx.new(|cx| Comments::new(playback.clone(), session.clone(), io.clone(), cx));
     let cover = cx.new(|cx| Cover::new(session.clone(), playback.clone(), io.clone(), cx));
     let portraits = cx.new(|cx| Portraits::new(session.clone(), io.clone(), cx));
     let updates = cx.new(|cx| Updates::new(settings.clone(), io.clone(), cx));
@@ -823,6 +828,7 @@ pub fn init(
 
     cx.set_global(Musicat {
         ahead,
+        comments,
         sponsorblock,
         ai_filter,
         session,

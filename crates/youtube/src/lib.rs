@@ -6,6 +6,7 @@ mod ai;
 mod auth;
 mod cast;
 mod client;
+mod comments;
 mod credits;
 mod genres;
 mod googlecast;
@@ -29,9 +30,9 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
-    AiMarks, ArtistBios, CollectionRadio, Downloads, Keeps, PlaylistArrival, PlaylistCovers,
-    PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio, ServiceIds, ShelfPicks,
-    SkipSegments, SongArrival,
+    AiMarks, ArtistBios, CollectionRadio, Comments, Downloads, Keeps, PlaylistArrival,
+    PlaylistCovers, PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio, ServiceIds,
+    ShelfPicks, SkipSegments, SongArrival,
 };
 use music::{
     AccountChoices, AccountKind, Arrival, Features, InputSource, MusicApi, MusicProvider,
@@ -153,6 +154,7 @@ impl YouTubeProvider {
                 .with::<dyn Radio>(client.clone())
                 .with::<dyn SkipSegments>(client.clone())
                 .with::<dyn AiMarks>(Arc::new(ai::Marks::default()))
+                .with::<dyn Comments>(Arc::new(comments::GuestComments(api.clone())))
                 .fact(ShelfPicks)
                 .fact(Qualities(playback::QUALITIES)),
             api: client,

@@ -129,8 +129,8 @@ impl Aside {
     pub(crate) fn scrollbar_active(&self, cx: &App) -> bool {
         match self.tab {
             SideTab::Lyrics => self.sheet.read(cx).scrollbar_active(cx),
-            // the members are never drawn here, but by `Members`
-            SideTab::Members => false,
+            // the members and the comments are never drawn here, but by their own panels
+            SideTab::Members | SideTab::Comments => false,
             SideTab::Queue => self.queue.read(cx).scrollbar_active(cx),
         }
     }
@@ -156,7 +156,7 @@ impl Aside {
         match self.tab {
             SideTab::Queue => self.queue.read(cx).recall(window, cx),
             SideTab::Lyrics => self.sheet.update(cx, |sheet, cx| sheet.follow(cx)),
-            SideTab::Members => None,
+            SideTab::Members | SideTab::Comments => None,
         }
     }
 
@@ -320,6 +320,7 @@ impl Render for Aside {
                 SideTab::Queue => t!("queue-title"),
                 SideTab::Lyrics => t!("lyrics-title"),
                 SideTab::Members => t!("members-title"),
+                SideTab::Comments => t!("comments-title"),
             })
             .flex()
             .flex_col()
@@ -331,6 +332,9 @@ impl Render for Aside {
                 SideTab::Lyrics => this.child(self.sheet.clone()),
                 SideTab::Members => this.when(self.titled, |this| {
                     this.child(PanelHeader::new("members-title"))
+                }),
+                SideTab::Comments => this.when(self.titled, |this| {
+                    this.child(PanelHeader::new("comments-title"))
                 }),
             })
     }

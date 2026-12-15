@@ -90,6 +90,9 @@ impl SidebarLeft {
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
         let session = Musicat::global(cx).session.clone();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        // a Comments item placed here shows while a song can carry them
+        let comments = Musicat::global(cx).comments.clone();
+        cx.observe(&comments, |_, _, cx| cx.notify()).detach();
         let chrome = super::Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         let me = cx.entity_id();
