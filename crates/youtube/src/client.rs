@@ -70,6 +70,11 @@ impl YouTubeClient {
         self
     }
 
+    /// The YouTube Music client this session asks.
+    pub(crate) fn api(&self) -> &Arc<YtMusic> {
+        &self.api
+    }
+
     pub fn owned_by(mut self, account: impl Into<String>) -> Self {
         self.account = account.into();
         self
@@ -77,7 +82,7 @@ impl YouTubeClient {
 
     /// Plays each video in `tracks` as the catalogue song it matches, keeping the row's own
     /// details, except the listener's uploads, which play their own file.
-    async fn swap_playable(&self, tracks: Vec<ytmusic::Track>) -> Vec<ytmusic::Track> {
+    pub(crate) async fn swap_playable(&self, tracks: Vec<ytmusic::Track>) -> Vec<ytmusic::Track> {
         let (uploads, rest) = Uploads::split(tracks);
         uploads.merge(self.api.swap_playable(rest).await)
     }
