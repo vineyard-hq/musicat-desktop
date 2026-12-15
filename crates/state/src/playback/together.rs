@@ -47,6 +47,9 @@ impl Playback {
     pub(crate) fn begin_together(&mut self, clear: bool, cx: &mut Context<Self>) -> Hold {
         let position = self.live_position();
         let order = self.queue.read(cx).hold();
+        // read before `clear` stops what plays
+        let held = self.track.as_ref().and_then(|track| track.id.clone());
+        let taken = held.zip(self.loaded.clone());
         self.together = true;
         self.together_deleted.clear();
         // a check of the saved queue still out is kept, as its request runs on whether or not it
@@ -63,13 +66,12 @@ impl Playback {
         // nothing is looked up during the session, so a play waiting on a lookup goes ahead
         // with the track as it was saved
         self.play_bare_current(cx);
-        let held = self.track.as_ref().and_then(|track| track.id.clone());
         Hold {
             order,
             position,
             owner: self.owner(cx),
             unvetted,
-            taken: held.zip(self.loaded.clone()),
+            taken,
         }
     }
 
