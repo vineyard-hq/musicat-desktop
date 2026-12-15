@@ -174,6 +174,38 @@ pub(crate) fn judge(
     }
 }
 
+/// The candidate among `nearest`, a no-match's vetoed candidates best first, that was held back
+/// for its length alone: the same title and main artist, no other version, no imitation, and
+/// only the lengths far apart. It comes with the doubts a proposal of it carries, the length
+/// first among them, so the review shows it as the likeliest song rather than "no match". This
+/// never changes what the matcher decides: it is asked only after a no-match, and the song still
+/// goes in only when the listener accepts it.
+pub fn held_back_by_length(
+    source: &SourceRecording,
+    nearest: &[Candidate],
+    policy: &Policy,
+) -> Option<(Candidate, Vec<Doubt>)> {
+    let form = Form::source(source);
+    nearest
+        .iter()
+        .filter(|candidate| candidate.track.playable && candidate.track.id.is_some())
+        .find_map(|candidate| {
+            let found = Form::candidate(candidate, &form);
+            let evidence = gather(&form, &found, candidate.upload, policy);
+            let only_length = evidence.length == Length::Far
+                && evidence.title == TitleMatch::Equal
+                && evidence.primary == ArtistMatch::Equal
+                && evidence.versions != VersionMatch::Differ
+                && !evidence.imitation;
+            if !only_length {
+                return None;
+            }
+            let mut doubts = doubts(&form, &evidence);
+            doubts.sort_by_key(|doubt| !matches!(doubt, Doubt::Length { .. }));
+            Some((candidate.clone(), doubts))
+        })
+}
+
 /// Whether the evidence removes a candidate from being proposed: another title, another main
 /// artist, another version, a length far off, or an imitation.
 fn vetoed(evidence: &Evidence) -> bool {
@@ -424,6 +456,31 @@ mod tests {
 
     fn confident(outcome: &Outcome) -> bool {
         matches!(outcome, Outcome::Confident { .. })
+    }
+
+    #[test]
+    fn a_song_held_back_only_by_its_length_is_proposed_with_both_lengths() {
+        let wrong_length = source("Shape of You", "Ed Sheeran", 330);
+        let nearest = [
+            song("cover", "Shape of You", "Someone Else", "", 234),
+            song("right", "Shape of You", "Ed Sheeran", "÷", 234),
+        ];
+        let outcome = decided(&wrong_length, &nearest);
+        assert!(matches!(outcome, Outcome::NoMatch { .. }));
+        let (proposal, doubts) =
+            held_back_by_length(&wrong_length, &nearest, &Policy::default()).unwrap();
+        assert_eq!(proposal.track.id, nearest[1].track.id);
+        assert_eq!(
+            doubts.first(),
+            Some(&Doubt::Length {
+                source: Duration::from_secs(330),
+                found: Duration::from_secs(234)
+            })
+        );
+        // another title or another artist is never proposed this way
+        let other = [song("other", "Perfect", "Ed Sheeran", "", 234)];
+        assert!(held_back_by_length(&wrong_length, &other, &Policy::default()).is_none());
+        assert!(held_back_by_length(&wrong_length, &nearest[..1], &Policy::default()).is_none());
     }
 
     #[test]

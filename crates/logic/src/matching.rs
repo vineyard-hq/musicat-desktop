@@ -19,7 +19,7 @@ pub mod recorded;
 mod script;
 
 pub use catalog::{Candidate, Catalog, Endpoint, Lookup, Request, RequestKey, Upload};
-pub use decide::{Doubt, Outcome, decide};
+pub use decide::{Doubt, Outcome, decide, held_back_by_length};
 #[cfg(any(test, feature = "bench"))]
 pub use evidence::{
     AlbumMatch, ArtistMatch, Evidence, ExplicitMatch, Featured, IsrcMatch, Length, QualifierMatch,
