@@ -419,15 +419,19 @@ impl Wanted {
 
     /// The search result that is the play. Among several, the one naming the most of the
     /// versions the play's album adds comes first, so a song from a live album finds the live
-    /// take over the studio one, then an audio recording over a music video, and among equals
-    /// the one MusicBrainz scored highest.
+    /// take over the studio one. Prefer audio, then a full artist credit over a lead-only match.
+    /// MusicBrainz search order breaks any remaining ties.
     fn best<'a>(&self, found: &'a [Recording]) -> Option<&'a Recording> {
         found
             .iter()
             .filter(|recording| self.matches(recording))
             .min_by_key(|recording| {
                 let versions = recording_versions(recording).len();
-                (std::cmp::Reverse(versions), recording.video)
+                let full = self
+                    .artists
+                    .first()
+                    .is_some_and(|name| *name == whole_credit(recording));
+                (std::cmp::Reverse(versions), recording.video, !full)
             })
     }
 
@@ -462,12 +466,7 @@ impl Wanted {
             let name = fold(name);
             !name.is_empty() && self.artists.contains(&name)
         };
-        let whole: String = recording
-            .credit
-            .iter()
-            .map(|credit| format!("{}{}", credit.name, credit.joinphrase))
-            .collect();
-        if named(&whole) {
+        if self.artists.contains(&whole_credit(recording)) {
             return recording.credit.first();
         }
         recording.credit.iter().find(|credit| {
@@ -477,6 +476,16 @@ impl Wanted {
                 || unsorted(&credit.artist.sort_name).is_some_and(|name| named(&name))
         })
     }
+}
+
+/// The complete artist credit, with the join phrases MusicBrainz supplied.
+fn whole_credit(recording: &Recording) -> String {
+    let whole: String = recording
+        .credit
+        .iter()
+        .map(|credit| format!("{}{}", credit.name, credit.joinphrase))
+        .collect();
+    fold(&whole)
 }
 
 /// The ids a matched recording gives the play. The release is looked up among all of the
@@ -583,7 +592,7 @@ fn titles(title: &str) -> Vec<String> {
             music::version::versioned_release(note),
         ) {
             (true, false) => titles.push(fold(note)),
-            (false, true) => {}
+            (_, true) => {}
             _ => plain = false,
         }
     }
@@ -724,13 +733,21 @@ fn unfeatured(title: &str) -> String {
 /// full-width ones, which services drop or keep as they please. Marks of other scripts stay,
 /// since they tell words apart there.
 fn fold(text: &str) -> String {
+    let mut latin_base = false;
     let plain: String = text
         .replace(['’', '‘', 'ʼ', '＇'], "'")
         .replace(['“', '”'], "\"")
         .replace(['‐', '‑', '–', '—'], "-")
         .replace('…', "...")
         .nfkd()
-        .filter(|character| !matches!(character, '\u{0300}'..='\u{036F}'))
+        .filter(|&character| {
+            if matches!(character, '\u{0300}'..='\u{036F}') {
+                return !latin_base;
+            }
+            latin_base = character.is_ascii_alphabetic()
+                || matches!(character, '\u{00C0}'..='\u{024F}' | '\u{1E00}'..='\u{1EFF}');
+            true
+        })
         .collect();
     plain
         .nfc()
@@ -922,6 +939,8 @@ mod tests {
         assert_eq!(fold("ＡＢＣ"), fold("abc"));
         // marks of other scripts tell words apart there and stay
         assert_ne!(fold("ガ"), fold("カ"));
+        assert_ne!(fold("Йод"), fold("Иод"));
+        assert_ne!(fold("ё"), fold("е"));
     }
 
     #[test]
@@ -990,6 +1009,22 @@ mod tests {
                 .map(|recording| recording.disambiguation.as_str()),
             Some("live, 1993-11-18: Sony Music Studios, New York City")
         );
+    }
+
+    #[test]
+    fn a_full_credit_beats_a_lead_only_match() {
+        let played = play("A & B", "Duet", "", 180);
+        let solo = recording("Duet", "", 180, &[("A", "", "A")]);
+        let duet = recording("Duet", "", 180, &[("A", " & ", "A"), ("B", "", "B")]);
+        let listed = [solo, duet];
+        assert_eq!(Wanted::of(&played).best(&listed).unwrap().credit.len(), 2);
+    }
+
+    #[test]
+    fn a_version_note_can_use_a_different_script() {
+        let played = play("A", "夜に駆ける (Live)", "", 180);
+        let live = recording("夜に駆ける", "live", 180, &[("A", "", "A")]);
+        assert!(found(&played, &live));
     }
 
     #[test]
