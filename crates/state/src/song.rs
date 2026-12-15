@@ -122,6 +122,14 @@ impl LoadGate {
         self.shown && self.stopped
     }
 
+    /// Notes that the page went stale, as an account or library change makes it, and answers
+    /// whether it loads again now. A hidden page holds the load until it shows, so it asks
+    /// nothing unseen.
+    fn stale(&mut self) -> bool {
+        self.stopped = !self.shown;
+        self.shown
+    }
+
     /// Forgets a held load, as leaving the song or starting a new load does.
     fn reset(&mut self) {
         self.stopped = false;
@@ -132,16 +140,12 @@ impl EventEmitter<SongPageChanged> for SongDetail {}
 
 impl SongDetail {
     pub fn new(session: Entity<Session>, io: Io, cx: &mut Context<Self>) -> Self {
-        // a hidden page lets go of what an account change makes stale and loads it again only
-        // once it shows, as `open` does for a page with nothing loaded
+        // an account or library change makes the page stale, and a hidden page loads it again
+        // only once it shows
         cx.subscribe(&session, |this, _, event, cx| match event {
             SessionEvent::SignedIn => {
                 if let Some(id) = this.id.clone().filter(|id| !id.is_local()) {
-                    this.clear();
-                    match this.gate.shown {
-                        true => this.open(&id, cx),
-                        false => Self::page_changed(cx),
-                    }
+                    this.reload(id, cx);
                 }
             }
             SessionEvent::SignedOut => {
@@ -162,11 +166,7 @@ impl SongDetail {
             }
             SessionEvent::LocalChanged => {
                 if let Some(id) = this.id.clone().filter(TrackId::is_local) {
-                    this.clear();
-                    match this.gate.shown {
-                        true => this.open(&id, cx),
-                        false => Self::page_changed(cx),
-                    }
+                    this.reload(id, cx);
                 }
             }
         })
@@ -362,6 +362,20 @@ impl SongDetail {
         self.clear();
         self.id = Some(id.clone());
         self.load(id, true, cx);
+    }
+
+    /// Lets go of what the page shows for `id` and loads it again, at once while the page shows.
+    /// A hidden page keeps the song and loads it once it shows again, through `set_shown` as
+    /// well as `open`, so settings closed over it from fullscreen still find it.
+    fn reload(&mut self, id: TrackId, cx: &mut Context<Self>) {
+        self.clear();
+        match self.gate.stale() {
+            true => self.open(&id, cx),
+            false => {
+                self.id = Some(id);
+                Self::page_changed(cx);
+            }
+        }
     }
 
     /// Fetches the song page. A `fresh` load drops the cached page first, so the provider is
@@ -677,6 +691,34 @@ mod tests {
         assert!(gate.admit(false, false));
 
         assert!(!gate.show(true));
+        assert!(!gate.reconnected());
+    }
+
+    /// Signing in or a library change while fullscreen hides the page holds its load, so
+    /// settings opened from there and closed again load it when the page shows, never unseen.
+    #[test]
+    fn a_hidden_page_gone_stale_loads_once_it_shows() {
+        let mut gate = LoadGate::default();
+        gate.show(true);
+        assert!(gate.admit(false, false));
+        gate.show(false);
+        gate.reset();
+
+        assert!(!gate.stale(), "a hidden page asks nothing");
+        assert!(!gate.reconnected(), "the network's return waits for it too");
+        assert!(gate.show(true), "showing it loads the page");
+        assert!(!gate.admit(false, true), "offline nothing is asked");
+        assert!(gate.reconnected(), "the network's return loads it");
+        assert!(!gate.show(true), "showing it again asks nothing twice");
+    }
+
+    /// A page on show that goes stale loads again at once and holds nothing back.
+    #[test]
+    fn a_shown_page_gone_stale_loads_at_once() {
+        let mut gate = LoadGate::default();
+        gate.show(true);
+
+        assert!(gate.stale());
         assert!(!gate.reconnected());
     }
 

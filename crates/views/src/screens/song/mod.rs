@@ -133,6 +133,9 @@ impl SongView {
                 .set_offset(gpui::Point::default());
             this.about_open = false;
             this.context_menu = None;
+            // the More menu is drawn from whichever song the page shows, so one left open would
+            // offer the next song's actions under the last one's
+            this.popovers.close();
             this.similar_page = 0;
             this.count_plays(cx);
             this.album = Rc::new(
