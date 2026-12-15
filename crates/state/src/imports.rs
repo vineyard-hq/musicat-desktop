@@ -107,6 +107,18 @@ pub struct Found {
     pub file: Option<Box<FileFacts>>,
 }
 
+impl Found {
+    /// The playlist Update would bring up to date, the first part still there when the list
+    /// was split, so the dialog can tell it from other playlists of the same name by the
+    /// library's own count and cover for it. Set with `earlier`.
+    pub fn earlier_playlist(&self) -> Option<ItemId> {
+        self.earlier_playlists
+            .iter()
+            .min_by_key(|(part, _)| *part)
+            .map(|(_, id)| ItemId::provider(id))
+    }
+}
+
 /// An earlier import of a list as the dialog offers to update it: when it started, the name
 /// its first playlist has now and its playlists still there, by part.
 #[derive(Default)]
