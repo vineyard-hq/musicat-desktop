@@ -8270,8 +8270,14 @@ impl Library {
         let before = self.held_rows.next;
         let io = self.io.clone();
         self.playlist_shelf = shelf;
+        // an import writing one of these playlists finishes its one write first
+        let gated: Vec<ItemId> = match shelf.local() {
+            true => Vec::new(),
+            false => invalidated.clone(),
+        };
         self.playlist_task = Some(cx.spawn(async move |this, cx| {
             let result = join(io.spawn(async move {
+                let _held = crate::gate::hold(&gated).await;
                 let result = mutation(client).await;
                 if let Some(catalog) = catalog {
                     stale.iter().for_each(|id| catalog.forget_ahead(id));
@@ -8791,6 +8797,34 @@ impl Library {
                 tracks.splice(0..0, adds.cloned().rev());
             }
         }
+    }
+
+    /// Reads again the songs, and with them the cover, of the playlist `id` an import just
+    /// filled, the way the library's own edits of a playlist do. Its count first takes the
+    /// `songs` the import knows it holds, so a mosaic is painted for that count rather than for
+    /// the empty playlist the import made. One read of the playlist's songs; nothing when the
+    /// library does not list the playlist yet, since its listing reads them once it lands. A
+    /// mosaic painted for fewer songs, while the import was still writing or before an update,
+    /// is dropped so the one for the songs it holds now is painted; its own picture stays.
+    pub(crate) fn imported(&mut self, id: &ItemId, songs: u32, cx: &mut Context<Self>) {
+        let cache = mosaic::cache();
+        if !self.amend_playlist_quietly(id, |playlist| {
+            playlist.track_count = playlist.track_count.max(songs);
+            if playlist
+                .cover
+                .as_deref()
+                .is_some_and(|cover| cache.painted(cover))
+            {
+                playlist.cover = None;
+            }
+        }) {
+            return;
+        }
+        self.mosaics.remove(id);
+        self.contents.remove(id);
+        self.reading.remove(id);
+        self.read_playlists(Shelf::of(id), cx);
+        cx.notify();
     }
 
     /// Drops what is cached for the playlists another client changed, so their pages read

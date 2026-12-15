@@ -1568,6 +1568,18 @@ impl<S: TableSource> TableState<S> {
         self
     }
 
+    /// Brings the row a keyboard walk would start from into view, for a table the focus has
+    /// just come back to from what follows it: the picked row or a playing one in view, and
+    /// failing those the last row, the one nearest where the focus was.
+    pub fn show_caret(&self, window: &mut Window, cx: &mut App) {
+        let count = self.delegate.row_count();
+        if count == 0 {
+            return;
+        }
+        let display = self.caret(Pixels::ZERO, window, cx).unwrap_or(count - 1);
+        self.reveal(display, true, window, cx);
+    }
+
     pub fn set_viewport(&mut self, viewport: Viewport) {
         self.viewport = viewport;
     }

@@ -1558,6 +1558,10 @@ impl Session {
             purges.push(Box::new(crate::artist_cache::forget(Some(
                 crate::artist_cache::Scope::of(slug, &account),
             ))));
+            purges.push(Box::new(crate::imports::forget(
+                self.database.clone(),
+                format!("{slug}:{account}"),
+            )));
         }
         if leave {
             self.leave(cx);

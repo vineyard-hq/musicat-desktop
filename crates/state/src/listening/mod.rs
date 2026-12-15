@@ -1473,6 +1473,10 @@ impl Listening {
     /// Follows playback here: a state waiting for its track to come up, a change to share, and a
     /// track that just loaded, which is brought in step while a seek still costs nothing heard.
     fn on_playback(&mut self, cx: &mut Context<Self>) {
+        // a preview is heard here alone, and the session hears again once it is over
+        if self.playback.read(cx).previewing().is_some() {
+            return;
+        }
         self.notice_failure(cx);
         let loading = self.playback.read(cx).is_loading();
         let loaded = std::mem::replace(&mut self.loading, loading) && !loading;
@@ -1850,7 +1854,10 @@ impl Listening {
     /// the queue. Nothing goes out while earlier commands wait for their answer, so each one
     /// names entries the app already heard of.
     fn publish(&mut self, cx: &mut Context<Self>) {
+        // a preview is heard here alone, so nothing derived from it reaches the room, whichever
+        // change asked for a publish
         if self.room.is_none()
+            || self.playback.read(cx).previewing().is_some()
             || self.asking
             || self.resyncing.is_some()
             || self.waiting.is_some()

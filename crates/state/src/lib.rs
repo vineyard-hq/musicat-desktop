@@ -14,15 +14,18 @@ mod discord;
 mod downloads;
 mod equalizer;
 mod folder;
+mod gate;
 mod genre;
 mod history;
 mod home;
+mod imports;
 mod kept_pages;
 mod library;
 mod links;
 mod listening;
 mod logging;
 mod lyrics;
+pub mod match_catalog;
 mod mosaic;
 mod network;
 mod outline;
@@ -73,6 +76,11 @@ pub use folder::FolderShuffle;
 pub use genre::{BrowsePage, GenreDetails, Genres};
 pub use history::{History, HistoryKey, HistoryState};
 pub use home::Home;
+pub use imports::{
+    Arriving as ImportArriving, FileFacts as ImportFile, FileFormat as ImportFileFormat, Found,
+    Imports, Left as ImportLeft, Problem as ImportProblem, Progress as ImportProgress, Recognition,
+    ReviewKey, Searched, Start as ImportStart, Unresolved,
+};
 pub use library::{
     Addition, CoverEdit, Leaving, Library, LibraryEvent, LibraryPart, LibraryState, Problem,
     QueuePlan, Ready, Shelf, cover_problem,
@@ -562,6 +570,8 @@ pub struct Musicat {
     pub links: Entity<Links>,
     pub listening: Entity<Listening>,
     pub history: Entity<History>,
+    /// Playlists brought in from a pasted link, and the imports under way.
+    pub imports: Entity<Imports>,
     pub lyrics: Entity<Lyrics>,
     pub network: Entity<Network>,
     pub outputs: Entity<Outputs>,
@@ -655,6 +665,7 @@ pub fn init(
     providers: Vec<Arc<dyn MusicProvider>>,
     local_provider: Arc<dyn MusicProvider>,
     lyrics_providers: Vec<Arc<dyn LyricsProvider>>,
+    import_readers: music::import::Readers,
 ) {
     cx.set_global(io.clone());
     forget_retired(&io, database.clone());
@@ -797,6 +808,17 @@ pub fn init(
             cx,
         )
     });
+    let imports = cx.new(|cx| {
+        Imports::new(
+            session.clone(),
+            library.clone(),
+            &network,
+            database.clone(),
+            io.clone(),
+            import_readers,
+            cx,
+        )
+    });
     let pins = cx.new(|cx| Pins::new(settings.clone(), library.clone(), session.clone(), cx));
     let potoken = potoken::attach(cx);
     let signal = cx.new(|cx| Signal::new(playback.clone(), outputs.clone(), equalizer.clone(), cx));
@@ -849,6 +871,7 @@ pub fn init(
         links,
         listening,
         history,
+        imports,
         lyrics,
         network,
         outputs,

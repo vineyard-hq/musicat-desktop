@@ -385,8 +385,10 @@ impl Chrome {
         });
     }
 
-    /// Publishes the player bar's overlap after its responsive height has been resolved.
+    /// Publishes the player bar's overlap after its responsive height has been resolved. A
+    /// dialog that grows downwards stops above it too.
     pub(crate) fn set_bottom(bottom: Pixels, cx: &mut App) {
+        ui::Modal::set_floor(bottom, cx);
         Self::entity(cx).update(cx, |chrome, cx| {
             if chrome.player_bottom != bottom {
                 chrome.player_bottom = bottom;

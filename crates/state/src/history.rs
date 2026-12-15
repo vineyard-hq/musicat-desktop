@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// Delay schedule between failed history sync attempts before waiting for reconnect.
-const RETRY_BACKOFF: [Duration; 4] = [
+pub(crate) const RETRY_BACKOFF: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(15),
     Duration::from_secs(60),
@@ -1080,8 +1080,10 @@ impl History {
             return;
         };
         let playback = self.playback.read(cx);
+        // a preview of the same song is no part of this play
         let current = playback
             .track()
+            .filter(|_| playback.previewing().is_none())
             .filter(|track| track.id.as_ref() == Some(&listen.key.track));
         if let Some(track) = current.filter(|track| !track.duration.is_zero()) {
             listen.length = track.duration;
@@ -1465,5 +1467,20 @@ mod tests {
 
         assert_eq!(listen.track.name, "Song");
         assert_eq!(listen.track.added_at, added_at);
+    }
+
+    #[test]
+    fn a_preview_in_the_middle_of_a_play_adds_neither_a_play_nor_its_time() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut listen = Listen::new(key("first"), Track::default(), None, start);
+
+        // the preview is told to no one, so the play only sees its own track stop sounding
+        listen.listening(false, at(40));
+        // the track put back plays on as the same play, never a new one
+        assert!(listen.resume(&key("first"), at(70)));
+
+        assert_eq!(listen.played(at(80)), Duration::from_secs(50));
+        assert!(!listen.recorded);
     }
 }

@@ -13,6 +13,9 @@ use crate::theme::ActiveTheme as _;
 /// Arabic fallback font draws ر and ز lower than the line box leaves room for.
 pub(crate) const TAILS: Rems = rems(0.25);
 const TAILS_RETURNED: Rems = rems(-0.25);
+/// A zero-width space, which gives the box of a label's icon the height of one line of the
+/// label's text without drawing anything.
+const LINE_HOLDER: &str = "\u{200B}";
 
 /// Room below a clipped line of text for the tails of its letters.
 pub trait Tails: Styled + Sized {
@@ -151,6 +154,7 @@ impl Label {
         let theme = cx.theme();
         let text = self.text;
         let steady = !self.widths.is_empty();
+        let iconed = self.icon.is_some();
         let mut label = div()
             .map(|this| match self.look {
                 Look::Plain => this,
@@ -169,13 +173,23 @@ impl Label {
                     .text_size(theme.text(Text::Label))
                     .text_color(theme.muted_foreground),
             })
+            // The icon stands on the first line, and the words beside it wrap within the room
+            // the label is given rather than running past it. The icon's box holds an empty
+            // line of the label's text, so it is as tall as that line and centred on it.
             .when_some(self.icon, |this, icon| {
-                this.flex().items_center().gap_2().child(
-                    svg()
-                        .path(icons::path(icon))
-                        .size(theme.text(Text::Small))
+                this.flex().items_start().gap_2().child(
+                    div()
                         .flex_none()
-                        .text_color(theme.muted_foreground),
+                        .flex()
+                        .items_center()
+                        .child(
+                            svg()
+                                .path(icons::path(icon))
+                                .size(theme.text(Text::Small))
+                                .flex_none()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(LINE_HOLDER),
                 )
             })
             .when(steady, |this| {
@@ -186,6 +200,7 @@ impl Label {
             })
             .map(|this| match self.look {
                 Look::Vacant => this.child(div().min_w_0().child(text)),
+                _ if iconed => this.child(div().flex_1().min_w_0().child(text)),
                 _ => this.child(text),
             })
             .children(

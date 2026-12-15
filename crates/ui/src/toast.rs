@@ -65,6 +65,8 @@ pub struct Toast {
     action: Option<(SharedString, Press)>,
     action_icon: Option<SharedString>,
     cancel: Option<(SharedString, Press)>,
+    /// Whether the button before the action is outlined like the action.
+    cancel_outlined: bool,
     shown: f32,
     dismiss: Option<Press>,
     open: Option<Open>,
@@ -90,6 +92,7 @@ impl Toast {
             single_line: false,
             action: None,
             action_icon: None,
+            cancel_outlined: false,
             cancel: None,
             shown: 1.,
             dismiss: None,
@@ -167,8 +170,17 @@ impl Toast {
         self
     }
 
-    /// Keeps the buttons drawn but unpressable, for a card on its way out, so nothing reflows and
-    /// a press reaches the card under it.
+    /// Outlines the button before the action like the action itself, for one that leads on
+    /// rather than backs out, such as Open playlist beside Review, so it looks as it does when
+    /// it is a toast's only button.
+    pub fn outlined_cancel(mut self) -> Self {
+        self.cancel_outlined = true;
+        self
+    }
+
+    /// Keeps the buttons drawn but lets every pointer press through them, for a card on its way
+    /// out or stacked behind another, so nothing reflows and a press reaches the card in front.
+    /// A screen reader, which hears every card, can still press them.
     pub fn inert(mut self) -> Self {
         self.inert = true;
         self
@@ -232,6 +244,7 @@ impl RenderOnce for Toast {
             single_line,
             action,
             action_icon,
+            cancel_outlined,
             cancel,
             shown,
             dismiss,
@@ -243,18 +256,12 @@ impl RenderOnce for Toast {
         let theme = *cx.theme();
         let pad = theme.metrics.pad * 2;
         let overrides = std::mem::take(base.style());
-        // The card reads as one status named for its message, since the text
-        // runs inside carry no nodes of their own.
-        let name = message.clone();
-        // the percentage drawn beside a progress ring is read after the detail
+        // The card reads as one status named for all it says, the message, the detail under it
+        // and the percentage beside a progress ring, since the text runs inside carry no nodes
+        // of their own and UI Automation reads a status by its name alone.
         let percent =
             progress.map(|done| i18n::t!("unit-percent", value = (done * 100.).floor() as usize));
-        let about = match (detail.clone(), percent) {
-            (Some(detail), Some(percent)) => {
-                Some(SharedString::from(format!("{detail}, {percent}")))
-            }
-            (detail, percent) => detail.or(percent),
-        };
+        let name = spoken_name(&message, detail.as_deref(), percent.as_deref());
 
         let buttons = cancel.is_some() || action.is_some();
         let contents_key = contents_key(
@@ -360,12 +367,14 @@ impl RenderOnce for Toast {
                 .gap_1p5()
                 .children(cancel.map(|(label, press)| {
                     Button::new((id.clone(), "cancel"))
-                        .ghost()
+                        .map(|button| match cancel_outlined {
+                            true => button.outline(),
+                            false => button.ghost(),
+                        })
                         .small()
                         .label(label)
-                        .when(!inert, |button| {
-                            button.on_click(move |event, window, cx| press(event, window, cx))
-                        })
+                        .pointerless(inert)
+                        .on_click(move |event, window, cx| press(event, window, cx))
                 }))
                 .children(action.map(|(label, press)| {
                     Button::new((id.clone(), "action"))
@@ -373,9 +382,8 @@ impl RenderOnce for Toast {
                         .small()
                         .label(label)
                         .when_some(action_icon, Button::trailing)
-                        .when(!inert, |button| {
-                            button.on_click(move |event, window, cx| press(event, window, cx))
-                        })
+                        .pointerless(inert)
+                        .on_click(move |event, window, cx| press(event, window, cx))
                 }))
         });
         let percentage = progress.map(|done| {
@@ -425,9 +433,8 @@ impl RenderOnce for Toast {
                     .icon("icons/x.svg")
                     .tint(theme.muted_foreground)
                     .tooltip("common-dismiss")
-                    .when(!inert, |button| {
-                        button.on_click(move |event, window, cx| dismiss(event, window, cx))
-                    })
+                    .pointerless(inert)
+                    .on_click(move |event, window, cx| dismiss(event, window, cx))
             }))
             .when(buttons && !under, |body| {
                 let moving = moving.clone();
@@ -464,7 +471,6 @@ impl RenderOnce for Toast {
         let mut toast = base
             .role(gpui::accesskit::Role::Status)
             .aria_label(name)
-            .when_some(about, |this, detail| this.aria_description(detail))
             .w_full()
             .overflow_hidden()
             .rounded(corners(theme.radius))
@@ -513,6 +519,18 @@ fn with_name_emphasised(
         .into_any_element()
 }
 
+/// What a screen reader hears for a toast: its message, then its detail and percentage when it
+/// has them, joined the way the app's other composite names are.
+fn spoken_name(message: &str, detail: Option<&str>, percent: Option<&str>) -> SharedString {
+    [Some(message), detail, percent]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+        .into()
+}
+
 /// A hash of everything that sets how much room the text gets beside the buttons and how tall it
 /// comes out there: the strings, which parts are drawn, and the font size.
 fn contents_key<const S: usize, const F: usize>(
@@ -525,4 +543,31 @@ fn contents_key<const S: usize, const F: usize>(
     flags.hash(&mut hasher);
     (rem / px(1.)).to_bits().hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_toast_is_named_for_its_message_and_everything_under_it() {
+        assert_eq!(
+            spoken_name("Playlist saved", None, None).as_ref(),
+            "Playlist saved"
+        );
+        assert_eq!(
+            spoken_name(
+                "Playlist imported",
+                Some("179 songs added · 3 repeats kept once"),
+                None
+            )
+            .as_ref(),
+            "Playlist imported, 179 songs added · 3 repeats kept once"
+        );
+        assert_eq!(
+            spoken_name("Downloading", Some("2 songs"), Some("40%")).as_ref(),
+            "Downloading, 2 songs, 40%"
+        );
+        assert_eq!(spoken_name("Saved", Some(""), None).as_ref(), "Saved");
+    }
 }

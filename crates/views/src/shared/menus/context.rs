@@ -1400,6 +1400,12 @@ fn playlist_menu(
         .session
         .read(cx)
         .edits_playlist(&playlist);
+    // an import still filling the playlist can be stopped from its tile as from its page
+    let stoppable = Musicat::global(cx)
+        .imports
+        .read(cx)
+        .progress(&playlist.id)
+        .is_some();
     let actions = match playlist.owned {
         true => visibility
             .into_iter()
@@ -1421,6 +1427,17 @@ fn playlist_menu(
                         let playlist = playlist.clone();
                         move |_, window, cx| {
                             PlaylistEditor::open(Edit::Delete(playlist.clone()), window, cx);
+                        }
+                    })
+            }))
+            .chain(stoppable.then(|| {
+                MenuItem::new("stop-import", t!("playlist-import-stop"))
+                    .icon("icons/stop.svg")
+                    .on_click({
+                        let id = playlist.id.clone();
+                        move |_, _, cx| {
+                            let imports = Musicat::global(cx).imports.clone();
+                            imports.update(cx, |imports, cx| imports.stop(&id, cx));
                         }
                     })
             }))

@@ -23,6 +23,7 @@ icons = { path = "crates/icons" }
 input = { path = "crates/input" }
 local = { path = "crates/local" }
 logic = { path = "crates/logic" }
+import-sources = { path = "crates/import-sources" }
 lyric-sources = { path = "crates/lyric-sources" }
 lyrics = { path = "crates/lyrics" }
 music = { path = "crates/music" }

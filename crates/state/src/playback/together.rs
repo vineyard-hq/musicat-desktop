@@ -9,6 +9,7 @@ use gpui::Context;
 use logic::queue::Order;
 use music::TrackId;
 
+use super::preview::End;
 use super::{Intent, Lane, Playback, PlaybackState};
 use crate::Origin;
 use crate::queue::filter_radio_order;
@@ -45,6 +46,9 @@ impl Playback {
     /// session, playback here stops and the queue empties, so nothing of the listener's own can
     /// be shared by a later skip or pause.
     pub(crate) fn begin_together(&mut self, clear: bool, cx: &mut Context<Self>) -> Hold {
+        // a preview is heard by the listener alone, so their own track comes back paused where
+        // it stood before the queue and the place in it are put aside, never the preview's
+        self.end_preview(End::Halted, cx);
         let position = self.live_position();
         let order = self.queue.read(cx).hold();
         // read before `clear` stops what plays
@@ -178,6 +182,9 @@ impl Playback {
         self.pressed = None;
         self.stale_positions = 0;
         self.lead_in = None;
+        // every engine stops below, so a preview has nothing left to play it, and what it put
+        // aside is the session's or was settled as the session began
+        self.preview = None;
         for lane in [Lane::Account, Lane::Local, Lane::Outside] {
             if let Some(engine) = self.engine_of(lane) {
                 engine.stop();

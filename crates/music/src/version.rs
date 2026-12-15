@@ -7,7 +7,10 @@ use unicode_normalization::UnicodeNormalization as _;
 
 /// One way a recording differs from the song's plain studio take. A track can be several at
 /// once, such as a live acoustic set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum Version {
     Live,
     Session,

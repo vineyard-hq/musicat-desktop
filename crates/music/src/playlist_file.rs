@@ -23,6 +23,9 @@ const WINDOWS_1252_HIGH: [char; 32] = [
 pub struct M3u {
     pub name: Option<String>,
     pub entries: Vec<Entry>,
+    /// `#EXTINF:` lines no entry followed: another such line, or the end of the file, came
+    /// first. Each stands for a song the file meant to list and does not point at.
+    pub orphans: usize,
 }
 
 /// One entry of an M3U playlist: where it points and what the lines before it said about it.
@@ -92,6 +95,7 @@ pub fn m3u(bytes: &[u8]) -> M3u {
             continue;
         }
         if let Some(rest) = strip_tag(line, HEADER_INFO) {
+            playlist.orphans += usize::from(info.is_some());
             info = Some(extinf(rest));
             continue;
         }
@@ -125,6 +129,7 @@ pub fn m3u(bytes: &[u8]) -> M3u {
             artist,
         });
     }
+    playlist.orphans += usize::from(info.is_some());
     playlist
 }
 

@@ -1,8 +1,8 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Hsla, Pixels, Point, Render, ScrollHandle,
-    SharedString, Task, WeakEntity, Window, div,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable as _, Hsla,
+    Pixels, Point, Render, ScrollHandle, SharedString, Task, WeakEntity, Window, div,
 };
 
 use i18n::t;
@@ -14,8 +14,8 @@ use state::{
     Playback, Progress, Reorder, Shelf, Toasts,
 };
 use ui::{
-    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, Picker,
-    Popovers, Popup, SortAxis,
+    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, NextField,
+    Picker, Popovers, Popup, PreviousField, SortAxis,
 };
 use ui::{
     ColumnSpec, FilterChange, Listing as _, MIN_CONTENT, Pending, Pin, PinKind, Scrollbar,
@@ -23,6 +23,7 @@ use ui::{
 };
 
 use crate::shared::artist_links::ArtistLinks as _;
+use crate::shared::import::{ImportLine, ImportReview, PlaylistReview};
 use crate::shared::menus::Item;
 use crate::shared::trouble;
 
@@ -134,6 +135,9 @@ pub(crate) struct DetailView {
     /// across rebuilds.
     moved: Option<(usize, Vec<music::TrackId>)>,
     shown: Option<ItemId>,
+    /// The playlist whose import review the page last opened, which is set apart from `shown`
+    /// since a playlist's page may show its id before the playlist itself arrives.
+    reviewed: Option<ItemId>,
     /// An uncached page has no favorites filter until its first songs arrive.
     filters_pending: bool,
     /// What the download button showed when the page last drew, so download progress redraws
@@ -146,6 +150,17 @@ pub(crate) struct DetailView {
     popovers: Popovers,
     sliders: Sliders,
     me: WeakEntity<Self>,
+    /// Followed over the import review, so the focus returns to the song list when the review's
+    /// last song is accepted or skipped and the section goes away.
+    review_focus: FocusHandle,
+    /// The empty stop after the import review's last control, which Shift-Tab from the song
+    /// list steps back from into the review.
+    review_end: FocusHandle,
+    /// Whether the review held the focus when the page last drew.
+    review_held: bool,
+    /// Whether the page drew the import review last, so the preview it started ends as the
+    /// review goes away.
+    review_open: bool,
 }
 
 impl DetailView {
@@ -217,6 +232,8 @@ impl DetailView {
         cx.observe(&detail, |this, detail, cx| {
             let shown = detail.read(cx).id().cloned();
             if this.shown != shown {
+                // the review of the playlist the page showed goes, and its preview with it
+                this.close_review(cx);
                 this.shown = shown;
                 this.moved = None;
                 this.scrollbar
@@ -233,6 +250,19 @@ impl DetailView {
                 this.restore_filters(cx);
             } else if this.filters_pending && !detail.read(cx).tracks().is_empty() {
                 this.restore_filters(cx);
+            }
+            // a playlist an import filled gets a second look at the songs it left out, once the
+            // page has the playlist, which may come after its id
+            let reviewable = this.review_playlist(cx);
+            if this.reviewed != reviewable {
+                if let Some(id) = &reviewable {
+                    let imports = Musicat::global(cx).imports.clone();
+                    imports.update(cx, |imports, cx| {
+                        imports.revisit(id, cx);
+                        imports.open_review(id, cx);
+                    });
+                }
+                this.reviewed = reviewable;
             }
             this.retune(cx);
             this.rebuild(cx);
@@ -286,6 +316,30 @@ impl DetailView {
             if this.download_shown(cx) != this.download {
                 cx.notify();
             }
+        })
+        .detach();
+        // leaving the playlist's page for any other ends the review's preview
+        cx.observe(&router::trail(cx), |this, trail, cx| {
+            let here = this.review_playlist(cx).is_some_and(|id| {
+                trail.read(cx).current() == router::Destination::Playlist(id.text().into())
+            });
+            if !here {
+                this.close_review(cx);
+            }
+        })
+        .detach();
+        cx.on_release(|this, cx| {
+            if this.review_open {
+                PlaylistReview::release(cx);
+            }
+        })
+        .detach();
+        cx.observe(&Musicat::global(cx).imports.clone(), |this, imports, cx| {
+            // the account's imports may come in after the page opened
+            if let Some(id) = this.review_playlist(cx) {
+                imports.update(cx, |imports, cx| imports.review(&id, cx));
+            }
+            cx.notify()
         })
         .detach();
         cx.subscribe(&downloads, |this, _, _: &DownloadsChanged, cx| {
@@ -353,6 +407,7 @@ impl DetailView {
             sorted: None,
             moved: None,
             shown: None,
+            reviewed: None,
             filters_pending: false,
             download: None,
             context_menu: None,
@@ -362,6 +417,10 @@ impl DetailView {
             popovers: Popovers::default(),
             sliders: Sliders::default(),
             me: me.downgrade(),
+            review_focus: cx.focus_handle(),
+            review_end: cx.focus_handle().tab_stop(true),
+            review_held: false,
+            review_open: false,
         };
         view.restore_filters(cx);
         view
@@ -617,15 +676,25 @@ impl DetailView {
                 .left()
                 .menu(menu.lead(folded.into_iter().chain(import)))
         });
+        // the row wraps, so an import's progress line and Stop import go under the buttons
+        // rather than past the edge of a narrow page
         let actions = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(ACTION_GAP)
             .child(play)
             .children(shuffle)
             .children(library)
             .children(download)
-            .children(overflow);
+            .children(overflow)
+            .when_some(
+                self.detail
+                    .read(cx)
+                    .id()
+                    .filter(|_| kind == Collection::Playlist),
+                |row, id| row.child(ImportLine::new(id.clone()).stoppable()),
+            );
 
         let cover = header.and_then(|header| header.cover.clone());
         let detail = self.detail.read(cx);
@@ -1014,22 +1083,83 @@ impl Render for DetailView {
             cx.defer(move |cx| detail.update(cx, |detail, cx| detail.reload_released_album(cx)));
         }
         let countdown = countdown.map(|left| countdown::pill("album-release-countdown", left, cx));
+        let review = self
+            .review_playlist(cx)
+            .filter(|id| PlaylistReview::shown(id, cx));
+        let page = Page::new("detail-page", &self.scrollbar)
+            .hold()
+            .pt(inset)
+            .pb(inset)
+            .child(stage)
+            // The countdown keeps its place while it is away, so the table stays the page's
+            // third child and its rows are measured from the same child each frame.
+            .child(div().when_some(countdown, |this, pill| {
+                this.flex().px(inset).pb_6().child(pill)
+            }))
+            .table(&self.table);
+        // the section follows the table
+        let review_place = page.next_place();
+        if let Some(id) = &review {
+            self.reveal(id, review_place, window, cx);
+        }
+        // the section's last song was accepted or skipped from the keyboard: carry on in the list
+        let held = review.is_some() && self.review_focus.contains_focused(window, cx);
+        let list = self.table.read(cx).focus_handle(cx);
+        if self.review_held && review.is_none() {
+            let (list, table) = (list.clone(), self.table.clone());
+            window.on_next_frame(move |window, cx| {
+                window.focus(&list, cx);
+                table.update(cx, |table, cx| table.show_caret(window, cx));
+            });
+        }
+        // Tab or Shift-Tab left the section for the list: bring the list into view with it
+        if self.review_held && review.is_some() && list.is_focused(window) {
+            let table = self.table.clone();
+            window.on_next_frame(move |window, cx| {
+                table.update(cx, |table, cx| table.show_caret(window, cx))
+            });
+        }
+        self.review_held = held;
+        // the section emptied, so the preview it started ends
+        if self.review_open && review.is_none() {
+            cx.defer(PlaylistReview::release);
+        }
+        self.review_open = review.is_some();
+        let exit = list.clone();
+        let end = self.review_end.clone();
+        let (back_list, back_end) = (list.clone(), end.clone());
+        let bar = self.scrollbar.clone();
 
         div()
             .relative()
             .size_full()
+            .when(review.is_some(), |this| {
+                this.key_context(input::REVIEW_PAGE_CONTEXT)
+                    .on_action(move |_: &NextField, window, cx| {
+                        ImportReview::step_around(false, &list, &end, window, cx)
+                    })
+                    .on_action(move |_: &PreviousField, window, cx| {
+                        ImportReview::step_around(true, &back_list, &back_end, window, cx)
+                    })
+            })
             .child(
-                Page::new("detail-page", &self.scrollbar)
-                    .hold()
-                    .pt(inset)
-                    .pb(inset)
-                    .child(stage)
-                    // The countdown keeps its place while it is away, so the table stays the
-                    // page's third child and its rows are measured from the same child each frame.
-                    .child(div().when_some(countdown, |this, pill| {
-                        this.flex().px(inset).pb_6().child(pill)
+                page
+                    // the section keeps its place when it is away, so the children after the
+                    // table stay where they are
+                    .child(div().when_some(review, |this, id| {
+                        this.key_context(input::REVIEW_CONTEXT)
+                            .track_focus(&self.review_focus)
+                            .px(inset)
+                            .pt_10()
+                            .child(
+                                PlaylistReview::new("import-review", id)
+                                    .exit(exit)
+                                    .end(self.review_end.clone())
+                                    .on_reveal(move |area, window, cx| {
+                                        keep_in_view(&bar, area, window, cx)
+                                    }),
+                            )
                     }))
-                    .table(&self.table)
                     .children(self.notices(cx))
                     .child(
                         div()
@@ -1048,6 +1178,46 @@ impl Render for DetailView {
 }
 
 impl DetailView {
+    /// Ends the preview the import review started, once the review the page drew goes away.
+    fn close_review(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.review_open) {
+            PlaylistReview::release(cx);
+        }
+    }
+
+    /// The playlist whose import review the page shows, when it shows a playlist.
+    fn review_playlist(&self, cx: &App) -> Option<ItemId> {
+        let detail = self.detail.read(cx);
+        detail.playlist()?;
+        detail.id().cloned()
+    }
+
+    /// Brings the Not added yet section, the page's child at `place`, into view once it is laid
+    /// out, when Review on an import's toast asked for it.
+    fn reveal(&self, playlist: &ItemId, place: usize, window: &mut Window, cx: &App) {
+        let imports = Musicat::global(cx).imports.clone();
+        if !imports.read(cx).revealing(playlist) {
+            return;
+        }
+        let bar = self.scrollbar.clone();
+        window.on_next_frame(move |window, cx| {
+            imports.update(cx, |imports, _| imports.revealed());
+            bar.update(cx, |bar, _| {
+                let scroll = bar.scroll().clone();
+                let (Some(first), Some(section)) =
+                    (scroll.bounds_for_item(0), scroll.bounds_for_item(place))
+                else {
+                    return;
+                };
+                let reach = scroll.max_offset().y;
+                let goal = (section.origin.y - first.origin.y)
+                    .min(reach)
+                    .max(Pixels::ZERO);
+                bar.aim(-goal, window);
+            });
+        });
+    }
+
     /// The hero with its cover washed down to its colours behind it. The banner's room is kept
     /// while the header loads, so the skeleton stands where the hero will, and a header with no
     /// cover goes without.
@@ -1171,4 +1341,28 @@ fn leave_playlist(id: &ItemId, cx: &mut App) {
             cx,
         ),
     }
+}
+
+/// Scrolls the page so `area`, in window coordinates, stands between the song list's sticky
+/// header and the player bar, its top first when it is taller than the room. A page that got
+/// shorter, as when a review's Find another closes, is settled back within its reach.
+fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    let (head, foot) = (cx.theme().metrics.header, Chrome::bottom(cx));
+    bar.update(cx, |bar, _| {
+        let scroll = bar.scroll().clone();
+        let view = scroll.bounds();
+        let (top, bottom) = (view.top() + head, view.bottom() - foot);
+        let shift = match (area.top() < top, area.bottom() > bottom) {
+            (true, _) => area.top() - top,
+            (false, true) => (area.bottom() - bottom).min(area.top() - top),
+            (false, false) => Pixels::ZERO,
+        };
+        let scrolled = -scroll.offset().y;
+        let goal = (scrolled + shift)
+            .min(scroll.max_offset().y)
+            .max(Pixels::ZERO);
+        if goal != scrolled {
+            bar.aim(-goal, window);
+        }
+    });
 }

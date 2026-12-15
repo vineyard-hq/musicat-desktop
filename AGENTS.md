@@ -26,6 +26,8 @@ crates/
   lyrics/     LRC and TTML parsing, romanisation and the ranking of what every source found
   lyric-sources/
               the standalone lyrics sources: LRCLIB, NetEase, Kugou and lrc.red
+  import-sources/
+              the services lists are imported from without playing them: Spotify, Deezer, Apple Music
   artwork/    public cover lookup and upload for a track whose own art cannot be shared
   identity/   browser sign-in, account lookup and keychain storage (no GPUI)
   musicat/    Musicat playlists and library sync, with a guest session for browsing and playback
@@ -50,6 +52,7 @@ desktop → views → state → logic → lyrics → music → sound
           desktop → identity → instance
           desktop → cli
           desktop → lyric-sources → lyrics
+          desktop → import-sources → music
           providers, state, views → lyrics
           state → artwork → music
           state, views → scrobble → music

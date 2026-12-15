@@ -39,6 +39,14 @@ const IMITATORS: &[&[&str]] = &[
     &["8", "bit"],
     &["cover", "band"],
     &["backing", "track"],
+    // acts that only record others' songs, and the albums they name after whom they cover
+    &["vitamin", "string", "quartet"],
+    &["midnite", "string", "quartet"],
+    &["vsq", "performs"],
+    &["msq", "performs"],
+    &["mcp", "performs"],
+    &["rockabye", "baby"],
+    &["kidz", "bop"],
 ];
 
 /// One artist name, or several joined in one credit, in comparison form: its folded words, with
@@ -481,10 +489,23 @@ mod tests {
             "Originally Performed by Queen",
             "Lullaby Renditions of Radiohead",
             "8-Bit Arcade",
+            "Vitamin String Quartet",
+            "VSQ Performs the Weeknd",
+            "MSQ Performs Bruno Mars",
+            "The String Quartet Tribute to The Matrix",
+            "Rockabye Baby!",
+            "KIDZ BOP Kids",
         ] {
             assert!(imitates(text), "{text}");
         }
-        for text in ["The Weeknd", "Tributary", "Karaokes", "Bit by Bit"] {
+        for text in [
+            "The Weeknd",
+            "Tributary",
+            "Karaokes",
+            "Bit by Bit",
+            "Emerson String Quartet",
+            "Baby Keem",
+        ] {
             assert!(!imitates(text), "{text}");
         }
     }

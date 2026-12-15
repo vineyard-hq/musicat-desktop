@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::actions;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable, Global,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString,
+    App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    Global, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString,
     UTF16Selection, Window, point, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -360,6 +360,12 @@ enum Height {
     Control,
     Compact,
 }
+
+/// What an [`Input`] emits once pasted text went in, from the clipboard or a middle click, so a
+/// caller can tell a paste from typing without guessing it from the edit. The field's text is
+/// already the one with the paste in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pasted;
 
 pub struct Input {
     focus_handle: FocusHandle,
@@ -901,6 +907,7 @@ impl Input {
         self.history.seal();
         self.replace_text_in_range(None, &single_line(text), window, cx);
         self.history.seal();
+        cx.emit(Pasted);
     }
 
     fn show_character_palette(
@@ -1122,6 +1129,8 @@ impl Input {
             (self.content[..range.start].to_owned() + text + &self.content[range.end..]).into();
     }
 }
+
+impl EventEmitter<Pasted> for Input {}
 
 impl Focusable for Input {
     fn focus_handle(&self, _: &App) -> FocusHandle {

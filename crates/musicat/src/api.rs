@@ -19,9 +19,10 @@ use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
     CollectionRadio, DownloadGap, Downloads, GuestCatalog, HistorySync, Keeps,
-    ManagedPlaylistCovers, OutsideInPlaylists, PlaybackSync, PlaylistManagement, PlaylistOrder,
-    PlaylistPatch, Radio, ServerShares, SongFavorites, TrackClassification,
+    ManagedPlaylistCovers, OutsideInPlaylists, Placed, Placement, PlaybackSync, PlaylistManagement,
+    PlaylistOrder, PlaylistPatch, Radio, ServerShares, SongFavorites, TrackClassification,
 };
+use music::import::Stopped;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Conflict, CoverOrigin, CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail,
@@ -61,6 +62,8 @@ const ARTISTS: usize = 50;
 const SONGS: usize = 5000;
 /// The most removed rows a session keeps for an Undo, the oldest going first.
 const REMOVED: usize = SONGS;
+/// How many times an import write is read and made again after the listener's own edit beat it.
+const PLACE_TRIES: usize = 3;
 /// How many songs added by id the catalogue is asked about at once.
 const LOOKUPS: usize = 8;
 /// Initial interval between guest-backed downloads, keeping them one at a time and paced.
@@ -143,6 +146,7 @@ pub(crate) fn session(
                     })
                     .with_if::<dyn ServerShares>(api.0.guest.is_some(), || api.clone())
                     .with::<dyn OutsideInPlaylists>(api.clone())
+                    .with::<dyn music::features::PlaylistImport>(api.clone())
                     .with::<dyn PlaylistOrder>(api.clone())
                     .with::<dyn music::features::SongIdentity>(api.clone())
                     .with::<dyn SongFavorites>(api.clone())
@@ -232,6 +236,8 @@ enum Credentials {
         token: String,
         playback_sync: bool,
         track_classification: bool,
+        /// Set while the token is handed out, as a Stop pressed during a token refresh is.
+        stops: Option<Arc<AtomicBool>>,
     },
 }
 
@@ -406,6 +412,7 @@ impl ApiClient {
                 token: token.into(),
                 playback_sync,
                 track_classification: false,
+                stops: None,
             },
             base,
             rejected: AtomicBool::new(false),
@@ -423,6 +430,22 @@ impl ApiClient {
                 token: token.into(),
                 playback_sync: false,
                 track_classification,
+                stops: None,
+            },
+            base,
+            rejected: AtomicBool::new(false),
+        }))
+    }
+
+    /// A test client that sets `stop` while it hands out its token.
+    #[cfg(test)]
+    pub(super) fn stopping_on_sign_in(base: String, stop: Arc<AtomicBool>) -> Self {
+        Self(Arc::new(ClientInner {
+            credentials: Credentials::Test {
+                token: "token".to_owned(),
+                playback_sync: false,
+                track_classification: false,
+                stops: Some(stop),
             },
             base,
             rejected: AtomicBool::new(false),
@@ -517,7 +540,12 @@ impl ApiClient {
         match &self.0.credentials {
             Credentials::Account(account) => account.bearer().await,
             #[cfg(test)]
-            Credentials::Test { token, .. } => Ok(token.clone()),
+            Credentials::Test { token, stops, .. } => {
+                if let Some(stop) = stops {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Ok(token.clone())
+            }
         }
     }
 
@@ -539,6 +567,23 @@ impl ApiClient {
         self.send(http()?.get(self.url(path))).await
     }
 
+    /// Like [`Self::get`], but `stop` is read once the access token is in hand, immediately
+    /// before the request goes out, so a Stop pressed while the token refreshes sends nothing
+    /// and answers [`Stopped`].
+    async fn get_unless_stopped<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        stop: &AtomicBool,
+    ) -> Result<T> {
+        self.dispatch(
+            http()?.get(self.url(path)),
+            ForbiddenPolicy::RejectCredentials,
+            refused,
+            Some(stop),
+        )
+        .await
+    }
+
     async fn write<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -547,6 +592,25 @@ impl ApiClient {
     ) -> Result<T> {
         self.send(http()?.request(method, self.url(path)).json(body))
             .await
+    }
+
+    /// Like [`Self::write`], but `stop` is read once the access token is in hand, immediately
+    /// before the request goes out, so a Stop pressed while the token refreshes sends nothing
+    /// and answers [`Stopped`].
+    async fn write_unless_stopped<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+        stop: &AtomicBool,
+    ) -> Result<T> {
+        self.dispatch(
+            http()?.request(method, self.url(path)).json(body),
+            ForbiddenPolicy::RejectCredentials,
+            refused,
+            Some(stop),
+        )
+        .await
     }
 
     async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
@@ -574,7 +638,22 @@ impl ApiClient {
         forbidden: ForbiddenPolicy,
         on_refusal: fn(StatusCode, Refusal) -> anyhow::Error,
     ) -> Result<T> {
+        self.dispatch(request, forbidden, on_refusal, None).await
+    }
+
+    /// Sends `request` as [`Self::send_refusing_with`] does, answering [`Stopped`] without
+    /// sending anything when `stop` is set once the access token is in hand.
+    async fn dispatch<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        forbidden: ForbiddenPolicy,
+        on_refusal: fn(StatusCode, Refusal) -> anyhow::Error,
+        stop: Option<&AtomicBool>,
+    ) -> Result<T> {
         let token = self.access_token().await?;
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(Stopped.into());
+        }
         let response = request
             .header(ACCEPT, "application/json")
             .bearer_auth(token)
@@ -644,6 +723,15 @@ impl AccountApi {
         self.0.client.get(path).await
     }
 
+    /// A read that sends nothing once `stop` is set, read after authentication.
+    async fn get_unless_stopped<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        stop: &AtomicBool,
+    ) -> Result<T> {
+        self.0.client.get_unless_stopped(path, stop).await
+    }
+
     async fn write<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -651,6 +739,20 @@ impl AccountApi {
         body: &impl Serialize,
     ) -> Result<T> {
         self.0.client.write(method, path, body).await
+    }
+
+    /// A write that sends nothing once `stop` is set, read after authentication.
+    async fn write_unless_stopped<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+        stop: &AtomicBool,
+    ) -> Result<T> {
+        self.0
+            .client
+            .write_unless_stopped(method, path, body, stop)
+            .await
     }
 
     fn removed(&self) -> std::sync::MutexGuard<'_, Removed> {
@@ -684,10 +786,18 @@ impl AccountApi {
     }
 
     async fn sheet(&self, id: Uuid) -> Result<Sheet> {
-        let sheet: Sheet = self
-            .get(&format!("/playlists/{id}"))
-            .await
-            .context("cannot read the musicat playlist")?;
+        self.sheet_unless_stopped(id, None).await
+    }
+
+    /// Reads the playlist `id`. With `stop`, nothing is sent once it is set, read after
+    /// authentication.
+    async fn sheet_unless_stopped(&self, id: Uuid, stop: Option<&AtomicBool>) -> Result<Sheet> {
+        let path = format!("/playlists/{id}");
+        let read: Result<Sheet> = match stop {
+            Some(stop) => self.get_unless_stopped(&path, stop).await,
+            None => self.get(&path).await,
+        };
+        let sheet = read.context("cannot read the musicat playlist")?;
         anyhow::ensure!(
             playlist_uuid(&sheet.id)? == id,
             "the musicat api returned a different playlist"
@@ -707,36 +817,52 @@ impl AccountApi {
         let Some(tracks) = change(sheet.tracks)? else {
             return Ok(false);
         };
-        self.replace_tracks(id, sheet.revision, &tracks).await
+        self.replace_tracks(id, sheet.revision, &tracks, None).await
     }
 
-    /// Only replace the revision used to decide which songs belong in the new list.
-    async fn replace_tracks(&self, id: Uuid, base_revision: u32, tracks: &[Row]) -> Result<bool> {
+    /// Only replace the revision used to decide which songs belong in the new list. With
+    /// `stop`, nothing is sent once it is set, read after authentication.
+    async fn replace_tracks(
+        &self,
+        id: Uuid,
+        base_revision: u32,
+        tracks: &[Row],
+        stop: Option<&AtomicBool>,
+    ) -> Result<bool> {
         anyhow::ensure!(
             tracks.len() <= SONGS,
             "a musicat playlist holds at most {SONGS} songs"
         );
-        let _: Sheet = self
-            .write(
-                Method::PUT,
-                &format!("/playlists/{id}/tracks"),
-                &Replace {
-                    base_revision,
-                    tracks,
-                },
-            )
-            .await
-            .map_err(|error| match error.downcast_ref::<reqwest::Error>() {
-                Some(cause)
-                    if error.is::<RequestFailed>()
-                        && !cause.is_connect()
-                        && !cause.is_builder()
-                        && !cause.is_status() =>
-                {
-                    error.context(music::UnconfirmedPlaylistWrite)
-                }
-                _ => error.context("musicat did not save the playlist"),
-            })?;
+        let body = Replace {
+            base_revision,
+            tracks,
+        };
+        let path = format!("/playlists/{id}/tracks");
+        let written: Result<Sheet> = match stop {
+            Some(stop) => {
+                self.write_unless_stopped(Method::PUT, &path, &body, stop)
+                    .await
+            }
+            None => self.write(Method::PUT, &path, &body).await,
+        };
+        let sheet = written.map_err(|error| match error.downcast_ref::<reqwest::Error>() {
+            Some(cause)
+                if error.is::<RequestFailed>()
+                    && !cause.is_connect()
+                    && !cause.is_builder()
+                    && !cause.is_status() =>
+            {
+                error.context(music::UnconfirmedPlaylistWrite)
+            }
+            _ => error.context("musicat did not save the playlist"),
+        })?;
+        // an answer about another playlist confirms nothing of this one, which is read back
+        if playlist_uuid(&sheet.id).ok() != Some(id) {
+            return Err(
+                anyhow::anyhow!("the musicat api answered for a different playlist")
+                    .context(music::UnconfirmedPlaylistWrite),
+            );
+        }
         Ok(true)
     }
 
@@ -853,7 +979,7 @@ impl AccountApi {
         }
         let (updated, inserted) = append_change(sheet.tracks, rows);
         if let Some(tracks) = updated {
-            self.replace_tracks(playlist, sheet.revision, &tracks)
+            self.replace_tracks(playlist, sheet.revision, &tracks, None)
                 .await
                 .map_err(|error| append_error(error, &inserted))?;
         }
@@ -1461,6 +1587,93 @@ impl OutsideInPlaylists for AccountApi {
 }
 
 #[async_trait]
+impl music::features::PlaylistImport for AccountApi {
+    fn mint_id(&self) -> String {
+        Uuid::new_v4().to_string()
+    }
+
+    /// The API answers a repeated create with the playlist it already made, so a resent
+    /// request is a success. An id another account holds answers 404, which stays an error.
+    async fn create_with_id(&self, id: &str, name: &str, stop: &AtomicBool) -> Result<()> {
+        let uuid = playlist_uuid(id)?;
+        let name = fit(name, NAME_LENGTH);
+        anyhow::ensure!(!name.is_empty(), "the playlist needs a name");
+        let sheet: Sheet = self
+            .write_unless_stopped(
+                Method::POST,
+                "/playlists",
+                &serde_json::json!({ "id": uuid.to_string(), "name": name }),
+                stop,
+            )
+            .await
+            .context("musicat did not make the playlist")?;
+        anyhow::ensure!(
+            playlist_uuid(&sheet.id)? == uuid,
+            "the musicat api made a different playlist"
+        );
+        Ok(())
+    }
+
+    async fn held(&self, playlist_id: &str) -> Result<Vec<TrackId>> {
+        let sheet = self.sheet(playlist_uuid(playlist_id)?).await?;
+        Ok(sheet.tracks.iter().filter_map(Row::track_id).collect())
+    }
+
+    /// A write the listener's own edit beat to the playlist is read and made again, a few
+    /// times, before the conflict is handed back. Stop is heard before every read and write.
+    async fn place(
+        &self,
+        playlist_id: &str,
+        songs: &[Placed],
+        stop: &AtomicBool,
+    ) -> Result<Placement> {
+        let id = playlist_uuid(playlist_id)?;
+        let wanted: Vec<(Row, &Placed)> = songs
+            .iter()
+            .filter_map(|song| match Row::of(&song.track) {
+                Ok(row) => Some((row, song)),
+                Err(error) => {
+                    log::warn!("playlists: an imported song cannot go in: {error:#}");
+                    None
+                }
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Ok(Placement::default());
+        }
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            if stop.load(Ordering::Relaxed) {
+                return Err(Stopped.into());
+            }
+            let sheet = self.sheet_unless_stopped(id, Some(stop)).await?;
+            let (updated, placement) = placed(sheet.tracks, &wanted);
+            let Some(updated) = updated else {
+                return Ok(placement);
+            };
+            if stop.load(Ordering::Relaxed) {
+                return Err(Stopped.into());
+            }
+            match self
+                .replace_tracks(id, sheet.revision, &updated, Some(stop))
+                .await
+            {
+                Ok(_) => return Ok(placement),
+                Err(error) if Conflict::of(&error) && tries < PLACE_TRIES => {
+                    log::info!("playlists: the playlist changed under an import write, again");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn limit(&self) -> usize {
+        SONGS
+    }
+}
+
+#[async_trait]
 impl PlaylistOrder for AccountApi {
     async fn reorder_playlist(
         &self,
@@ -1947,6 +2160,9 @@ fn refused(status: StatusCode, refusal: Refusal) -> anyhow::Error {
     refusal_with(status, said, |status, said| match status {
         StatusCode::NOT_FOUND => said.context(Gone),
         StatusCode::CONFLICT => said.context(Conflict),
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+            said.context(music::RefusedWrite)
+        }
         _ => said,
     })
 }
@@ -2010,6 +2226,46 @@ fn distinct_songs(ids: impl Iterator<Item = TrackId>) -> Result<Vec<TrackId>> {
         }
     }
     Ok(songs)
+}
+
+/// `rows` with each of `wanted` put after the nearest of its `after` songs still there, else
+/// before the nearest of its `before` songs, else at the end, and the songs of `wanted` the
+/// list holds afterwards. A song the list holds already keeps its place, and a new one that
+/// would take the list past [`SONGS`] is left out and named as such. `None` when nothing is new.
+fn placed(mut rows: Vec<Row>, wanted: &[(Row, &Placed)]) -> (Option<Vec<Row>>, Placement) {
+    let place_of = |rows: &[Row], song: &TrackId| {
+        let key = native(song.clone()).membership_key().into_owned();
+        rows.iter().position(|row| {
+            row.track_id()
+                .is_some_and(|id| *native(id).membership_key() == key)
+        })
+    };
+    let mut changed = false;
+    let mut placement = Placement::default();
+    for (row, song) in wanted {
+        let held = rows.iter().any(|kept| kept.same(row));
+        if !held && rows.len() >= SONGS {
+            placement.no_room.extend(row.track_id());
+            continue;
+        }
+        placement.placed.extend(row.track_id());
+        if held {
+            continue;
+        }
+        let at = song
+            .after
+            .iter()
+            .find_map(|after| place_of(&rows, after).map(|at| at + 1))
+            .or_else(|| {
+                song.before
+                    .iter()
+                    .find_map(|before| place_of(&rows, before))
+            })
+            .unwrap_or(rows.len());
+        rows.insert(at, row.clone());
+        changed = true;
+    }
+    (changed.then_some(rows), placement)
 }
 
 /// Derive the acknowledgement from the same revision and normalized rows as the write.
@@ -2274,6 +2530,69 @@ mod tests {
 
     fn ids(rows: &[Row]) -> Vec<&str> {
         rows.iter().map(|row| row.provider_id.as_str()).collect()
+    }
+
+    #[test]
+    fn an_imported_song_lands_beside_its_nearest_remaining_neighbour() {
+        const A: &str = "aaaaaaaaaaa";
+        const B: &str = "bbbbbbbbbbb";
+        const C: &str = "ccccccccccc";
+        const D: &str = "ddddddddddd";
+        const E: &str = "eeeeeeeeeee";
+        let song = |id: &str| TrackId::Provider(id.to_owned());
+        let placed_song = |after: &[&str], before: &[&str]| Placed {
+            track: Track::default(),
+            after: after.iter().map(|id| song(id)).collect(),
+            before: before.iter().map(|id| song(id)).collect(),
+        };
+        let held = vec![row(YOUTUBE_MUSIC, A), row(YOUTUBE_MUSIC, C)];
+        // B's earlier neighbour E was removed by the listener, so it goes after A
+        let b = placed_song(&[E, A], &[C]);
+        // D's earlier neighbours are gone, so it goes before C
+        let d = placed_song(&[E], &[C]);
+        // an outside YouTube spelling of a held song is that song
+        let again = placed_song(&[], &[]);
+        let wanted = [
+            (row(YOUTUBE_MUSIC, B), &b),
+            (row(YOUTUBE_MUSIC, D), &d),
+            (row(YOUTUBE_MUSIC, A), &again),
+        ];
+        let (rows, held) = placed(held, &wanted);
+        assert_eq!(ids(&rows.unwrap()), [A, B, D, C]);
+        assert_eq!(held.placed, [song(B), song(D), song(A)]);
+        assert!(held.no_room.is_empty());
+
+        let (rows, _) = placed(vec![row(YOUTUBE_MUSIC, A)], &wanted[2..]);
+        assert!(rows.is_none());
+    }
+
+    #[test]
+    fn an_import_write_leaves_out_what_a_full_playlist_has_no_room_for() {
+        let id = |n: usize| format!("{n:011}");
+        let song = |n: usize| TrackId::Provider(id(n));
+        let anywhere = Placed {
+            track: Track::default(),
+            after: Vec::new(),
+            before: Vec::new(),
+        };
+        let wanted = [
+            (row(YOUTUBE_MUSIC, &id(SONGS + 1)), &anywhere),
+            (row(YOUTUBE_MUSIC, &id(1)), &anywhere),
+            (row(YOUTUBE_MUSIC, &id(SONGS + 2)), &anywhere),
+        ];
+        // one place left: the first new song takes it, a held song stays, the next is left out
+        let almost: Vec<Row> = (1..SONGS).map(|n| row(YOUTUBE_MUSIC, &id(n))).collect();
+        let (rows, placement) = placed(almost, &wanted);
+        assert_eq!(rows.unwrap().len(), SONGS);
+        assert_eq!(placement.placed, [song(SONGS + 1), song(1)]);
+        assert_eq!(placement.no_room, [song(SONGS + 2)]);
+
+        // a full playlist is not written at all, so nothing is sent to fail again
+        let full: Vec<Row> = (1..=SONGS).map(|n| row(YOUTUBE_MUSIC, &id(n))).collect();
+        let (rows, placement) = placed(full, &wanted);
+        assert!(rows.is_none());
+        assert_eq!(placement.placed, [song(1)]);
+        assert_eq!(placement.no_room, [song(SONGS + 1), song(SONGS + 2)]);
     }
 
     #[test]
@@ -3561,5 +3880,35 @@ mod tests {
         .await
         .expect("classification 403 must complete without invalidating credentials");
         assert!(client.alive());
+    }
+
+    /// A Stop that lands while the token is being fetched sends nothing: the playlist create,
+    /// the import's track replace and the placement's read of the playlist all go this way.
+    #[tokio::test]
+    async fn a_stop_during_sign_in_sends_no_import_write() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = ApiClient::stopping_on_sign_in(base, stop.clone());
+        for method in [Method::POST, Method::PUT] {
+            let answer = client
+                .write_unless_stopped::<serde_json::Value>(
+                    method,
+                    "/playlists",
+                    &serde_json::json!({}),
+                    &stop,
+                )
+                .await;
+            assert!(Stopped::of(&answer.unwrap_err()));
+        }
+        // the placement's read of the playlist goes the same way
+        let answer = client
+            .get_unless_stopped::<serde_json::Value>("/playlists/x", &stop)
+            .await;
+        assert!(Stopped::of(&answer.unwrap_err()));
+        let accepted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(accepted.is_err(), "no request may reach the account");
     }
 }

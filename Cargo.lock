@@ -3613,6 +3613,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
 
 [[package]]
+name = "import-sources"
+version = "0.52.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "flate2",
+ "futures",
+ "log",
+ "music",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4659,6 +4676,7 @@ dependencies = [
  "icons",
  "identity",
  "image",
+ "import-sources",
  "input",
  "instance",
  "interprocess",
@@ -5885,6 +5903,7 @@ dependencies = [
  "fastrand",
  "identity",
  "image",
+ "import-sources",
  "local",
  "logic",
  "lyric-sources",

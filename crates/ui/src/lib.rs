@@ -79,7 +79,7 @@ pub use artwork::{
     marked, prefetch, prefetching, set_artwork_variants,
 };
 pub use badge::Badge;
-pub use button::{Button, SMALL_INSET};
+pub use button::{Button, PRESSABLE_CONTEXT, SMALL_INSET};
 pub use card::CARD_GROUP;
 pub use card::Card;
 pub use checkbox::Checkbox;
@@ -102,7 +102,7 @@ pub use info_card::{Fact, InfoCard};
 pub use inline_links::{InlineLink, InlineLinks};
 pub use input::{
     Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd, DeleteWord,
-    Dismiss, End, FocusAfterFrame, FocusFallback, Home, INPUT_CONTEXT, Input, Left, Paste,
+    Dismiss, End, FocusAfterFrame, FocusFallback, Home, INPUT_CONTEXT, Input, Left, Paste, Pasted,
     RedoEdit, Right, SelectAll, SelectEnd, SelectHome, SelectLeft, SelectRight, SelectWordLeft,
     SelectWordRight, ShowCharacterPalette, Space, UndoEdit, WordLeft, WordRight,
     refresh_primary_paste, single_line,

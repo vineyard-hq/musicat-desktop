@@ -1,10 +1,25 @@
 //! The search ladder: progressively broader catalog lookups for one recording, each query asked
 //! once per import, within a request budget, stopping at the first confident result.
+//!
+//! Several recordings are matched at once without changing what is decided. Each recording is
+//! climbed twice. The first climb, the look, runs alongside the next few recordings' and only
+//! gathers answers: it treats every query an earlier recording has not yet settled as its own,
+//! so it never asks more than the decision will. The second climb, the decision, runs in source
+//! order over those answers, asking the catalog only for what the look did not reach, and is
+//! exactly the one-at-a-time ladder: the same outcome and the same requests counted against the
+//! same budget, so the "same song twice" rule and the per-recording budget hold as they would
+//! one recording at a time.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use music::import::{Availability, SourceKind, SourceRecording};
+use futures::channel::mpsc;
+use futures::future::{self, BoxFuture, FutureExt as _, Shared};
+use futures::{Stream, StreamExt as _, stream};
+use music::import::enrich::Enriched;
+use music::import::{Availability, SourceKey, SourceKind, SourceRecording};
 use music::{SOUNDCLOUD, Track, TrackId};
+use tokio::sync::Semaphore;
 
 use super::catalog::{Answer, Candidate, Catalog, Lookup, Request, RequestKey, Upload};
 use super::decide::{Outcome, judge};
@@ -13,16 +28,48 @@ use super::memory::{Memory, Taken};
 use super::policy::Policy;
 use super::script;
 
+/// One catalog answer, shared by every climb that asks for it, whether it has arrived or not.
+type Asked<'a> = Shared<BoxFuture<'a, Result<Answer, Lookup>>>;
+
 /// One import's matching: the catalog, the listener's earlier decisions, the answers every
-/// query got so far and the songs already taken. Recordings are matched one at a time, in list
-/// order, so the "same song twice" rule sees the earlier ones.
+/// query got so far and the songs already taken. Recordings are decided in list order, so the
+/// "same song twice" rule sees the earlier ones, while [`Import::matches`] looks several up at
+/// once.
 pub struct Import<'a> {
     catalog: &'a dyn Catalog,
     memory: Memory,
     policy: Policy,
-    /// Every answer of this import, by endpoint and folded query, so a query is asked once.
-    memo: HashMap<RequestKey, Answer>,
+    /// Every answer of this import, asked or arrived, by endpoint and folded query, so a query
+    /// goes to the catalog once. A failure stays for the rest of the import: a recording it
+    /// deferred is matched again by the next import of the same list, which starts afresh.
+    answers: Mutex<HashMap<RequestKey, Asked<'a>>>,
+    /// What the recordings decided so far have settled.
+    settled: Mutex<Settled>,
+}
+
+/// What the decisions so far leave for the next one: the queries they asked, whose answers come
+/// free to every later recording, and the songs they took.
+#[derive(Default)]
+struct Settled {
+    asked: HashSet<RequestKey>,
     taken: Taken,
+}
+
+/// Which climb of a recording is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// Gathers answers ahead of the decision, alongside other recordings, and decides nothing.
+    Look,
+    /// Decides, in source order, and settles what it asked and took.
+    Decide,
+}
+
+/// One climb's own record: the queries it asked and the requests counted against its budget.
+struct Climb {
+    pass: Pass,
+    budget: u32,
+    asked: HashSet<RequestKey>,
+    requests: Vec<Request>,
 }
 
 /// The result of matching one recording, with the requests it cost.
@@ -44,9 +91,9 @@ pub enum Verdict {
     Deferred(Lookup),
 }
 
-/// A rung of the ladder, in the order they are tried. Identifier search, between
-/// [`Tier::Romanised`] and [`Tier::AlbumLookup`], arrives with enrichment, which also adds
-/// aliases to [`Tier::Romanised`].
+/// A rung of the ladder, in the order they are tried. YouTube Music cannot be searched by ISRC,
+/// so there is no identifier rung; enrichment adds the main artist's other names to
+/// [`Tier::Romanised`] instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tier {
     /// The title and main artist as the source wrote them.
@@ -57,7 +104,8 @@ enum Tier {
     WithAlbum,
     /// The core title with every artist.
     Featured,
-    /// The title and artist romanised, when either is not in the Latin script.
+    /// The title and artist romanised, when either is not in the Latin script, and the title
+    /// with each other name a catalog knows the main artist by.
     Romanised,
     /// An album search, then the track lists of its first hits.
     AlbumLookup,
@@ -98,45 +146,137 @@ impl<'a> Import<'a> {
             catalog,
             memory,
             policy,
-            memo: HashMap::new(),
-            taken: Taken::default(),
+            answers: Mutex::default(),
+            settled: Mutex::default(),
         }
     }
 
-    /// Matches one recording. A recording the source plays itself is decided without a search,
-    /// as is one the listener confirmed before.
-    pub async fn recording(&mut self, source: &SourceRecording) -> Matched {
-        let mut requests = Vec::new();
+    /// Matches `sources` in their order, looking up to `in_flight` of them up at once, and
+    /// yields each with its result in that same order. What is decided, and the requests each
+    /// is charged, are the same as [`Import::recording`] one at a time would give.
+    ///
+    /// The looks run beside the decisions rather than in step with them, so a decision waiting
+    /// on a request of its own never holds up the lookups ahead of it. The decisions still take
+    /// the recordings one at a time, in order. The looks run only while the stream is polled,
+    /// so a caller that awaits other requests between two results uses [`Import::ahead`].
+    pub fn matches<'s>(
+        &'s self,
+        sources: impl IntoIterator<Item = SourceRecording> + 's,
+        in_flight: usize,
+    ) -> impl Stream<Item = (SourceRecording, Matched)> + 's {
+        let (looks, decisions) = self.ahead(sources, in_flight);
+        stream::select(looks.map(|()| None).into_stream(), decisions.map(Some))
+            .filter_map(future::ready)
+    }
+
+    /// The two halves of [`Import::matches`]: the looks, as a future that ends once every
+    /// recording was looked up, and the decisions, yielded in source order. A decision starts
+    /// only when the stream is polled for it, so a caller may await anything between two of
+    /// them, a second look included, as long as it keeps polling the looks all the while, for
+    /// instance by joining them with its own work. A look under way holds one of its host's
+    /// request slots; left unpolled it would hold it for good, and a request the caller made
+    /// meanwhile could wait on it forever.
+    ///
+    /// A look starts at most `in_flight` recordings ahead of the decisions, and the looks never
+    /// wait for the decisions to take what they found, so one that started is always polled
+    /// to its end.
+    pub fn ahead<'s>(
+        &'s self,
+        sources: impl IntoIterator<Item = SourceRecording> + 's,
+        in_flight: usize,
+    ) -> (
+        impl Future<Output = ()> + 's,
+        impl Stream<Item = (SourceRecording, Matched)> + 's,
+    ) {
+        let in_flight = in_flight.max(1);
+        // a look may start while it is at most `in_flight` recordings past the decisions
+        let room = Arc::new(Semaphore::new(in_flight + 1));
+        let (looked, ready) = mpsc::unbounded::<SourceRecording>();
+        let window = room.clone();
+        let looks = stream::iter(sources)
+            .map(move |source| {
+                let window = window.clone();
+                async move {
+                    if let Ok(permit) = window.acquire().await {
+                        permit.forget();
+                    }
+                    self.climb(&source, Form::source(&source), Pass::Look).await;
+                    source
+                }
+            })
+            .buffered(in_flight)
+            .for_each(move |source| {
+                // the decisions are dropped once nobody wants them, and the looks go on
+                looked.unbounded_send(source).ok();
+                future::ready(())
+            });
+        let decisions = ready.then(move |source| {
+            room.add_permits(1);
+            async move {
+                let matched = self
+                    .climb(&source, Form::source(&source), Pass::Decide)
+                    .await;
+                (source, matched)
+            }
+        });
+        (looks, decisions)
+    }
+
+    /// Matches one recording, after every recording matched before it. A recording the source
+    /// plays itself is decided without a search, as is one the listener confirmed before.
+    pub async fn recording(&self, source: &SourceRecording) -> Matched {
+        self.climb(source, Form::source(source), Pass::Decide).await
+    }
+
+    /// Matches once more a recording this import already matched without deciding it, now with
+    /// what `enriched` adds: the gaps in its length, album and year filled, and its main
+    /// artist's other names searched for and compared. The rules are the ones every recording
+    /// is held to, an artist agreeing only by another name needs the proof a romanised one
+    /// does, and an ISRC only a catalog gave counts for nothing. Answers it already has cost
+    /// nothing again; new searches count against a budget of their own.
+    pub async fn again(&self, source: &SourceRecording, enriched: &Enriched) -> Matched {
+        self.climb(source, Form::enriched(source, enriched), Pass::Decide)
+            .await
+    }
+
+    /// Climbs the ladder for `source` once. A look's result is thrown away: only the answers it
+    /// gathered count.
+    async fn climb(&self, source: &SourceRecording, form: Form, pass: Pass) -> Matched {
+        let decide = pass == Pass::Decide;
+        let mut climb = Climb {
+            pass,
+            budget: match self.catalog.has_soundcloud() {
+                true => self.policy.budget_with_soundcloud,
+                false => self.policy.budget,
+            },
+            asked: HashSet::new(),
+            requests: Vec::new(),
+        };
         let keys = source.keys();
         if let Some(id) = &source.native {
             let outcome = native(source, id);
             // a song the source plays is this recording's, so another recording landing on it
             // later is in doubt
-            if let Outcome::Confident { pick } = &outcome
+            if decide
+                && let Outcome::Confident { pick } = &outcome
                 && let Some(id) = &pick.track.id
             {
-                self.taken.take(id.clone(), keys);
+                lock(&self.settled).taken.take(id.clone(), keys);
             }
             return Matched {
                 verdict: Verdict::Decided(Box::new(outcome)),
-                requests,
+                requests: climb.requests,
             };
         }
         if let Some(pick) = self.memory.confirmed(source).cloned() {
-            if let Some(id) = &pick.track.id {
-                self.taken.take(id.clone(), keys);
+            if decide && let Some(id) = &pick.track.id {
+                lock(&self.settled).taken.take(id.clone(), keys);
             }
             return Matched {
                 verdict: Verdict::Decided(Box::new(Outcome::Confident { pick })),
-                requests,
+                requests: climb.requests,
             };
         }
-        let form = Form::source(source);
-        let budget = match self.catalog.has_soundcloud() {
-            true => self.policy.budget_with_soundcloud,
-            false => self.policy.budget,
-        };
-        let mut asked = HashSet::new();
         let mut found: Vec<Candidate> = Vec::new();
         let mut outcome = Outcome::NoMatch {
             nearest: Vec::new(),
@@ -147,13 +287,13 @@ impl<'a> Import<'a> {
             }
             let mut fresh = Vec::new();
             for request in queries(tier, source, &form) {
-                match self.ask(request, &mut asked, &mut requests, budget).await {
+                match self.ask(request, &mut climb).await {
                     Ok(Some(Answer::Candidates(candidates))) => fresh.extend(candidates),
                     Ok(Some(Answer::Albums(albums))) => {
                         // the track lists of the first hits, each with its album's name
                         for album in albums.into_iter().take(self.policy.album_hits) {
                             let request = Request::AlbumTracks(album.id.clone());
-                            match self.ask(request, &mut asked, &mut requests, budget).await {
+                            match self.ask(request, &mut climb).await {
                                 Ok(Some(Answer::Candidates(tracks))) => {
                                     fresh.extend(tracks.into_iter().map(|mut candidate| {
                                         if candidate.track.album.is_empty() {
@@ -163,33 +303,39 @@ impl<'a> Import<'a> {
                                     }));
                                 }
                                 Ok(_) => {}
-                                Err(why) => return deferred(why, requests),
+                                Err(why) => return deferred(why, climb.requests),
                             }
                         }
                     }
                     Ok(Some(Answer::Tracks(_)) | None) => {}
-                    Err(why) => return deferred(why, requests),
+                    Err(why) => return deferred(why, climb.requests),
                 }
             }
             if !self.gather(&keys, &mut found, fresh) {
                 continue;
             }
             outcome = {
-                let taken = &self.taken;
-                judge(&form, &found, &self.policy, &|id| taken.by_other(id, &keys))
+                // a look sees only the songs recordings before it took so far, which can make
+                // it confident too soon but never too late, so it stops no later than the
+                // decision and asks nothing the decision would not
+                let settled = lock(&self.settled);
+                judge(&form, &found, &self.policy, &|id| {
+                    settled.taken.by_other(id, &keys)
+                })
             };
             if matches!(outcome, Outcome::Confident { .. }) {
                 break;
             }
         }
-        if let Outcome::Confident { pick } = &outcome
+        if decide
+            && let Outcome::Confident { pick } = &outcome
             && let Some(id) = &pick.track.id
         {
-            self.taken.take(id.clone(), keys);
+            lock(&self.settled).taken.take(id.clone(), keys);
         }
         Matched {
             verdict: Verdict::Decided(Box::new(outcome)),
-            requests,
+            requests: climb.requests,
         }
     }
 
@@ -207,30 +353,40 @@ impl<'a> Import<'a> {
         }
     }
 
-    /// The answer to `request`: from the memo when the import asked it before, else from the
-    /// catalog when the budget allows. `None` when this recording already asked it or the
-    /// budget is spent.
-    async fn ask(
-        &mut self,
-        request: Request,
-        asked: &mut HashSet<RequestKey>,
-        requests: &mut Vec<Request>,
-        budget: u32,
-    ) -> Result<Option<Answer>, Lookup> {
+    /// The answer to `request`: free when a recording decided before asked it, else counted
+    /// against the climb's budget. `None` when this climb already asked it or the budget is
+    /// spent. A look counts every query no earlier decision settled, so it never spends less
+    /// of its budget than the decision will and never goes further.
+    async fn ask(&self, request: Request, climb: &mut Climb) -> Result<Option<Answer>, Lookup> {
         let key = request.key();
-        if !asked.insert(key.clone()) {
+        if !climb.asked.insert(key.clone()) {
             return Ok(None);
         }
-        if let Some(answer) = self.memo.get(&key) {
-            return Ok(Some(answer.clone()));
+        let settled = lock(&self.settled).asked.contains(&key);
+        if settled {
+            return self.answer(request, key).await.map(Some);
         }
-        if requests.len() >= budget as usize {
+        if climb.requests.len() >= climb.budget as usize {
             return Ok(None);
         }
-        requests.push(request.clone());
-        let answer = request.send(self.catalog).await?;
-        self.memo.insert(key, answer.clone());
+        climb.requests.push(request.clone());
+        let answer = self.answer(request, key.clone()).await?;
+        if climb.pass == Pass::Decide {
+            lock(&self.settled).asked.insert(key);
+        }
         Ok(Some(answer))
+    }
+
+    /// The catalog's answer to `request`, sent once however many climbs ask for it.
+    async fn answer(&self, request: Request, key: RequestKey) -> Result<Answer, Lookup> {
+        let asked = lock(&self.answers)
+            .entry(key)
+            .or_insert_with(|| {
+                let catalog = self.catalog;
+                async move { request.send(catalog).await }.boxed().shared()
+            })
+            .clone();
+        asked.await
     }
 
     /// Adds the candidates of `fresh` that play, are new and are not rejected to `found`, and
@@ -238,7 +394,7 @@ impl<'a> Import<'a> {
     /// an album's track list does. Whether `found` changed.
     fn gather(
         &self,
-        keys: &[music::import::SourceKey],
+        keys: &[SourceKey],
         found: &mut Vec<Candidate>,
         fresh: Vec<Candidate>,
     ) -> bool {
@@ -307,11 +463,15 @@ fn queries(tier: Tier, source: &SourceRecording, form: &Form) -> Vec<Request> {
         }
         Tier::Romanised => {
             let foreign = script::non_latin(&core) || primary.is_some_and(script::non_latin);
-            if !foreign {
-                return Vec::new();
-            }
-            let artist = primary.map(script::latin);
-            Request::Songs(joined(&[Some(&script::latin(&core)), artist.as_deref()]))
+            let romanised = foreign.then(|| {
+                let artist = primary.map(script::latin);
+                Request::Songs(joined(&[Some(&script::latin(&core)), artist.as_deref()]))
+            });
+            let aliases = form
+                .aliases
+                .iter()
+                .map(|(alias, _)| Request::Songs(joined(&[Some(&core), Some(alias)])));
+            return romanised.into_iter().chain(aliases).collect();
         }
         Tier::AlbumLookup => match &form.album_text {
             Some(album) => {
@@ -335,6 +495,11 @@ fn joined(parts: &[Option<&str>]) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Locks `mutex`, carrying on with what it holds if a panic poisoned it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A recording deferred by a failed lookup.
@@ -591,7 +756,7 @@ mod tests {
             songs: vec![song("a", "Song")],
             ..Scripted::default()
         };
-        let mut import = import(&catalog, Memory::default());
+        let import = import(&catalog, Memory::default());
         let first = block_on(import.recording(&recording("Song", "s1")));
         let mut repeat = recording("Song", "s1");
         repeat.position = 1;
@@ -657,7 +822,7 @@ mod tests {
             songs: vec![song("a", "Song")],
             ..Scripted::default()
         };
-        let mut import = import(&catalog, Memory::default());
+        let import = import(&catalog, Memory::default());
         assert_eq!(
             picked(&block_on(import.recording(&recording("Song", "s1")))),
             Some("a")
@@ -678,7 +843,7 @@ mod tests {
         let catalog = Scripted::default();
         let mut source = recording("Song", "s1");
         source.native = Some(TrackId::outside(music::YOUTUBE, "dQw4w9WgXcQ"));
-        let mut import = import(&catalog, Memory::default());
+        let import = import(&catalog, Memory::default());
         let matched = block_on(import.recording(&source));
         let Some(Outcome::Confident { pick }) = matched.outcome() else {
             panic!("a native recording is confident");
@@ -701,7 +866,7 @@ mod tests {
             songs: vec![song("a", "Song")],
             ..Scripted::default()
         };
-        let mut matching = import(&catalog, Memory::default());
+        let matching = import(&catalog, Memory::default());
         let mut native = recording("Song", "s1");
         native.native = Some(TrackId::Provider("a".to_owned()));
         assert_eq!(picked(&block_on(matching.recording(&native))), Some("a"));
@@ -712,7 +877,7 @@ mod tests {
         assert_eq!(doubts, &[Doubt::SameSongTaken]);
 
         // a song the source says is gone takes nothing
-        let mut matching = import(&catalog, Memory::default());
+        let matching = import(&catalog, Memory::default());
         native.availability = Availability::Unavailable;
         block_on(matching.recording(&native));
         let other = block_on(matching.recording(&recording("Song - Remastered", "s2")));
@@ -760,5 +925,418 @@ mod tests {
         source.album = Some("Album".to_owned());
         let matched = block_on(import(&catalog, Memory::default()).recording(&source));
         assert_eq!(picked(&matched), Some("a"));
+    }
+
+    /// A catalog whose answers take as many polls as `delay` says for their query, so lookups
+    /// started later can finish first, and which notes how many were under way at once.
+    struct Staggered {
+        delay: fn(&str) -> usize,
+        answer: Vec<Candidate>,
+        calls: Mutex<Vec<String>>,
+        running: Mutex<(usize, usize)>,
+    }
+
+    /// A future that is ready after `left` more polls, waking itself each time.
+    struct Polls {
+        left: usize,
+    }
+
+    impl std::future::Future for Polls {
+        type Output = ();
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            if self.left == 0 {
+                return std::task::Poll::Ready(());
+            }
+            self.left -= 1;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+
+    #[async_trait]
+    impl Catalog for Staggered {
+        fn has_soundcloud(&self) -> bool {
+            false
+        }
+
+        async fn songs(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+            self.calls.lock().unwrap().push(query.to_owned());
+            {
+                let mut running = self.running.lock().unwrap();
+                running.0 += 1;
+                running.1 = running.1.max(running.0);
+            }
+            Polls {
+                left: (self.delay)(query),
+            }
+            .await;
+            self.running.lock().unwrap().0 -= 1;
+            Ok(self.answer.clone())
+        }
+
+        async fn videos(&self, _query: &str) -> Result<Vec<Candidate>, Lookup> {
+            Ok(Vec::new())
+        }
+
+        async fn albums(&self, _query: &str) -> Result<Vec<Album>, Lookup> {
+            Ok(Vec::new())
+        }
+
+        async fn album_tracks(&self, _album: &ItemId) -> Result<Vec<Candidate>, Lookup> {
+            Ok(Vec::new())
+        }
+
+        async fn soundcloud(&self, _query: &str) -> Result<Vec<Candidate>, Lookup> {
+            Ok(Vec::new())
+        }
+
+        async fn tracks(&self, _ids: &[TrackId]) -> Result<Vec<Track>, Lookup> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn looking_ahead_decides_in_source_order_as_one_at_a_time_would() {
+        // the later recordings' lookups finish first, and two different recordings land on one
+        // song, so only an ordered decision gives the first one the song
+        let staggered = || Staggered {
+            delay: |query| match query {
+                "Song Artist" => 40,
+                "Song - Remastered Artist" => 1,
+                _ => 10,
+            },
+            answer: vec![song("a", "Song")],
+            calls: Mutex::default(),
+            running: Mutex::default(),
+        };
+        let mut sources = vec![
+            recording("Song", "s1"),
+            recording("Song - Remastered", "s2"),
+            recording("Song", "s1"),
+            recording("Other (feat. Guest)", "s3"),
+        ];
+        for (at, source) in sources.iter_mut().enumerate() {
+            source.position = at as u32;
+        }
+
+        let alone = staggered();
+        let import = Import::new(&alone, Memory::default(), Policy::default());
+        let one_at_a_time: Vec<Matched> = sources
+            .iter()
+            .map(|source| block_on(import.recording(source)))
+            .collect();
+
+        let ahead = staggered();
+        let import = Import::new(&ahead, Memory::default(), Policy::default());
+        let looked_ahead: Vec<(SourceRecording, Matched)> =
+            block_on(import.matches(sources.clone(), 4).collect());
+
+        let positions: Vec<u32> = looked_ahead
+            .iter()
+            .map(|(source, _)| source.position)
+            .collect();
+        assert_eq!(positions, [0, 1, 2, 3]);
+        let looked_ahead: Vec<Matched> = looked_ahead.into_iter().map(|(_, m)| m).collect();
+        assert_eq!(looked_ahead, one_at_a_time);
+        assert_eq!(picked(&looked_ahead[0]), Some("a"));
+        let Some(Outcome::Ambiguous { doubts, .. }) = looked_ahead[1].outcome() else {
+            panic!("the second recording on the song is ambiguous");
+        };
+        assert_eq!(doubts, &[Doubt::SameSongTaken]);
+        assert_eq!(picked(&looked_ahead[2]), Some("a"));
+        // the lookups ran side by side, and none went to the catalog twice or beyond what one
+        // recording at a time asked
+        assert!(ahead.running.lock().unwrap().1 > 1);
+        let mut asked = ahead.calls.lock().unwrap().clone();
+        let mut alone_asked = alone.calls.lock().unwrap().clone();
+        asked.sort();
+        alone_asked.sort();
+        assert_eq!(asked, alone_asked);
+    }
+
+    #[test]
+    fn looking_ahead_keeps_a_song_the_source_plays_taken() {
+        let catalog = Scripted {
+            songs: vec![song("a", "Song")],
+            ..Scripted::default()
+        };
+        let mut native = recording("Song", "s1");
+        native.native = Some(TrackId::Provider("a".to_owned()));
+        let mut other = recording("Song - Remastered", "s2");
+        other.position = 1;
+        let import = import(&catalog, Memory::default());
+        let matched: Vec<(SourceRecording, Matched)> =
+            block_on(import.matches(vec![native, other], 4).collect());
+        assert_eq!(picked(&matched[0].1), Some("a"));
+        let Some(Outcome::Ambiguous { doubts, .. }) = matched[1].1.outcome() else {
+            panic!("a different recording on a song the source plays is ambiguous");
+        };
+        assert_eq!(doubts, &[Doubt::SameSongTaken]);
+    }
+
+    /// What a catalog knows of an artist named `of`: one other name.
+    fn known_as(of: &str, alias: &str) -> Enriched {
+        use music::import::enrich::{Alias, AliasKind, Catalog, Fact, How, Names, Origin};
+        Enriched {
+            names: vec![Fact {
+                value: Names {
+                    of: of.to_owned(),
+                    id: "mbid".to_owned(),
+                    names: vec![Alias {
+                        name: alias.to_owned(),
+                        kind: AliasKind::Alias,
+                        locale: None,
+                    }],
+                },
+                from: Origin::Catalog {
+                    catalog: Catalog::MusicBrainz,
+                    how: How::Name,
+                },
+            }],
+            ..Enriched::default()
+        }
+    }
+
+    fn by(mut candidate: Candidate, artist: &str, album: &str) -> Candidate {
+        candidate.track.artists = artist.into();
+        candidate.track.artist_refs = vec![ArtistRef {
+            name: artist.to_owned(),
+            ..ArtistRef::default()
+        }]
+        .into();
+        candidate.track.album = album.into();
+        candidate
+    }
+
+    #[test]
+    fn another_name_of_the_artist_is_searched_and_held_to_the_proof_of_a_romanised_one() {
+        let mut source = recording("Song", "s1");
+        source.artists = vec![Credit::primary("Ye")];
+        source.album = Some("Album".to_owned());
+        let catalog = Scripted::default()
+            .with(
+                Request::Songs("Song Kanye West".to_owned()),
+                Ok(vec![by(song("same", "Song"), "Kanye West", "Album")]),
+            )
+            .with(
+                Request::Songs("Other Kanye West".to_owned()),
+                Ok(vec![by(song("elsewhere", "Other"), "Kanye West", "Single")]),
+            );
+        let import = import(&catalog, Memory::default());
+        let first = block_on(import.recording(&source));
+        assert!(matches!(first.outcome(), Some(Outcome::NoMatch { .. })));
+        assert!(first.outcome().unwrap().wants_evidence());
+        let again = block_on(import.again(&source, &known_as("Ye", "Kanye West")));
+        assert_eq!(picked(&again), Some("same"), "{again:?}");
+
+        // without the album to back it, another name alone proposes but does not decide
+        let mut other = recording("Other", "s2");
+        other.artists = vec![Credit::primary("Ye")];
+        other.album = Some("Album".to_owned());
+        let again = block_on(import.again(&other, &known_as("Ye", "Kanye West")));
+        match again.outcome() {
+            Some(Outcome::Ambiguous { doubts, .. }) => {
+                assert!(doubts.contains(&Doubt::CrossScript))
+            }
+            other => panic!("expected a proposal, got {other:?}"),
+        }
+    }
+
+    /// The reviewer's case: a source with no length, a studio and a live take of one song, and
+    /// a text-search catalog hit that names only the live take's length. That length ranks the
+    /// candidates but is not the source's word, so the live take is never taken on its own.
+    #[test]
+    fn a_length_only_a_text_search_gave_never_decides_on_its_own() {
+        use music::import::enrich::{Catalog, Fact, How, Origin};
+        let take = |id: &str, seconds: u64, album: &str| {
+            let mut candidate = by(song(id, "One More Time"), "Artist", album);
+            candidate.track.duration = Duration::from_secs(seconds);
+            candidate
+        };
+        let catalog = Scripted {
+            songs: vec![
+                take("studio", 320, "Discovery"),
+                take("live", 230, "Alive 2007"),
+            ],
+            ..Scripted::default()
+        };
+        let mut source = recording("One More Time", "s1");
+        source.duration = None;
+        let import = import(&catalog, Memory::default());
+        let first = block_on(import.recording(&source));
+        match first.outcome() {
+            Some(Outcome::Ambiguous { doubts, .. }) => {
+                assert!(doubts.contains(&Doubt::UnknownLength), "{doubts:?}")
+            }
+            other => panic!("expected a proposal, got {other:?}"),
+        }
+        let searched = Origin::Catalog {
+            catalog: Catalog::Deezer,
+            how: How::Search,
+        };
+        let enriched = Enriched {
+            duration: Some(Fact {
+                value: Duration::from_secs(230),
+                from: searched,
+            }),
+            ..Enriched::default()
+        };
+        let again = block_on(import.again(&source, &enriched));
+        match again.outcome() {
+            Some(Outcome::Ambiguous { best, doubts, .. }) => {
+                assert_eq!(best.track.id, Some(TrackId::Provider("live".to_owned())));
+                assert!(doubts.contains(&Doubt::UnknownLength), "{doubts:?}");
+            }
+            other => panic!("a searched length decided on its own: {other:?}"),
+        }
+        // nor does an album only that search named
+        let enriched = Enriched {
+            album: Some(Fact {
+                value: "Alive 2007".to_owned(),
+                from: searched,
+            }),
+            ..enriched
+        };
+        let again = block_on(import.again(&source, &enriched));
+        assert!(
+            !matches!(again.outcome(), Some(Outcome::Confident { .. })),
+            "{again:?}"
+        );
+    }
+
+    /// The second reviewer's case: a source with an ISRC but no length or album, and a catalog
+    /// that answered for that ISRC with a length. One ISRC can stand for takes of different
+    /// lengths and a catalog may answer with any release, so a same-title candidate without an
+    /// ISRC of that length is still only a proposal.
+    #[test]
+    fn a_length_a_catalog_gave_for_the_isrc_never_decides_on_its_own() {
+        use music::import::Isrc;
+        use music::import::enrich::{Catalog, Fact, How, Origin};
+        let mut candidate = by(song("take", "Song"), "Artist", "Some Release");
+        candidate.track.duration = Duration::from_secs(230);
+        let catalog = Scripted {
+            songs: vec![candidate],
+            ..Scripted::default()
+        };
+        let mut source = recording("Song", "s1");
+        source.duration = None;
+        source.isrc = Isrc::new("USUM71703861");
+        let by_isrc = Origin::Catalog {
+            catalog: Catalog::Deezer,
+            how: How::Isrc,
+        };
+        let enriched = Enriched {
+            duration: Some(Fact {
+                value: Duration::from_secs(230),
+                from: by_isrc,
+            }),
+            ..Enriched::default()
+        };
+        let import = import(&catalog, Memory::default());
+        let again = block_on(import.again(&source, &enriched));
+        match again.outcome() {
+            Some(Outcome::Ambiguous { best, doubts, .. }) => {
+                assert_eq!(best.track.id, Some(TrackId::Provider("take".to_owned())));
+                assert!(doubts.contains(&Doubt::UnknownLength), "{doubts:?}");
+            }
+            other => panic!("a catalog's length decided on its own: {other:?}"),
+        }
+        // nor does an album that catalog named
+        let enriched = Enriched {
+            album: Some(Fact {
+                value: "Some Release".to_owned(),
+                from: by_isrc,
+            }),
+            ..enriched
+        };
+        let again = block_on(import.again(&source, &enriched));
+        assert!(
+            !matches!(again.outcome(), Some(Outcome::Confident { .. })),
+            "{again:?}"
+        );
+    }
+
+    /// The third reviewer's case: a source saying only `Live`, with no album of its own, and a
+    /// catalog's text search naming the album `Live at Wembley`. That album may be any concert's,
+    /// so it never reconciles the source's `Live` with a candidate's `Live at Wembley`, even with
+    /// the source's own tight length and an equal artist.
+    #[test]
+    fn an_album_a_catalog_gave_never_settles_which_concert() {
+        use music::import::enrich::{Catalog, Fact, How, Origin};
+        let catalog = Scripted {
+            songs: vec![by(
+                song("wembley", "Song - Live at Wembley"),
+                "Artist",
+                "Live at Wembley",
+            )],
+            ..Scripted::default()
+        };
+        let source = recording("Song (Live)", "s1");
+        let import = import(&catalog, Memory::default());
+        let first = block_on(import.recording(&source));
+        assert!(
+            !matches!(first.outcome(), Some(Outcome::Confident { .. })),
+            "{first:?}"
+        );
+        let enriched = Enriched {
+            album: Some(Fact {
+                value: "Live at Wembley".to_owned(),
+                from: Origin::Catalog {
+                    catalog: Catalog::Deezer,
+                    how: How::Search,
+                },
+            }),
+            ..Enriched::default()
+        };
+        let again = block_on(import.again(&source, &enriched));
+        match again.outcome() {
+            Some(Outcome::Ambiguous { best, doubts, .. }) => {
+                assert_eq!(best.track.id, Some(TrackId::Provider("wembley".to_owned())));
+                assert!(
+                    doubts.contains(&Doubt::Version(music::Version::Live)),
+                    "{doubts:?}"
+                );
+            }
+            other => panic!("a catalog's album named the concert: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enrichment_never_replaces_what_the_source_said_nor_trusts_a_found_isrc() {
+        use music::import::Isrc;
+        use music::import::enrich::{Catalog, Fact, How, Origin};
+        let derived = Origin::Catalog {
+            catalog: Catalog::Deezer,
+            how: How::Search,
+        };
+        let mut source = recording("Song", "s1");
+        source.album = Some("Album".to_owned());
+        let enriched = Enriched {
+            duration: Some(Fact {
+                value: Duration::from_secs(260),
+                from: derived,
+            }),
+            isrc: Some(Fact {
+                value: Isrc::new("USUM71703861").unwrap(),
+                from: derived,
+            }),
+            album: Some(Fact {
+                value: "Another".to_owned(),
+                from: derived,
+            }),
+            ..Enriched::default()
+        };
+        let form = Form::enriched(&source, &enriched);
+        assert_eq!(form.duration, Some(Duration::from_secs(200)));
+        assert_eq!(form.album_text.as_deref(), Some("Album"));
+        assert_eq!(form.isrc, None);
+        // a gap is filled
+        source.duration = None;
+        let form = Form::enriched(&source, &enriched);
+        assert_eq!(form.duration, Some(Duration::from_secs(260)));
     }
 }

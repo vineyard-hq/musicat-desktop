@@ -8,16 +8,17 @@ use music::ItemId;
 use music::Playlist;
 use router::Destination;
 use state::{
-    Collection, Folder, Library, LibraryPart, LibraryState, Musicat, Network, Origin, Playback,
-    Shelf, Whence,
+    Collection, Folder, ImportArriving, Library, LibraryPart, LibraryState, Musicat, Network,
+    Origin, Playback, Shelf, Whence,
 };
 use ui::rank::{ESSENTIAL, HANDY, NICE, SPARE};
 use ui::{Cell, ColumnSpec, Menu, Pin, PinKind, Playing, Sort, TableSource, Width};
 
 use crate::shared::blend::{self, Joined, Reach};
-use crate::shared::cards::{folder_pin, holding};
+use crate::shared::cards::{folder_pin, holding, playlist_cover};
 use crate::shared::cells::{ArtworkCell, DATE, IndexCell, LinkCell, NUMBER, TRAILING, TextCell};
 use crate::shared::format;
+use crate::shared::import::ImportLine;
 use crate::shared::menus::{Item, ItemMenu};
 use crate::shared::pins::Pinned as _;
 use crate::shared::text::{folded, holds};
@@ -121,6 +122,22 @@ impl PlaylistSource {
         self.playlist(row, cx).cloned()
     }
 
+    /// The playlist arriving from an import at `row`, when the row is one.
+    pub(super) fn arriving_at(&self, row: usize, cx: &App) -> Option<ImportArriving> {
+        let at = row.checked_sub(self.playlists(cx).len())?;
+        self.arrivals(cx).into_iter().nth(at)
+    }
+
+    /// The playlists imports are filling that the page does not list yet, oldest first. Their
+    /// rows come after the playlists and before the folders.
+    pub(super) fn arrivals(&self, cx: &App) -> Vec<ImportArriving> {
+        let library = self.library.read(cx);
+        unlisted(
+            Musicat::global(cx).imports.read(cx).arriving(cx),
+            |id: &ItemId| library.playlist(id).is_some(),
+        )
+    }
+
     /// The folder at `row`, when the row is one.
     pub(super) fn folder_at(&self, row: usize, cx: &App) -> Option<Folder> {
         self.folder(row, cx).cloned()
@@ -132,7 +149,8 @@ impl PlaylistSource {
     }
 
     /// The top-level folders of both shelves, the streaming ones first. They take the rows after
-    /// the playlists, so a playlist keeps its row, and a selection with it, when folders arrive.
+    /// the playlists and the arriving ones, so a playlist keeps its row, and a selection with
+    /// it, when folders arrive.
     fn tops<'a>(&self, cx: &'a App) -> Joined<'a, ItemId> {
         let library = self.library.read(cx);
         Joined::new(
@@ -142,9 +160,14 @@ impl PlaylistSource {
     }
 
     fn folder<'a>(&self, row: usize, cx: &'a App) -> Option<&'a Folder> {
-        let id = self
-            .tops(cx)
-            .get(row.checked_sub(self.playlists(cx).len())?)?;
+        // a playlist row is answered before the arrivals are gathered, which a search asks of
+        // every row
+        let playlists = self.playlists(cx).len();
+        if row < playlists {
+            return None;
+        }
+        let before = playlists + self.arrivals(cx).len();
+        let id = self.tops(cx).get(row.checked_sub(before)?)?;
         self.library.read(cx).outline(Shelf::of(id)).folder(id)
     }
 
@@ -163,6 +186,46 @@ impl PlaylistSource {
             && (!(self.downloaded || Network::downloads_only(Shelf::of(&playlist.id), cx))
                 || downloaded(&playlist.id, cx))
             && (holds(&playlist.name, query) || holds(&playlist.owner, query))
+    }
+
+    /// Whether a playlist arriving from an import stays on the page: it has no songs counted or
+    /// downloaded yet, so only the shelf filter and the query can keep it.
+    fn keeps_arriving(&self, arriving: &ImportArriving, query: &str) -> bool {
+        self.reach.keeps(&arriving.playlist)
+            && self.tracks_span.is_none()
+            && !self.downloaded
+            && holds(&arriving.name, query)
+    }
+
+    /// A playlist arriving from an import, drawn from its card until the library lists it, with
+    /// the import's progress where the owner stands.
+    fn arriving_cell(
+        &self,
+        cell: Cell<PlaylistField>,
+        arriving: &ImportArriving,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = *cx.theme();
+        match cell.field {
+            PlaylistField::Cover => {
+                ArtworkCell::new(&cell, arriving.artwork.clone()).into_any_element()
+            }
+            PlaylistField::Name => TextCell::new(&cell, arriving.name.clone())
+                .text_color(theme.foreground)
+                .into_any_element(),
+            PlaylistField::Owner => cell
+                .frame()
+                .child(
+                    ImportLine::new(arriving.playlist.clone())
+                        .at(arriving.progress)
+                        .min_w_0()
+                        .overflow_hidden(),
+                )
+                .into_any_element(),
+            PlaylistField::Index | PlaylistField::TrackCount | PlaylistField::Modified => {
+                cell.frame().into_any_element()
+            }
+        }
     }
 
     /// A folder stays while a playlist inside it does, however deep, or while the query names
@@ -268,7 +331,7 @@ impl TableSource for PlaylistSource {
     }
 
     fn rows(&self, cx: &App) -> usize {
-        self.tops(cx).len() + self.playlists(cx).len()
+        self.tops(cx).len() + self.playlists(cx).len() + self.arrivals(cx).len()
     }
 
     /// A playlist inside a folder is listed on that folder's page instead.
@@ -282,28 +345,42 @@ impl TableSource for PlaylistSource {
         })
     }
 
+    /// The playlists arriving from an import lead, ahead of the folders, so a new import shows
+    /// at the top of the page the moment it starts.
     fn leads(&self, row: usize, cx: &App) -> bool {
-        self.folder(row, cx).is_some()
+        self.playlist(row, cx).is_none()
     }
 
     fn numbered(&self, row: usize, cx: &App) -> bool {
-        self.folder(row, cx).is_none()
+        self.playlist(row, cx).is_some()
     }
 
     fn matches(&self, row: usize, query: &str, cx: &App) -> bool {
         if let Some(folder) = self.folder(row, cx) {
             return self.keeps_folder(folder, query, cx);
         }
+        if let Some(arriving) = self.arriving_at(row, cx) {
+            return self.keeps_arriving(&arriving, query);
+        }
         self.playlist(row, cx)
             .is_some_and(|playlist| self.keeps(playlist, query, cx))
     }
 
     /// Only a name sort orders the folders among themselves, since they have no owner, count or
-    /// date of their own. The table puts them ahead of the playlists through `leads`.
+    /// date of their own. The playlists arriving from an import keep the order they started in,
+    /// ahead of the folders. The table puts both ahead of the playlists through `leads`.
     fn sort(&self, field: PlaylistField, direction: Sort, rows: &mut [usize], cx: &App) {
         let listed = self.playlists(cx).len();
-        rows.sort_by_key(|&row| row >= listed);
-        let (playlists, folders) = rows.split_at_mut(rows.partition_point(|&row| row < listed));
+        let arriving = self.arrivals(cx).len();
+        let group = |row: usize| match row {
+            row if row < listed => 1,
+            row if row < listed + arriving => 0,
+            _ => 2,
+        };
+        rows.sort_by_key(|&row| group(row));
+        let start = rows.partition_point(|&row| group(row) == 0);
+        let rest = &mut rows[start..];
+        let (playlists, folders) = rest.split_at_mut(rest.partition_point(|&row| group(row) == 1));
         if field == PlaylistField::Name {
             let name = |row: &usize| self.folder(*row, cx).map(|folder| folder.name.as_str());
             sort_folded_by(folders, direction, name);
@@ -445,6 +522,9 @@ impl TableSource for PlaylistSource {
         if let Some(folder) = self.folder(cell.row, cx) {
             return self.folder_cell(cell, folder, cx);
         }
+        if let Some(arriving) = self.arriving_at(cell.row, cx) {
+            return self.arriving_cell(cell, &arriving, cx);
+        }
         let Some(playlist) = self.playlist(cell.row, cx) else {
             return cell.frame().into_any_element();
         };
@@ -461,11 +541,20 @@ impl TableSource for PlaylistSource {
 
         match cell.field {
             PlaylistField::Cover => {
-                ArtworkCell::new(&cell, playlist.cover.clone()).into_any_element()
+                ArtworkCell::new(&cell, playlist_cover(playlist, cx)).into_any_element()
             }
             PlaylistField::Name => TextCell::new(&cell, playlist.name.clone())
                 .text_color(theme.foreground)
                 .local(self.marks_local(cx) && Shelf::of(&playlist.id).local())
+                .into_any_element(),
+            // the progress line takes the owner's place, the widest of the row's quiet columns
+            PlaylistField::Owner if importing(&playlist.id, cx) => cell
+                .frame()
+                .child(
+                    ImportLine::new(playlist.id.clone())
+                        .min_w_0()
+                        .overflow_hidden(),
+                )
                 .into_any_element(),
             PlaylistField::Owner => match playlist.owner_id.is_empty() {
                 true => TextCell::new(&cell, playlist.owner.clone())
@@ -494,6 +583,46 @@ impl TableSource for PlaylistSource {
     }
 }
 
+/// The playlists arriving from imports that the page does not list yet, in the order given. A
+/// playlist the library lists already is drawn as itself, never also as an arriving one.
+fn unlisted(
+    arriving: Vec<ImportArriving>,
+    listed: impl Fn(&ItemId) -> bool,
+) -> Vec<ImportArriving> {
+    arriving
+        .into_iter()
+        .filter(|arriving| !listed(&arriving.playlist))
+        .collect()
+}
+
+/// What a press on the tile of a playlist arriving from an import comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Awaited {
+    /// The library lists the playlist, so its page opens.
+    Open,
+    /// The import has not made the playlist yet, so the page opens once it has.
+    Wait,
+    /// No import brings the playlist any longer, so there is nothing to open.
+    Forget,
+}
+
+impl Awaited {
+    /// What the press comes to, told whether the library lists the playlist and whether an
+    /// import still brings it.
+    pub(super) fn of(listed: bool, arriving: bool) -> Self {
+        match (listed, arriving) {
+            (true, _) => Self::Open,
+            (false, true) => Self::Wait,
+            (false, false) => Self::Forget,
+        }
+    }
+}
+
+/// Whether an import is filling the playlist now.
+fn importing(id: &ItemId, cx: &App) -> bool {
+    Musicat::global(cx).imports.read(cx).progress(id).is_some()
+}
+
 /// Whether a playlist was downloaded whole, or is on its way.
 fn downloaded(id: &ItemId, cx: &App) -> bool {
     Musicat::global(cx)
@@ -501,4 +630,45 @@ fn downloaded(id: &ItemId, cx: &App) -> bool {
         .read(cx)
         .set(Collection::Playlist, id)
         .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use state::ImportProgress;
+
+    use super::*;
+
+    fn arriving(id: &str) -> ImportArriving {
+        ImportArriving {
+            playlist: ItemId::provider(id),
+            name: id.to_owned(),
+            artwork: None,
+            progress: ImportProgress {
+                written: 0,
+                total: 0,
+                waiting: false,
+                stopping: false,
+            },
+        }
+    }
+
+    #[test]
+    fn an_arriving_playlist_gives_way_once_the_library_lists_it() {
+        let listed = ItemId::provider("b");
+        let shown = unlisted(vec![arriving("a"), arriving("b"), arriving("c")], |id| {
+            *id == listed
+        });
+        let names: Vec<&str> = shown.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(names, ["a", "c"]);
+        assert!(unlisted(vec![arriving("a")], |_| true).is_empty());
+        assert_eq!(unlisted(vec![arriving("a")], |_| false).len(), 1);
+    }
+
+    #[test]
+    fn a_pressed_arriving_tile_opens_its_playlist_once_the_library_lists_it() {
+        assert_eq!(Awaited::of(false, true), Awaited::Wait);
+        assert_eq!(Awaited::of(true, false), Awaited::Open);
+        assert_eq!(Awaited::of(true, true), Awaited::Open);
+        assert_eq!(Awaited::of(false, false), Awaited::Forget);
+    }
 }

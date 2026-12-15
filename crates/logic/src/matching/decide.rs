@@ -38,8 +38,10 @@ pub enum Outcome {
     NoMatch { nearest: Vec<Candidate> },
 }
 
-/// Why a proposal is not confident, in terms the review screen can put into plain words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Why a proposal is not confident, in terms the review screen can put into plain words. Stored
+/// as JSON with an import's outcomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Doubt {
     /// Both name this kind of version, in different words and on different albums, such as two
     /// remixes or two live recordings.
@@ -78,6 +80,63 @@ pub enum Doubt {
     SameSongTaken,
     /// The ISRCs differ.
     OtherIsrc,
+}
+
+impl Outcome {
+    /// Whether a fuller description of the source could still make this outcome confident: a
+    /// no-match, which another name of the artist may find, or a proposal whose every doubt is
+    /// about something the source's own details or a catalog can add, its length, album, ISRC,
+    /// guests or the artist's other names. A proposal held back by anything else, such as a
+    /// version, a video or a song another entry took, stays as it is.
+    pub fn wants_evidence(&self) -> bool {
+        match self {
+            Self::Confident { .. } => false,
+            Self::NoMatch { .. } => true,
+            Self::Ambiguous { doubts, .. } => doubts.iter().all(|doubt| doubt.lifted_by_evidence()),
+        }
+    }
+}
+
+impl Outcome {
+    /// Whether another name of the main artist could still change this outcome: a no-match,
+    /// which a search by another name may find, or a proposal the artists or a cross-script
+    /// comparison held back.
+    pub fn wants_names(&self) -> bool {
+        match self {
+            Self::Confident { .. } => false,
+            Self::NoMatch { .. } => true,
+            Self::Ambiguous { doubts, .. } => doubts.iter().any(|doubt| {
+                matches!(
+                    doubt,
+                    Doubt::CrossScript | Doubt::Credits | Doubt::ExtraArtists
+                )
+            }),
+        }
+    }
+}
+
+impl Doubt {
+    /// Whether more of what the source or a catalog knows can lift this doubt.
+    fn lifted_by_evidence(self) -> bool {
+        match self {
+            Self::UnknownLength
+            | Self::NoArtist
+            | Self::Credits
+            | Self::ExtraArtists
+            | Self::NearTitle
+            | Self::SoundCloudOnly
+            | Self::CrossScript => true,
+            Self::Version(_)
+            | Self::Length { .. }
+            | Self::CleanOnly
+            | Self::NotClean
+            | Self::Qualifier
+            | Self::VideoOnly
+            | Self::CloseSecond
+            | Self::SameSongTaken
+            | Self::OtherIsrc => false,
+        }
+    }
 }
 
 /// One candidate with what was observed about it.
@@ -172,22 +231,63 @@ pub(crate) fn judge(
     }
 }
 
+/// The candidate among `nearest`, a no-match's vetoed candidates best first, that was held back
+/// for its length alone: the same title and main artist, no other version, no imitation, and
+/// only the lengths far apart. It comes with the doubts a proposal of it carries, the length
+/// first among them, so the review shows it as the likeliest song rather than "no match". This
+/// never changes what the matcher decides: it is asked only after a no-match, and the song still
+/// goes in only when the listener accepts it.
+pub fn held_back_by_length(
+    source: &SourceRecording,
+    nearest: &[Candidate],
+    policy: &Policy,
+) -> Option<(Candidate, Vec<Doubt>)> {
+    let form = Form::source(source);
+    nearest
+        .iter()
+        .filter(|candidate| candidate.track.playable && candidate.track.id.is_some())
+        .find_map(|candidate| {
+            let found = Form::candidate(candidate, &form);
+            let evidence = gather(&form, &found, candidate.upload, policy);
+            let only_length = evidence.length == Length::Far
+                && evidence.title == TitleMatch::Equal
+                && evidence.primary == ArtistMatch::Equal
+                && evidence.versions != VersionMatch::Differ
+                && !evidence.imitation;
+            if !only_length {
+                return None;
+            }
+            let mut doubts = doubts(&form, &evidence);
+            // an explicit version proposed for a clean song says so, as any proposal does
+            if form.explicit == Explicit::No && found.explicit == Explicit::Yes {
+                doubts.push(Doubt::NotClean);
+            }
+            doubts.sort_by_key(|doubt| !matches!(doubt, Doubt::Length { .. }));
+            Some((candidate.clone(), doubts))
+        })
+}
+
 /// Whether the evidence removes a candidate from being proposed: another title, another main
-/// artist, another version, a length far off, or an imitation.
+/// artist, another version, a length far off, or an imitation. A length only a catalog gave may
+/// belong to another take, so it never removes a candidate.
 fn vetoed(evidence: &Evidence) -> bool {
     evidence.title == TitleMatch::Different
         || evidence.primary == ArtistMatch::Differ
         || evidence.versions == VersionMatch::Differ
-        || evidence.length == Length::Far
+        || (evidence.length == Length::Far && !evidence.length_borrowed)
         || evidence.imitation
 }
 
 /// Why a candidate that survived the vetoes is not confident on its own evidence. Empty when
-/// every confident condition holds; the gap and the songs already taken are judged apart.
+/// every confident condition holds; the gap and the songs already taken are judged apart. A
+/// length or album only a catalog gave backs nothing, so the doubt it would lift stays: neither
+/// a cross-script or other-name agreement, a SoundCloud upload nor an unknown length.
 fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
     let mut doubts = Vec::new();
-    let backed = evidence.length == Length::Tight && evidence.album == AlbumMatch::Equal;
-    let release = evidence.album == AlbumMatch::Equal || evidence.isrc == IsrcMatch::Equal;
+    let album = evidence.album == AlbumMatch::Equal && !evidence.album_borrowed;
+    let tight = evidence.length == Length::Tight && !evidence.length_borrowed;
+    let backed = tight && album;
+    let release = album || evidence.isrc == IsrcMatch::Equal;
     if (evidence.title_romanised || evidence.primary == ArtistMatch::Romanised) && !backed {
         doubts.push(Doubt::CrossScript);
     }
@@ -210,9 +310,11 @@ fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
         doubts.push(Doubt::NearTitle);
     }
     match (evidence.length, evidence.lengths) {
+        (_, _) if evidence.length_borrowed && album => {}
+        (_, _) if evidence.length_borrowed => doubts.push(Doubt::UnknownLength),
         (Length::Tight, _) => {}
-        (Length::Close, _) if evidence.album == AlbumMatch::Equal => {}
-        (Length::Unknown, _) if evidence.album == AlbumMatch::Equal => {}
+        (Length::Close, _) if album => {}
+        (Length::Unknown, _) if album => {}
         (Length::Unknown, _) => doubts.push(Doubt::UnknownLength),
         (_, Some((source, found))) => doubts.push(Doubt::Length { source, found }),
         (_, None) => doubts.push(Doubt::UnknownLength),
@@ -241,7 +343,7 @@ fn doubts(source: &Form, evidence: &Evidence) -> Vec<Doubt> {
                 && !evidence.title_romanised
                 && evidence.primary == ArtistMatch::Equal
                 && evidence.account
-                && evidence.length == Length::Tight;
+                && tight;
             if evidence.isrc != IsrcMatch::Equal && !exact {
                 doubts.push(Doubt::SoundCloudOnly);
             }
@@ -422,6 +524,71 @@ mod tests {
 
     fn confident(outcome: &Outcome) -> bool {
         matches!(outcome, Outcome::Confident { .. })
+    }
+
+    #[test]
+    fn a_song_held_back_only_by_its_length_is_proposed_with_both_lengths() {
+        let wrong_length = source("Shape of You", "Ed Sheeran", 330);
+        let nearest = [
+            song("cover", "Shape of You", "Someone Else", "", 234),
+            song("right", "Shape of You", "Ed Sheeran", "÷", 234),
+        ];
+        let outcome = decided(&wrong_length, &nearest);
+        assert!(matches!(outcome, Outcome::NoMatch { .. }));
+        let (proposal, doubts) =
+            held_back_by_length(&wrong_length, &nearest, &Policy::default()).unwrap();
+        assert_eq!(proposal.track.id, nearest[1].track.id);
+        assert_eq!(
+            doubts.first(),
+            Some(&Doubt::Length {
+                source: Duration::from_secs(330),
+                found: Duration::from_secs(234)
+            })
+        );
+        // another title or another artist is never proposed this way
+        let other = [song("other", "Perfect", "Ed Sheeran", "", 234)];
+        assert!(held_back_by_length(&wrong_length, &other, &Policy::default()).is_none());
+        assert!(held_back_by_length(&wrong_length, &nearest[..1], &Policy::default()).is_none());
+
+        // a clean song offered only an explicit version says so too
+        let mut clean = wrong_length;
+        clean.explicit = Explicit::No;
+        let mut explicit = nearest;
+        explicit[1].track.explicit = true;
+        let (_, doubts) = held_back_by_length(&clean, &explicit, &Policy::default()).unwrap();
+        assert!(matches!(doubts.first(), Some(Doubt::Length { .. })));
+        assert!(doubts.contains(&Doubt::NotClean));
+    }
+
+    #[test]
+    fn only_doubts_more_evidence_can_lift_ask_for_a_second_look() {
+        let candidate = Candidate::song(Track::default());
+        let proposal = |doubts: Vec<Doubt>| Outcome::Ambiguous {
+            best: candidate.clone(),
+            others: Vec::new(),
+            doubts,
+        };
+        assert!(
+            !Outcome::Confident {
+                pick: candidate.clone()
+            }
+            .wants_evidence()
+        );
+        assert!(
+            Outcome::NoMatch {
+                nearest: Vec::new()
+            }
+            .wants_evidence()
+        );
+        assert!(proposal(vec![Doubt::UnknownLength, Doubt::NearTitle]).wants_evidence());
+        assert!(proposal(vec![Doubt::CrossScript]).wants_evidence());
+        assert!(!proposal(vec![Doubt::UnknownLength, Doubt::VideoOnly]).wants_evidence());
+        // another name of the artist helps only where the artists held the match back
+        assert!(!proposal(vec![Doubt::UnknownLength]).wants_names());
+        assert!(proposal(vec![Doubt::UnknownLength, Doubt::CrossScript]).wants_names());
+        assert!(proposal(vec![Doubt::ExtraArtists]).wants_names());
+        assert!(!proposal(vec![Doubt::SameSongTaken]).wants_evidence());
+        assert!(!proposal(vec![Doubt::CloseSecond]).wants_evidence());
     }
 
     #[test]
@@ -992,6 +1159,37 @@ mod tests {
         }
         starboy.album = Some("Made Famous by The Weeknd".to_owned());
         assert_eq!(picked(&decided(&starboy, &[tribute])), Some("tribute"));
+    }
+
+    /// The Vitamin String Quartet's "Starboy" as YouTube Music lists it (`OZ2poUsw9WY`, 3:54 on
+    /// "VSQ Performs the Weeknd"), against the original's row of a playlist file. Also as an
+    /// album track list could give it, credited to the act it covers.
+    #[test]
+    fn a_string_quartet_cover_never_stands_in_for_the_original() {
+        let mut starboy = source("Starboy", "The Weeknd", 230);
+        starboy.album = Some("Starboy".to_owned());
+        let cover = song(
+            "OZ2poUsw9WY",
+            "Starboy",
+            "Vitamin String Quartet",
+            "VSQ Performs the Weeknd",
+            234,
+        );
+        let credited = song(
+            "OZ2poUsw9WY",
+            "Starboy",
+            "The Weeknd",
+            "VSQ Performs the Weeknd",
+            234,
+        );
+        for candidate in [&cover, &credited] {
+            let outcome = decided(&starboy, std::slice::from_ref(candidate));
+            assert!(matches!(outcome, Outcome::NoMatch { .. }), "{outcome:?}");
+        }
+        // the quartet's own row of the file takes its own recording
+        let mut quartet = source("Starboy", "Vitamin String Quartet", 233);
+        quartet.album = Some("VSQ Performs the Weeknd".to_owned());
+        assert_eq!(picked(&decided(&quartet, &[cover])), Some("OZ2poUsw9WY"));
     }
 
     #[test]

@@ -6,12 +6,14 @@ use std::time::{Duration, Instant};
 use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
 
 const LINGER: Duration = Duration::from_secs(4);
+/// How long a toast with Undo stays, long enough to read it and reach the button.
+const UNDO_LINGER: Duration = Duration::from_secs(10);
 
 type Run = Rc<dyn Fn(&mut App)>;
 
 /// What a toast reports, which picks its icon. `Loading` stays up until it is settled or
 /// dismissed.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// A plain message with no icon.
     Plain,
@@ -45,6 +47,9 @@ pub struct ToastAction {
     pub target: Option<Target>,
     /// The web page the button opens in the browser after the handler has run.
     pub url: Option<SharedString>,
+    /// Whether the button does nothing but open `target`, so it can be left out while that page
+    /// is the one on screen.
+    pub only_opens: bool,
     run: Run,
 }
 
@@ -54,6 +59,7 @@ impl ToastAction {
             key: key.into(),
             target: None,
             url: None,
+            only_opens: false,
             run: Rc::new(run),
         }
     }
@@ -72,6 +78,9 @@ pub struct Toast {
     pub name: Option<SharedString>,
     /// How many things the message is about, passed as `$count` so Fluent can pick a plural.
     pub count: Option<usize>,
+    /// Further numbers the message and its note name, each passed as a Fluent variable of its
+    /// own, such as `$total` in "247 of 250 songs".
+    pub numbers: Vec<(&'static str, usize)>,
     /// A line of its own below the text, such as the error behind a failure. Not translated.
     pub detail: Option<SharedString>,
     /// The Fluent key of a line below the text that explains it. `detail` takes the line when
@@ -100,6 +109,8 @@ pub struct Toast {
     rest: Instant,
     /// Time the clock already ran before it was last paused.
     spent: Duration,
+    /// Where the toast stands in the stack, the latest shown or settled in front.
+    order: usize,
 }
 
 impl Toast {
@@ -110,6 +121,7 @@ impl Toast {
             key: key.into(),
             name: None,
             count: None,
+            numbers: Vec::new(),
             detail: None,
             note: None,
             target: None,
@@ -126,7 +138,26 @@ impl Toast {
             },
             rest: Instant::now(),
             spent: Duration::ZERO,
+            order: 0,
         }
+    }
+
+    /// The toast shown as `id` from `now`, standing at `order`, with a whole life ahead of it,
+    /// as a new toast and a settled one both are.
+    fn begun(self, id: usize, order: usize, now: Instant) -> Self {
+        Self {
+            id,
+            order,
+            rest: now,
+            spent: Duration::ZERO,
+            ..self
+        }
+    }
+
+    /// Where the toast stands in the stack: the one with the highest order is in front, so a
+    /// toast settled into its result comes to the front as it changes.
+    pub fn order(&self) -> usize {
+        self.order
     }
 
     /// Fills the message's `$name` and shows it in bold.
@@ -137,6 +168,12 @@ impl Toast {
 
     pub fn count(mut self, count: usize) -> Self {
         self.count = Some(count);
+        self
+    }
+
+    /// Passes `value` to the message and its note as the Fluent variable `$name`.
+    pub fn number(mut self, name: &'static str, value: usize) -> Self {
+        self.numbers.push((name, value));
         self
     }
 
@@ -184,7 +221,18 @@ impl Toast {
     pub fn open(mut self, key: impl Into<SharedString>, target: Target) -> Self {
         let mut action = ToastAction::new(key, |_| {});
         action.target = Some(target);
+        action.only_opens = true;
         self.action = Some(action);
+        self
+    }
+
+    /// Adds a quiet button beside the action that opens the target's page, such as Open
+    /// playlist beside Review.
+    pub fn open_beside(mut self, key: impl Into<SharedString>, target: Target) -> Self {
+        let mut cancel = ToastAction::new(key, |_| {});
+        cancel.target = Some(target);
+        cancel.only_opens = true;
+        self.cancel = Some(cancel);
         self
     }
 
@@ -210,8 +258,12 @@ impl Toast {
     }
 
     /// Adds an Undo button. `run` puts back what the toast reports was removed, and has to cope
-    /// with everything that may have changed since, since the toast stays up for seconds.
-    pub fn undo(self, run: impl Fn(&mut App) + 'static) -> Self {
+    /// with everything that may have changed since, since the toast stays up for about ten
+    /// seconds, unless it was made to last.
+    pub fn undo(mut self, run: impl Fn(&mut App) + 'static) -> Self {
+        if self.linger.is_some() {
+            self.linger = Some(UNDO_LINGER);
+        }
         self.action("common-undo", run)
     }
 
@@ -253,9 +305,19 @@ impl Toast {
         self
     }
 
+    /// Whether the toast stays until the user or the code dismisses it.
+    pub fn is_lasting(&self) -> bool {
+        self.linger.is_none()
+    }
+
     /// How long a running clock still has to go, or `None` for a toast that never expires.
     fn left(&self) -> Option<Duration> {
-        let ran = self.spent + self.rest.elapsed();
+        self.left_at(Instant::now())
+    }
+
+    /// How long a clock running at `now` still has to go.
+    fn left_at(&self, now: Instant) -> Option<Duration> {
+        let ran = self.spent + now.saturating_duration_since(self.rest);
         self.linger.map(|linger| linger.saturating_sub(ran))
     }
 
@@ -275,8 +337,12 @@ impl Toast {
             && self.key == other.key
             && self.name == other.name
             && self.count == other.count
+            && self.numbers == other.numbers
             && self.detail == other.detail
             && self.note == other.note
+            && self.target == other.target
+            && opens(self.action.as_ref()) == opens(other.action.as_ref())
+            && opens(self.cancel.as_ref()) == opens(other.cancel.as_ref())
     }
 }
 
@@ -352,23 +418,39 @@ impl Toasts {
         toasts.update(cx, |this, cx| this.push(toast, cx))
     }
 
-    /// Replaces what toast `id` says and restarts its clock, the way a loading toast turns into
-    /// its result. Nothing happens when the toast is already gone.
+    /// Replaces what toast `id` says, the way a loading toast turns into its result: it comes to
+    /// the front of the stack and its clock starts over, so the result stays its whole life from
+    /// the moment it changes, whatever the toast it replaces had used. Nothing happens when the
+    /// toast is already gone.
     pub fn settle(id: usize, toast: Toast, cx: &mut App) {
         let toasts = Self::entity(cx);
         toasts.update(cx, |this, cx| {
             let Some(at) = this.shown.iter().position(|shown| shown.id == id) else {
                 return;
             };
-            this.shown[at] = Toast {
-                id,
-                rest: Instant::now(),
-                spent: Duration::ZERO,
-                ..toast
-            };
+            let order = this.take_turn();
+            this.shown[at] = toast.begun(id, order, Instant::now());
             this.arm(id, cx);
             cx.notify();
         });
+    }
+
+    /// Settles toast `id` into `toast` as [`Self::settle`] does, or shows `toast` anew when the
+    /// listener dismissed `id` meanwhile, so a result is never lost with the toast that waited
+    /// for it. Answers the id `toast` is shown under.
+    pub fn settle_or_post(id: usize, toast: Toast, cx: &mut App) -> usize {
+        let shown = Self::entity(cx)
+            .read(cx)
+            .shown
+            .iter()
+            .any(|shown| shown.id == id);
+        match shown {
+            true => {
+                Self::settle(id, toast, cx);
+                id
+            }
+            false => Self::post(toast, cx),
+        }
     }
 
     /// Moves the progress toast `id` shows to `done`, from 0 to 1, leaving its clock and the rest
@@ -483,17 +565,18 @@ impl Toasts {
             return id;
         }
 
-        let id = self.next;
-        self.next += 1;
-        self.shown.push(Toast {
-            id,
-            rest: Instant::now(),
-            spent: Duration::ZERO,
-            ..toast
-        });
+        let id = self.take_turn();
+        self.shown.push(toast.begun(id, id, Instant::now()));
         self.arm(id, cx);
         cx.notify();
         id
+    }
+
+    /// The next number for a toast's id or order, each used once.
+    fn take_turn(&mut self) -> usize {
+        let turn = self.next;
+        self.next += 1;
+        turn
     }
 
     /// Starts the clock that dismisses toast `id` once the time it has left runs out. A paused
@@ -529,6 +612,12 @@ impl Toasts {
     }
 }
 
+/// Where a toast's button leads, so two toasts whose buttons open different pages never merge
+/// into one that keeps only the first's.
+fn opens(action: Option<&ToastAction>) -> Option<(&Option<Target>, &Option<SharedString>)> {
+    action.map(|action| (&action.target, &action.url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,6 +641,38 @@ mod tests {
     }
 
     #[test]
+    fn a_toast_with_undo_stays_long_enough_to_reach_the_button() {
+        let skipped = Toast::new(Outcome::Info, "toast-import-review-skipped").undo(|_| {});
+        assert_eq!(skipped.linger, Some(UNDO_LINGER));
+        assert_eq!(Toast::new(Outcome::Info, "plain").linger, Some(LINGER));
+        let kept = Toast::new(Outcome::Info, "kept").lasting().undo(|_| {});
+        assert_eq!(kept.linger, None);
+    }
+
+    #[test]
+    fn a_settled_toast_lives_its_whole_life_from_when_it_changes_and_comes_to_the_front() {
+        let start = Instant::now();
+        let mut loading = Toast::new(Outcome::Loading, "toast-import-started").begun(3, 3, start);
+        // the loading toast was up a long while, its clock paused and run again
+        loading.spent = Duration::from_secs(90);
+        let newer = Toast::new(Outcome::Info, "plain").begun(4, 4, start);
+        let changed = start + Duration::from_secs(95);
+        let settled =
+            Toast::new(Outcome::Info, "toast-import-stopped").begun(loading.id, 5, changed);
+        assert_eq!(settled.id, 3);
+        assert_eq!(settled.left_at(changed), Some(LINGER));
+        let almost = changed + LINGER - Duration::from_millis(1);
+        assert_eq!(settled.left_at(almost), Some(Duration::from_millis(1)));
+        assert_eq!(settled.left_at(changed + LINGER), Some(Duration::ZERO));
+        assert!(settled.order() > newer.order());
+        // a toast with Undo settled in place keeps its longer life
+        let undo = Toast::new(Outcome::Info, "undo")
+            .undo(|_| {})
+            .begun(3, 6, changed);
+        assert_eq!(undo.left_at(changed), Some(UNDO_LINGER));
+    }
+
+    #[test]
     fn repeated_playback_warnings_with_settings_actions_coalesce() {
         let warning = || {
             Toast::new(Outcome::Failed, "toast-settings-save-failed")
@@ -559,5 +680,29 @@ mod tests {
                 .lasting()
         };
         assert!(warning().same(&warning()));
+    }
+
+    #[test]
+    fn toasts_naming_different_numbers_stay_apart() {
+        let partial = |total| {
+            Toast::new(Outcome::Failed, "toast-import-partial")
+                .count(10)
+                .number("total", total)
+        };
+        assert!(partial(20).same(&partial(20)));
+        assert!(!partial(20).same(&partial(30)));
+    }
+
+    #[test]
+    fn toasts_leading_to_different_pages_stay_apart() {
+        let partial = |playlist: &str| {
+            let target = Target::Playlist(playlist.to_owned().into());
+            Toast::new(Outcome::Warning, "toast-import-partial")
+                .count(10)
+                .open_beside("toast-open-playlist", target.clone())
+                .lead("toast-import-review", target, |_| {})
+        };
+        assert!(partial("one").same(&partial("one")));
+        assert!(!partial("one").same(&partial("two")));
     }
 }

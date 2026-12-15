@@ -177,3 +177,115 @@ confirm-delete-named = Delete “{ $name }”? This cannot be undone.
 confirm-open-website-title = Open a website?
 confirm-open-website = This opens { $url } in your browser.
 confirm-continue = Continue
+
+# playlist import
+playlist-import-label = Or import from a link or a file
+playlist-import-link-name = Playlist link
+playlist-import-clear-file = Remove file
+playlist-import-choose = Choose file
+playlist-import-choose-prompt = Choose a playlist file
+playlist-import-placeholder = Paste a playlist link
+playlist-import-sign-in = Sign in to import playlists
+playlist-import-offline = You're offline
+playlist-import-reading = Reading the list…
+playlist-import-start = Import
+playlist-import-update = Update playlist
+playlist-import-new = Import as new
+playlist-import-open = Open playlist
+playlist-import-card = { $list ->
+    [album] { $service } album · { $count ->
+        [one] { $count } song
+       *[other] { $count } songs
+    }
+    [track] { $service } song
+    [likes] Liked on { $service } · { $count ->
+        [one] { $count } song
+       *[other] { $count } songs
+    }
+   *[playlist] { $service } playlist · { $count ->
+        [one] { $count } song
+       *[other] { $count } songs
+    }
+}
+playlist-import-card-uncounted = { $list ->
+    [album] { $service } album
+    [track] { $service } song
+    [likes] Liked on { $service }
+   *[playlist] { $service } playlist
+}
+playlist-import-card-owner = { $line } · { $owner }
+playlist-import-parts = Playlists here hold up to 5,000 songs, so this one goes into { $count } playlists
+playlist-import-running = This list is being imported right now. Open its playlist to follow along, or import it again as a new playlist.
+playlist-import-running-named = This list is being imported into { $name } right now. Open it to follow along, or import it again as a new playlist.
+playlist-import-running-arriving = This list is being imported into { $name } right now. Its playlist opens here once the first songs are in.
+playlist-import-earlier = You imported this before (last import: { $when }). Updating adds new songs and keeps your edits.
+playlist-import-earlier-named = You imported this into { $name } before (last import: { $when }). Updating adds new songs and keeps your edits.
+playlist-import-earlier-counted =
+    { $count ->
+        [one] You imported this into { $name } (1 song) before (last import: { $when }). Updating adds new songs and keeps your edits.
+       *[other] You imported this into { $name } ({ $count } songs) before (last import: { $when }). Updating adds new songs and keeps your edits.
+    }
+playlist-import-unrecognised = Musicat can't import this link
+playlist-import-unrecognised-hint = Paste a link to a playlist, album or song on YouTube Music, YouTube, SoundCloud, Spotify, Apple Music or Deezer.
+playlist-import-mix = Mixes can't be imported
+playlist-import-mix-hint = YouTube mixes change each time they open. Save it as a playlist first, then paste that link.
+playlist-import-elsewhere = { $service } doesn't share its playlists with other apps
+playlist-import-elsewhere-hint = Export the playlist from { $service } as a CSV file, and import that file instead.
+playlist-import-unavailable = This playlist is private or doesn't exist
+playlist-import-unavailable-hint = Make it public, check the link, or export it as a CSV or M3U file instead.
+playlist-import-dead = This link leads nowhere
+playlist-import-dead-hint = Check the link and paste it again.
+playlist-import-changed = Musicat couldn't read this page
+playlist-import-changed-hint = Try again later, or export the playlist as a file.
+playlist-import-busy = The service is turning requests away for now
+playlist-import-busy-hint = Wait a few minutes, then paste the link again.
+playlist-import-lookup-note = To find better matches, song titles, artists and the codes that identify recordings may be looked up on Deezer and MusicBrainz.
+playlist-import-empty = This playlist has no songs
+playlist-import-empty-hint = Paste a link to a list with songs in it.
+playlist-import-offline-hint = Connect to the internet to import a playlist.
+playlist-import-file-card = { $format ->
+    [exportify] Exportify file
+    [soundiiz] Soundiiz file
+    [tunemymusic] TuneMyMusic file
+    [takeout] Google Takeout file
+    [apple] Apple Music file
+    [m3u] M3U file
+   *[sheet] Playlist file
+} · { $count ->
+    [one] { $count } song
+   *[other] { $count } songs
+}
+playlist-import-file-name = From { $file }
+playlist-import-unreadable = { $count ->
+    [one] 1 row in this file couldn't be read, so it will be left out.
+   *[other] { $count } rows in this file couldn't be read, so they will be left out.
+}
+playlist-import-local = { $count ->
+    [one] 1 song points to a file on this computer, so it will be left out.
+   *[other] { $count } songs point to files on this computer, so they will be left out.
+}
+playlist-import-repeats = { $count ->
+    [one] 1 song is listed more than once. It will be added once.
+   *[other] { $count } songs are listed more than once. Each will be added once.
+}
+playlist-import-file-kind = Musicat can't read this kind of file
+playlist-import-file-kind-hint = Choose a CSV, M3U or text playlist file.
+playlist-import-file-large = This file is too large
+playlist-import-file-large-hint = Files up to 20 MB can be imported. Split the playlist into smaller files and import each one.
+playlist-import-file-unreadable = Musicat couldn't open this file
+playlist-import-file-unreadable-hint = Check that the file is still there, then choose it again.
+playlist-import-no-titles = This file has no song titles Musicat can read
+playlist-import-no-titles-hint = Export the playlist again with its song titles and artists, then choose that file.
+playlist-import-local-only = This playlist only lists files on your computer
+playlist-import-local-only-hint = Switch to your local library and use Import playlist there instead.
+import-service = { $service ->
+    [youtube-music] YouTube Music
+    [youtube] YouTube
+    [soundcloud] SoundCloud
+    [spotify] Spotify
+    [apple-music] Apple Music
+    [deezer] Deezer
+    [tidal] Tidal
+    [csv] CSV
+   *[m3u] M3U
+}

@@ -17,6 +17,12 @@ use async_trait::async_trait;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+mod recordings;
+
+pub use recordings::{
+    ListCard, ListCards, RecordingHit, RecordingSearch, UploadHit, UploadKind, UploadSearch,
+};
+
 use crate::sync::{
     HistoryEntry, HistorySnapshot, PlaybackPosition, PlaybackSnapshot, PlaybackWrite,
 };
@@ -57,6 +63,12 @@ pub trait GuestCatalog: Send + Sync {
     /// it is asked about carry outside ids.
     fn comments(&self) -> Option<Arc<dyn Comments>> {
         None
+    }
+    /// The list `id` read whole for an import: every row in its place, one the service cannot
+    /// play kept with `playable` false, and `track_count` as the service states it. A catalog
+    /// whose lists never leave a row out answers as [`Self::playlist`] does.
+    async fn whole_playlist(&self, id: &str) -> Result<crate::PlaylistDetail> {
+        self.playlist(id).await
     }
 }
 
@@ -315,6 +327,68 @@ pub trait OutsideInPlaylists: Send + Sync {
     /// alike, each keeping its exact id. It stops at the first one refused, leaving the ones
     /// before it in. Returns only the ids actually inserted, in playlist order.
     async fn add_songs(&self, playlist_id: &str, tracks: &[Track]) -> Result<Vec<TrackId>>;
+}
+
+/// The account makes playlists for an import job and writes them in short steps that leave the
+/// listener's own edits free. Every write reads the playlist and writes it back against the
+/// revision it read, so an edit made in between is never lost.
+#[async_trait]
+pub trait PlaylistImport: Send + Sync {
+    /// A fresh id for a new playlist, chosen before anything is sent so the job can keep it
+    /// first and a retry makes no second playlist.
+    fn mint_id(&self) -> String;
+
+    /// Makes the playlist `id` named `name`. A playlist this account already has under `id`
+    /// counts as made, so sending the same request again is safe. `stop` is read immediately
+    /// before the request goes out, after any sign-in it needs: once it is set nothing is sent
+    /// and the answer is [`crate::import::Stopped`].
+    async fn create_with_id(
+        &self,
+        id: &str,
+        name: &str,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<()>;
+
+    /// The songs the playlist holds now, in order. A playlist that is gone answers
+    /// [`crate::Gone`].
+    async fn held(&self, playlist_id: &str) -> Result<Vec<TrackId>>;
+
+    /// Adds `songs` in one read and one write: each after the nearest of its `after` songs still
+    /// in the playlist, else before the nearest of its `before` songs, else at the end. A song
+    /// the playlist holds already keeps its place. A song that would take the playlist past
+    /// [`limit`](Self::limit) is left out rather than failing the write, so the same write is
+    /// never sent again to fail the same way. `stop` is read before every request, the last time
+    /// after any sign-in it needs: once it is set no further request goes out and the answer is [`crate::import::Stopped`], so the
+    /// playlist was left as this call found it. A request already out is let finish.
+    async fn place(
+        &self,
+        playlist_id: &str,
+        songs: &[Placed],
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Placement>;
+
+    /// The most songs one playlist holds.
+    fn limit(&self) -> usize;
+}
+
+/// What a [`PlaylistImport::place`] did with the songs it was given.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Placement {
+    /// The songs the playlist holds afterwards, those it held already included.
+    pub placed: Vec<TrackId>,
+    /// The songs left out because the playlist was full.
+    pub no_room: Vec<TrackId>,
+}
+
+/// One song an import puts in a playlist, with the written songs it belongs beside.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    /// The song with the text the playlist keeps for it.
+    pub track: Track,
+    /// Songs it goes after, closest first.
+    pub after: Vec<TrackId>,
+    /// Songs it goes before, closest first.
+    pub before: Vec<TrackId>,
 }
 
 /// The account keeps a favorited song with the text it was shown with: its title, artists,
@@ -929,6 +1003,7 @@ impl Feature for dyn PlaylistInsert {}
 impl Feature for dyn PlaylistOrder {}
 impl Feature for dyn SongIdentity {}
 impl Feature for dyn OutsideInPlaylists {}
+impl Feature for dyn PlaylistImport {}
 impl Feature for dyn SongFavorites {}
 impl Feature for dyn HistorySync {}
 impl Feature for dyn PlaybackSync {}
@@ -948,6 +1023,9 @@ impl Feature for dyn SkipSegments {}
 impl Feature for dyn AiMarks {}
 impl Feature for dyn TrackClassification {}
 impl Feature for dyn ArtistProfiles {}
+impl Feature for dyn RecordingSearch {}
+impl Feature for dyn UploadSearch {}
+impl Feature for dyn ListCards {}
 impl Feature for dyn PlaylistAhead {}
 impl Feature for Playcounts {}
 impl Feature for Transcodes {}

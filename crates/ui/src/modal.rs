@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use crate::button::Button;
-use crate::form::{FORM_CONTEXT, Submit};
+use crate::form::{FORM_CONTEXT, NextField, PreviousField, Submit, step_focus};
 use crate::input::FocusAfterFrame as _;
 use crate::linger::Linger;
 use crate::menu::{ESCAPE_KEY, menu_open};
@@ -34,6 +34,9 @@ const CLOSE_FADE: f32 = 0.7;
 /// the radius a button uses, and scaling it keeps a dialog square when corners are set to square.
 /// The scaled radius never passes what Rounded gives, since Round doubled bulges a dialog.
 const ROUNDING: f32 = 2.;
+/// How far down the room under the title bar a dialog that grows keeps its top, as a share of
+/// that room's height.
+const GROWING_TOP: f32 = 0.15;
 
 type Dismiss = Rc<dyn Fn(&(), &mut Window, &mut App)>;
 
@@ -181,6 +184,13 @@ struct Bars(HashMap<ElementId, Entity<Scrollbar>>);
 
 impl Global for Bars {}
 
+/// How much of the window's foot a bar standing along it covers, such as the player bar, which
+/// a growing modal stops above.
+#[derive(Default)]
+struct Floor(Pixels);
+
+impl Global for Floor {}
+
 fn bar(id: &ElementId, cx: &mut App) -> Entity<Scrollbar> {
     if let Some(known) = cx.try_global::<Bars>().and_then(|bars| bars.0.get(id)) {
         return known.clone();
@@ -202,6 +212,8 @@ pub struct Modal {
     actions: Vec<AnyElement>,
     aside: Option<AnyElement>,
     focus: Option<FocusHandle>,
+    /// The fields and answers Tab walks, in order, from wherever the focus is in the modal.
+    order: Vec<FocusHandle>,
     dismiss: Option<Dismiss>,
     escape: Option<Dismiss>,
     submit: Option<Dismiss>,
@@ -209,6 +221,7 @@ pub struct Modal {
     pane: Option<AnyElement>,
     scrim: Option<gpui::Hsla>,
     window_inset: Option<Pixels>,
+    grows: bool,
 }
 
 impl Modal {
@@ -223,6 +236,7 @@ impl Modal {
             actions: Vec::new(),
             aside: None,
             focus: None,
+            order: Vec::new(),
             dismiss: None,
             escape: None,
             submit: None,
@@ -230,6 +244,7 @@ impl Modal {
             pane: None,
             scrim: None,
             window_inset: None,
+            grows: false,
         }
     }
 
@@ -248,6 +263,25 @@ impl Modal {
     pub fn window_inset(mut self, inset: Pixels) -> Self {
         self.window_inset = Some(inset);
         self
+    }
+
+    /// Keeps the dialog's top in one place, a little way under the title bar, rather than
+    /// centring it, so a dialog whose body grows or shrinks as the listener types, such as one
+    /// that shows what a pasted link names, grows downwards instead of jumping.
+    /// It grows no further than the room above the bar along the window's foot that
+    /// [`Modal::set_floor`] gives, and its body scrolls past that with the answers kept in view.
+    pub fn grows(mut self) -> Self {
+        self.grows = true;
+        self
+    }
+
+    /// Tells growing modals how much of the window's foot a bar along it covers, such as the
+    /// player bar, so they stop above it. The app calls it whenever that bar's height changes.
+    pub fn set_floor(floor: Pixels, cx: &mut App) {
+        let floor = floor.max(Pixels::ZERO);
+        if cx.try_global::<Floor>().map(|held| held.0) != Some(floor) {
+            cx.set_global(Floor(floor));
+        }
     }
 
     pub fn child(mut self, body: impl IntoElement) -> Self {
@@ -297,6 +331,15 @@ impl Modal {
     /// dialog and the close button still use `on_dismiss`.
     pub fn on_escape(mut self, handler: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
         self.escape = Some(Rc::new(handler));
+        self
+    }
+
+    /// The fields and answers Tab and Shift-Tab walk, in reading order, wrapping at either end.
+    /// A form inside that lists the same answers after its fields hands the focus on to them, and
+    /// from an answer the modal hands it on, since the answers sit outside any form. Needs
+    /// `focus`, which puts the modal in the form context Tab is bound in.
+    pub fn tab_order(mut self, order: impl IntoIterator<Item = FocusHandle>) -> Self {
+        self.order.extend(order);
         self
     }
 
@@ -355,6 +398,7 @@ impl RenderOnce for Modal {
             actions,
             aside,
             focus,
+            order,
             dismiss,
             escape,
             submit,
@@ -362,9 +406,13 @@ impl RenderOnce for Modal {
             pane,
             scrim,
             window_inset,
+            grows,
         } = self;
         let scrim = scrim.unwrap_or(theme.overlay);
         let window_inset = window_inset.unwrap_or(theme.metrics.inset);
+        let floor = cx
+            .try_global::<Floor>()
+            .map_or(Pixels::ZERO, |floor| floor.0);
         let outside = dismiss.clone();
         let window_id = window.window_handle().window_id();
         let drawn = window.use_keyed_state(
@@ -417,7 +465,13 @@ impl RenderOnce for Modal {
             .p(window_inset)
             .pt(chrome + window_inset)
             .flex()
-            .items_center()
+            .map(|frame| match grows {
+                true => frame
+                    .items_start()
+                    .pt(chrome + window_inset + (viewport.height - chrome) * GROWING_TOP)
+                    .pb(window_inset + floor),
+                false => frame.items_center(),
+            })
             .justify_center()
             // The scrim and the panel leave separately. The panel shrinks a little as it fades,
             // and a scrim shrinking with it would bare the window's edges.
@@ -577,9 +631,13 @@ impl RenderOnce for Modal {
                         })
                         .when(!actions.is_empty(), |this| {
                             this.child(
+                                // the answers wrap onto a second line rather than run past the
+                                // dialog's edge when a long translation or a third one leaves
+                                // no room
                                 div()
                                     .flex()
                                     .flex_none()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_end()
                                     .gap_2()
@@ -608,6 +666,16 @@ impl RenderOnce for Modal {
                 .inset_0()
                 .key_context(FORM_CONTEXT)
                 .track_focus(&focus)
+                .when(!order.is_empty(), |this| {
+                    let order = Rc::new(order);
+                    let back = order.clone();
+                    this.on_action(move |_: &NextField, window, cx| {
+                        step_focus(&order, 1, window, cx)
+                    })
+                    .on_action(move |_: &PreviousField, window, cx| {
+                        step_focus(&back, -1, window, cx)
+                    })
+                })
                 .when_some(dismiss, |this, dismiss| {
                     this.on_action(move |_: &crate::Dismiss, window, cx| {
                         cx.stop_propagation();

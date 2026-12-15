@@ -246,6 +246,26 @@ impl WireTrack {
         })
     }
 
+    /// A row the service will not play, kept in its place for an import with whatever it says
+    /// about itself: its id, title, artists and length when it gives them.
+    pub(super) fn unplayable(&self) -> Track {
+        let (artists, artist_refs) =
+            track_artists(self.publisher_metadata.as_ref(), self.user.as_ref());
+        Track {
+            id: self
+                .numeric_id()
+                .map(|id| TrackId::outside(music::SOUNDCLOUD, id.to_string())),
+            name: trimmed(self.title.as_deref())
+                .unwrap_or_default()
+                .to_owned(),
+            playable: false,
+            artists: artists.into(),
+            artist_refs: Arc::from(artist_refs),
+            duration: Duration::from_millis(self.duration.or(self.full_duration).unwrap_or(0)),
+            ..Track::default()
+        }
+    }
+
     fn policy_allowed(&self) -> bool {
         self.policy.as_deref().map(str::trim).is_none_or(|policy| {
             policy.is_empty()

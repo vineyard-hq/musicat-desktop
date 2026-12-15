@@ -89,6 +89,20 @@ impl Linked {
 pub struct Followed {
     pub address: String,
     pub page: String,
+    /// Whether the page came whole: the host refused it for now, with a server error or a
+    /// throttle, or its body broke off before its end or the most that is read. A page that did not
+    /// come whole says nothing about whether the link leads anywhere.
+    pub whole: bool,
+}
+
+/// Why a short link could not be followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfollowed {
+    /// The link's host could not be reached, or the request failed on the way.
+    Unreachable,
+    /// The link is not an https address, or it redirects off https or round in circles, so it
+    /// leads nowhere it could be read from.
+    Dead,
 }
 
 /// Reads `link` as a web address or an address in a provider's own scheme. Whatever does not
@@ -167,7 +181,17 @@ pub fn query(url: &Url, key: &str) -> Option<String> {
 /// Fetches an https short link, following its redirects, and reads the start of the page it
 /// ends at. Nothing but https is ever fetched, so a redirect to any other scheme fails the follow.
 pub async fn follow(link: &str) -> Option<Followed> {
-    let url = follow_address(address(link).filter(|url| url.scheme() == "https")?)?;
+    follow_to(link).await.ok()
+}
+
+/// Like [`follow`], saying why a link could not be followed: a host that cannot be reached is
+/// [`Unfollowed::Unreachable`], and a link that is no https address or whose redirects leave
+/// https or loop is [`Unfollowed::Dead`].
+pub async fn follow_to(link: &str) -> Result<Followed, Unfollowed> {
+    let url = address(link)
+        .filter(|url| url.scheme() == "https")
+        .and_then(follow_address)
+        .ok_or(Unfollowed::Dead)?;
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     let client = CLIENT
         .get_or_init(|| {
@@ -177,24 +201,38 @@ pub async fn follow(link: &str) -> Option<Followed> {
                 .build()
                 .ok()
         })
-        .as_ref()?;
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .inspect_err(|error| log::warn!("links: cannot follow a short link: {error}"))
-        .ok()?;
+        .as_ref()
+        .ok_or(Unfollowed::Unreachable)?;
+    let mut response = client.get(url).send().await.map_err(|error| {
+        let dead = error.is_redirect() || error.is_builder();
+        log::warn!("links: cannot follow a short link: {}", error.without_url());
+        match dead {
+            true => Unfollowed::Dead,
+            false => Unfollowed::Unreachable,
+        }
+    })?;
     let address = response.url().to_string();
+    let status = response.status();
+    let mut whole = !status.is_server_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS;
     let mut page = Vec::new();
     while page.len() < PAGE_LIMIT {
         match response.chunk().await {
             Ok(Some(chunk)) => page.extend_from_slice(&chunk),
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(error) => {
+                log::warn!(
+                    "links: a short link's page broke off: {}",
+                    error.without_url()
+                );
+                whole = false;
+                break;
+            }
         }
     }
-    Some(Followed {
+    Ok(Followed {
         address,
         page: String::from_utf8_lossy(&page).into_owned(),
+        whole,
     })
 }
 
@@ -237,6 +275,18 @@ mod tests {
 
     fn link(text: &str) -> Option<String> {
         pasted(text).map(String::from)
+    }
+
+    #[test]
+    fn a_link_that_is_no_https_address_is_dead_without_a_request() {
+        for link in [
+            "http://apple.co/abc",
+            "ftp://link.deezer.com/s/1",
+            "not a link",
+        ] {
+            let followed = futures::executor::block_on(follow_to(link));
+            assert_eq!(followed.err(), Some(Unfollowed::Dead), "{link}");
+        }
     }
 
     #[test]

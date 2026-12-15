@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{App, ElementId, PathPromptOptions};
+use gpui::{App, ElementId, PathPromptOptions, SharedString};
 use i18n::t;
 use music::Playlist;
 use state::{Musicat, Outcome, Toasts};
@@ -79,11 +79,12 @@ pub(crate) fn playlist_from_folder(cx: &mut App) {
     import_from(true, cx);
 }
 
-/// Asks for one file, or one folder when `folder` is set, and passes it to `then`.
-/// The two take separate dialogs, since Windows and the XDG portal pick only folders once
-/// folders are allowed at all.
+/// Asks for one file, or one folder when `folder` is set, and passes it to `then`. `prompt`
+/// titles the dialog where the system shows one. The two take separate dialogs, since Windows
+/// and the XDG portal pick only folders once folders are allowed at all.
 pub(crate) fn pick_path(
     folder: bool,
+    prompt: Option<SharedString>,
     subsystem: &'static str,
     then: impl FnOnce(PathBuf, &mut App) + 'static,
     cx: &mut App,
@@ -92,7 +93,7 @@ pub(crate) fn pick_path(
         files: !folder,
         directories: folder,
         multiple: false,
-        prompt: None,
+        prompt,
     });
     cx.spawn(async move |cx| {
         let path = match receiver.await {
@@ -144,6 +145,7 @@ fn import_from(folder: bool, cx: &mut App) {
     let library = Musicat::global(cx).library.clone();
     pick_path(
         folder,
+        None,
         "library",
         move |path, cx| library.update(cx, |library, cx| library.import_playlist(path, cx)),
         cx,

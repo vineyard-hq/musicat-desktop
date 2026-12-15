@@ -162,9 +162,7 @@ fn main() -> ExitCode {
                 browser_pages,
                 Arc::new(move || {
                     let mut session = catalog.public_session();
-                    session.features = session
-                        .features
-                        .with::<dyn music::features::GuestCatalog>(soundcloud::guest());
+                    session.features = soundcloud::register(session.features);
                     session
                 }),
                 Arc::new(move |account, left, online| {
@@ -191,7 +189,15 @@ fn main() -> ExitCode {
             Arc::new(musicat::MusicatLyrics::new()),
             Arc::new(musicat::OnlineLyrics::new(&lyrics_api)),
         ];
-        state::init(cx, io, database, providers, local_provider, lyrics);
+        state::init(
+            cx,
+            io,
+            database,
+            providers,
+            local_provider,
+            lyrics,
+            import_sources::all(music::tls::client()),
+        );
         let settings = Musicat::global(cx).settings.clone();
         soundcloud_search.store(settings.read(cx).include_soundcloud(), Ordering::Relaxed);
         cx.observe(&settings, move |settings, cx| {

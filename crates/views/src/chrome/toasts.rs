@@ -11,7 +11,7 @@ use gpui::{
     px,
 };
 use router::{Destination, SettingsPage, navigate};
-use state::{Outcome, Target, Toasts};
+use state::{Outcome, Target, ToastAction, Toasts};
 use ui::{ActiveTheme as _, Springs, Sprung, Toast};
 
 /// The toast width in multiples of the font size.
@@ -219,6 +219,9 @@ impl ToastStack {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let toasts = Toasts::entity(cx);
         cx.observe(&toasts, |_, _, cx| cx.notify()).detach();
+        // a button that opens a page comes and goes as that page is left or reached
+        cx.observe(&router::trail(cx), |_, _, cx| cx.notify())
+            .detach();
         if cx.try_global::<Raised>().is_none() {
             cx.set_global(Raised::default());
         }
@@ -390,7 +393,8 @@ impl ToastStack {
                 None => self.slots.push(Slot::new(toast)),
             }
         }
-        self.slots.sort_by_key(|slot| slot.toast.id);
+        // the toast shown or settled last is in front
+        self.slots.sort_by_key(|slot| slot.toast.order());
 
         let mut measured = self.measured.borrow_mut();
         measured.retain(|id, _| self.slots.iter().any(|slot| slot.toast.id == *id));
@@ -497,7 +501,22 @@ impl ToastStack {
         if let Some(count) = toast.count {
             args.set("count", i18n::Value::value(count));
         }
+        for (name, value) in &toast.numbers {
+            args.set(*name, i18n::Value::value(*value));
+        }
         let message = i18n::lookup(&toast.key, Some(&args));
+        // a button that only opens the page on screen has nowhere to go, so it is left out
+        let here = router::trail(cx).read(cx).current();
+        let action = toast
+            .action
+            .clone()
+            .filter(|action| !leads_here(action, &here));
+        let cancel = toast
+            .cancel
+            .clone()
+            .filter(|cancel| !leads_here(cancel, &here));
+        // a button beside the action that only opens a page looks as it does on its own
+        let leads_on = cancel.as_ref().is_some_and(|cancel| cancel.only_opens);
         let swiped = self.swipe.as_ref().filter(|swipe| swipe.id == id);
         let (sway, drop) = match swiped {
             Some(swipe) => (swipe.offset.x / px(1.), swipe.offset.y / px(1.)),
@@ -507,6 +526,7 @@ impl ToastStack {
         let theme = *cx.theme();
 
         let card = Toast::new(("toast", id), message)
+            .when(leads_on, Toast::outlined_cancel)
             .absolute()
             .left_0()
             .right_0()
@@ -524,19 +544,20 @@ impl ToastStack {
             .when_some(toast.name.clone(), Toast::strong)
             .when(toast.single_line, Toast::single_line)
             .when_some(
-                toast
-                    .detail
-                    .clone()
-                    .or_else(|| toast.note.as_ref().map(|key| i18n::lookup(key, None))),
+                toast.detail.clone().or_else(|| {
+                    toast
+                        .note
+                        .as_ref()
+                        .map(|key| i18n::lookup(key, Some(&args)))
+                }),
                 Toast::detail,
             )
-            .when_some(toast.action.as_ref(), |card, action| {
-                match (&action.url, &action.target) {
-                    (Some(_), _) => card.action_icon("icons/square-arrow-out-up-right.svg"),
-                    (None, Some(_)) => card.action_icon("icons/external-link.svg"),
-                    (None, None) => card,
-                }
-            })
+            // only an action that opens a web page wears the arrow out; one that goes somewhere
+            // in the app reads as a plain button
+            .when_some(
+                action.as_ref().filter(|action| action.url.is_some()),
+                |card, _| card.action_icon("icons/square-arrow-out-up-right.svg"),
+            )
             .map(|card| match toast.outcome {
                 Outcome::Plain => card,
                 Outcome::Done => card
@@ -566,45 +587,59 @@ impl ToastStack {
                 }
             });
 
-        // A leaving or covered toast keeps every button so its text does not reflow, but lets
-        // every press through to the toast in front.
-        if slot.leaving || !slot.active {
+        // A leaving toast keeps every button so its text does not reflow, but lets every press
+        // through to the toast in front and answers nothing.
+        if slot.leaving {
             return card
                 .inert()
                 .on_dismiss(|_, _, _| {})
-                .when_some(toast.cancel.clone(), |card, cancel| {
-                    card.cancel(i18n::lookup(&cancel.key, None), |_, _, _| {})
+                .when_some(cancel, |card, cancel| {
+                    card.cancel(i18n::lookup(&cancel.key, Some(&args)), |_, _, _| {})
                 })
-                .when_some(toast.action.clone(), |card, action| {
-                    card.action(i18n::lookup(&action.key, None), |_, _, _| {})
+                .when_some(action, |card, action| {
+                    card.action(i18n::lookup(&action.key, Some(&args)), |_, _, _| {})
                 });
         }
 
+        // A covered toast lets every press through to the toast in front too, but a screen
+        // reader, which hears the whole stack, can still press its buttons.
         let toasts = self.toasts.clone();
-        let card = card
-            .on_mouse_down(
+        let card = match slot.active {
+            true => card.on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.grab(id, event, cx)
                 }),
-            )
+            ),
+            false => card.inert(),
+        };
+        let card = card
             .on_dismiss(move |_, _, cx| Toasts::discard(id, cx))
-            .when_some(toast.target.clone().map(destination), |card, dest| {
-                card.on_open(move |_, cx| navigate(dest.clone(), cx))
-            });
-        let card = match toast.cancel.clone() {
+            // the name in a covered toast's message is a link no pointer should reach
+            .when_some(
+                toast
+                    .target
+                    .clone()
+                    .filter(|_| slot.active)
+                    .map(destination),
+                |card, dest| card.on_open(move |_, cx| navigate(dest.clone(), cx)),
+            );
+        let card = match cancel {
             Some(cancel) => {
                 let toasts = toasts.clone();
-                card.cancel(i18n::lookup(&cancel.key, None), move |_, _, cx| {
+                card.cancel(i18n::lookup(&cancel.key, Some(&args)), move |_, _, cx| {
                     cancel.run(cx);
+                    if let Some(target) = cancel.target.clone() {
+                        navigate(destination(target), cx);
+                    }
                     toasts.update(cx, |this, cx| this.dismiss(id, cx));
                 })
             }
             None => card,
         };
-        match toast.action.clone() {
-            Some(action) => card.action(i18n::lookup(&action.key, None), move |_, _, cx| {
+        match action {
+            Some(action) => card.action(i18n::lookup(&action.key, Some(&args)), move |_, _, cx| {
                 action.run(cx);
                 match action.target.clone() {
                     Some(Target::Search(query)) => {
@@ -885,6 +920,15 @@ fn thrown(trail: &[(Instant, Point<Pixels>)], now: Instant) -> Point<f32> {
 fn damped(moved: Pixels) -> Pixels {
     let distance = moved / px(1.);
     px(distance / (1.5 + distance.abs() / 20.))
+}
+
+/// Whether `action` does nothing but open `here`, the page already on screen.
+fn leads_here(action: &ToastAction, here: &Destination) -> bool {
+    action.only_opens
+        && match action.target.clone() {
+            None | Some(Target::Search(_)) => false,
+            Some(target) => destination(target) == *here,
+        }
 }
 
 fn destination(target: Target) -> Destination {

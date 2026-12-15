@@ -1,0 +1,237 @@
+//! The quiet line an importing playlist carries on its tile, its row and its page.
+
+use gpui::accesskit::Role;
+use gpui::prelude::*;
+use gpui::{App, Div, SharedString, StyleRefinement, Window, div};
+use i18n::t;
+use music::ItemId;
+use state::{ImportProgress, Musicat};
+use ui::{ActiveTheme as _, ArrowRing, Button, Text};
+
+/// The quiet line an importing playlist carries, "Importing · 120 of 250 songs added", with Stop import.
+/// It draws nothing while no import fills `playlist`.
+#[derive(IntoElement)]
+pub(crate) struct ImportLine {
+    base: Div,
+    playlist: ItemId,
+    given: Option<ImportProgress>,
+    stop: bool,
+    compact: bool,
+}
+
+impl ImportLine {
+    pub fn new(playlist: ItemId) -> Self {
+        Self {
+            base: div(),
+            playlist,
+            given: None,
+            stop: false,
+            compact: false,
+        }
+    }
+
+    /// Draws `progress` rather than asking the import for it, for a playlist arriving from an
+    /// import that has not begun to fill it yet.
+    pub fn at(mut self, progress: ImportProgress) -> Self {
+        self.given = Some(progress);
+        self
+    }
+
+    /// Leaves the turning ring out and says how far the import has got in its shortest words,
+    /// "Importing · 45 of 150", so the line fits a tile's width. Screen readers still hear the
+    /// long form.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    /// Adds the Stop import button, for the playlist's page.
+    pub fn stoppable(mut self) -> Self {
+        self.stop = true;
+        self
+    }
+
+    /// What the line says to a screen reader for `playlist`, from `given` or else from the
+    /// import, for a tile to carry in its own description. `None` while no import fills it.
+    pub fn spoken(
+        playlist: &ItemId,
+        given: Option<ImportProgress>,
+        cx: &App,
+    ) -> Option<SharedString> {
+        let imports = Musicat::global(cx).imports.read(cx);
+        let progress = given.or_else(|| imports.progress(playlist))?;
+        Some(Stage::of(progress, imports.queued(playlist)).text(false))
+    }
+}
+
+impl Styled for ImportLine {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl RenderOnce for ImportLine {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            base,
+            playlist,
+            given,
+            stop,
+            compact,
+        } = self;
+        let imports = Musicat::global(cx).imports.clone();
+        let Some(progress) = given.or_else(|| imports.read(cx).progress(&playlist)) else {
+            return base.into_any_element();
+        };
+        let stage = Stage::of(progress, imports.read(cx).queued(&playlist));
+        let theme = cx.theme();
+        let spoken = stage.text(false);
+        let text = stage.text(compact);
+        // a row or a page holds one line, so ids of its own are unique among its siblings
+        base.id("import-progress")
+            .role(Role::Status)
+            .aria_label(spoken)
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .when(!compact, |line| {
+                line.child(
+                    div()
+                        .flex_none()
+                        .child(ArrowRing::new("import-ring", None).color(theme.muted_foreground)),
+                )
+            })
+            // a narrow row cuts the line short with an ellipsis rather than wrapping it
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme.text(Text::Small))
+                    .text_color(theme.muted_foreground)
+                    .child(ui::ClippedText::new("import-progress-text", text)),
+            )
+            .when(stop, |line| {
+                line.child(
+                    // drawn like the page's other quiet buttons beside it, so it reads as one
+                    Button::new("stop-import")
+                        .outline()
+                        .reachable()
+                        .flex_none()
+                        .label(t!("playlist-import-stop"))
+                        // a stop already asked for is finishing the request it had out
+                        .disabled(stage == Stage::Stopping)
+                        .on_click(move |_, _, cx| {
+                            imports.update(cx, |imports, cx| imports.stop(&playlist, cx))
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+/// Where an import stands, as its line tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// Stopped by the listener and finishing the one request it had out before it ends.
+    Stopping,
+    /// Waiting for another import to finish before it starts.
+    Queued,
+    /// Waiting for a connection or a retry of its own.
+    Paused,
+    /// The list is still being read, so there is no count to give yet.
+    Reading,
+    /// `added` songs of the list's `total` are in the playlist.
+    Adding { added: u32, total: u32 },
+}
+
+impl Stage {
+    /// Where an import that has got as far as `progress` stands, `queued` behind another one.
+    fn of(progress: ImportProgress, queued: bool) -> Self {
+        if progress.stopping {
+            return Self::Stopping;
+        }
+        match (queued, progress.waiting, progress.total) {
+            (true, _, _) => Self::Queued,
+            (false, true, _) => Self::Paused,
+            (false, false, 0) => Self::Reading,
+            (false, false, total) => Self::Adding {
+                added: progress.written,
+                total,
+            },
+        }
+    }
+
+    /// What the line says, in the short form a tile has room for when `short` is set.
+    fn text(self, short: bool) -> SharedString {
+        match (self, short) {
+            (Self::Stopping, false) => t!("playlist-importing-stopping"),
+            (Self::Stopping, true) => t!("playlist-importing-stopping-short"),
+            (Self::Queued, false) => t!("playlist-importing-queued"),
+            (Self::Queued, true) => t!("playlist-importing-queued-short"),
+            (Self::Paused, false) => t!("playlist-importing-paused"),
+            (Self::Paused, true) => t!("playlist-importing-paused-short"),
+            (Self::Reading, false) => t!("playlist-importing-reading"),
+            (Self::Reading, true) => t!("playlist-importing-reading-short"),
+            (Self::Adding { added, total }, false) => t!(
+                "playlist-importing",
+                count = added as usize,
+                total = total as usize
+            ),
+            (Self::Adding { added, total }, true) => t!(
+                "playlist-importing-short",
+                count = added as usize,
+                total = total as usize
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress(written: u32, total: u32, waiting: bool) -> ImportProgress {
+        ImportProgress {
+            written,
+            total,
+            waiting,
+            stopping: false,
+        }
+    }
+
+    #[test]
+    fn a_stopped_import_says_it_is_stopping_whatever_it_was_doing() {
+        let stopping = |written, total, waiting| ImportProgress {
+            stopping: true,
+            ..progress(written, total, waiting)
+        };
+        assert_eq!(Stage::of(stopping(45, 150, false), false), Stage::Stopping);
+        assert_eq!(Stage::of(stopping(0, 0, false), false), Stage::Stopping);
+        assert_eq!(Stage::of(stopping(3, 120, true), false), Stage::Stopping);
+    }
+
+    #[test]
+    fn an_import_behind_another_says_it_waits_for_it_rather_than_that_it_paused() {
+        assert_eq!(Stage::of(progress(0, 0, true), true), Stage::Queued);
+        assert_eq!(Stage::of(progress(0, 120, true), true), Stage::Queued);
+        assert_eq!(Stage::of(progress(3, 120, true), false), Stage::Paused);
+    }
+
+    #[test]
+    fn a_list_still_being_read_gives_no_numbers() {
+        assert_eq!(Stage::of(progress(0, 0, false), false), Stage::Reading);
+    }
+
+    #[test]
+    fn a_running_import_counts_songs_added_of_the_whole_list() {
+        assert_eq!(
+            Stage::of(progress(45, 150, false), false),
+            Stage::Adding {
+                added: 45,
+                total: 150
+            }
+        );
+    }
+}

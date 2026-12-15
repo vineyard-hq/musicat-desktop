@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 
-use gpui::{App, KeyBinding, actions};
+use gpui::{App, KeyBinding, NoAction, actions};
 use ui::{
     Activate, Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd,
     DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, Left, MENU_CONTEXT,
-    MoveRowDown, MoveRowUp, NextField, PageDown, PageUp, Paste, PreviousField, RedoEdit, Remove,
-    Right, SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast, SelectLeft,
-    SelectNext, SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight, ShowCharacterPalette,
-    Space, Submit, TABLE_CONTEXT, UndoEdit, WordLeft, WordRight,
+    MoveRowDown, MoveRowUp, NextField, PRESSABLE_CONTEXT, PageDown, PageUp, Paste, PreviousField,
+    RedoEdit, Remove, Right, SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome,
+    SelectLast, SelectLeft, SelectNext, SelectPrevious, SelectRight, SelectWordLeft,
+    SelectWordRight, ShowCharacterPalette, Space, Submit, TABLE_CONTEXT, UndoEdit, WordLeft,
+    WordRight,
 };
 
 mod shortcuts;
@@ -91,6 +92,12 @@ pub const CHECKLIST_CONTEXT: &str = "Checklist";
 /// has no use for walk the list the page shows, so what the query narrowed can be picked and
 /// played without the query being left behind.
 pub const FILTER_CONTEXT: &str = "Filter";
+/// The context of the Not added yet review of an import under a playlist's songs, where Tab and
+/// Shift-Tab walk its controls.
+pub const REVIEW_CONTEXT: &str = "ImportReview";
+/// The context of a page that shows such a review, where Tab in its song list hands the focus
+/// on to the review. Tab anywhere else on the page does what it does on any page.
+pub const REVIEW_PAGE_CONTEXT: &str = "ImportReviewPage";
 
 /// The floating player owns its close and restore shortcuts only while focused.
 pub const MINI_PLAYER_CONTEXT: &str = "MiniPlayer";
@@ -117,6 +124,12 @@ fn browsing() -> String {
     format!(
         "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT} && !{FORM_CONTEXT} && !{TABLE_CONTEXT} && !{SEARCH_CONTEXT}"
     )
+}
+
+/// Where Tab and Shift-Tab hand the focus on from a page's song list to the import review under
+/// it: in the list's table, on a page that shows a review.
+fn review_hand_off() -> String {
+    format!("{REVIEW_PAGE_CONTEXT} > {TABLE_CONTEXT}")
 }
 
 /// The fixed bindings every platform gets: quitting, equalizer undo, lists, menus, search, forms
@@ -245,10 +258,19 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, editing),
         KeyBinding::new("space", Space, editing),
         KeyBinding::new("escape", Dismiss, editing),
+        // a focused button or checkbox takes Enter and Space for itself: unbound there, the
+        // keys go on to gpui, which presses the control, and never to play and pause or to the
+        // Submit of a form round it
+        KeyBinding::new("enter", NoAction, Some(PRESSABLE_CONTEXT)),
+        KeyBinding::new("space", NoAction, Some(PRESSABLE_CONTEXT)),
         KeyBinding::new("enter", Submit, form),
         KeyBinding::new("escape", Dismiss, form),
         KeyBinding::new("tab", NextField, form),
         KeyBinding::new("shift-tab", PreviousField, form),
+        KeyBinding::new("tab", NextField, Some(REVIEW_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousField, Some(REVIEW_CONTEXT)),
+        KeyBinding::new("tab", NextField, Some(&review_hand_off())),
+        KeyBinding::new("shift-tab", PreviousField, Some(&review_hand_off())),
         KeyBinding::new("space", Activate, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("enter", Submit, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("+", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
@@ -299,4 +321,54 @@ fn macos() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-d", Delete, editing),
         KeyBinding::new("ctrl-k", DeleteToEnd, editing),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{KeyBindingContextPredicate, KeyContext};
+
+    use super::*;
+
+    fn stack(contexts: &[&str]) -> Vec<KeyContext> {
+        contexts
+            .iter()
+            .map(|context| KeyContext::parse(context).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn tab_hands_on_to_the_review_only_from_the_song_list_of_a_page_that_shows_one() {
+        let hand_off = KeyBindingContextPredicate::parse(&review_hand_off()).unwrap();
+        let section = KeyBindingContextPredicate::parse(REVIEW_CONTEXT).unwrap();
+        // the song list of a page with a review hands on
+        assert!(hand_off.eval(&stack(&[
+            WORKSPACE_CONTEXT,
+            REVIEW_PAGE_CONTEXT,
+            TABLE_CONTEXT
+        ])));
+        // elsewhere on the same page, and in the list of a page without one, Tab is left alone
+        assert!(!hand_off.eval(&stack(&[WORKSPACE_CONTEXT, REVIEW_PAGE_CONTEXT])));
+        assert!(!section.eval(&stack(&[WORKSPACE_CONTEXT, REVIEW_PAGE_CONTEXT])));
+        assert!(!hand_off.eval(&stack(&[WORKSPACE_CONTEXT, TABLE_CONTEXT])));
+        // inside the review, Tab walks its controls
+        assert!(section.eval(&stack(&[
+            WORKSPACE_CONTEXT,
+            REVIEW_PAGE_CONTEXT,
+            REVIEW_CONTEXT
+        ])));
+    }
+
+    #[test]
+    fn shift_tab_hands_on_from_the_song_list_as_tab_does() {
+        let hand_off = KeyBindingContextPredicate::parse(&review_hand_off()).unwrap();
+        let bindings = shared();
+        let mut keys: Vec<(bool, &str)> = bindings
+            .iter()
+            .filter(|binding| binding.predicate().as_deref() == Some(&hand_off))
+            .flat_map(|binding| binding.keystrokes())
+            .map(|keystroke| (keystroke.modifiers().shift, keystroke.key()))
+            .collect();
+        keys.sort();
+        assert_eq!(keys, [(false, "tab"), (true, "tab")]);
+    }
 }

@@ -29,6 +29,8 @@
 //! the sort state and focused row of a `Table`. `InfoCard`, `Fact`, `Notice`,
 //! `Vacancy` and `Kbd` return an `AnyElement` once `spoken` gives them an id,
 //! so they are manual passes too.
+//! The Expand and Collapse a `Popover` face answers sit on that nested trigger too, so they are
+//! a manual pass, while a `Button` that opens something is covered below.
 //! `Scrollbar` draws as an entity of its own and returns an `AnyElement` as well, so its
 //! ScrollBar role, the name `labelled` gives it and the Increment and Decrement actions that
 //! page it are a manual pass too.
@@ -40,6 +42,7 @@ use gpui::{
     RenderOnce, StatefulInteractiveElement as _, TestAppContext, Window,
     accesskit::{Action, Node, Role},
     div,
+    prelude::FluentBuilder as _,
 };
 use ui::{
     Button, Card, Checkbox, DraggedPin, Field, Form, Glowing as _, Hint, Input, Label, OptionCard,
@@ -61,7 +64,7 @@ fn snapshot(element_name: &str, element: &impl Element) -> String {
                 _ => node.label(),
             };
             format!(
-                "{element_name}: role={role:?} id={id:?} name={name:?} description={:?} click={} focus={} toggled={:?} value={:?} text={:?} placeholder={:?} selected={:?} expanded={:?} level={:?} step={}",
+                "{element_name}: role={role:?} id={id:?} name={name:?} description={:?} click={} focus={} toggled={:?} value={:?} text={:?} placeholder={:?} selected={:?} expanded={:?} level={:?} step={} expand={} collapse={}",
                 node.description(),
                 node.supports_action(Action::Click),
                 node.supports_action(Action::Focus),
@@ -73,6 +76,8 @@ fn snapshot(element_name: &str, element: &impl Element) -> String {
                 node.is_expanded(),
                 node.level(),
                 node.supports_action(Action::Increment) && node.supports_action(Action::Decrement),
+                node.supports_action(Action::Expand),
+                node.supports_action(Action::Collapse),
             )
         }
     }
@@ -339,6 +344,68 @@ async fn toast_announces_status_with_message(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn toast_with_an_outlined_cancel_keeps_its_status_and_message(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Toast::new("imported", "Playlist imported")
+            .outlined_cancel()
+            .cancel("Open playlist", |_, _, _| {})
+            .action("Review 9 songs", |_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        snapshot("toast-outlined", &element)
+    });
+    let lines = rendered(&lines, "toast-outlined");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("role=Status") && line.contains("Playlist imported")),
+        "a toast whose buttons are both outlined no longer announces its message: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn toast_names_itself_for_its_detail_too(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Toast::new("imported", "Playlist imported")
+            .detail("179 songs added · 3 repeats kept once")
+            .render(window, cx)
+            .into_element();
+        snapshot("toast-detail", &element)
+    });
+    let lines = rendered(&lines, "toast-detail");
+    // UI Automation reads a status by its name alone, so the counts under the title go in it
+    assert!(
+        lines.iter().any(|line| line.contains("role=Status")
+            && line.contains(
+                "name=Some(\"Playlist imported, 179 songs added · 3 repeats kept once\")"
+            )),
+        "a toast's detail is left out of its name, screen readers miss the counts: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn pointerless_button_still_answers_a_screen_reader(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Button::new("dismiss")
+            .icon("icons/x.svg")
+            .tooltip("common-dismiss")
+            .pointerless(true)
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        snapshot("pointerless", &element)
+    });
+    let lines = rendered(&lines, "pointerless");
+    // a covered toast lets the pointer through its buttons, yet a screen reader can press them
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("role=Button") && line.contains("click=true")),
+        "a button the pointer passes through offers no click to a screen reader: {lines:?}"
+    );
+}
+
+#[gpui::test]
 async fn form_reads_as_a_named_form(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let field = cx.new(|cx| Input::new("common-search", cx));
@@ -400,6 +467,24 @@ async fn spoken_text_names_itself_from_its_value(cx: &mut TestAppContext) {
             .iter()
             .any(|line| line.contains("name=Some(\"0.45.0\")")),
         "spoken text has no value, a label without one is announced as nothing: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn spoken_text_with_an_icon_speaks_only_its_words(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Label::new("Song titles may be looked up on other catalogs")
+            .icon("icons/info.svg")
+            .spoken("lookup-note")
+            .render(window, cx)
+            .into_element();
+        snapshot("spoken-icon", &element)
+    });
+    let lines = rendered(&lines, "spoken-icon");
+    assert!(
+        lines.iter().any(|line| line.contains("role=Label")
+            && line.contains("name=Some(\"Song titles may be looked up on other catalogs\")")),
+        "a note with an icon reads as something other than its words: {lines:?}"
     );
 }
 
@@ -482,6 +567,73 @@ async fn checkbox_with_a_focus_handle_is_reached_by_the_keyboard(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn reachable_button_is_reached_by_the_keyboard_and_keeps_its_name(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let focus = cx.focus_handle().tab_stop(true);
+        let reachable = Button::new("retry")
+            .label("Try again")
+            .reachable()
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let held = Button::new("find-another")
+            .label("Find another")
+            .reachable()
+            .focus(&focus)
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let disabled = Button::new("busy")
+            .label("Try again")
+            .reachable()
+            .disabled(true)
+            .render(window, cx)
+            .into_element();
+        let plain = Button::new("plain")
+            .label("Plain")
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        [
+            snapshot("reachable-button", &reachable),
+            snapshot("held-button", &held),
+            snapshot("disabled-button", &disabled),
+            snapshot("plain-button", &plain),
+        ]
+        .join("\n")
+    });
+    let lines = rendered(&lines, "reachable-button");
+    let line = |what: &str| {
+        lines
+            .iter()
+            .flat_map(|line| line.lines())
+            .find(|line| line.starts_with(what))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    for what in ["reachable-button", "held-button"] {
+        let line = line(what);
+        assert!(
+            line.contains("role=Button")
+                && line.contains("focus=true")
+                && line.contains("click=true"),
+            "{what} cannot take the focus, keyboard users cannot reach it: {lines:?}"
+        );
+    }
+    assert!(
+        line("reachable-button").contains("Try again"),
+        "reachable button lost its accessible name: {lines:?}"
+    );
+    // a disabled button stays out of the order, and a plain one never joins it
+    for what in ["disabled-button", "plain-button"] {
+        assert!(
+            line(what).contains("role=Button") && line(what).contains("focus=false"),
+            "{what} takes the focus, though Tab should pass it by: {lines:?}"
+        );
+    }
+}
+
+#[gpui::test]
 async fn radio_names_the_option_it_marks(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let element = Radio::new("quality-high", true)
@@ -544,6 +696,88 @@ async fn button_advertises_expanded_and_toggled_state(cx: &mut TestAppContext) {
             .iter()
             .any(|line| line.contains("expanded=Some(false)")),
         "menu button does not say whether its menu is open: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn screen_reader_click_reaches_an_enabled_button_only(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let mut button = |label: &str, disabled: bool| {
+            let element = Button::new("find-another")
+                .label("Find another")
+                .reachable()
+                .expanded(false)
+                .disabled(disabled)
+                .on_click(|_, _, _| {})
+                .render(window, cx)
+                .into_element();
+            snapshot(label, &element)
+        };
+        [button("enabled", false), button("disabled", true)].join("\n")
+    });
+    let lines = rendered(&lines, "screen-reader-click");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [enabled, disabled] = lines[..] else {
+        panic!("expected one line per button: {lines:?}");
+    };
+    // the click a screen reader sends runs the button's own handler, wherever it is scrolled
+    assert!(
+        enabled.contains("role=Button") && enabled.contains("click=true"),
+        "an enabled button offers no click to a screen reader: {enabled}"
+    );
+    assert!(
+        disabled.contains("role=Button") && disabled.contains("click=false"),
+        "a disabled button still offers a click to a screen reader: {disabled}"
+    );
+}
+
+#[gpui::test]
+async fn screen_reader_expands_and_collapses_a_button_that_opens_a_panel(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let mut button = |label: &str, open: bool, disabled: bool, hidden: bool| {
+            let element = Button::new("find-another")
+                .label("Find another")
+                .reachable()
+                .expanded(open)
+                .disabled(disabled)
+                .when(hidden, |button| button.hidden_until_hover("row", true))
+                .on_click(|_, _, _| {})
+                .render(window, cx)
+                .into_element();
+            snapshot(label, &element)
+        };
+        [
+            button("closed", false, false, false),
+            button("open", true, false, false),
+            button("disabled", false, true, false),
+            button("hidden", false, false, true),
+        ]
+        .join("\n")
+    });
+    let lines = rendered(&lines, "screen-reader-expand");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [closed, open, disabled, hidden] = lines[..] else {
+        panic!("expected one line per button: {lines:?}");
+    };
+    // UI Automation offers a button with an expanded state only its expand and collapse, never
+    // its invoke, so each must run the click a pointer would
+    for line in [closed, hidden] {
+        assert!(
+            line.contains("click=true")
+                && line.contains("expand=true")
+                && line.contains("collapse=false"),
+            "a closed panel button cannot be expanded by a screen reader: {line}"
+        );
+    }
+    assert!(
+        open.contains("click=true")
+            && open.contains("expand=false")
+            && open.contains("collapse=true"),
+        "an open panel button cannot be collapsed by a screen reader: {open}"
+    );
+    assert!(
+        disabled.contains("expand=false") && disabled.contains("collapse=false"),
+        "a disabled panel button still offers to expand: {disabled}"
     );
 }
 

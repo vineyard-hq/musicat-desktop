@@ -703,9 +703,13 @@ impl Scrobbling {
             return;
         }
         let playback = self.playback.read(cx);
-        let current = playback.track().and_then(|track| track.id.as_ref()) == self.current_track();
+        // a preview of the same song is no part of this play
+        let current = playback.previewing().is_none()
+            && playback.track().and_then(|track| track.id.as_ref()) == self.current_track();
         let playing = current && *playback.state() == PlaybackState::Playing;
-        let submits = submits(current, playback.state());
+        // the play a preview put aside keeps the time it had, so one it had earned is sent
+        // then, before the listener moving on could replace it
+        let submits = submits(current, playback.state()) || playback.previewing().is_some();
         if current {
             self.position = playback.position();
         }
@@ -1027,6 +1031,20 @@ mod tests {
         assert_eq!(first, PlayKey::of(&track, Some("first")));
         assert_ne!(first, PlayKey::of(&track, Some("second")));
         assert_eq!(PlayKey::of(&Track::default(), Some("first")), None);
+    }
+
+    #[test]
+    fn a_preview_in_the_middle_of_a_play_keeps_its_scrobble_key() {
+        let track = Track {
+            id: Some(TrackId::from("song")),
+            ..Track::default()
+        };
+        let before = PlayKey::of(&track, Some("first"));
+        // the preview's own load took the occurrence over, which would read as a new play
+        assert_ne!(before, PlayKey::of(&track, None));
+        // put back, the track plays as the occurrence it was held as, so the play resumes and
+        // its submissions are kept rather than sent again
+        assert_eq!(before, PlayKey::of(&track, Some("first")));
     }
 
     #[test]

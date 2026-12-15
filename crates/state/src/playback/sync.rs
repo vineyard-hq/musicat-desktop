@@ -601,7 +601,7 @@ impl Playback {
     /// Reports intentional active listening once the engine confirms playback of an eligible
     /// track, dismissing any stale remote checkpoint offer and arming periodic progress.
     pub(super) fn on_sync_playing(&mut self, cx: &mut Context<Self>) {
-        if self.steered(cx).is_some() {
+        if !super::preview::told(self.preview.as_ref()) || self.steered(cx).is_some() {
             return;
         }
         let Some(sync) = self.sync_feature(cx) else {
@@ -644,7 +644,10 @@ impl Playback {
         self.sync.progress_task = None;
         self.sync.debounce_task = None;
         self.sync.pending_claim = false;
-        if !self.sync.active_listening || self.steered(cx).is_some() {
+        if !super::preview::told(self.preview.as_ref())
+            || !self.sync.active_listening
+            || self.steered(cx).is_some()
+        {
             return;
         }
         let Some(sync) = self.sync_feature(cx) else {
@@ -677,7 +680,10 @@ impl Playback {
     /// Reports a seek position when this device already owns active playback, and resets the
     /// periodic progress timer while playing.
     pub(super) fn on_sync_seeked(&mut self, cx: &mut Context<Self>) {
-        if !self.sync.active_listening || self.steered(cx).is_some() {
+        if !super::preview::told(self.preview.as_ref())
+            || !self.sync.active_listening
+            || self.steered(cx).is_some()
+        {
             return;
         }
         let Some(sync) = self.sync_feature(cx) else {
@@ -1071,6 +1077,8 @@ impl Playback {
         let Some(clean) = sanitize_checkpoint(&*sync, *snapshot) else {
             return;
         };
+        // continuing there is the listener's choice, so what a preview put aside is let go
+        self.preview = None;
         self.halt();
         self.fetch = None;
         self.sought = None;
@@ -1165,7 +1173,8 @@ impl Playback {
 
     /// Sends one `PUT /playback` or `PATCH /playback` built from live playback and queue state.
     fn dispatch_sync_write(&mut self, request: PendingWrite, cx: &mut Context<Self>) {
-        if self.steered(cx).is_some() {
+        // a preview is no listen, and the listener's own track reports again once it is back
+        if !super::preview::told(self.preview.as_ref()) || self.steered(cx).is_some() {
             return;
         }
         let Some(sync) = self.sync_feature(cx) else {
@@ -1371,6 +1380,10 @@ impl Playback {
             || self.steered(cx).is_some()
         {
             return false;
+        }
+        // nothing is told of a preview, and the ticks wait for the listener's own track
+        if !super::preview::told(self.preview.as_ref()) {
+            return true;
         }
         let Some(sync) = self.sync_feature(cx) else {
             return false;

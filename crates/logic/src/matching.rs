@@ -19,7 +19,7 @@ pub mod recorded;
 mod script;
 
 pub use catalog::{Candidate, Catalog, Endpoint, Lookup, Request, RequestKey, Upload};
-pub use decide::{Doubt, Outcome, decide};
+pub use decide::{Doubt, Outcome, decide, held_back_by_length};
 #[cfg(any(test, feature = "bench"))]
 pub use evidence::{
     AlbumMatch, ArtistMatch, Evidence, ExplicitMatch, Featured, IsrcMatch, Length, QualifierMatch,
@@ -33,7 +33,7 @@ pub use policy::{Policy, Weights};
 /// while the version is equal. Bump it whenever a change could decide a recording differently,
 /// above all one that could turn a no-match into a match: a new tier, a new band or weight in
 /// [`Policy::default`], or a new way to read a title or an artist.
-pub const MATCHER: u32 = 7;
+pub const MATCHER: u32 = 8;
 
 #[cfg(test)]
 mod tests {

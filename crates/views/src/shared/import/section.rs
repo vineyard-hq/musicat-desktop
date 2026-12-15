@@ -1,0 +1,500 @@
+//! The Not added yet section at the foot of an imported playlist's page.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::accesskit::Role;
+use gpui::prelude::*;
+use gpui::{App, Div, ElementId, FocusHandle, FontWeight, StyleRefinement, Window, div, relative};
+use i18n::t;
+use ui::{ActiveTheme as _, Button, Label, NextField, PreviousField, Room, Separator, Text};
+
+use super::entry::{EntryId, ReviewEntry, ReviewHandlers};
+use super::reveal::KeepsInView as _;
+use super::row::{ORIGINAL, ReviewRow, from};
+use crate::chrome::Chrome;
+
+/// The recordings of an import that were not added, under a heading with their count and one
+/// quiet line saying why, each as a [`ReviewRow`] with a rule between them, one plain line
+/// counting the songs no longer available that cannot be looked for and one counting the songs
+/// the list repeats, which went in once. With no rows the heading reads as a note about the
+/// import rather than a list to work through, and with nothing to say it draws nothing at all. Tab and Shift-Tab walk its controls in reading order and, past its last
+/// control or before its first, hand the focus to the `exit` the page gives, such as its song
+/// list. From `Room::Wide` up the two sides are named once, over the rows. With a retry handler
+/// the heading offers Try again for the whole section.
+#[derive(IntoElement)]
+pub struct ImportReview {
+    id: ElementId,
+    base: Div,
+    entries: Rc<Vec<ReviewEntry>>,
+    unavailable: usize,
+    repeats: usize,
+    handlers: ReviewHandlers,
+    retrying: bool,
+    choosing: bool,
+    exit: Option<FocusHandle>,
+    end: Option<FocusHandle>,
+}
+
+/// The row that held the focus last frame and where it stood, so the focus can move on to the
+/// row that takes its place once it is accepted or skipped.
+#[derive(Clone, Copy, Default)]
+struct Held(Option<(EntryId, usize)>);
+
+/// Where one step of Tab or Shift-Tab from inside the section landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landing {
+    /// On another control of the section.
+    Inside,
+    /// On the stop after the section's last control, which draws nothing.
+    Edge,
+    /// Somewhere outside the section, including a wrap round the window.
+    Outside,
+}
+
+/// Where a step of Tab or Shift-Tab taken on the page around the section goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Around {
+    /// On to the next stop.
+    Next,
+    /// Back to the stop before.
+    Previous,
+    /// Into the section at its last control.
+    Last,
+}
+
+/// What the section does once a step has landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settle {
+    /// The focus stays where it landed.
+    Stay,
+    /// The focus goes to the exit the page gave.
+    Exit,
+    /// The focus steps once more the same way, past the empty stop.
+    Beyond,
+}
+
+impl ImportReview {
+    pub fn new(id: impl Into<ElementId>, entries: Rc<Vec<ReviewEntry>>) -> Self {
+        Self {
+            id: id.into(),
+            base: div(),
+            entries,
+            unavailable: 0,
+            repeats: 0,
+            handlers: ReviewHandlers::default(),
+            retrying: false,
+            choosing: false,
+            exit: None,
+            end: None,
+        }
+    }
+
+    pub fn handlers(mut self, handlers: ReviewHandlers) -> Self {
+        self.handlers = handlers;
+        self
+    }
+
+    /// How many songs are no longer available and named in no way a search could use, which
+    /// the section counts in one line rather than a row each.
+    pub fn unavailable(mut self, count: usize) -> Self {
+        self.unavailable = count;
+        self
+    }
+
+    /// How many songs the list names more than once, which went into the playlist once and the
+    /// section says in one quiet line, so a playlist shorter than its list is never unexplained.
+    pub fn repeats(mut self, count: usize) -> Self {
+        self.repeats = count;
+        self
+    }
+
+    /// Holds Try again still while the songs are being looked for again.
+    pub fn retrying(mut self, retrying: bool) -> Self {
+        self.retrying = retrying;
+        self
+    }
+
+    /// Holds Try again still while a choice for one of the songs is being applied, which a new
+    /// look would otherwise undo.
+    pub fn choosing(mut self, choosing: bool) -> Self {
+        self.choosing = choosing;
+        self
+    }
+
+    /// Where Tab goes after the section's last control, and Shift-Tab before its first, so the
+    /// keyboard is never held inside it.
+    pub fn exit(mut self, exit: FocusHandle) -> Self {
+        self.exit = Some(exit);
+        self
+    }
+
+    /// The empty stop after the section's last control, held by the page so Shift-Tab from its
+    /// song list can enter the section from the end, see [`ImportReview::step_around`]. It has
+    /// to be a tab stop. Without one the section keeps a stop of its own.
+    pub fn end(mut self, end: FocusHandle) -> Self {
+        self.end = Some(end);
+        self
+    }
+
+    /// Takes one step of Tab, or of Shift-Tab when `back`, for the page around the section:
+    /// Shift-Tab from the page's song list `list` enters the section at its last control, the
+    /// one before its `end` stop, since the section follows the list, and any other step goes
+    /// on to the next stop or the one before.
+    pub fn step_around(
+        back: bool,
+        list: &FocusHandle,
+        end: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match around(back, list.is_focused(window)) {
+            Around::Next => window.focus_next(cx),
+            Around::Previous => window.focus_prev(cx),
+            Around::Last => {
+                window.focus(end, cx);
+                window.focus_prev(cx);
+            }
+        }
+    }
+}
+
+impl Styled for ImportReview {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl RenderOnce for ImportReview {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            mut base,
+            entries,
+            unavailable,
+            repeats,
+            handlers,
+            retrying,
+            choosing,
+            exit,
+            end,
+        } = self;
+        if entries.is_empty() && unavailable == 0 && repeats == 0 {
+            return div().into_any_element();
+        }
+        let theme = *cx.theme();
+        let overrides = std::mem::take(base.style());
+        let named = |child: &'static str| ElementId::NamedChild(Arc::new(id.clone()), child.into());
+        let total = entries.len();
+        let listed = total > 0;
+        // the heading counts every song not in the playlist, the counted ones included
+        let counted = total + unavailable;
+        // with no song to pick a match for, the section only tells what became of the list
+        let title = match listed {
+            true => t!("import-review-title"),
+            false => t!("import-review-title-notes"),
+        };
+        let wide = Chrome::room(window, cx).fits(Room::Wide);
+
+        // each row's Find another keeps its focus here, so the section can hand the focus on
+        let finds: Vec<FocusHandle> = entries
+            .iter()
+            .map(|entry| {
+                window
+                    .use_keyed_state(
+                        ElementId::NamedChild(
+                            Arc::new(named("find-focus")),
+                            entry.id.get().to_string().into(),
+                        ),
+                        cx,
+                        |_, cx| cx.focus_handle().tab_stop(true),
+                    )
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        let rows_held: Vec<FocusHandle> = entries
+            .iter()
+            .map(|entry| {
+                window
+                    .use_keyed_state(
+                        ElementId::NamedChild(
+                            Arc::new(named("row-focus")),
+                            entry.id.get().to_string().into(),
+                        ),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        hand_on(&named("held"), &entries, &finds, &rows_held, window, cx);
+        let heading_focus = window
+            .use_keyed_state(named("heading-focus"), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+
+        let heading = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .min_h(theme.metrics.control_small)
+            .child(
+                Label::new(title.clone())
+                    .text_size(theme.text(Text::Large))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .heading("import-review-heading", 2)
+                    .when(listed, |label| {
+                        label.said(t!("import-review-heading-named", count = counted))
+                    }),
+            )
+            .when(listed, |this| {
+                this.child(
+                    Label::new(t!("import-review-count", count = counted))
+                        .text_size(theme.text(Text::Large))
+                        .text_color(theme.muted_foreground),
+                )
+            })
+            .when_some(handlers.retry.clone().filter(|_| listed), |this, retry| {
+                this.child(div().flex_1()).child(
+                    Button::new("import-review-retry")
+                        .outline()
+                        .small()
+                        .reachable()
+                        .icon("icons/refresh-cw.svg")
+                        .label(match retrying {
+                            true => t!("import-review-retrying"),
+                            false => t!("import-review-retry"),
+                        })
+                        .name(t!("import-review-retry-named"))
+                        .disabled(retrying || choosing)
+                        .on_click(move |_, window, cx| retry(window, cx)),
+                )
+            })
+            .keeps_in_view(
+                named("heading-spot"),
+                &heading_focus,
+                handlers.reveal.as_ref(),
+                window,
+                cx,
+            );
+        let explain = listed.then(|| {
+            Label::new(t!("import-review-explain", count = total))
+                .text_size(theme.text(Text::Label))
+                .text_color(theme.muted_foreground)
+                .spoken("import-review-explain")
+        });
+        // songs gone from the source that it named in no way a search could use, said once
+        let gone = (unavailable > 0).then(|| {
+            Label::new(t!("import-review-unavailable", count = unavailable))
+                .icon("icons/info.svg")
+                .text_size(theme.text(Text::Label))
+                .text_color(theme.muted_foreground)
+                .spoken("import-review-unavailable")
+        });
+        // songs the list names more than once, which the playlist holds once
+        let repeated = (repeats > 0).then(|| {
+            Label::new(t!("import-review-repeats", count = repeats))
+                .icon("icons/info.svg")
+                .text_size(theme.text(Text::Label))
+                .text_color(theme.muted_foreground)
+                .spoken("import-review-repeats")
+        });
+        // the two sides are named once over the rows when they stand side by side
+        let columns = (wide && listed).then(|| {
+            div()
+                .flex()
+                .items_end()
+                .gap(theme.metrics.inset)
+                .pt_3()
+                .child(
+                    div()
+                        .w(relative(ORIGINAL))
+                        .flex_none()
+                        .child(Label::new(from(entries[0].source)).eyebrow())
+                        .px(theme.metrics.pad),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .px(theme.metrics.pad)
+                        .child(Label::new(t!("import-review-best")).eyebrow()),
+                )
+        });
+
+        let mut rows = Vec::with_capacity(total * 2);
+        for (place, (entry, find)) in entries.iter().zip(finds).enumerate() {
+            if place > 0 {
+                rows.push(Separator::horizontal().into_any_element());
+            }
+            rows.push(
+                ReviewRow::new(entry.clone())
+                    .handlers(handlers.clone())
+                    .place(place, total)
+                    .find_focus(find)
+                    .row_focus(rows_held[place].clone())
+                    .labelled(!wide)
+                    .into_any_element(),
+            );
+        }
+
+        // past the last control, Tab lands here for a moment and is sent on to the exit
+        let end = end.unwrap_or_else(|| {
+            window
+                .use_keyed_state(named("end"), cx, |_, cx| cx.focus_handle().tab_stop(true))
+                .read(cx)
+                .clone()
+        });
+        // Tab and Shift-Tab arrive as actions, since the review's key context binds them, so the
+        // section walks its controls here rather than on the key itself
+        let walk = {
+            let (end, heading_focus, rows_held) =
+                (end.clone(), heading_focus.clone(), rows_held.clone());
+            Rc::new(move |back: bool, window: &mut Window, cx: &mut App| {
+                let step = |window: &mut Window, cx: &mut App| match back {
+                    true => window.focus_prev(cx),
+                    false => window.focus_next(cx),
+                };
+                step(window, cx);
+                let landing = match end.is_focused(window) {
+                    true => Landing::Edge,
+                    false
+                        if heading_focus.contains_focused(window, cx)
+                            || rows_held.iter().any(|row| row.contains_focused(window, cx)) =>
+                    {
+                        Landing::Inside
+                    }
+                    false => Landing::Outside,
+                };
+                match settle(landing, exit.is_some()) {
+                    Settle::Stay => {}
+                    Settle::Exit => {
+                        if let Some(exit) = &exit {
+                            window.focus(exit, cx);
+                        }
+                    }
+                    Settle::Beyond => step(window, cx),
+                }
+            })
+        };
+        let walk_back = walk.clone();
+
+        let mut section = base
+            .id(id.clone())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .on_action(move |_: &NextField, window, cx| walk(false, window, cx))
+            .on_action(move |_: &PreviousField, window, cx| walk_back(true, window, cx))
+            .child(heading)
+            .children(explain)
+            .children(gone)
+            .children(repeated)
+            .children(columns)
+            .when(listed, |section| {
+                section.child(
+                    div()
+                        .id(named("list"))
+                        .role(Role::List)
+                        .aria_label(title)
+                        .flex()
+                        .flex_col()
+                        .when(!wide, |list| list.pt_3())
+                        .children(rows),
+                )
+            })
+            .child(div().track_focus(&end));
+        section.style().refine(&overrides);
+        section.into_any_element()
+    }
+}
+
+/// What follows a step of Tab or Shift-Tab: a step onto another control of the section stays,
+/// and a step that leaves the section, past its last control or before its first, goes to the
+/// page's exit, so the keyboard never sits on the empty stop or wraps back into the section.
+/// Without an exit, the empty stop is stepped past.
+fn settle(landing: Landing, exit: bool) -> Settle {
+    match (landing, exit) {
+        (Landing::Inside, _) => Settle::Stay,
+        (Landing::Edge | Landing::Outside, true) => Settle::Exit,
+        (Landing::Edge, false) => Settle::Beyond,
+        (Landing::Outside, false) => Settle::Stay,
+    }
+}
+
+/// Where a step from the page around the section goes: Shift-Tab from the song list, which the
+/// section follows, enters the section at its last control, and Tab from it reaches the
+/// section's first control as the next stop. Every other step takes the next stop or the one
+/// before.
+fn around(back: bool, on_list: bool) -> Around {
+    match (back, on_list) {
+        (true, true) => Around::Last,
+        (true, false) => Around::Previous,
+        (false, _) => Around::Next,
+    }
+}
+
+/// Moves the focus on to the row that took the place of the row holding it, once that row was
+/// accepted or skipped and left, so the keyboard carries on from where it was. Notes which row
+/// holds the focus now for the next frame.
+fn hand_on(
+    key: &ElementId,
+    entries: &[ReviewEntry],
+    finds: &[FocusHandle],
+    rows: &[FocusHandle],
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let held = window.use_keyed_state(key.clone(), cx, |_, _| Held::default());
+    let was = held.read(cx).0;
+    let now = rows
+        .iter()
+        .position(|row| row.contains_focused(window, cx))
+        .map(|place| (entries[place].id, place));
+    if let Some((gone, place)) = was
+        && entries.iter().all(|entry| entry.id != gone)
+        && let Some(next) = finds.get(place.min(finds.len().saturating_sub(1))).cloned()
+    {
+        window.on_next_frame(move |window, cx| window.focus(&next, cx));
+    }
+    held.update(cx, |held, _| held.0 = now);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_between_controls_stays_in_the_section() {
+        assert_eq!(settle(Landing::Inside, true), Settle::Stay);
+        assert_eq!(settle(Landing::Inside, false), Settle::Stay);
+    }
+
+    #[test]
+    fn a_step_past_either_end_goes_to_the_exit() {
+        // past the last control Tab meets the empty stop, before the first Shift-Tab leaves
+        assert_eq!(settle(Landing::Edge, true), Settle::Exit);
+        assert_eq!(settle(Landing::Outside, true), Settle::Exit);
+    }
+
+    #[test]
+    fn shift_tab_from_the_song_list_enters_the_section_at_its_end() {
+        assert_eq!(around(true, true), Around::Last);
+        assert_eq!(around(false, true), Around::Next);
+    }
+
+    #[test]
+    fn steps_elsewhere_on_the_page_walk_the_stops_in_order() {
+        assert_eq!(around(true, false), Around::Previous);
+        assert_eq!(around(false, false), Around::Next);
+    }
+
+    #[test]
+    fn without_an_exit_the_empty_stop_is_never_left_holding_the_focus() {
+        assert_eq!(settle(Landing::Edge, false), Settle::Beyond);
+        assert_eq!(settle(Landing::Outside, false), Settle::Stay);
+    }
+}

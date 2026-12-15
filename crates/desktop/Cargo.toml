@@ -32,6 +32,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 i18n.workspace = true
 identity.workspace = true
+import-sources.workspace = true
 icons.workspace = true
 music.workspace = true
 musicat.workspace = true

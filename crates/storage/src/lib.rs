@@ -145,6 +145,62 @@ const SCHEMA: &str = "
         key TEXT PRIMARY KEY,
         destination TEXT NOT NULL,
         at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS import_jobs (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        source_kind TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        list_kind TEXT NOT NULL,
+        source TEXT NOT NULL,
+        name TEXT NOT NULL,
+        artwork TEXT,
+        expected INTEGER,
+        completeness TEXT NOT NULL,
+        part INTEGER NOT NULL DEFAULT 1,
+        playlist_id TEXT NOT NULL,
+        created INTEGER NOT NULL DEFAULT 0,
+        phase TEXT NOT NULL,
+        halt TEXT,
+        matcher INTEGER NOT NULL DEFAULT 0,
+        started_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        batch TEXT,
+        refresh INTEGER NOT NULL DEFAULT 0,
+        revisit INTEGER NOT NULL DEFAULT 0,
+        stop_asked INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS import_jobs_scope
+        ON import_jobs (scope, started_at);
+    CREATE INDEX IF NOT EXISTS import_jobs_source
+        ON import_jobs (scope, source_kind, source_id);
+    CREATE TABLE IF NOT EXISTS import_entries (
+        job TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        original TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        pick TEXT,
+        doubts TEXT,
+        written INTEGER NOT NULL DEFAULT 0,
+        matcher INTEGER,
+        looked INTEGER,
+        PRIMARY KEY (job, position)
+    );
+    CREATE TABLE IF NOT EXISTS import_alternatives (
+        job TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        rank INTEGER NOT NULL,
+        track TEXT NOT NULL,
+        PRIMARY KEY (job, position, rank)
+    );
+    CREATE TABLE IF NOT EXISTS import_decisions (
+        scope TEXT NOT NULL,
+        source_key TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        verdict INTEGER NOT NULL,
+        track TEXT NOT NULL,
+        decided_at INTEGER NOT NULL,
+        PRIMARY KEY (scope, source_key, track_id)
     );";
 
 #[derive(Clone)]
@@ -327,7 +383,7 @@ impl Drop for Pooled {
     }
 }
 
-/// Upgrades existing download and history rows without losing queued edits.
+/// Upgrades existing download, history and import rows without losing queued edits.
 fn migrate(connection: &Connection) -> Result<()> {
     let has_track: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('downloads') WHERE name = 'track')",
@@ -336,6 +392,39 @@ fn migrate(connection: &Connection) -> Result<()> {
     )?;
     if !has_track {
         connection.execute_batch("ALTER TABLE downloads ADD COLUMN track TEXT;")?;
+    }
+    // imports kept by a build from before an import's parts shared a batch
+    let has_imports: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_jobs')",
+        [],
+        |row| row.get(0),
+    )?;
+    for (column, definition) in [
+        ("batch", "TEXT"),
+        ("refresh", "INTEGER NOT NULL DEFAULT 0"),
+        ("revisit", "INTEGER NOT NULL DEFAULT 0"),
+        ("stop_asked", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let has: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('import_jobs') WHERE name = ?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if has_imports && !has {
+            connection.execute_batch(&format!(
+                "ALTER TABLE import_jobs ADD COLUMN {column} {definition};"
+            ))?;
+        }
+    }
+    // entries kept by a build from before an entry remembered its second look
+    let (has_entries, has_looked): (bool, bool) = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_entries'),
+                EXISTS(SELECT 1 FROM pragma_table_info('import_entries') WHERE name = 'looked')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if has_entries && !has_looked {
+        connection.execute_batch("ALTER TABLE import_entries ADD COLUMN looked INTEGER;")?;
     }
     let has_attempted: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('history_sync_pending') WHERE name = 'attempted')",
@@ -392,6 +481,35 @@ mod tests {
             let _ = std::fs::remove_file(PathBuf::from(file));
         }
         path
+    }
+
+    #[test]
+    fn imports_kept_before_parts_shared_a_batch_gain_its_columns() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE downloads (track TEXT);
+             CREATE TABLE history_sync_pending (seq INTEGER PRIMARY KEY, kind TEXT,
+                 attempted INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE import_jobs (id TEXT PRIMARY KEY);
+             INSERT INTO import_jobs (id) VALUES ('kept');
+             CREATE TABLE import_entries (job TEXT, position INTEGER);
+             INSERT INTO import_entries (job, position) VALUES ('kept', 0);",
+        )
+        .unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        let looked: Option<u32> = db
+            .query_row("SELECT looked FROM import_entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(looked, None);
+        let (batch, refresh, revisit): (Option<String>, bool, bool) = db
+            .query_row(
+                "SELECT batch, refresh, revisit FROM import_jobs WHERE id = 'kept'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((batch, refresh, revisit), (None, false, false));
     }
 
     #[test]

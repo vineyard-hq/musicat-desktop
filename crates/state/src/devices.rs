@@ -1283,7 +1283,10 @@ impl Devices {
                 self.changing = None;
                 self.filling = None;
                 self.claimed = false;
-                self.here(cx, |playback, cx| playback.pause(cx));
+                self.here(cx, |playback, cx| {
+                    playback.release_preview(cx);
+                    playback.pause(cx);
+                });
                 self.publish(cx);
             }
         }
@@ -1594,6 +1597,10 @@ impl Devices {
     /// Tells the account's other apps what plays, when something does that this app took.
     fn publish(&mut self, cx: &mut Context<Self>) {
         if self.changing.is_some() || self.mode != Mode::Publish {
+            return;
+        }
+        // a preview plays here alone, so the other devices keep the listener's own track
+        if self.playback.read(cx).previewing().is_some() {
             return;
         }
         let Some(link) = self.link.clone() else {

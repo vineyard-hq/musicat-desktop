@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use futures::StreamExt as _;
 use futures::executor::block_on;
 use music::import::SourceRecording;
 use music::{Album, ItemId, SOUNDCLOUD, Track, TrackId};
@@ -28,13 +29,15 @@ use serde::Deserialize;
 
 use crate::matching::recorded::{Entry, Recorded};
 use crate::matching::{
-    Candidate, Catalog, Endpoint, Import, Lookup, Memory, Outcome, Policy, Request, RequestKey,
-    Verdict,
+    Candidate, Catalog, Endpoint, Import, Lookup, Matched, Memory, Outcome, Policy, Request,
+    RequestKey, Verdict,
 };
 
 const DATASET: &str = include_str!("dataset.jsonl");
 const LABELS: &str = include_str!("labels.jsonl");
 const ANSWERS: &str = include_str!("answers.jsonl");
+/// How many recordings are looked up at once, as the app does.
+const IN_FLIGHT: usize = 4;
 
 /// What a recording was matched to, as a person judged it from the recorded candidates.
 #[derive(Debug, Deserialize)]
@@ -284,7 +287,7 @@ impl Part {
 }
 
 /// The ceilings on incorrect automatic matches over the whole dataset with the default policy,
-/// per category and overall, as measured with `MATCHER` 7. A change that raises any of them
+/// per category and overall, as measured with `MATCHER` 8. A change that raises any of them
 /// makes matching less safe.
 const CEILINGS: &[(&str, usize)] = &[
     ("bad_metadata", 0),
@@ -306,7 +309,7 @@ const CEILINGS: &[(&str, usize)] = &[
 ];
 
 /// The fewest confident and right picks over the whole dataset with the default policy, per
-/// category and overall, as measured with `MATCHER` 7. A change that lowers any of them slides
+/// category and overall, as measured with `MATCHER` 8. A change that lowers any of them slides
 /// matching toward review or no match.
 const FLOORS: &[(&str, usize)] = &[
     ("bad_metadata", 4),
@@ -436,7 +439,7 @@ fn explain() {
         official: false,
         unrecorded: Mutex::new(Vec::new()),
     };
-    let mut import = Import::new(&catalog, Memory::default(), Policy::default());
+    let import = Import::new(&catalog, Memory::default(), Policy::default());
     for (at, entry) in bench.entries.iter().enumerate() {
         let matched = block_on(import.recording(&entry.recording(at as u32)));
         if keys.contains(&entry.key.as_str()) {
@@ -563,8 +566,8 @@ impl Bench {
             official: strategy.official,
             unrecorded: Mutex::new(Vec::new()),
         };
-        let mut import = Import::new(&catalog, Memory::default(), strategy.policy.clone());
-        let scored = self
+        let import = Import::new(&catalog, Memory::default(), strategy.policy.clone());
+        let sources: Vec<SourceRecording> = self
             .entries
             .iter()
             .enumerate()
@@ -573,7 +576,17 @@ impl Bench {
                 if !strategy.isrc {
                     source.isrc = None;
                 }
-                let matched = block_on(import.recording(&source));
+                source
+            })
+            .collect();
+        // matched the way the app matches, several looked up at once and decided in order
+        let matched: Vec<(SourceRecording, Matched)> =
+            block_on(import.matches(sources, IN_FLIGHT).collect());
+        let scored = self
+            .entries
+            .iter()
+            .zip(matched)
+            .map(|(entry, (_, matched))| {
                 let label = &self.labels[&entry.key];
                 Scored {
                     categories: entry.categories.clone(),
@@ -585,6 +598,7 @@ impl Bench {
                 }
             })
             .collect();
+        drop(import);
         (scored, catalog.unrecorded.into_inner().unwrap())
     }
 

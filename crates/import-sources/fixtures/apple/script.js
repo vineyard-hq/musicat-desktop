@@ -1,0 +1,1 @@
+const config={app:{name:"music"},developerToken:"eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6IlRFU1RLRVkifQ.eyJpc3MiOiJURVNUSVNTVUVSIiwiaWF0IjoxNzk3MDAwMDAwLCJleHAiOjQxMDI0NDQ4MDAsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.dGVzdC1zaWduYXR1cmU",bitrate:256};export{config};

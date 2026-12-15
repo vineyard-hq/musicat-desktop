@@ -1,0 +1,542 @@
+{
+ "data": [
+  {
+   "id": "1441164426",
+   "type": "albums",
+   "href": "/v1/catalog/us/albums/1441164426",
+   "attributes": {
+    "artistName": "The Beatles",
+    "artwork": {
+     "height": 3000,
+     "url": "https://is1-ssl.mzstatic.com/image/thumb/Music112/v4/df/db/61/dfdb615d-47f8-06e9-9533-b96daccc029f/18UMGIM31076.rgb.jpg/{w}x{h}bb.jpg",
+     "width": 3000
+    },
+    "isCompilation": false,
+    "isComplete": true,
+    "isPrerelease": false,
+    "isSingle": false,
+    "name": "Abbey Road (Remastered)",
+    "playParams": {
+     "id": "1441164426",
+     "kind": "album"
+    },
+    "releaseDate": "1969-09-26",
+    "trackCount": 2,
+    "url": "https://music.apple.com/us/album/abbey-road-remastered/1441164426"
+   },
+   "relationships": {
+    "artists": {
+     "href": "/v1/catalog/us/albums/1441164426/artists",
+     "data": [
+      {
+       "id": "136975",
+       "type": "artists",
+       "href": "/v1/catalog/us/artists/136975",
+       "attributes": {
+        "name": "The Beatles"
+       },
+       "relationships": {
+        "albums": {
+         "href": "/v1/catalog/us/artists/136975/albums",
+         "next": "/v1/catalog/us/artists/136975/albums?offset=25",
+         "data": [
+          {
+           "id": "1474815798",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1474815798"
+          },
+          {
+           "id": "1441133180",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441133180"
+          },
+          {
+           "id": "1573250333",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1573250333"
+          },
+          {
+           "id": "1441164426",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441164426"
+          },
+          {
+           "id": "1441164359",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441164359"
+          },
+          {
+           "id": "1441163490",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441163490"
+          },
+          {
+           "id": "1642995371",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1642995371"
+          },
+          {
+           "id": "1441164524",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441164524"
+          },
+          {
+           "id": "1440833098",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1440833098"
+          },
+          {
+           "id": "1441164416",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441164416"
+          },
+          {
+           "id": "1441164670",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441164670"
+          },
+          {
+           "id": "1441164816",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441164816"
+          },
+          {
+           "id": "1441164604",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441164604"
+          },
+          {
+           "id": "1441133100",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441133100"
+          },
+          {
+           "id": "1441164495",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441164495"
+          },
+          {
+           "id": "1582219768",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1582219768"
+          },
+          {
+           "id": "6790866923",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/6790866923"
+          },
+          {
+           "id": "1441164362",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441164362"
+          },
+          {
+           "id": "1441165005",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441165005"
+          },
+          {
+           "id": "1441133389",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441133389"
+          },
+          {
+           "id": "1441164525",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441164525"
+          },
+          {
+           "id": "1441132606",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441132606"
+          },
+          {
+           "id": "1441132965",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441132965"
+          },
+          {
+           "id": "1441133181",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1441133181"
+          },
+          {
+           "id": "1436905161",
+           "type": "albums",
+           "href": "/v1/catalog/us/albums/1436905161"
+          }
+         ]
+        }
+       }
+      }
+     ]
+    },
+    "tracks": {
+     "href": "/v1/catalog/us/albums/1441164426/tracks",
+     "data": [
+      {
+       "id": "1441164430",
+       "type": "songs",
+       "href": "/v1/catalog/us/songs/1441164430",
+       "attributes": {
+        "albumArtistName": "The Beatles",
+        "albumName": "Abbey Road (Remastered)",
+        "artistName": "The Beatles",
+        "artwork": {
+         "height": 3000,
+         "url": "https://is1-ssl.mzstatic.com/image/thumb/Music112/v4/df/db/61/dfdb615d-47f8-06e9-9533-b96daccc029f/18UMGIM31076.rgb.jpg/{w}x{h}bb.jpg",
+         "width": 3000
+        },
+        "composerName": "John Lennon & Paul McCartney",
+        "discNumber": 1,
+        "durationInMillis": 258947,
+        "isrc": "GBAYE0601690",
+        "name": "Come Together",
+        "playParams": {
+         "id": "1441164430",
+         "kind": "song"
+        },
+        "releaseDate": "1969-09-26",
+        "trackNumber": 1,
+        "url": "https://music.apple.com/us/album/come-together/1441164426?i=1441164430"
+       },
+       "relationships": {
+        "artists": {
+         "href": "/v1/catalog/us/songs/1441164430/artists",
+         "data": [
+          {
+           "id": "136975",
+           "type": "artists",
+           "href": "/v1/catalog/us/artists/136975",
+           "attributes": {
+            "name": "The Beatles"
+           },
+           "relationships": {
+            "albums": {
+             "href": "/v1/catalog/us/artists/136975/albums",
+             "next": "/v1/catalog/us/artists/136975/albums?offset=25",
+             "data": [
+              {
+               "id": "1474815798",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1474815798"
+              },
+              {
+               "id": "1441133180",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441133180"
+              },
+              {
+               "id": "1573250333",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1573250333"
+              },
+              {
+               "id": "1441164426",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164426"
+              },
+              {
+               "id": "1441164359",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164359"
+              },
+              {
+               "id": "1441163490",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441163490"
+              },
+              {
+               "id": "1642995371",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1642995371"
+              },
+              {
+               "id": "1441164524",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164524"
+              },
+              {
+               "id": "1440833098",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1440833098"
+              },
+              {
+               "id": "1441164416",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164416"
+              },
+              {
+               "id": "1441164670",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164670"
+              },
+              {
+               "id": "1441164816",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164816"
+              },
+              {
+               "id": "1441164604",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164604"
+              },
+              {
+               "id": "1441133100",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441133100"
+              },
+              {
+               "id": "1441164495",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164495"
+              },
+              {
+               "id": "1582219768",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1582219768"
+              },
+              {
+               "id": "6790866923",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/6790866923"
+              },
+              {
+               "id": "1441164362",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164362"
+              },
+              {
+               "id": "1441165005",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441165005"
+              },
+              {
+               "id": "1441133389",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441133389"
+              },
+              {
+               "id": "1441164525",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164525"
+              },
+              {
+               "id": "1441132606",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441132606"
+              },
+              {
+               "id": "1441132965",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441132965"
+              },
+              {
+               "id": "1441133181",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441133181"
+              },
+              {
+               "id": "1436905161",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1436905161"
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       },
+       "meta": {
+        "formerIds": [
+         "401186260"
+        ]
+       }
+      },
+      {
+       "id": "1441164582",
+       "type": "songs",
+       "href": "/v1/catalog/us/songs/1441164582",
+       "attributes": {
+        "albumArtistName": "The Beatles",
+        "albumName": "Abbey Road (Remastered)",
+        "artistName": "The Beatles",
+        "artwork": {
+         "height": 3000,
+         "url": "https://is1-ssl.mzstatic.com/image/thumb/Music112/v4/df/db/61/dfdb615d-47f8-06e9-9533-b96daccc029f/18UMGIM31076.rgb.jpg/{w}x{h}bb.jpg",
+         "width": 3000
+        },
+        "composerName": "George Harrison",
+        "discNumber": 1,
+        "durationInMillis": 182293,
+        "isrc": "GBAYE0601691",
+        "name": "Something",
+        "playParams": {
+         "id": "1441164582",
+         "kind": "song"
+        },
+        "releaseDate": "1969-09-26",
+        "trackNumber": 2,
+        "url": "https://music.apple.com/us/album/something/1441164426?i=1441164582"
+       },
+       "relationships": {
+        "artists": {
+         "href": "/v1/catalog/us/songs/1441164582/artists",
+         "data": [
+          {
+           "id": "136975",
+           "type": "artists",
+           "href": "/v1/catalog/us/artists/136975",
+           "attributes": {
+            "name": "The Beatles"
+           },
+           "relationships": {
+            "albums": {
+             "href": "/v1/catalog/us/artists/136975/albums",
+             "next": "/v1/catalog/us/artists/136975/albums?offset=25",
+             "data": [
+              {
+               "id": "1474815798",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1474815798"
+              },
+              {
+               "id": "1441133180",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441133180"
+              },
+              {
+               "id": "1573250333",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1573250333"
+              },
+              {
+               "id": "1441164426",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164426"
+              },
+              {
+               "id": "1441164359",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164359"
+              },
+              {
+               "id": "1441163490",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441163490"
+              },
+              {
+               "id": "1642995371",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1642995371"
+              },
+              {
+               "id": "1441164524",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164524"
+              },
+              {
+               "id": "1440833098",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1440833098"
+              },
+              {
+               "id": "1441164416",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164416"
+              },
+              {
+               "id": "1441164670",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164670"
+              },
+              {
+               "id": "1441164816",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164816"
+              },
+              {
+               "id": "1441164604",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164604"
+              },
+              {
+               "id": "1441133100",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441133100"
+              },
+              {
+               "id": "1441164495",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164495"
+              },
+              {
+               "id": "1582219768",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1582219768"
+              },
+              {
+               "id": "6790866923",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/6790866923"
+              },
+              {
+               "id": "1441164362",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164362"
+              },
+              {
+               "id": "1441165005",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441165005"
+              },
+              {
+               "id": "1441133389",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441133389"
+              },
+              {
+               "id": "1441164525",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441164525"
+              },
+              {
+               "id": "1441132606",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441132606"
+              },
+              {
+               "id": "1441132965",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441132965"
+              },
+              {
+               "id": "1441133181",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1441133181"
+              },
+              {
+               "id": "1436905161",
+               "type": "albums",
+               "href": "/v1/catalog/us/albums/1436905161"
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       },
+       "meta": {
+        "formerIds": [
+         "401186387"
+        ]
+       }
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

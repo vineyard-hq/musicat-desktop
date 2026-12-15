@@ -46,7 +46,7 @@ use crate::shared::tracks::{
 use crate::shared::{cards, local, text, trouble};
 use albums::{AlbumField, AlbumSource};
 use artists::{ArtistField, ArtistSource};
-use playlists::{PlaylistField, PlaylistSource};
+use playlists::{Awaited, PlaylistField, PlaylistSource};
 
 impl From<LibraryTab> for Section {
     fn from(tab: LibraryTab) -> Self {
@@ -280,9 +280,47 @@ pub struct LibraryView {
     popovers: Popovers,
     sliders: [Sliders; 4],
     me: WeakEntity<Self>,
+    /// The playlists arriving from imports as the Playlists rows last counted them, so the rows
+    /// are read again only when one comes or goes, not on every song an import adds.
+    arriving: Vec<ItemId>,
+    /// The playlist arriving from an import whose tile was pressed before the library listed
+    /// it, opened as soon as the library does.
+    awaited: Option<ItemId>,
 }
 
 impl LibraryView {
+    /// Opens the playlist an arriving tile stands for, at once when the library lists it already
+    /// and otherwise as soon as it does.
+    fn await_playlist(&mut self, playlist: ItemId, cx: &mut Context<Self>) {
+        self.awaited = Some(playlist);
+        self.open_awaited(cx);
+    }
+
+    /// Opens the awaited playlist once the library lists it, and lets the wish go when no
+    /// import brings the playlist any longer.
+    fn open_awaited(&mut self, cx: &mut Context<Self>) {
+        let Some(playlist) = self.awaited.clone() else {
+            return;
+        };
+        let listed = self.library.read(cx).playlist(&playlist).is_some();
+        let arriving = Musicat::global(cx)
+            .imports
+            .read(cx)
+            .arriving(cx)
+            .iter()
+            .any(|arriving| arriving.playlist == playlist);
+        match Awaited::of(listed, arriving) {
+            Awaited::Wait => {}
+            Awaited::Forget => self.awaited = None,
+            Awaited::Open => {
+                self.awaited = None;
+                let opened = SharedString::from(playlist.text());
+                // the router may ask this page to redraw, so it moves after this update
+                cx.defer(move |cx| navigate(Destination::Playlist(opened), cx));
+            }
+        }
+    }
+
     /// Starts the page at the top when navigation returns to it.
     pub(crate) fn scroll_to_top(&self, cx: &mut Context<Self>) {
         for table in self.tables() {
@@ -373,6 +411,7 @@ impl LibraryView {
 
         cx.observe(&library, |this, _, cx| {
             this.rebuild(cx);
+            this.open_awaited(cx);
             cx.notify();
         })
         .detach();
@@ -405,6 +444,24 @@ impl LibraryView {
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         cx.observe(&Scan::global(cx), |_, _, cx| cx.notify())
             .detach();
+        cx.observe(&Musicat::global(cx).imports.clone(), |this, imports, cx| {
+            let arriving: Vec<ItemId> = imports
+                .read(cx)
+                .arriving(cx)
+                .into_iter()
+                .map(|arriving| arriving.playlist)
+                .collect();
+            if arriving != this.arriving {
+                this.arriving = arriving;
+                this.invalidate(
+                    Section::ALL.map(|section| section == Section::Playlists),
+                    cx,
+                );
+                this.open_awaited(cx);
+            }
+            cx.notify();
+        })
+        .detach();
 
         let current_playback = playback_status(&playback, cx);
         cx.observe(&playback, |this, playback, cx| {
@@ -522,6 +579,8 @@ impl LibraryView {
             popovers: Popovers::default(),
             sliders: Section::ALL.map(|_| Sliders::default()),
             me: me.downgrade(),
+            arriving: Vec::new(),
+            awaited: None,
         };
         view.restore(cx);
         view
@@ -718,7 +777,24 @@ impl LibraryView {
             ),
             None => Vacancy::new(i18n::lookup(self.section.vacancy(lead, shape), None))
                 .spoken("library-vacancy")
-                .icon(self.section.glyph(shape)),
+                .icon(self.section.glyph(shape))
+                // an empty Playlists page says where a playlist comes from, made or imported
+                .when(self.section == Section::Playlists, |vacancy| {
+                    vacancy.action(
+                        Button::new("library-create-playlist")
+                            .outline()
+                            .reachable()
+                            .icon("icons/plus.svg")
+                            .label(t!("library-create-or-import"))
+                            .on_click(move |_, window, cx| {
+                                let edit = Edit::Create {
+                                    addition: Addition::Tracks(Vec::new()),
+                                    shelf: lead,
+                                };
+                                PlaylistEditor::open(edit, window, cx);
+                            }),
+                    )
+                }),
         })
     }
 
@@ -1314,6 +1390,28 @@ impl LibraryView {
                     .into_any_element(),
             );
         }
+        if let Some(arriving) = self
+            .playlists
+            .read(cx)
+            .delegate()
+            .source()
+            .arriving_at(row, cx)
+        {
+            let id = SharedString::from(format!("library-arriving-{}", arriving.playlist));
+            let (me, awaited) = (self.me.clone(), arriving.playlist.clone());
+            return Some(
+                cards::arriving_playlist_card(id, &arriving, cx)
+                    .press(move |_, _, cx| {
+                        me.update(cx, |this, cx| this.await_playlist(awaited.clone(), cx))
+                            .ok();
+                    })
+                    .tile(card)
+                    .flat()
+                    .aria_position_in_set(display + 1)
+                    .aria_size_of_set(total)
+                    .into_any_element(),
+            );
+        }
         let playlist = self.playlists.read(cx).delegate().source().at(row, cx)?;
         let local = self.playlists.read(cx).delegate().source().marks_local(cx)
             && Shelf::of(&playlist.id).local();
@@ -1326,6 +1424,7 @@ impl LibraryView {
         Some(
             build(id, &playlist, &self.playback, cx)
                 .map(|card| cards::marked_local(card, local))
+                .map(|card| cards::importing_playlist(card, &playlist, cx))
                 .tile(card)
                 .flat()
                 .aria_position_in_set(display + 1)

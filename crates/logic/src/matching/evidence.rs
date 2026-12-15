@@ -4,11 +4,15 @@
 use std::time::Duration;
 
 use music::Version;
-use music::import::{Explicit, SourceRecording};
+use music::import::Explicit;
+#[cfg(any(test, feature = "bench"))]
+use music::import::SourceRecording;
 use music::version;
 
 use super::artists::{self, Agreement, Name};
-use super::catalog::{Candidate, Upload};
+#[cfg(any(test, feature = "bench"))]
+use super::catalog::Candidate;
+use super::catalog::Upload;
 use super::form::Form;
 use super::normalise::numbers;
 use super::policy::Policy;
@@ -141,7 +145,13 @@ pub struct Evidence {
     pub length: Length,
     /// The two lengths, when both are known.
     pub lengths: Option<(Duration, Duration)>,
+    /// Whether the source's length came from a catalog rather than the source, so it ranks but
+    /// proves nothing.
+    pub length_borrowed: bool,
     pub album: AlbumMatch,
+    /// Whether the source's album came from a catalog rather than the source, held like
+    /// [`Evidence::length_borrowed`].
+    pub album_borrowed: bool,
     pub explicit: ExplicitMatch,
     /// Whether the candidate is as explicit as the source prefers: explicit for an explicit
     /// source or one that does not say, clean for a clean source.
@@ -191,6 +201,12 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
         false => match artists::agree(&source.artists, &found.artists, &listed) {
             Agreement::Native => ArtistMatch::Equal,
             Agreement::Romanised => ArtistMatch::Romanised,
+            // another name a catalog knows the main artist by needs the proof a romanised one does
+            Agreement::None
+                if artists::agree(&source.aliases, &found.artists, &listed) != Agreement::None =>
+            {
+                ArtistMatch::Romanised
+            }
             Agreement::None => ArtistMatch::Differ,
         },
     };
@@ -198,8 +214,9 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
     let isrc = match (&source.isrc, &found.isrc) {
         (Some(one), Some(other)) if one == other => {
             let near = matches!(title, TitleMatch::Equal | TitleMatch::Near);
-            let short =
-                lengths.is_some_and(|(one, other)| one.abs_diff(other) <= policy.isrc_length);
+            // a length a catalog gave for the code may be another take's, so it vouches for nothing
+            let short = !source.catalog_length
+                && lengths.is_some_and(|(one, other)| one.abs_diff(other) <= policy.isrc_length);
             match near && short {
                 true => IsrcMatch::Equal,
                 false => IsrcMatch::Unchecked,
@@ -213,10 +230,16 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
         (Some(_), Some(_)) => YearMatch::Differ,
         _ => YearMatch::Unknown,
     };
+    // an album only a catalog gave may be another concert's or mix's, so it ranks and is
+    // searched for but never says two versions are one
+    let stated = match source.catalog_album {
+        true => AlbumMatch::Unknown,
+        false => album,
+    };
     Evidence {
         title,
         title_romanised,
-        versions: versions(source, found, album),
+        versions: versions(source, found, stated),
         qualifiers: match source.title.unread == found.title.unread {
             true => QualifierMatch::Equal,
             false => QualifierMatch::Differ,
@@ -226,7 +249,9 @@ pub(crate) fn gather(source: &Form, found: &Form, upload: Upload, policy: &Polic
         featured: featured(source, found),
         length,
         lengths,
+        length_borrowed: source.catalog_length,
         album,
+        album_borrowed: source.catalog_album,
         explicit: explicit(source.explicit, found.explicit),
         explicit_preferred: match source.explicit {
             Explicit::No => found.explicit == Explicit::No,
@@ -276,7 +301,8 @@ fn compare(one: &str, other: &str, policy: &Policy) -> TitleMatch {
 /// How the recording-changing versions compare. The same kinds agree when they are named in the
 /// same words, or come from the same album in words that do not conflict. Two live or session
 /// recordings on two different albums are told apart by the album, venue and date included,
-/// since each names its own concert.
+/// since each names its own concert. `album` is how the albums compare where the source stated
+/// its own, and unknown where only a catalog gave it.
 fn versions(source: &Form, found: &Form, album: AlbumMatch) -> VersionMatch {
     if source.versions() != found.versions() {
         return VersionMatch::Differ;
@@ -306,12 +332,13 @@ fn conflict(one: &Form, other: &Form) -> bool {
 }
 
 /// Whether `more` holds every word of `fewer`, and each word it adds is in the album of the side
-/// that said `fewer`, `form`.
+/// that said `fewer`, `form`. An album only a catalog gave says nothing here.
 fn says_more(more: &[String], fewer: &[String], form: &Form) -> bool {
     let album: Vec<&str> = form
         .concert
         .iter()
         .chain(&form.album)
+        .filter(|_| !form.catalog_album)
         .flat_map(|key| key.split(' '))
         .collect();
     fewer.iter().all(|word| more.contains(word))
@@ -367,8 +394,19 @@ pub(crate) fn featured(source: &Form, found: &Form) -> Featured {
         artists::reunite(&source_all, &found_all),
         artists::reunite(&found_all, &source_all),
     );
-    let source_extra = lacking(&source_all, &found_all);
-    let found_extra = lacking(&found_all, &source_all);
+    // the main artist credited under another name a catalog knows it by is no extra artist
+    let aliased = source
+        .aliases
+        .iter()
+        .any(|(_, alias)| artists::covered(alias, &found_all, &listed));
+    let main = source.artists.first().map(|(_, name)| name);
+    let source_extra: Vec<Name> = lacking(&source_all, &found_all)
+        .into_iter()
+        .filter(|name| !(aliased && main.is_some_and(|main| main.same(name))))
+        .collect();
+    let source_named: Vec<(String, Name)> =
+        source_all.iter().chain(&source.aliases).cloned().collect();
+    let found_extra = lacking(&found_all, &source_named);
     let guest = |name: &Name, guests: &[(String, Name)]| {
         guests.iter().any(|(_, guest)| name.joins(guest, &listed))
     };

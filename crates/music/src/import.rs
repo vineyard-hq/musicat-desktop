@@ -4,8 +4,11 @@
 //! A recording here cannot be played. It is what the matcher looks for in a playable catalog,
 //! unless the source is one Musicat already plays, when `native` names the playable song.
 
+pub mod enrich;
 mod isrc;
 mod key;
+pub mod links;
+pub mod plan;
 mod source;
 
 use std::time::Duration;
@@ -16,7 +19,7 @@ use crate::{SOUNDCLOUD, TrackId, YOUTUBE};
 
 pub use isrc::Isrc;
 pub use key::SourceKey;
-pub use source::{Preview, Recognised, RetrieveError, Source};
+pub use source::{Details, FileOnly, Preview, Readers, Recognised, RetrieveError, Source};
 
 /// Where an imported list comes from: a service, or a kind of file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -42,6 +45,26 @@ pub enum SourceKind {
     #[serde(rename = "m3u")]
     M3u,
 }
+
+/// An import write that saw Stop before sending anything more, so what it was asked to change
+/// stays as it was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped;
+
+impl Stopped {
+    /// Whether `error` is, or was caused by, a write that stopped before sending.
+    pub fn of(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some()
+    }
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the import was stopped before the write went out")
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 /// What kind of list a source names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -157,9 +180,11 @@ pub struct Retrieved {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Completeness {
     Whole,
+    /// Read only in part. `expected` is what the source stated, or `None` when it stated nothing
+    /// and the read stopped before the end.
     Partial {
         read: u32,
-        expected: u32,
+        expected: Option<u32>,
         why: Shortfall,
     },
     /// Nothing states the list's length, as with a file.
@@ -175,8 +200,12 @@ pub enum Shortfall {
     PageFailed,
     /// A page came back in a shape the reader does not know.
     Changed,
-    /// Some rows of a file could not be read.
+    /// Some rows of a file could not be read. Imports recorded before [`Shortfall::Rows`] say
+    /// this.
     Unreadable,
+    /// Some rows of a file could not be brought in: `unreadable` rows could not be read, and
+    /// `local` ones point to a file on the computer. Every other row was read.
+    Rows { unreadable: u32, local: u32 },
 }
 
 impl SourceKind {
@@ -215,6 +244,11 @@ impl SourceKind {
     /// Whether the kind is a file rather than a service.
     pub fn is_file(self) -> bool {
         matches!(self, Self::Csv | Self::M3u)
+    }
+
+    /// Whether Musicat plays this service itself, so its lists come in without a search.
+    pub fn is_played(self) -> bool {
+        matches!(self, Self::YouTubeMusic | Self::YouTube | Self::SoundCloud)
     }
 
     /// The playable song this service's own `id` names, when Musicat plays this service itself

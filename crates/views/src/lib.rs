@@ -27,4 +27,8 @@ use screens::song::SongView;
 use screens::user::UserView;
 pub use screens::welcome::WelcomeView;
 use shared::adaptive::Adaptive;
+pub use shared::import::{
+    Candidate, CandidateLine, Doubt, EntryId, FindAnother, ImportReview, ReviewEntry,
+    ReviewHandlers, ReviewRow, Search, Song, SongLine,
+};
 use shells::fullscreen::FullscreenView;

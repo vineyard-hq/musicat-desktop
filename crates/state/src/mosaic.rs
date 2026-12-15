@@ -69,6 +69,13 @@ impl Cache {
         mosaic.is_none_or(|name| name.to_str().is_some_and(|name| self.holds(name)))
     }
 
+    /// Whether `cover` is a mosaic painted here rather than a picture of the playlist's own.
+    pub(crate) fn painted(&self, cover: &str) -> bool {
+        cover
+            .strip_prefix("file://")
+            .is_some_and(|path| Path::new(path).starts_with(&self.folder))
+    }
+
     fn holds(&self, name: &str) -> bool {
         match &self.names {
             Some(names) => names.contains(name),
@@ -373,6 +380,19 @@ fn forget_older(kept: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_mosaic_painted_here_counts_as_painted() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache {
+            folder: folder.path().to_path_buf(),
+            names: Some(HashSet::new()),
+        };
+        assert!(cache.painted(&located(&folder.path().join(name("playlist", 4)))));
+        assert!(!cache.painted("https://covers.example/playlist.jpg"));
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert!(!cache.painted(&located(&elsewhere.path().join("own.png"))));
+    }
 
     /// A mosaic deleted within the tick its folder was listed in leaves the folder's time as it
     /// was, and is still not found on the next look.

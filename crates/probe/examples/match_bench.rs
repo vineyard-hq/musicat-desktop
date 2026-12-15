@@ -30,6 +30,12 @@
 //! MODE=trim RAW=answers.raw.jsonl cargo run -p probe --example match_bench
 //! ```
 //!
+//! `MODE=file FILE=<csv>` reads a playlist file with the import's own reader and matches its rows
+//! live as an import does, the second look through Deezer and MusicBrainz included, printing
+//! every candidate with its evidence and the verdict. `ROWS` (data rows from 1, comma-separated)
+//! picks rows, `QUIET=1` prints only each row's verdict, and `MAX` caps the YouTube Music and
+//! SoundCloud requests: the run stops before it would send more.
+//!
 //! Other switches: `DATA` (the benchmark folder, `crates/logic/src/matching/tests`), `ANSWERS`
 //! (the answers file, `answers.jsonl` in `DATA`), `ONLY` (one entry key), `LIMIT` (the first n
 //! entries), `ALBUM_HITS` (album track lists per album search, 3), `SOUNDCLOUD=0` to leave it out.
@@ -77,6 +83,11 @@ struct Live {
     gap: Duration,
     youtube_sent: AtomicU32,
     soundcloud_sent: AtomicU32,
+    /// The recordings being matched, whose titles decide which album rows are swapped when no
+    /// entry of the dataset asks for the album.
+    current: std::sync::Mutex<Vec<SourceRecording>>,
+    /// The most requests the run may send, when capped.
+    cap: Option<u32>,
 }
 
 /// The live catalogs as the matcher sees them, counting what it asks.
@@ -114,6 +125,8 @@ async fn main() -> Result<()> {
         gap: Duration::from_secs_f64(1.0 / rate),
         youtube_sent: AtomicU32::new(0),
         soundcloud_sent: AtomicU32::new(0),
+        current: std::sync::Mutex::new(Vec::new()),
+        cap: number("MAX"),
     };
     if std::env::var("MODE").as_deref() == Ok("trim") {
         let raw = std::env::var("RAW").context("MODE=trim needs RAW, the answers to trim")?;
@@ -122,6 +135,7 @@ async fn main() -> Result<()> {
     let started = Instant::now();
     match std::env::var("MODE").as_deref() {
         Ok("measure") => measure(&live, entries).await?,
+        Ok("file") => file(&live).await?,
         Ok("albums") => {
             *live.askers.lock().unwrap() = album_askers(&entries, &answers)?;
             albums(&live, &answers).await?
@@ -293,7 +307,7 @@ async fn measure(live: &Live, mut entries: Vec<Entry>) -> Result<()> {
         live,
         asked: AtomicU32::new(0),
     };
-    let mut import = Import::new(&catalog, Memory::default(), Policy::default());
+    let import = Import::new(&catalog, Memory::default(), Policy::default());
     let started = Instant::now();
     let mut counts = Vec::new();
     let mut outcomes = [0usize; 4];
@@ -402,6 +416,11 @@ impl Live {
         let mut refused = 0;
         loop {
             self.wait().await;
+            let sent = self.youtube_sent.load(Ordering::Relaxed)
+                + self.soundcloud_sent.load(Ordering::Relaxed);
+            if self.cap.is_some_and(|cap| sent >= cap) {
+                bail!("the cap of {sent} requests is reached");
+            }
             match self.send(request).await {
                 Ok(recorded) => return Ok(recorded),
                 Err(why) => {
@@ -479,8 +498,17 @@ impl Live {
                 self.youtube_sent.fetch_add(1, Ordering::Relaxed);
                 let detail = self.youtube.album(&query).await?;
                 let name = detail.album.title.clone();
-                let askers = self.askers.lock().unwrap().get(&query).cloned();
-                let everything = self.askers.lock().unwrap().is_empty();
+                let askers = self
+                    .askers
+                    .lock()
+                    .unwrap()
+                    .get(&query)
+                    .cloned()
+                    .or_else(|| {
+                        let current = self.current.lock().unwrap().clone();
+                        (!current.is_empty()).then_some(current)
+                    });
+                let everything = self.askers.lock().unwrap().is_empty() && askers.is_none();
                 let loose = loose();
                 for track in detail.tracks {
                     // the production read path: each video swapped for the song it matches,
@@ -581,6 +609,198 @@ impl Measured<'_> {
     /// The answer as the production catalog reads it today, every video a fan upload.
     async fn candidates(&self, request: Request) -> Result<Vec<Candidate>, Lookup> {
         Ok(self.answer(request).await?.candidates(false))
+    }
+}
+
+/// Matches the rows of the file `FILE` live, one at a time in their order as an import's
+/// decisions are, with a second look through the enrichment catalogs for a row the list alone
+/// left undecided, and prints what each request found and what was decided.
+async fn file(live: &Live) -> Result<()> {
+    let path = std::env::var("FILE").context("MODE=file needs FILE, the playlist file")?;
+    let bytes = fs::read(&path).with_context(|| format!("cannot read {path}"))?;
+    let sheet = logic::import::csv::read(&bytes).map_err(|why| anyhow::anyhow!("{why}"))?;
+    let rows: Option<Vec<usize>> = std::env::var("ROWS").ok().map(|rows| {
+        rows.split(',')
+            .filter_map(|row| row.trim().parse().ok())
+            .collect()
+    });
+    let quiet = std::env::var("QUIET").as_deref() == Ok("1");
+    let client = reqwest::Client::builder()
+        .build()
+        .context("cannot build a client")?;
+    let enrichers = import_sources::all(client).enrichers;
+    let catalog = Shown {
+        measured: Measured {
+            live,
+            asked: AtomicU32::new(0),
+        },
+        seen: std::sync::Mutex::new(Vec::new()),
+    };
+    let policy = Policy::default();
+    let import = Import::new(&catalog, Memory::default(), policy.clone());
+    let mut enriched_calls = 0;
+    println!(
+        "{} rows read, {} unreadable",
+        sheet.entries.len(),
+        sheet.unreadable.len()
+    );
+    for source in &sheet.entries {
+        let row = source.position as usize + 1;
+        if rows.as_ref().is_some_and(|rows| !rows.contains(&row)) {
+            continue;
+        }
+        *live.current.lock().unwrap() = vec![source.clone()];
+        catalog.seen.lock().unwrap().clear();
+        let artists: Vec<&str> = source
+            .artists
+            .iter()
+            .map(|credit| credit.name.as_str())
+            .collect();
+        let matched = import.recording(source).await;
+        let mut verdict = matched.verdict.clone();
+        let mut looked = false;
+        if let Verdict::Decided(outcome) = &matched.verdict
+            && outcome.wants_evidence()
+            && !enrichers.is_empty()
+        {
+            looked = true;
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let mut known = music::import::enrich::Enriched::new(source);
+            let mut learned = false;
+            for enricher in &enrichers {
+                enriched_calls += 1;
+                match enricher.enrich(source, outcome.wants_names(), &stop).await {
+                    Ok(enrichment) => {
+                        if !quiet {
+                            println!("    {} said {enrichment:?}", enricher.catalog().key());
+                        }
+                        known.fold(&enrichment);
+                        learned = true;
+                    }
+                    Err(why) => {
+                        if !quiet {
+                            println!("    {} said nothing: {why}", enricher.catalog().key());
+                        }
+                    }
+                }
+            }
+            if learned {
+                let again = import.again(source, &known).await;
+                let sure = matches!(&again.verdict, Verdict::Decided(outcome) if matches!(**outcome, Outcome::Confident { .. }));
+                let nothing = matches!(&verdict, Verdict::Decided(outcome) if matches!(**outcome, Outcome::NoMatch { .. }));
+                if sure || nothing {
+                    verdict = again.verdict;
+                }
+            }
+        }
+        let (kind, pick) = match &verdict {
+            Verdict::Decided(outcome) => match &**outcome {
+                Outcome::Confident { pick } => ("CONFIDENT", Some(pick)),
+                Outcome::Ambiguous { best, .. } => ("review", Some(best)),
+                Outcome::NoMatch { .. } => ("no match", None),
+            },
+            Verdict::Deferred(_) => ("deferred", None),
+        };
+        println!(
+            "row {row:>3} {:?} by {:?} [{}] -> {kind}{}: {}",
+            source.title,
+            artists.join(", "),
+            source.album.as_deref().unwrap_or(""),
+            match looked {
+                true => " after a second look",
+                false => "",
+            },
+            pick.map_or(String::new(), |pick| format!(
+                "{:?} by {:?} [{}] {:?} {:?}",
+                pick.track.name,
+                pick.track.artists.to_string(),
+                pick.track.album,
+                pick.track.id.as_ref().and_then(TrackId::provider),
+                pick.upload
+            ))
+        );
+        if let Verdict::Decided(outcome) = &verdict
+            && let Outcome::Ambiguous { doubts, .. } = &**outcome
+        {
+            println!("    doubts {doubts:?}");
+        }
+        if quiet {
+            continue;
+        }
+        let seen = catalog.seen.lock().unwrap().clone();
+        for (request, candidates) in seen {
+            println!("  {request:?}");
+            for candidate in candidates {
+                let evidence = observe(source, &candidate, &policy);
+                println!(
+                    "    {:?} by {:?} ({} artist refs) [{}] {}s {:?}: title {:?} primary {:?} \
+                     account {} featured {:?} length {:?} album {:?} versions {:?} imitation {} \
+                     upload {:?}",
+                    candidate.track.name,
+                    candidate.track.artists.to_string(),
+                    candidate.track.artist_refs.len(),
+                    candidate.track.album,
+                    candidate.track.duration.as_secs(),
+                    candidate.track.id.as_ref().and_then(TrackId::provider),
+                    evidence.title,
+                    evidence.primary,
+                    evidence.account,
+                    evidence.featured,
+                    evidence.length,
+                    evidence.album,
+                    evidence.versions,
+                    evidence.imitation,
+                    evidence.upload,
+                );
+            }
+        }
+    }
+    eprintln!("enrichment catalogs asked {enriched_calls} times");
+    Ok(())
+}
+
+/// The live catalog as [`Measured`] reads it, keeping what each request found for printing.
+struct Shown<'a> {
+    measured: Measured<'a>,
+    seen: std::sync::Mutex<Vec<(Request, Vec<Candidate>)>>,
+}
+
+impl Shown<'_> {
+    async fn shown(&self, request: Request) -> Result<Vec<Candidate>, Lookup> {
+        let found = self.measured.candidates(request.clone()).await?;
+        self.seen.lock().unwrap().push((request, found.clone()));
+        Ok(found)
+    }
+}
+
+#[async_trait]
+impl Catalog for Shown<'_> {
+    fn has_soundcloud(&self) -> bool {
+        self.measured.has_soundcloud()
+    }
+
+    async fn songs(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+        self.shown(Request::Songs(query.to_owned())).await
+    }
+
+    async fn videos(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+        self.shown(Request::Videos(query.to_owned())).await
+    }
+
+    async fn albums(&self, query: &str) -> Result<Vec<Album>, Lookup> {
+        self.measured.albums(query).await
+    }
+
+    async fn album_tracks(&self, album: &ItemId) -> Result<Vec<Candidate>, Lookup> {
+        self.shown(Request::AlbumTracks(album.clone())).await
+    }
+
+    async fn soundcloud(&self, query: &str) -> Result<Vec<Candidate>, Lookup> {
+        self.shown(Request::SoundCloud(query.to_owned())).await
+    }
+
+    async fn tracks(&self, _ids: &[TrackId]) -> Result<Vec<Track>, Lookup> {
+        Err(Lookup::Failed)
     }
 }
 

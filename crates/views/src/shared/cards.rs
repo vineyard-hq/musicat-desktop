@@ -2,14 +2,15 @@ use gpui::prelude::*;
 use gpui::{App, ElementId, Entity, FontWeight, SharedString, div};
 use i18n::t;
 use music::{
-    Album, ArtistRef, Genre, GenreItem, ItemId, Playlist, ReleaseType, SavedArtist, Track, TrackId,
+    Album, ArtistRef, Genre, GenreItem, Playlist, ReleaseType, SavedArtist, Track, TrackId,
 };
 use router::{Destination, navigate};
-use state::{Folder, Musicat, Origin, Peek, Playback};
+use state::{Folder, ImportArriving, Musicat, Origin, Peek, Playback};
 use ui::{ActiveTheme as _, Card, InlineLinks, Pin, PinKind, Pinnable, Text, Theme};
 
 use crate::shared::ahead::CardAhead as _;
 use crate::shared::artist_links::ArtistLinks as _;
+use crate::shared::import::ImportLine;
 use crate::shared::menus::{CardMenu, Item};
 use crate::shared::pins::Pinned as _;
 
@@ -88,12 +89,7 @@ pub(crate) fn playlist_card(
 
     Card::new(id, SharedString::from(playlist.name.clone()))
         .aria_description(SharedString::from(playlist.owner.clone()))
-        .cover(
-            playlist
-                .cover
-                .clone()
-                .or_else(|| library_cover(&playlist.id, cx)),
-        )
+        .cover(playlist_cover(playlist, cx))
         .weight(FontWeight::SEMIBOLD)
         .underline()
         .meta(ui::ClippedText::new("meta", playlist.owner.clone()))
@@ -105,6 +101,44 @@ pub(crate) fn playlist_card(
             playback.clone(),
         ))
         .when_some(pin, Pinnable::pin)
+}
+
+/// A playlist an import is filling that the library does not list yet: its name and cover from
+/// the import's card, and how far the import has got where the owner would stand. It plays
+/// nothing until the playlist itself takes its place, and the caller gives it a `press` that
+/// opens the playlist once it exists.
+pub(crate) fn arriving_playlist_card(
+    id: impl Into<ElementId>,
+    arriving: &ImportArriving,
+    cx: &App,
+) -> Card {
+    let spoken = ImportLine::spoken(&arriving.playlist, Some(arriving.progress), cx);
+    Card::new(id, SharedString::from(arriving.name.clone()))
+        .aria_description(spoken_caption([
+            t!("kind-playlist"),
+            spoken.unwrap_or_default(),
+        ]))
+        // the same stand-in as any other playlist without a cover, so the tile keeps it on
+        .cover(arriving.artwork.clone())
+        .weight(FontWeight::SEMIBOLD)
+        .bare_meta(
+            ImportLine::new(arriving.playlist.clone())
+                .at(arriving.progress)
+                .compact(),
+        )
+}
+
+/// `card` of `playlist` saying how far the import filling it has got, on the tile where its
+/// owner stands and to a screen reader after the owner, while an import does.
+pub(crate) fn importing_playlist(card: Card, playlist: &Playlist, cx: &App) -> Card {
+    let Some(spoken) = ImportLine::spoken(&playlist.id, None, cx) else {
+        return card;
+    };
+    card.aria_description(spoken_caption([
+        SharedString::from(playlist.owner.clone()),
+        spoken,
+    ]))
+    .bare_meta(ImportLine::new(playlist.id.clone()).compact())
 }
 
 /// A folder among the playlists it sits with. It wears the cover of a playlist inside it under
@@ -158,13 +192,29 @@ pub(crate) fn holding(folder: &Folder) -> SharedString {
 
 /// The cover the library has for one of the listener's playlists, such as the mosaic it painted
 /// for one with no picture of its own, which a shelf on Home lists without any.
-fn library_cover(id: &ItemId, cx: &App) -> Option<String> {
-    Musicat::global(cx)
-        .library
-        .read(cx)
-        .playlist(id)?
+/// The cover a playlist's tile or row shows: its own, else the one the library has for it now,
+/// else, for a playlist an import made, the cover the import's card showed, so a new playlist
+/// keeps that cover until its own is ready.
+pub(crate) fn playlist_cover(playlist: &Playlist, cx: &App) -> Option<String> {
+    let musicat = Musicat::global(cx);
+    playlist
         .cover
         .clone()
+        .or_else(|| {
+            musicat
+                .library
+                .read(cx)
+                .playlist(&playlist.id)?
+                .cover
+                .clone()
+        })
+        .or_else(|| {
+            musicat
+                .imports
+                .read(cx)
+                .cover(&playlist.id)
+                .map(str::to_owned)
+        })
 }
 
 /// The card of a track with nothing wired to play it: name, cover, explicit mark, pin and the

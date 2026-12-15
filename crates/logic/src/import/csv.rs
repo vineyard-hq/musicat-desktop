@@ -79,7 +79,7 @@ impl Sheet {
             0 => Completeness::Unknown,
             missing => Completeness::Partial {
                 read: count(self.entries.len()),
-                expected: count(self.entries.len() + missing),
+                expected: Some(count(self.entries.len() + missing)),
                 why: Shortfall::Unreadable,
             },
         }
@@ -515,7 +515,7 @@ mod tests {
             sheet.completeness(),
             Completeness::Partial {
                 read: 2,
-                expected: 4,
+                expected: Some(4),
                 why: Shortfall::Unreadable
             }
         );
@@ -533,7 +533,7 @@ mod tests {
             sheet.completeness(),
             Completeness::Partial {
                 read: 500,
-                expected: 501,
+                expected: Some(501),
                 why: Shortfall::Unreadable
             }
         );

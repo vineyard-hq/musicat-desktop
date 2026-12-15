@@ -6,6 +6,7 @@
 
 mod comments;
 mod links;
+mod uploads;
 mod wire;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -236,6 +237,10 @@ impl GuestCatalog for Client {
 
     async fn playlist(&self, id: &str) -> Result<PlaylistDetail> {
         playlist(self, id).await
+    }
+
+    async fn whole_playlist(&self, id: &str) -> Result<PlaylistDetail> {
+        whole_playlist(self, id).await
     }
 
     async fn related(&self, id: &str) -> Result<Vec<Track>> {
@@ -650,6 +655,66 @@ async fn playlist(transport: &(impl Transport + ?Sized), id: &str) -> Result<Pla
     }
 }
 
+/// A set or likes list read whole for an import: every row in its place, an unplayable one
+/// kept with `playable` false, and the length the service states rather than the rows that
+/// play.
+async fn whole_playlist(transport: &(impl Transport + ?Sized), id: &str) -> Result<PlaylistDetail> {
+    match parse_playlist_id(id)? {
+        PlaylistTarget::Likes(user_id) => {
+            let user_path = format!("/users/{user_id}");
+            let (user, tracks) = futures::try_join!(
+                fetch::<WireUser>(transport, &user_path, &[]),
+                user_rows(transport, user_id, Feed::Likes, Rows::Every),
+            )?;
+            if user.numeric_id() != Some(user_id) || user.display_name().is_none() {
+                bail!("SoundCloud user was not found");
+            }
+            let cover = tracks
+                .iter()
+                .find_map(|track| track.cover.as_deref().map(str::to_owned));
+            let stated = user
+                .likes_count
+                .unwrap_or(tracks.len() as u64)
+                .min(u64::from(u32::MAX)) as u32;
+            let playlist = user
+                .to_likes_playlist(Some(user_id), cover, stated, None)
+                .context("SoundCloud user was not found")?;
+            Ok(PlaylistDetail {
+                playlist,
+                tracks,
+                continuation: None,
+            })
+        }
+        PlaylistTarget::Set(playlist_id) => {
+            let (set, set_tracks) =
+                load_set_rows(transport, playlist_id, "playlist", Rows::Every).await?;
+            let mut tracks: Vec<Track> = set_tracks.into_iter().map(|entry| entry.track).collect();
+            let fallback_cover = tracks.iter().find_map(|track| track.cover.as_deref());
+            let mut playlist = set
+                .to_playlist(Some(playlist_id), fallback_cover)
+                .context("SoundCloud playlist was not found")?;
+            playlist.track_count = set
+                .track_count
+                .unwrap_or_else(|| tracks.len().min(u32::MAX as usize) as u32);
+            share_text(&mut tracks);
+            Ok(PlaylistDetail {
+                playlist,
+                tracks,
+                continuation: None,
+            })
+        }
+    }
+}
+
+/// Which rows of a list a read keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    /// Only the ones that play, as a page shows them.
+    Playable,
+    /// Every one in its place, for an import that reports what it could not bring over.
+    Every,
+}
+
 #[derive(Clone, Copy)]
 enum Feed {
     Uploads,
@@ -664,6 +729,16 @@ async fn user_tracks(
     user_id: u64,
     feed: Feed,
 ) -> Result<Vec<Track>> {
+    user_rows(transport, user_id, feed, Rows::Playable).await
+}
+
+/// [`user_tracks`], keeping the rows `rows` asks for.
+async fn user_rows(
+    transport: &(impl Transport + ?Sized),
+    user_id: u64,
+    feed: Feed,
+    rows: Rows,
+) -> Result<Vec<Track>> {
     let path = match feed {
         Feed::Uploads => format!("/users/{user_id}/tracks"),
         Feed::Likes => format!("/users/{user_id}/track_likes"),
@@ -675,7 +750,8 @@ async fn user_tracks(
     )
     .await?;
     let mut entries = Vec::new();
-    let mut pending: HashMap<u64, (usize, Option<i64>)> = HashMap::new();
+    // a stub waiting for its full row, with the row an import keeps should none come
+    let mut pending: HashMap<u64, (usize, Option<i64>, Option<Track>)> = HashMap::new();
     let mut pending_order = Vec::new();
     let mut seen = HashSet::new();
     let mut cursors = HashSet::new();
@@ -686,7 +762,12 @@ async fn user_tracks(
                 Feed::Uploads => (serde_json::from_value::<WireTrack>(item)?, None),
                 Feed::Likes => {
                     let entry = serde_json::from_value::<WireLikeEntry>(item)?;
-                    let Some(track) = entry.track else { continue };
+                    let Some(track) = entry.track else {
+                        if rows == Rows::Every {
+                            entries.push(Some(Track::default()));
+                        }
+                        continue;
+                    };
                     (
                         track,
                         entry.created_at.as_deref().and_then(calendar::seconds),
@@ -694,13 +775,18 @@ async fn user_tracks(
                 }
             };
             if !wire.may_be_playable_metadata() {
+                // a feed lists each track once, so one met again on a later page is the same row,
+                // whether it plays or not; a row with no id stays a place of its own
+                if rows == Rows::Every && wire.numeric_id().is_none_or(|id| seen.insert(id)) {
+                    entries.push(Some(wire.unplayable()));
+                }
                 continue;
             }
             let id = validated_track_id(&wire)?;
             if let Some(mut track) = wire.to_track() {
                 let target = pending
                     .remove(&id)
-                    .map(|(index, original_added_at)| (Some(index), original_added_at))
+                    .map(|(index, original_added_at, _)| (Some(index), original_added_at))
                     .or_else(|| seen.insert(id).then_some((None, added_at)));
                 if let Some((slot, slot_added_at)) = target {
                     remember_track(transport, &wire);
@@ -710,12 +796,17 @@ async fn user_tracks(
                         None => entries.push(Some(track)),
                     }
                 }
+            } else if rows == Rows::Every && !wire.needs_hydration() {
+                if seen.insert(id) {
+                    entries.push(Some(wire.unplayable()));
+                }
             } else if wire.needs_hydration() && seen.insert(id) {
                 anyhow::ensure!(
                     pending.len() < MAX_HYDRATION_IDS,
                     "too many soundcloud tracks to hydrate"
                 );
-                pending.insert(id, (entries.len(), added_at));
+                let stub = (rows == Rows::Every).then(|| wire.unplayable());
+                pending.insert(id, (entries.len(), added_at, stub));
                 pending_order.push(id);
                 entries.push(None);
             }
@@ -736,16 +827,20 @@ async fn user_tracks(
         .collect();
     let hydrated = hydrate_track_ids(transport, &pending_ids).await?;
     for id in pending_ids {
-        let Some((index, added_at)) = pending.remove(&id) else {
+        let Some((index, added_at, stub)) = pending.remove(&id) else {
             continue;
         };
+        // a row its lookup confirms gone keeps its place for an import, as a set's does
         let Some(wire) = hydrated.get(&id) else {
+            entries[index] = stub;
             continue;
         };
         if let Some(mut track) = wire.to_track() {
             remember_track(transport, wire);
             track.added_at = added_at;
             entries[index] = Some(track);
+        } else if rows == Rows::Every {
+            entries[index] = Some(wire.unplayable());
         }
     }
     let mut tracks: Vec<_> = entries.into_iter().flatten().collect();
@@ -823,6 +918,16 @@ async fn load_set(
     set_id: u64,
     kind: &str,
 ) -> Result<(WireSet, Vec<SetTrack>)> {
+    load_set_rows(transport, set_id, kind, Rows::Playable).await
+}
+
+/// [`load_set`], keeping the rows `rows` asks for.
+async fn load_set_rows(
+    transport: &(impl Transport + ?Sized),
+    set_id: u64,
+    kind: &str,
+    rows: Rows,
+) -> Result<(WireSet, Vec<SetTrack>)> {
     let path = format!("/playlists/{set_id}");
     let set: WireSet = fetch(transport, &path, &[("representation", "full")])
         .await
@@ -859,6 +964,9 @@ async fn load_set(
                 && let Some(track) = wire.to_track()
             {
                 remember_track(transport, wire);
+                tracks.push(SetTrack { position, track });
+            } else if rows == Rows::Every {
+                let track = source.unwrap_or(entry).unplayable();
                 tracks.push(SetTrack { position, track });
             }
         }
@@ -1784,6 +1892,43 @@ mod tests {
         assert_eq!(uploads[50].name, "Last");
         let likes = user_tracks(&transport, 183, Feed::Likes).await.unwrap();
         assert_eq!(likes[0].name, "Older");
+    }
+
+    #[tokio::test]
+    async fn a_like_gone_on_lookup_keeps_its_place_in_an_import_read() {
+        let transport = StubTransport::new(|path, _| match path {
+            "/users/183" => Ok(json!({ "id": 183, "username": "Forss" })),
+            "/users/183/track_likes" => Ok(json!({
+                "collection": [
+                    {"track": clear_track(100, "First", 10, "Artist")},
+                    {"track": { "id": 101, "kind": "track", "policy": "ALLOW" }},
+                    {"track": clear_track(102, "Last", 10, "Artist")}
+                ]
+            })),
+            "/tracks" => Ok(json!([])),
+            "/tracks/101" => Err(crate::MissingResource.into()),
+            other => Err(anyhow!("unexpected path: {other}")),
+        });
+        let detail = whole_playlist(&transport, "likes:183").await.unwrap();
+        // with no stated length, the gone row still counts, so the read is not taken as whole
+        // with a song short
+        assert_eq!(detail.playlist.track_count, 3);
+        let rows: Vec<(Option<TrackId>, bool)> = detail
+            .tracks
+            .iter()
+            .map(|track| (track.id.clone(), track.playable))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some(TrackId::outside(music::SOUNDCLOUD, "100")), true),
+                (Some(TrackId::outside(music::SOUNDCLOUD, "101")), false),
+                (Some(TrackId::outside(music::SOUNDCLOUD, "102")), true),
+            ]
+        );
+        // the listener's own view of the likes still leaves it out
+        let playable = user_tracks(&transport, 183, Feed::Likes).await.unwrap();
+        assert_eq!(playable.len(), 2);
     }
 
     #[tokio::test]

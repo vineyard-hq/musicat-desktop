@@ -1,0 +1,149 @@
+{
+ "data": {
+  "albumUnion": {
+   "__typename": "Album",
+   "copyright": {
+    "items": [
+     {
+      "text": "© 2015 Apple Corps Ltd",
+      "type": "C"
+     },
+     {
+      "text": "℗ 2015 Calderstone Productions Limited (a division of Universal Music Group)",
+      "type": "P"
+     }
+    ]
+   },
+   "coverArt": {
+    "sources": [
+     {
+      "height": 300,
+      "url": "https://i.scdn.co/image/ab67616d00001e02dc30583ba717007b00cceb25",
+      "width": 300
+     },
+     {
+      "height": 64,
+      "url": "https://i.scdn.co/image/ab67616d00004851dc30583ba717007b00cceb25",
+      "width": 64
+     },
+     {
+      "height": 640,
+      "url": "https://i.scdn.co/image/ab67616d0000b273dc30583ba717007b00cceb25",
+      "width": 640
+     }
+    ]
+   },
+   "date": {
+    "day": 26,
+    "month": 9,
+    "year": 1969
+   },
+   "id": "0ETFjACtuP2ADo6LFhL6HN",
+   "isPreRelease": false,
+   "name": "Abbey Road (Remastered 2009)",
+   "preReleaseEndDateTime": null,
+   "type": "ALBUM",
+   "uri": "spotify:album:0ETFjACtuP2ADo6LFhL6HN",
+   "tracksV2": {
+    "items": [
+     {
+      "track": {
+       "__typename": "Track",
+       "artists": {
+        "items": [
+         {
+          "profile": {
+           "name": "The Beatles"
+          },
+          "uri": "spotify:artist:3WrFJ7ztbogyGnTHbHJFl2"
+         }
+        ]
+       },
+       "contentRatingV2": null,
+       "discNumber": 1,
+       "duration": {
+        "totalMilliseconds": 259946
+       },
+       "id": "2EqlS6tkEnglzr7tkKAAYD",
+       "name": "Come Together - Remastered 2009",
+       "playability": {
+        "playable": true
+       },
+       "trackNumber": 1,
+       "uri": "spotify:track:2EqlS6tkEnglzr7tkKAAYD"
+      }
+     },
+     {
+      "track": {
+       "__typename": "Track",
+       "artists": {
+        "items": [
+         {
+          "profile": {
+           "name": "The Beatles"
+          },
+          "uri": "spotify:artist:3WrFJ7ztbogyGnTHbHJFl2"
+         }
+        ]
+       },
+       "contentRatingV2": null,
+       "discNumber": 1,
+       "duration": {
+        "totalMilliseconds": 182293
+       },
+       "id": "0pNeVovbiZHkulpGeOx1Gj",
+       "name": "Something - Remastered 2009",
+       "playability": {
+        "playable": true
+       },
+       "trackNumber": 2,
+       "uri": "spotify:track:0pNeVovbiZHkulpGeOx1Gj"
+      }
+     },
+     {
+      "track": {
+       "__typename": "Track",
+       "artists": {
+        "items": [
+         {
+          "profile": {
+           "name": "The Beatles"
+          },
+          "uri": "spotify:artist:3WrFJ7ztbogyGnTHbHJFl2"
+         }
+        ]
+       },
+       "contentRatingV2": null,
+       "discNumber": 1,
+       "duration": {
+        "totalMilliseconds": 207920
+       },
+       "id": "2S8xyNRJX1XQdo3qnTuovI",
+       "name": "Maxwell's Silver Hammer - Remastered 2009",
+       "playability": {
+        "playable": true
+       },
+       "trackNumber": 3,
+       "uri": "spotify:track:2S8xyNRJX1XQdo3qnTuovI"
+      }
+     }
+    ],
+    "pagingInfo": {
+     "nextOffset": 3,
+     "offset": 0
+    },
+    "totalCount": 17
+   },
+   "artists": {
+    "items": [
+     {
+      "profile": {
+       "name": "The Beatles"
+      },
+      "uri": "spotify:artist:3WrFJ7ztbogyGnTHbHJFl2"
+     }
+    ]
+   }
+  }
+ }
+}

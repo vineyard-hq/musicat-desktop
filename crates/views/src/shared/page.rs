@@ -109,6 +109,12 @@ impl Page {
         self
     }
 
+    /// The place among the page's children that the next child given to it takes, so a caller
+    /// can find that child in the scroll once it is laid out.
+    pub(crate) fn next_place(&self) -> usize {
+        self.parts.len()
+    }
+
     /// Whether a table that fills the page stands framed. It does once the content area
     /// outgrows `metrics.page` and the page stands centred.
     pub(crate) fn framed(window: &Window, cx: &App) -> bool {

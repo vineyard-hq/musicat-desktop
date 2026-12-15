@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, HoverListenerMode, Hsla,
+    AnyElement, App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, HoverListenerMode, Hsla,
     Interactivity, MouseButton, Pixels, SharedString, Stateful, StyleRefinement, Svg,
     TextStyleRefinement, Transformation, Window, canvas, div, point, px, radians, relative, size,
     svg,
@@ -29,6 +29,10 @@ const STATUS: f32 = 0.75;
 const STATUS_INSET: f32 = 0.4;
 /// How far a small button's label sits from its edge, which text set beside one lines up with.
 pub const SMALL_INSET: Pixels = px(8.);
+/// The key context of a focused control that Enter and Space press, a reachable button or a
+/// checkbox. The keymap leaves both keys unbound there, so they press the control rather than
+/// reach a shortcut such as play and pause, or the Submit of a form round it.
+pub const PRESSABLE_CONTEXT: &str = "Pressable";
 /// A regular button's side padding.
 const INSET: Pixels = px(12.);
 /// A large button's side padding.
@@ -40,6 +44,8 @@ const GAP: f32 = 1.;
 const LARGE_GAP: f32 = 1.25;
 const ICON: Pixels = px(16.);
 const BORDER: Pixels = px(1.);
+/// How far the accent ring of a button the keyboard holds reaches past its edge.
+const FOCUS_RING: Pixels = px(2.);
 /// How small a swapped icon starts as it pops in.
 const POP_FROM: f32 = 0.6;
 /// How far an icon on a belt travels between its place and where it has faded out.
@@ -158,6 +164,12 @@ pub struct Button {
     unannounced: bool,
     /// The row group whose hover reveals the button, and whether it is hidden until then.
     hidden_until_hover: Option<(SharedString, bool)>,
+    /// Whether Tab stops on the button, see [`Button::reachable`].
+    reachable: bool,
+    /// The focus handle a reachable button holds, see [`Button::focus`].
+    focus: Option<gpui::FocusHandle>,
+    /// Whether a pointer press passes through, see [`Button::pointerless`].
+    pointerless: bool,
 }
 
 impl Button {
@@ -204,6 +216,9 @@ impl Button {
             on_hover: None,
             unannounced: false,
             hidden_until_hover: None,
+            reachable: false,
+            focus: None,
+            pointerless: false,
         }
     }
 
@@ -432,6 +447,21 @@ impl Button {
         self
     }
 
+    /// Makes the button a stop for Tab, which Enter and Space then press, ringed in the accent
+    /// while the keyboard holds it. A disabled button stays out of the order.
+    pub fn reachable(mut self) -> Self {
+        self.reachable = true;
+        self
+    }
+
+    /// Makes a reachable button hold `handle`, so its owner can give the focus back to it, as
+    /// a part that opened from the button does when Escape closes it. The handle has to be a
+    /// tab stop of its own.
+    pub fn focus(mut self, handle: &gpui::FocusHandle) -> Self {
+        self.focus = Some(handle.clone());
+        self
+    }
+
     /// Blurs whatever the hover and press fills float over. Only for buttons
     /// that sit on real content, like the fullscreen transport over the ambient
     /// background. Anywhere else the backdrop is flat paint and the blur buys
@@ -505,6 +535,13 @@ impl Button {
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    /// Lets a pointer press pass through the button to whatever lies under it while a screen
+    /// reader can still press it, for a button on a card stacked behind another.
+    pub fn pointerless(mut self, pointerless: bool) -> Self {
+        self.pointerless = pointerless;
         self
     }
 }
@@ -588,6 +625,9 @@ impl RenderOnce for Button {
             on_hover,
             unannounced,
             hidden_until_hover,
+            reachable,
+            focus,
+            pointerless,
         } = self;
         // a button with a tooltip of its own keeps a cut-short label from raising a second one
         let tipped = tooltip.is_some() || reason.is_some();
@@ -648,6 +688,8 @@ impl RenderOnce for Button {
             foreground,
             border: None,
         };
+        // a primary button is filled with the ring's own colour, so its ring stands off it
+        let ring_gap = matches!(variant, Variant::Primary);
         let mut palette = match variant {
             Variant::Secondary => Palette {
                 background: Some(theme.secondary),
@@ -907,6 +949,12 @@ impl RenderOnce for Button {
             ) as SharedClick
         });
         let spoken_click = on_click.clone().filter(|_| interactive);
+        // A screen reader's click runs the handler itself rather than a pointer press at the
+        // node's middle, which lands on whatever covers a button scrolled under the player bar
+        // or out of view. A hidden button hears it on the wrapper below instead.
+        let direct_click = spoken_click
+            .clone()
+            .filter(|_| hidden_until_hover.is_none() && !unannounced);
 
         let button = base
             .when(!unannounced && hidden_until_hover.is_none(), |this| {
@@ -1168,10 +1216,39 @@ impl RenderOnce for Button {
                     .inset_0(),
                 )
             })
+            .when(interactive && reachable, |this| {
+                let ring = |color, spread| BoxShadow {
+                    color,
+                    offset: point(Pixels::ZERO, Pixels::ZERO),
+                    blur_radius: Pixels::ZERO,
+                    spread_radius: spread,
+                    inset: false,
+                };
+                // A button filled with the ring's colour gets a band of the page's colour
+                // between its edge and the ring, the later shadow drawn over the earlier, so the
+                // ring reads as a ring rather than as the button grown wider.
+                let rings = match ring_gap {
+                    true => vec![
+                        ring(theme.primary, FOCUS_RING * 2.),
+                        ring(theme.background, FOCUS_RING),
+                    ],
+                    false => vec![ring(theme.primary, FOCUS_RING)],
+                };
+                match focus {
+                    Some(handle) => this.track_focus(&handle),
+                    None => this.focusable(),
+                }
+                .key_context(PRESSABLE_CONTEXT)
+                .tab_stop(true)
+                .focus_visible(move |style| style.shadow(rings))
+            })
             .when(interactive, |this| {
-                this.when_some(on_click, |this, handler| {
+                this.when_some(on_click.filter(|_| !pointerless), |this, handler| {
                     this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |event, window, cx| handler(event, window, cx))
+                })
+                .when_some(direct_click, |this, handler| {
+                    spoken_press(this, handler, expanded)
                 })
             });
 
@@ -1215,13 +1292,33 @@ impl RenderOnce for Button {
                 this.aria_toggled(gpui::accesskit::Toggled::from(toggled))
             })
             .when_some(spoken_click, |this, handler| {
-                this.on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
-                    handler(&ClickEvent::default(), window, cx)
-                })
+                spoken_press(this, handler, expanded)
             })
             .child(button.when(hidden, |this| {
                 this.invisible().group_hover(group, |style| style.visible())
             }))
+    }
+}
+
+/// Lets a screen reader press `node` in every way it may: a click, and for a button that opens
+/// a menu or panel (`expanded` is `Some`) an expand while it is closed and a collapse while it is
+/// open, since UI Automation offers such a button only through its expand and collapse. Each runs
+/// the button's own click handler, as a pointer press would.
+fn spoken_press<E: StatefulInteractiveElement>(
+    node: E,
+    handler: SharedClick,
+    expanded: Option<bool>,
+) -> E {
+    let press = move |handler: SharedClick| {
+        move |_: Option<&gpui::accesskit::ActionData>, window: &mut Window, cx: &mut App| {
+            handler(&ClickEvent::default(), window, cx)
+        }
+    };
+    let node = node.on_a11y_action(gpui::accesskit::Action::Click, press(handler.clone()));
+    match expanded {
+        Some(false) => node.on_a11y_action(gpui::accesskit::Action::Expand, press(handler)),
+        Some(true) => node.on_a11y_action(gpui::accesskit::Action::Collapse, press(handler)),
+        None => node,
     }
 }
 
