@@ -184,20 +184,28 @@ impl Listing {
 
     /// A paused queue from the same album or playlist may predate the favorites filter.
     /// Compare rows only on a Play press, never on each render.
-    fn can_resume(&self, playback: &Playback, cx: &App) -> bool {
-        let Self::Listed(table) = self else {
+    fn should_toggle(&self, playing: Option<bool>, playback: &Playback, cx: &App) -> bool {
+        if playing == Some(true) {
             return true;
+        }
+        let Self::Listed(table) = self else {
+            return playing.is_some();
         };
         let delegate = table.read(cx).delegate();
         let source = delegate.source();
         if !source.favorites_only() {
-            return true;
+            return playing.is_some();
+        }
+        let queue = playback.shown_queue(cx);
+        // Cast screens return the handed tracks without their collection identity.
+        if playing.is_none() && (queue.editable() || queue.playing || queue.origin(cx).is_some()) {
+            return false;
         }
         let tracks = delegate
             .kept()
             .iter()
             .filter_map(|&row| source.peek(row, cx));
-        playback.shown_queue(cx).matches_listing(tracks, cx)
+        queue.matches_listing(tracks, cx)
     }
 
     /// Loads a collection on demand or starts the tracks already held by the page.
@@ -215,7 +223,10 @@ impl Listing {
             Self::Owned(tracks) => tracks.clone(),
             Self::Listed(table) => table.ordered(cx),
         };
-        let from = self.whence(cx);
+        let from = match self {
+            Self::Listed(table) => table.start_origin(playback, cx),
+            _ => self.whence(cx),
+        };
         match shuffle {
             true => playback.shuffle_any(tracks, from, cx),
             false => playback.start_any(tracks, from, cx),
@@ -369,12 +380,12 @@ impl RenderOnce for HeroPlayButton {
                 .primary()
                 .disabled(disabled)
                 .on_click(move |_, _, cx| {
-                    playback.update(cx, |playback, cx| match playing {
-                        Some(false) if !listing.can_resume(playback, cx) => {
-                            listing.start(playback, false, cx)
+                    playback.update(cx, |playback, cx| {
+                        if listing.should_toggle(playing, playback, cx) {
+                            playback.toggle_play(cx);
+                        } else {
+                            listing.start(playback, false, cx);
                         }
-                        Some(_) => playback.toggle_play(cx),
-                        None => listing.start(playback, false, cx),
                     });
                 }),
         )

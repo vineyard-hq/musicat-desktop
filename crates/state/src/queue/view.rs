@@ -53,11 +53,18 @@ impl QueueView {
         }
     }
 
-    /// Only a local queue knows the entire collection it was started from.
-    pub fn matches_listing<'a>(&self, tracks: impl Iterator<Item = &'a Track>, cx: &App) -> bool {
+    /// Compare the original local listing or the rows the remote device reports.
+    pub fn matches_listing<'a>(
+        &self,
+        tracks: impl DoubleEndedIterator<Item = &'a Track>,
+        cx: &App,
+    ) -> bool {
         match &self.source {
             Source::Local(queue) => queue.read(cx).matches_listing(tracks),
-            Source::Remote(_) => false,
+            Source::Remote(devices) => devices
+                .read(cx)
+                .steered()
+                .is_some_and(|remote| remote_matches(&remote.state, tracks)),
         }
     }
 
@@ -125,5 +132,93 @@ impl QueueView {
             }
             Source::Remote(devices) => devices.read(cx).queue_tracks(position),
         }
+    }
+}
+
+/// Match the current occurrence and its neighbors, ignoring hand additions and suggestions.
+/// Earlier history may include a previous queue, so compare just the required suffix of it.
+fn remote_matches<'a>(
+    state: &music::connect::Snapshot,
+    tracks: impl DoubleEndedIterator<Item = &'a Track>,
+) -> bool {
+    let Some(current) = &state.track else {
+        return false;
+    };
+    let context =
+        |row: &&music::connect::QueuedTrack| !row.queued && !row.suggested && !row.recommended;
+    if !context(&current) {
+        return false;
+    }
+    let mut listed = tracks.rev().map(Track::provider_id);
+    for row in state
+        .upcoming
+        .iter()
+        .rev()
+        .filter(context)
+        .chain(std::iter::once(current))
+    {
+        if listed.next() != Some(Some(row.id.as_str())) {
+            return false;
+        }
+    }
+    let mut previous = state.previous.iter().rev().filter(context);
+    listed.all(|id| {
+        previous
+            .next()
+            .is_some_and(|row| id == Some(row.id.as_str()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use music::{
+        TrackId,
+        connect::{QueuedTrack, Snapshot},
+    };
+
+    fn song(id: &str) -> Track {
+        Track {
+            id: Some(TrackId::Provider(id.to_owned())),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resume_a_matching_cast_with_manual_additions_but_not_the_unfiltered_album() {
+        let favorites = [song("a"), song("c")];
+        let mut state = Snapshot {
+            track: Some(QueuedTrack::new("a".into(), false)),
+            upcoming: vec![
+                QueuedTrack::new("b".into(), true),
+                QueuedTrack::new("c".into(), false),
+            ],
+            ..Default::default()
+        };
+        assert!(remote_matches(&state, favorites.iter()));
+        state.upcoming[0].queued = false;
+        assert!(!remote_matches(&state, favorites.iter()));
+    }
+
+    #[test]
+    fn a_cast_midway_through_a_listing_preserves_repeated_occurrences() {
+        let state = Snapshot {
+            previous: vec![
+                QueuedTrack::new("past".into(), false),
+                QueuedTrack::new("a".into(), false),
+            ],
+            track: Some(QueuedTrack::new("c".into(), false)),
+            upcoming: vec![QueuedTrack::new("a".into(), false)],
+            ..Default::default()
+        };
+        assert!(remote_matches(
+            &state,
+            [song("a"), song("c"), song("a")].iter()
+        ));
+        assert!(!remote_matches(&state, [song("a"), song("c")].iter()));
+        assert!(!remote_matches(
+            &state,
+            [song("b"), song("c"), song("a")].iter()
+        ));
     }
 }
