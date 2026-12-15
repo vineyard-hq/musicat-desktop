@@ -135,6 +135,9 @@ pub(crate) struct DetailView {
     /// across rebuilds.
     moved: Option<(usize, Vec<music::TrackId>)>,
     shown: Option<ItemId>,
+    /// The playlist whose import review the page last opened, which is set apart from `shown`
+    /// since a playlist's page may show its id before the playlist itself arrives.
+    reviewed: Option<ItemId>,
     /// An uncached page has no favorites filter until its first songs arrive.
     filters_pending: bool,
     /// What the download button showed when the page last drew, so download progress redraws
@@ -231,17 +234,6 @@ impl DetailView {
             if this.shown != shown {
                 // the review of the playlist the page showed goes, and its preview with it
                 this.close_review(cx);
-                // a playlist an import filled gets a second look at the songs it left out
-                if let Some(id) = shown
-                    .as_ref()
-                    .filter(|_| detail.read(cx).playlist().is_some())
-                {
-                    let imports = Musicat::global(cx).imports.clone();
-                    imports.update(cx, |imports, cx| {
-                        imports.revisit(id, cx);
-                        imports.open_review(id, cx);
-                    });
-                }
                 this.shown = shown;
                 this.moved = None;
                 this.scrollbar
@@ -258,6 +250,19 @@ impl DetailView {
                 this.restore_filters(cx);
             } else if this.filters_pending && !detail.read(cx).tracks().is_empty() {
                 this.restore_filters(cx);
+            }
+            // a playlist an import filled gets a second look at the songs it left out, once the
+            // page has the playlist, which may come after its id
+            let reviewable = this.review_playlist(cx);
+            if this.reviewed != reviewable {
+                if let Some(id) = &reviewable {
+                    let imports = Musicat::global(cx).imports.clone();
+                    imports.update(cx, |imports, cx| {
+                        imports.revisit(id, cx);
+                        imports.open_review(id, cx);
+                    });
+                }
+                this.reviewed = reviewable;
             }
             this.retune(cx);
             this.rebuild(cx);
@@ -402,6 +407,7 @@ impl DetailView {
             sorted: None,
             moved: None,
             shown: None,
+            reviewed: None,
             filters_pending: false,
             download: None,
             context_menu: None,
