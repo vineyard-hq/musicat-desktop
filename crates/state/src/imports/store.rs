@@ -147,7 +147,9 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
         .collect())
 }
 
-/// Saves the job as it is now.
+/// Saves the job as it is now. A job that ended because the listener deleted its playlist stays
+/// so: a save its run began before the deletion was confirmed, still on its way, never brings
+/// it back to a phase that is under way.
 pub(super) fn save_job(database: &Database, scope: &Admitted, job: &Job) -> Result<()> {
     guarded(scope, || write_job(&database.open()?, scope, job))
 }
@@ -166,7 +168,8 @@ fn write_job(connection: &rusqlite::Connection, scope: &str, job: &Job) -> Resul
              expected = excluded.expected, completeness = excluded.completeness,
              created = excluded.created, phase = excluded.phase, halt = excluded.halt,
              updated_at = excluded.updated_at, revisit = excluded.revisit,
-             stop_asked = MAX(stop_asked, excluded.stop_asked)",
+             stop_asked = MAX(stop_asked, excluded.stop_asked)
+         WHERE NOT (import_jobs.phase = 'failed' AND import_jobs.halt IS 'gone')",
         params![
             job.id,
             scope,
@@ -1324,6 +1327,26 @@ mod tests {
         let reopened = jobs(&database, SCOPE).unwrap();
         assert_eq!(reopened.len(), 1);
         assert!(!reopened[0].stop_asked);
+    }
+
+    #[test]
+    fn a_run_save_that_lands_after_its_playlist_was_deleted_leaves_the_import_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        save_job(&database, &admit(SCOPE), &job("g", Phase::Matching, true)).unwrap();
+        let mut gone = job("g", Phase::Failed, true);
+        gone.failure = Some(Failure::Gone);
+        save_job(&database, &admit(SCOPE), &gone).unwrap();
+        // the run's own save, begun before the deletion was confirmed, commits last
+        save_job(&database, &admit(SCOPE), &job("g", Phase::Saving, true)).unwrap();
+        assert!(
+            jobs(&database, SCOPE).unwrap().is_empty(),
+            "a job whose playlist is gone must not run again"
+        );
+        // any other ending is saved over as before
+        save_job(&database, &admit(SCOPE), &job("f", Phase::Failed, true)).unwrap();
+        save_job(&database, &admit(SCOPE), &job("f", Phase::Saving, true)).unwrap();
+        assert_eq!(jobs(&database, SCOPE).unwrap().len(), 1);
     }
 
     #[test]
