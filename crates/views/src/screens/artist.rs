@@ -14,7 +14,7 @@ use crate::shared::format;
 use i18n::t;
 use music::features::{ArtistBios, ArtistDossier, Attributed, Playcounts};
 use music::{Artist, ItemId, MediaKind, SavedArtist, Track};
-use state::{AppSettings, ArtistDetail, Network, Origin, Playback, ProfileCheck, Shelf, Sonora};
+use state::{AppSettings, ArtistDetail, Musicat, Network, Origin, Playback, ProfileCheck, Shelf};
 use ui::ActiveTheme as _;
 use ui::Listing as _;
 use ui::{
@@ -151,10 +151,10 @@ impl ArtistView {
         let id = cx.entity_id();
         let scrollbar = cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id));
         let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(id));
-        let settings = Sonora::global(cx).settings.clone();
+        let settings = Musicat::global(cx).settings.clone();
         let mode = settings.read(cx).view_or(SECTION, Mode::List);
         let columns = crate::shared::tracks::artist_columns(
-            Sonora::global(cx)
+            Musicat::global(cx)
                 .session
                 .read(cx)
                 .features_of(Shelf::Streaming)
@@ -180,7 +180,7 @@ impl ArtistView {
                     Some(Origin::artist(detail.id()?.clone()).named(name))
                 }
             })
-            .with_liked(Sonora::global(cx).library.clone())
+            .with_liked(Musicat::global(cx).library.clone())
             .with_artist(detail.clone());
             let source = source.table(cx.weak_entity());
             let mut delegate = TableDelegate::new(source, width, cx);
@@ -237,7 +237,7 @@ impl ArtistView {
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
 
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         cx.observe(&library, |this, _, cx| {
             this.freshen_favorites(cx);
             this.table.update(cx, |table, cx| table.refresh(cx));
@@ -406,7 +406,7 @@ impl ArtistView {
             }
         });
 
-        let banner = Sonora::global(cx).settings.read(cx).backdrops()
+        let banner = Musicat::global(cx).settings.read(cx).backdrops()
             && (artist.is_some_and(|artist| artist.banner.is_some()) || cover.is_some());
         PageHero::new("artist-hero", title)
             .pending(artist.is_none() && self.detail.read(cx).is_loading())
@@ -437,7 +437,7 @@ impl ArtistView {
         hero: Pixels,
         cx: &App,
     ) -> Option<Banner> {
-        if !Sonora::global(cx).settings.read(cx).backdrops() {
+        if !Musicat::global(cx).settings.read(cx).backdrops() {
             return None;
         }
         let detail = self.detail.read(cx);
@@ -467,14 +467,14 @@ impl ArtistView {
         let target = self.saved_artist(cx)?;
         // Without a provider holding the artist, or one that keeps favorite artists, there is
         // nothing for this to toggle.
-        let session = Sonora::global(cx).session.read(cx);
+        let session = Musicat::global(cx).session.read(cx);
         session.client_of(Shelf::of(&target.id))?;
         if target.id.soundcloud_id().is_some()
             || !session.saves(Shelf::of(&target.id), MediaKind::Artist)
         {
             return None;
         }
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         let saved = library.read(cx).saved_artist(&target.id);
 
         let heart = Button::new("artist-toggle-library")
@@ -1033,7 +1033,7 @@ impl ArtistView {
                 playback.start(queued.as_ref().clone(), place, from.clone(), cx)
             });
         });
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         let listed = tracks.clone();
         let remove: crate::shared::track_card::RemoveHandler = Rc::new(move |place, cx| {
             let Some(track) = listed.get(place).cloned() else {
@@ -1095,7 +1095,7 @@ impl ArtistView {
     fn about(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let detail = self.detail.read(cx);
         let shelf = Shelf::of(detail.id()?);
-        let has_bios = Sonora::global(cx)
+        let has_bios = Musicat::global(cx)
             .session
             .read(cx)
             .features_of(shelf)
@@ -1378,7 +1378,7 @@ impl Render for ArtistView {
         let margin = crate::chrome::Chrome::margin(window, cx);
         let sides = crate::chrome::Chrome::sides(Pixels::ZERO, window, cx);
         // Without backdrops the hero stands at the top of the page, as an album's does.
-        let rise = match Sonora::global(cx).settings.read(cx).backdrops() {
+        let rise = match Musicat::global(cx).settings.read(cx).backdrops() {
             true => Banner::rise(
                 self.width.get() + (inset + margin) * 2.,
                 inset,
@@ -1764,7 +1764,7 @@ fn favorites_of(artist: Option<&ItemId>, cx: &App) -> Vec<Track> {
     let Some(artist) = artist else {
         return Vec::new();
     };
-    Sonora::global(cx)
+    Musicat::global(cx)
         .library
         .read(cx)
         .favorites_by_artist(artist)

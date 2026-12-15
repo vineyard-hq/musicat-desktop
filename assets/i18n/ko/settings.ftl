@@ -229,7 +229,6 @@ settings-discord-preview-hint = 이름, 배지 또는 버튼을 클릭하여 변
 
 # the Discord status when the track is left out of it
 discord-listening = 음악 듣는 중
-get-sonora = Sonora 다운로드
 settings-fullscreen-controls-autohide-automatic = 자동
 settings-fullscreen-controls-autohide-always-hidden = 항상 숨김
 settings-fullscreen-controls-autohide-always-shown = 항상 표시

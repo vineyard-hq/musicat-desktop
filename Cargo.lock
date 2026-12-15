@@ -4552,6 +4552,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "musicat-desktop"
+version = "0.52.0"
+dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "bytes",
+ "cli",
+ "dirs 7.0.0",
+ "embed",
+ "env_logger",
+ "futures",
+ "gpui",
+ "gpui_platform",
+ "i18n",
+ "icons",
+ "identity",
+ "image",
+ "input",
+ "instance",
+ "interprocess",
+ "ksni",
+ "libc",
+ "local",
+ "log",
+ "lyric-sources",
+ "music",
+ "musicat",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
+ "reqwest 0.13.5",
+ "resvg 0.50.0",
+ "router",
+ "rustls",
+ "sha2 0.11.2",
+ "soundcloud",
+ "state",
+ "storage",
+ "tempfile",
+ "tokio",
+ "tray-icon",
+ "ui",
+ "views",
+ "webview",
+ "widestring",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+ "winresource",
+ "x11rb 0.14.0",
+ "youtube",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "naga"
 version = "30.0.0"
 source = "git+https://github.com/gfx-rs/wgpu?rev=cddb2f5d80dc0009b2ef6767635140cacf90a007#cddb2f5d80dc0009b2ef6767635140cacf90a007"
@@ -7205,61 +7260,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "sonora"
-version = "0.52.0"
-dependencies = [
- "anyhow",
- "block2 0.6.2",
- "bytes",
- "cli",
- "dirs 7.0.0",
- "embed",
- "env_logger",
- "futures",
- "gpui",
- "gpui_platform",
- "i18n",
- "icons",
- "identity",
- "image",
- "input",
- "instance",
- "interprocess",
- "ksni",
- "libc",
- "local",
- "log",
- "lyric-sources",
- "music",
- "musicat",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "raw-window-handle",
- "reqwest 0.13.5",
- "resvg 0.50.0",
- "router",
- "rustls",
- "sha2 0.11.2",
- "soundcloud",
- "state",
- "storage",
- "tempfile",
- "tokio",
- "tray-icon",
- "ui",
- "views",
- "webview",
- "widestring",
- "windows 0.62.2",
- "windows-sys 0.61.2",
- "winresource",
- "x11rb 0.14.0",
- "youtube",
- "zbus 5.19.0",
 ]
 
 [[package]]

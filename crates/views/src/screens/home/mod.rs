@@ -10,7 +10,7 @@ use gpui::{
 };
 use i18n::t;
 use music::GenreItem;
-use state::{Home, Network, Playback, Sonora};
+use state::{Home, Musicat, Network, Playback};
 use ui::{ActiveTheme as _, Lazy, Mode, Popup, Scrollbar, Steady};
 
 use crate::shared::page::Page;
@@ -80,7 +80,7 @@ impl HomeView {
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
 
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
 
         let shelves = cx.new(|_| Shelves::new("home-shelf", playback.clone()));
@@ -188,7 +188,7 @@ impl HomeView {
 
 impl Render for HomeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let session = Sonora::global(cx).session.read(cx);
+        let session = Musicat::global(cx).session.read(cx);
         if session.local_only() && session.local_paths().is_empty() && !session.scanning() {
             return div()
                 .size_full()

@@ -7,14 +7,16 @@ use env_logger::{Env, Logger, Target};
 use log::{Log, Metadata, Record};
 
 const CONSOLE: &str = "warn,symphonia=error,lofty=error,discord_rich_presence=error";
-const DISK: &str = "warn,symphonia=error,lofty=error,discord_rich_presence=error,sonora=debug,sonora::memory=info,ui=debug,music=debug,sound=debug,engine=debug,youtube=debug,soundcloud=debug,musicat=debug,artwork=debug,identity=debug,state::account=info,local=debug,scrobble=debug,lyrics=debug,lyric_sources=debug,ytmusic=debug,state::ahead=debug,state::potoken=debug,state::lyrics=debug,state::listening=debug,state::playback=debug,state::uploads=info,state::ai_filter=info,logic::lyrics=debug,webview=debug,gpui::window=info,gpui::window::a11y=warn";
-const FILTER: &str = "SONORA_LOG";
-const PREVIOUS: &str = "sonora.log.1";
+const DISK: &str = "warn,symphonia=error,lofty=error,discord_rich_presence=error,musicat=debug,musicat::memory=info,ui=debug,music=debug,sound=debug,engine=debug,youtube=debug,soundcloud=debug,musicat=debug,artwork=debug,identity=debug,state::account=info,local=debug,scrobble=debug,lyrics=debug,lyric_sources=debug,ytmusic=debug,state::ahead=debug,state::potoken=debug,state::lyrics=debug,state::listening=debug,state::playback=debug,state::uploads=info,state::ai_filter=info,logic::lyrics=debug,webview=debug,gpui::window=info,gpui::window::a11y=warn";
+const FILTER: &str = "MUSICAT_LOG";
+/// The name the filter went by before the rename, still read while `FILTER` is unset.
+const OLD_FILTER: &str = "SONORA_LOG";
+const PREVIOUS: &str = "musicat.log.1";
 const LIMIT: u64 = 16 * 1024 * 1024;
 /// How many runs the log keeps, counting the one that is starting.
 const SESSIONS: usize = 5;
 /// The first line of every run, which is how a later start finds where each run began.
-const STARTED: &str = "logging: sonora";
+const STARTED: &str = "logging: musicat";
 
 pub fn init() {
     let console = env_logger::Builder::from_env(Env::default().default_filter_or(CONSOLE))
@@ -23,7 +25,12 @@ pub fn init() {
         .build();
 
     let disk = open().map(|file| {
-        env_logger::Builder::from_env(Env::new().filter_or(FILTER, DISK))
+        let filter =
+            match std::env::var_os(FILTER).is_none() && std::env::var_os(OLD_FILTER).is_some() {
+                true => OLD_FILTER,
+                false => FILTER,
+            };
+        env_logger::Builder::from_env(Env::new().filter_or(filter, DISK))
             .target(Target::Pipe(Box::new(file)))
             .build()
     });

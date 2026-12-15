@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-	The hardened runtime exceptions Sonora.app is signed with. It needs none: the bundle runs
+	The hardened runtime exceptions Musicat.app is signed with. It needs none: the bundle runs
 	only its own signed executable, loads no other code and compiles none at run time.
 -->
 <plist version="1.0">

@@ -13,7 +13,7 @@ use gpui::{
 };
 use i18n::t;
 use music::SoundServer;
-use state::{AppSettings, Requirement, Requirements, Sonora, UpdateState, Updates};
+use state::{AppSettings, Musicat, Requirement, Requirements, UpdateState, Updates};
 use ui::{
     ActiveTheme as _, ArrowRing, Button, Linger, Springs, Sprung, Text, Unfold, corners, spring,
 };
@@ -41,7 +41,7 @@ const FILL_REST: f32 = 0.001;
 /// How often the card reads how far an update download has got, which is written off the main
 /// thread and so tells no one when it moves.
 const POLL: Duration = Duration::from_millis(100);
-/// Where the README says what to install alongside Sonora.
+/// Where the README says what to install alongside Musicat.
 const INSTALL: &str = "https://github.com/vineyard-hq/musicat-desktop#linux";
 
 type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -138,10 +138,10 @@ impl Tone {
 
 impl AppNotice {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let sonora = Sonora::global(cx);
-        let updates = sonora.updates.clone();
-        let requirements = sonora.requirements.clone();
-        let settings = sonora.settings.clone();
+        let musicat = Musicat::global(cx);
+        let updates = musicat.updates.clone();
+        let requirements = musicat.requirements.clone();
+        let settings = musicat.settings.clone();
         cx.observe(&updates, |this, _, cx| {
             this.follow_download(cx);
             cx.notify();

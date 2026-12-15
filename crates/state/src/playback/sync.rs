@@ -496,7 +496,7 @@ impl SyncState {
 }
 
 impl Playback {
-    /// Subscribes playback sync to [`Network`] connectivity changes once `Sonora` is installed.
+    /// Subscribes playback sync to [`Network`] connectivity changes once `Musicat` is installed.
     pub(super) fn watch_sync_network(&mut self, network: &Entity<Network>, cx: &mut Context<Self>) {
         self.sync.network_lost = Network::lost(cx);
         cx.observe(network, |this, _, cx| this.on_sync_network_change(cx))

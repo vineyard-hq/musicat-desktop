@@ -9,7 +9,7 @@ use gpui::{
     Window, canvas, div,
 };
 use i18n::t;
-use state::{AppSettings, Playback, Sonora};
+use state::{AppSettings, Musicat, Playback};
 use ui::{Label, Scrubber, ScrubberState, clock, tabular};
 
 use crate::chrome::player_bar::LINE_DROP;
@@ -82,14 +82,14 @@ struct Drawn {
 
 impl Timeline {
     pub fn new(playback: Entity<Playback>, cx: &mut Context<Self>) -> Self {
-        let settings = Sonora::global(cx).settings.clone();
+        let settings = Musicat::global(cx).settings.clone();
         let ticks = playback.read(cx).ticks().clone();
         cx.observe(&ticks, |this, _, cx| this.follow(cx)).detach();
         cx.observe(&playback, |this, _, cx| this.follow(cx))
             .detach();
         cx.observe(&settings, |this, _, cx| this.follow(cx))
             .detach();
-        let sponsorblock = Sonora::global(cx).sponsorblock.clone();
+        let sponsorblock = Musicat::global(cx).sponsorblock.clone();
         cx.observe(&sponsorblock, |_, _, cx| cx.notify()).detach();
         Self {
             playback,
@@ -326,7 +326,7 @@ impl Render for Timeline {
                         .thumb_scale(dot)
                         .colors(theme.progress_bar, empty, pin)
                         .ranges(
-                            Sonora::global(cx).sponsorblock.read(cx).ranges(cx),
+                            Musicat::global(cx).sponsorblock.read(cx).ranges(cx),
                             theme.foreground.opacity(0.4),
                         )
                         .enabled(seekable)

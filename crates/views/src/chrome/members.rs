@@ -1,4 +1,4 @@
-//! The Members panel of the right sidebar: who is in the Sonora Session the listener is in, with
+//! The Members panel of the right sidebar: who is in the listen-together session the listener is in, with
 //! the session's code, the way out of it, and the faces drawn for session members.
 //! `state::Listening` answers everything, and this only draws it.
 
@@ -14,7 +14,7 @@ use gpui::{
 use i18n::t;
 use music::Contributor;
 use router::{Destination, Link as _};
-use state::{Listening, RoomMember, Sonora};
+use state::{Listening, Musicat, RoomMember};
 use ui::{
     ActiveTheme as _, Avatar, Button, Glowing as _, Label, Perch, Text, Theme, Tipped as _, snapped,
 };
@@ -58,10 +58,10 @@ pub(crate) struct Members {
 
 impl Members {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let listening = Sonora::global(cx).listening.clone();
+        let listening = Musicat::global(cx).listening.clone();
         cx.observe(&listening, |_, _, cx| cx.notify()).detach();
         // the face of whoever queued the song playing now is ringed, so a new song redraws
-        let playback = Sonora::global(cx).playback.clone();
+        let playback = Musicat::global(cx).playback.clone();
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
         Self { listening }
     }
@@ -261,9 +261,9 @@ impl Render for Members {
     }
 }
 
-/// The people in the Sonora Session the listener is in, the host first, or none.
+/// The people in the listen-together session the listener is in, the host first, or none.
 pub(crate) fn gathered(cx: &App) -> Vec<RoomMember> {
-    Sonora::global(cx)
+    Musicat::global(cx)
         .listening
         .read(cx)
         .room()
@@ -272,12 +272,12 @@ pub(crate) fn gathered(cx: &App) -> Vec<RoomMember> {
 }
 
 /// Who queued the song playing now, while the listener shares playback with someone else in a
-/// Sonora Session. Alone, the song is always the listener's own and names nobody.
+/// listen-together session. Alone, the song is always the listener's own and names nobody.
 pub(crate) fn picked_by(cx: &App) -> Option<Arc<Contributor>> {
     if gathered(cx).len() < 2 {
         return None;
     }
-    Sonora::global(cx).playback.read(cx).shown_adder(cx)
+    Musicat::global(cx).playback.read(cx).shown_adder(cx)
 }
 
 /// The face of whoever queued a song, drawn as `face` draws them in the list of members, so the

@@ -3,7 +3,7 @@ use gpui::{App, Context, Entity, SharedString, Window, div};
 use i18n::t;
 use input::ShowMembers;
 use music::connect::{DeviceKind, Elsewhere};
-use state::{Devices, Listening, Sonora};
+use state::{Devices, Listening, Musicat};
 use ui::{ActiveTheme as _, MenuItem, Picker, Popovers, Spin, Spinner, Text};
 
 use crate::chrome::members;
@@ -15,7 +15,7 @@ const MEMBER_FACES: usize = 3;
 const MEMBER_FACE: f32 = 0.7;
 
 /// The player bar's Sessions button, for listening elsewhere and together: the account's other
-/// devices when the provider has a device network the listener keeps on, and Sonora Sessions on
+/// devices when the provider has a device network the listener keeps on, and listen-together sessions on
 /// every streaming provider. It draws nothing while no streaming provider is signed in.
 pub(crate) struct SessionsButton {
     devices: Entity<Devices>,
@@ -27,8 +27,8 @@ pub(crate) struct SessionsButton {
 
 impl SessionsButton {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let devices = Sonora::global(cx).devices.clone();
-        let listening = Sonora::global(cx).listening.clone();
+        let devices = Musicat::global(cx).devices.clone();
+        let listening = Musicat::global(cx).listening.clone();
         cx.observe(&devices, |_, _, cx| cx.notify()).detach();
         cx.observe(&listening, |_, _, cx| cx.notify()).detach();
 
@@ -120,7 +120,7 @@ impl SessionsButton {
         )
     }
 
-    /// Starting or joining a Sonora Session, or what to do with the one the listener is in.
+    /// Starting or joining a listen-together session, or what to do with the one the listener is in.
     fn session_items(&self, cx: &App) -> Vec<MenuItem> {
         let listening = self.listening.clone();
         let state = listening.read(cx);

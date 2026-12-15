@@ -10,7 +10,7 @@ use i18n::t;
 use music::Album;
 use music::ItemId;
 use state::{
-    Collection, Library, LibraryPart, LibraryState, Network, Origin, Playback, Shelf, Sonora,
+    Collection, Library, LibraryPart, LibraryState, Musicat, Network, Origin, Playback, Shelf,
     Whence,
 };
 use ui::rank::{HANDY, NICE, SPARE, USEFUL};
@@ -336,7 +336,7 @@ impl TableSource for AlbumSource {
             }));
         }
         // Offline mode already keeps the shelf to its downloads, so the filter would do nothing.
-        let offered = self.downloaded || !Sonora::global(cx).downloads.read(cx).is_empty();
+        let offered = self.downloaded || !Musicat::global(cx).downloads.read(cx).is_empty();
         if offered && !self.downloads_only(cx) {
             axes.push(Filter::Flag(FlagAxis {
                 key: "filter-downloaded",
@@ -595,7 +595,7 @@ fn year(album: &Album) -> String {
 
 /// Whether an album was downloaded whole, or is on its way.
 fn downloaded(id: &ItemId, cx: &App) -> bool {
-    Sonora::global(cx)
+    Musicat::global(cx)
         .downloads
         .read(cx)
         .set(Collection::Album, id)

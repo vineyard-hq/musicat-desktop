@@ -476,7 +476,7 @@ impl Discord {
         };
         match choice {
             DiscordBadge::Off => None,
-            DiscordBadge::Sonora => icon(),
+            DiscordBadge::Musicat => icon(),
             DiscordBadge::Artist => {
                 let artist = (!hidden && provider.is_some_and(|provider| provider.public_art()))
                     .then(|| first_artist(track))
@@ -903,7 +903,7 @@ fn shareable(url: &str) -> bool {
 fn listening(name: DiscordName, track: &Track) -> Option<String> {
     let music = || Some(MUSIC.to_owned());
     match name {
-        DiscordName::Sonora => None,
+        DiscordName::Musicat => None,
         DiscordName::Music => music(),
         DiscordName::Title => fit_text(&track.name).or_else(music),
         DiscordName::Artist => fit_text(&track.artists).or_else(music),
@@ -1007,7 +1007,7 @@ mod tests {
             let shown = listening(name.shown(true), &track);
             assert_eq!(shown.as_deref(), Some(MUSIC), "{name:?} leaked the track");
         }
-        assert_eq!(listening(DiscordName::Sonora.shown(true), &track), None);
+        assert_eq!(listening(DiscordName::Musicat.shown(true), &track), None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 param(
-    # The sonora.exe about to be packaged: absolute, or relative to the checkout's root.
+    # The musicat.exe about to be packaged: absolute, or relative to the checkout's root.
     [Parameter(Mandatory)]
     [string]$Executable
 )

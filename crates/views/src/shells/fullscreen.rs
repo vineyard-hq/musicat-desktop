@@ -17,7 +17,8 @@ use input::{
 };
 use router::{Destination, navigate};
 use state::{
-    AppSettings, Cover, FullscreenControlsAutohide, Playback, PlaybackState, Queue, SideTab, Sonora,
+    AppSettings, Cover, FullscreenControlsAutohide, Musicat, Playback, PlaybackState, Queue,
+    SideTab,
 };
 use ui::{
     ActiveTheme as _, Artwork, Badge, Button, Flight, Label, Motion, Motioned as _, Popup, Room,
@@ -219,33 +220,33 @@ impl FullscreenView {
     pub fn new(playback: Entity<Playback>, queue: Entity<Queue>, cx: &mut Context<Self>) -> Self {
         cx.observe(&playback, |this, _, cx| this.redraw(cx))
             .detach();
-        let sponsorblock = Sonora::global(cx).sponsorblock.clone();
+        let sponsorblock = Musicat::global(cx).sponsorblock.clone();
         cx.observe(&sponsorblock, |this, _, cx| this.redraw(cx))
             .detach();
         // the seek bar and the lyrics follow the position as it moves
         let ticks = playback.read(cx).ticks().clone();
         cx.observe(&ticks, |this, _, cx| this.redraw(cx)).detach();
-        let cover = Sonora::global(cx).cover.clone();
+        let cover = Musicat::global(cx).cover.clone();
         cx.observe(&cover, |this, _, cx| this.redraw(cx)).detach();
-        let library = Sonora::global(cx).library.clone();
+        let library = Musicat::global(cx).library.clone();
         cx.observe(&library, |this, _, cx| this.redraw(cx)).detach();
         // Another device steering playback, session members, and the Sessions button.
-        let devices = Sonora::global(cx).devices.clone();
+        let devices = Musicat::global(cx).devices.clone();
         cx.observe(&devices, |this, _, cx| this.redraw(cx)).detach();
-        let listening = Sonora::global(cx).listening.clone();
+        let listening = Musicat::global(cx).listening.clone();
         cx.observe(&listening, |this, _, cx| this.redraw(cx))
             .detach();
         // Shuffle, repeat and who queued the playing song.
         cx.observe(&queue, |this, _, cx| this.redraw(cx)).detach();
         // The track menu over the title shows download progress and pins.
-        let downloads = Sonora::global(cx).downloads.clone();
+        let downloads = Musicat::global(cx).downloads.clone();
         cx.observe(&downloads, |this, _, cx| {
             if this.context_menu.is_some() {
                 this.redraw(cx);
             }
         })
         .detach();
-        let pins = Sonora::global(cx).pins.clone();
+        let pins = Musicat::global(cx).pins.clone();
         cx.observe(&pins, |this, _, cx| {
             if this.context_menu.is_some() {
                 this.redraw(cx);
@@ -255,7 +256,7 @@ impl FullscreenView {
         // The meta drops its text shadows while the player opens or closes.
         cx.observe_global::<ShellSwap>(|this, cx| this.redraw(cx))
             .detach();
-        let settings = Sonora::global(cx).settings.clone();
+        let settings = Musicat::global(cx).settings.clone();
         cx.observe(&settings, |this, settings, cx| {
             if this.panel == Some(SideTab::Lyrics) && !settings.read(cx).lyrics_enabled() {
                 this.panel = None;
@@ -1171,7 +1172,7 @@ impl FullscreenView {
                         .value(clock(elapsed))
                         .colors(theme.progress_bar, empty, theme.foreground)
                         .ranges(
-                            Sonora::global(cx).sponsorblock.read(cx).ranges(cx),
+                            Musicat::global(cx).sponsorblock.read(cx).ranges(cx),
                             theme.foreground.opacity(0.4),
                         )
                         .enabled(seekable)

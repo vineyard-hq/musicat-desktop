@@ -19,8 +19,8 @@ use music::features::OutsideInPlaylists;
 use music::{ItemId, Shape, Track, TrackId};
 use router::{Destination, Navigation, NavigationEvent, navigate};
 use state::{
-    Addition, AppSettings, Leaving, Library, Origin, Outcome, PinSort, Pins, Playback, Shelf, Slot,
-    Sonora, Toast, Toasts, Variant,
+    Addition, AppSettings, Leaving, Library, Musicat, Origin, Outcome, PinSort, Pins, Playback,
+    Shelf, Slot, Toast, Toasts, Variant,
 };
 
 use crate::chrome::panels;
@@ -90,14 +90,14 @@ pub(crate) struct SidebarLeft {
 
 impl SidebarLeft {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let settings = Sonora::global(cx).settings.clone();
-        let playback = Sonora::global(cx).playback.clone();
-        let pins = Sonora::global(cx).pins.clone();
-        let library = Sonora::global(cx).library.clone();
+        let settings = Musicat::global(cx).settings.clone();
+        let playback = Musicat::global(cx).playback.clone();
+        let pins = Musicat::global(cx).pins.clone();
+        let library = Musicat::global(cx).library.clone();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
         cx.observe(&pins, |_, _, cx| cx.notify()).detach();
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
-        let session = Sonora::global(cx).session.clone();
+        let session = Musicat::global(cx).session.clone();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         let chrome = super::Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
@@ -784,7 +784,7 @@ impl SidebarLeft {
             return false;
         }
         let shelf = Shelf::of(&playlist);
-        let outside = Sonora::global(cx)
+        let outside = Musicat::global(cx)
             .session
             .read(cx)
             .features_of(shelf)
@@ -804,7 +804,7 @@ impl SidebarLeft {
     fn add_all_into(&self, target: &Pin, songs: &[Pin], cx: &mut Context<Self>) {
         let playlist = state::pinned_item(target);
         let shelf = Shelf::of(&playlist);
-        let outside = Sonora::global(cx)
+        let outside = Musicat::global(cx)
             .session
             .read(cx)
             .features_of(shelf)

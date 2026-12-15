@@ -43,7 +43,7 @@ const GLOW_COLUMN_REACH: f32 = 2.;
 
 /// Draws the glow's line on the GPU, a column of the wave per instance.
 static GLOW_LINE: Effect = Effect::new(
-    "sonora-wave-glow",
+    "musicat-wave-glow",
     include_str!("../shaders/wave_glow.wgsl"),
 );
 
