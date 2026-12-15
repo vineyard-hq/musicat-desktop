@@ -15,7 +15,7 @@ const PAGE_LIMIT: usize = 2 * 1024 * 1024;
 /// What ends an address written into a page.
 const ADDRESS_END: [char; 7] = ['"', '\'', '<', '>', '\\', ' ', '`'];
 /// Hosts of music services a link is recognised on even when pasted without its scheme.
-const KNOWN_HOSTS: [&str; 18] = [
+const KNOWN_HOSTS: [&str; 19] = [
     "open.spotify.com",
     "play.spotify.com",
     "spotify.link",
@@ -31,6 +31,7 @@ const KNOWN_HOSTS: [&str; 18] = [
     "deezer.com",
     "link.deezer.com",
     "deezer.page.link",
+    "dzr.page.link",
     "tidal.com",
     "listen.tidal.com",
     "tidal.link",
@@ -44,8 +45,8 @@ const SERVICES: [(&[&str], &[&str]); 6] = [
         &["spotify.link", "spotify.app.link", "spotify.com"],
     ),
     (
-        &["link.deezer.com", "deezer.page.link"],
-        &["deezer.com", "deezer.page.link"],
+        &["link.deezer.com", "deezer.page.link", "dzr.page.link"],
+        &["deezer.com", "deezer.page.link", "dzr.page.link"],
     ),
     (&["apple.co"], &["apple.co", "apple.com"]),
     (&["on.soundcloud.com"], &["soundcloud.com"]),
@@ -364,6 +365,15 @@ mod tests {
         assert!(within(
             "https://apple.co/3xYz",
             "https://music.apple.com/us/playlist/pl.u-1"
+        ));
+        // every short-link host the Deezer reader knows is followed, an old Firebase one too
+        assert!(within(
+            "https://dzr.page.link/abc",
+            "https://www.deezer.com/en/playlist/908622995"
+        ));
+        assert!(within(
+            "https://deezer.page.link/abc",
+            "https://dzr.page.link/abc?d=1"
         ));
         assert!(within(
             "https://on.soundcloud.com/AbCdE",
