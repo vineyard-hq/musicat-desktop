@@ -365,12 +365,11 @@ struct Retries {
     waits: usize,
 }
 
-/// A service's request that the job `id` be left alone until `until`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Hold {
-    id: String,
-    until: Instant,
-}
+/// The waits services asked for, until when, by account and job. They are timers rather than
+/// provider data, so they last for the life of the process, through a sign-out and a reload of
+/// the saved jobs, and go as they pass or as their job is taken off the list.
+#[derive(Debug, Default)]
+struct Holds(HashMap<(String, String), Instant>);
 
 /// A Stop pressed whose save has not reached the disk yet: the account it was let in under, the
 /// job, and the run of the job it was pressed in, which a reopening of the job ends.
@@ -437,12 +436,12 @@ pub struct Imports {
     /// Set while the running job waits for a connection or a retry.
     waiting: bool,
     retries: Retries,
-    /// The job set aside after waiting too long, which its next run ends.
-    aside: Option<String>,
+    /// The jobs set aside after waiting too long, which their next run ends.
+    aside: HashSet<String>,
     /// The job a service asked to be left alone, and until when, capped at the longest wait
     /// between runs. No run of that job starts before it, whatever woke the queue, unless the
     /// listener stopped it.
-    hold: Option<Hold>,
+    holds: Holds,
     preview_task: Option<Task<()>>,
     /// The saves of accepted imports, by batch, each kept until its jobs join the queue, so a
     /// second import accepted meanwhile never drops the first.
@@ -534,8 +533,8 @@ impl Imports {
             stop: Arc::new(AtomicBool::new(false)),
             waiting: false,
             retries: Retries::default(),
-            aside: None,
-            hold: None,
+            aside: HashSet::new(),
+            holds: Holds::default(),
             preview_task: None,
             start_tasks: Vec::new(),
             load_task: None,
@@ -1048,9 +1047,9 @@ impl Imports {
             self.retry_task = None;
             self.waiting = false;
             self.retries = Retries::default();
-            self.hold = None;
         }
         let mut job = self.jobs.remove(index);
+        self.release(&job.id);
         log::info!("imports: the playlist of an import was deleted, so the import ends");
         job.phase = Phase::Failed;
         job.failure = Some(Failure::Gone);
@@ -1066,11 +1065,11 @@ impl Imports {
     fn end_stopped(&mut self, index: usize, cx: &mut Context<Self>) {
         let mut job = self.jobs.remove(index);
         job.phase = Phase::Stopped;
+        self.release(&job.id);
         if index == 0 {
             self.retry_task = None;
             self.waiting = false;
             self.retries = Retries::default();
-            self.hold = None;
         }
         self.keep(&job, cx);
         self.lend(&job);
@@ -1257,8 +1256,7 @@ impl Imports {
         self.text.clear();
         self.waiting = false;
         self.retries = Retries::default();
-        self.aside = None;
-        self.hold = None;
+        self.aside.clear();
         self.preview_task = None;
         self.start_tasks.clear();
         self.load_task = None;
@@ -1294,17 +1292,25 @@ impl Imports {
             return;
         };
         // a service that asked to be left alone is left alone however the queue was woken, by a
-        // reconnect or a set-aside run alike, while Stop still settles the job at once
-        if !job.stop_asked
-            && let Some(left) = self
-                .hold
-                .as_ref()
-                .and_then(|hold| hold.left(&job.id, Instant::now()))
-        {
+        // reconnect, a sign-in or a set-aside run alike, while Stop still settles the job at once
+        let now = Instant::now();
+        let left = |job: &Job| match (job.stop_asked, self.scope.as_deref()) {
+            (false, Some(scope)) => self.holds.left(scope, &job.id, now),
+            _ => None,
+        };
+        if let Some(wait) = left(&job) {
+            // a job set aside waits out its hold behind the next import that may go, so it never
+            // holds the queue, keeping its place before the rest and its hold
+            let free = |other: &Job| left(other).is_none();
+            if self.aside.contains(&job.id) && behind_next(&mut self.jobs, free) {
+                log::info!("imports: a job set aside waits, so the next import goes first");
+                self.run(cx);
+                return;
+            }
             self.waiting = true;
-            log::info!("imports: the service asked to wait {left:?} more before going on");
+            log::info!("imports: the service asked to wait {wait:?} more before going on");
             self.retry_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(left).await;
+                cx.background_executor().timer(wait).await;
                 this.update(cx, |this, cx| this.retry_now(cx)).ok();
             }));
             cx.notify();
@@ -1339,7 +1345,7 @@ impl Imports {
             scope,
             stop: self.stop.clone(),
             progressed: Arc::new(AtomicBool::new(false)),
-            aside: self.aside.as_deref() == Some(job.id.as_str()),
+            aside: self.aside.contains(&job.id),
         };
         self.announce(&job, cx);
         let id = job.id.clone();
@@ -1355,10 +1361,14 @@ impl Imports {
     fn ended(&mut self, id: &str, ended: Ended, cx: &mut Context<Self>) {
         self.run_task = None;
         let (stopped, online) = (self.stop.load(Ordering::Relaxed), !Network::lost(cx));
-        self.hold = match ended {
-            Ended::Busy { after, .. } if !stopped => Some(Hold::new(id, after, Instant::now())),
-            _ => None,
-        };
+        if let Some(scope) = self.scope.as_deref() {
+            match ended {
+                Ended::Busy { after, .. } if !stopped => {
+                    self.holds.hold(scope, id, after, Instant::now())
+                }
+                _ => self.holds.release(scope, id),
+            }
+        }
         match self.retries.after(ended, stopped, online) {
             Next::Nothing => {}
             Next::Finish => self.finish(id, None, cx),
@@ -1371,7 +1381,7 @@ impl Imports {
                 self.finish(id, Some(Failure::Changed), cx);
             }
             // a job set aside already that still gets nowhere ends, so the queue moves on
-            Next::SetAside if self.aside.as_deref() == Some(id) => {
+            Next::SetAside if self.aside.contains(id) => {
                 log::warn!("imports: a job set aside still waits, so it ends");
                 self.finish(id, Some(Failure::Busy), cx);
             }
@@ -1380,7 +1390,7 @@ impl Imports {
                     "imports: waited {WAITS} times in a row without getting anywhere, so the \
                      import is set aside"
                 );
-                self.aside = Some(id.to_owned());
+                self.aside.insert(id.to_owned());
                 self.run(cx);
             }
             Next::Wait { delay } => {
@@ -1399,10 +1409,8 @@ impl Imports {
     /// how it ended and starts the next.
     fn finish(&mut self, id: &str, failure: Option<Failure>, cx: &mut Context<Self>) {
         self.retries = Retries::default();
-        self.hold = None;
-        if self.aside.as_deref() == Some(id) {
-            self.aside = None;
-        }
+        self.release(id);
+        self.aside.remove(id);
         if let Some(index) = self.jobs.iter().position(|job| job.id == id) {
             let mut job = self.jobs.remove(index);
             if let Some(failure) = failure {
@@ -1544,6 +1552,13 @@ impl Imports {
             kept.send(()).ok();
         }));
         saved
+    }
+
+    /// Lets go of the wait a service asked for of the job `id`, as the job is taken off the list.
+    fn release(&mut self, id: &str) {
+        if let Some(scope) = self.scope.as_deref() {
+            self.holds.release(scope, id);
+        }
     }
 
     /// Saves a job off the app thread, for a change nothing waits on, after every save asked
@@ -1745,22 +1760,28 @@ impl UnkeptStops {
     }
 }
 
-impl Hold {
-    /// The hold a service asked for at `now` by saying to come back after `after`, capped at the
-    /// longest wait between runs so a service asking for hours never holds the queue for good.
-    fn new(id: &str, after: Duration, now: Instant) -> Self {
+impl Holds {
+    /// Keeps that a service asked at `now` that `scope`'s job `id` come back after `after`,
+    /// capped at the longest wait between runs so a service asking for hours never holds the
+    /// queue for good. Waits that passed go.
+    fn hold(&mut self, scope: &str, id: &str, after: Duration, now: Instant) {
         let longest = RETRY_BACKOFF[RETRY_BACKOFF.len() - 1];
-        Self {
-            id: id.to_owned(),
-            until: now + after.min(longest),
-        }
+        self.0.retain(|_, until| *until > now);
+        self.0
+            .insert((scope.to_owned(), id.to_owned()), now + after.min(longest));
     }
 
-    /// How much longer the job `id` has to wait at `now`, or `None` when it may go.
-    fn left(&self, id: &str, now: Instant) -> Option<Duration> {
-        (self.id == id)
-            .then(|| self.until.saturating_duration_since(now))
+    /// How much longer `scope`'s job `id` has to wait at `now`, or `None` when it may go.
+    fn left(&self, scope: &str, id: &str, now: Instant) -> Option<Duration> {
+        self.0
+            .get(&(scope.to_owned(), id.to_owned()))
+            .map(|until| until.saturating_duration_since(now))
             .filter(|left| !left.is_zero())
+    }
+
+    /// Lets go of the wait of `scope`'s job `id`.
+    fn release(&mut self, scope: &str, id: &str) {
+        self.0.remove(&(scope.to_owned(), id.to_owned()));
     }
 }
 
@@ -3335,6 +3356,24 @@ pub(crate) fn forget(database: Database, scope: String) -> impl FnOnce() + Send 
     }
 }
 
+/// Brings the next job of another import that is `free` to go to the front, so it runs before
+/// the first job, which keeps its place before the rest. The parts of every import keep their
+/// order. Answers whether it moved one.
+fn behind_next(jobs: &mut Vec<Job>, free: impl Fn(&Job) -> bool) -> bool {
+    let Some(first) = jobs.first() else {
+        return false;
+    };
+    let Some(next) = jobs
+        .iter()
+        .position(|other| other.batch != first.batch && free(other))
+    else {
+        return false;
+    };
+    let next = jobs.remove(next);
+    jobs.insert(0, next);
+    true
+}
+
 /// The pending Stops, whatever a panic elsewhere left them as.
 fn lock(unkept: &Mutex<UnkeptStops>) -> std::sync::MutexGuard<'_, UnkeptStops> {
     unkept
@@ -3770,23 +3809,64 @@ mod tests {
     }
 
     #[test]
-    fn a_service_hold_outlasts_a_reconnect_and_a_set_aside_run_for_its_job_only() {
+    fn a_service_hold_outlasts_a_reconnect_a_sign_in_and_a_set_aside_run_for_its_job_only() {
         let now = Instant::now();
-        let hold = Hold::new("one", Duration::from_secs(90), now);
-        // whatever wakes the queue early, the held job waits out what is left of the hold
-        assert_eq!(hold.left("one", now), Some(Duration::from_secs(90)));
+        let mut holds = Holds::default();
+        holds.hold("yt:one", "a", Duration::from_secs(90), now);
+        // whatever wakes the queue early, a sign-in again included, the held job waits out what
+        // is left of the hold
         assert_eq!(
-            hold.left("one", now + Duration::from_secs(60)),
-            Some(Duration::from_secs(30))
+            holds.left("yt:one", "a", now),
+            Some(Duration::from_secs(90))
         );
-        assert_eq!(hold.left("one", now + Duration::from_secs(90)), None);
-        // another job is never held by it
-        assert_eq!(hold.left("two", now), None);
-        // a hold is capped at the longest wait between runs
+        assert_eq!(
+            holds.left("yt:one", "a", now + Duration::from_secs(10)),
+            Some(Duration::from_secs(80))
+        );
+        assert_eq!(
+            holds.left("yt:one", "a", now + Duration::from_secs(90)),
+            None
+        );
+        // another job, or the same job id of another account, is never held by it
+        assert_eq!(holds.left("yt:one", "b", now), None);
+        assert_eq!(holds.left("yt:two", "a", now), None);
+        // a hold is capped at the longest wait between runs, and goes once it passed
         let longest = RETRY_BACKOFF[RETRY_BACKOFF.len() - 1];
-        let long = Hold::new("one", Duration::from_secs(86_400), now);
-        assert_eq!(long.left("one", now), Some(longest));
-        assert_eq!(long.left("one", now + longest), None);
+        holds.hold("yt:one", "b", Duration::from_secs(86_400), now);
+        assert_eq!(holds.left("yt:one", "b", now), Some(longest));
+        holds.hold("yt:one", "c", Duration::from_secs(1), now + longest);
+        assert_eq!(holds.0.len(), 1);
+        // and as its job is taken off the list
+        holds.release("yt:one", "c");
+        assert!(holds.0.is_empty());
+    }
+
+    #[test]
+    fn a_held_job_set_aside_lets_the_next_import_go_first() {
+        let part = |position: u32, id: &str, batch: &str| {
+            let mut part = job(position, id);
+            part.id = id.to_owned();
+            part.batch = batch.to_owned();
+            part
+        };
+        let ids = |jobs: &[Job]| jobs.iter().map(|job| job.id.clone()).collect::<Vec<_>>();
+        // the held import's own later part waits behind it, another import goes first
+        let mut jobs = vec![
+            part(1, "a1", "a"),
+            part(2, "a2", "a"),
+            part(3, "b1", "b"),
+            part(4, "c1", "c"),
+        ];
+        assert!(behind_next(&mut jobs, |_| true));
+        assert_eq!(ids(&jobs), ["b1", "a1", "a2", "c1"].map(str::to_owned));
+        // that is the next import that is free to go, past one held as well
+        let mut jobs = vec![part(1, "a1", "a"), part(2, "b1", "b"), part(3, "c1", "c")];
+        assert!(behind_next(&mut jobs, |job| job.id != "b1"));
+        assert_eq!(ids(&jobs), ["c1", "a1", "b1"].map(str::to_owned));
+        // with nothing else free to go, the held job stays first and waits
+        let mut jobs = vec![part(1, "a1", "a"), part(2, "a2", "a")];
+        assert!(!behind_next(&mut jobs, |_| true));
+        assert_eq!(ids(&jobs), ["a1", "a2"].map(str::to_owned));
     }
 
     #[test]
