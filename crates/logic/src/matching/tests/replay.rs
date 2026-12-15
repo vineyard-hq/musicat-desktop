@@ -282,10 +282,11 @@ impl Part {
 }
 
 /// The ceilings on incorrect automatic matches over the whole dataset with the default policy,
-/// per category and overall, as measured with `MATCHER` 2. A change that raises any of them
+/// per category and overall, as measured with `MATCHER` 3. A change that raises any of them
 /// makes matching less safe.
 const CEILINGS: &[(&str, usize)] = &[
     ("bad_metadata", 0),
+    ("classical", 0),
     ("cover_trap", 0),
     ("diacritics", 0),
     ("duplicate", 0),
@@ -298,13 +299,31 @@ const CEILINGS: &[(&str, usize)] = &[
     ("remix_remaster", 0),
     ("same_title", 0),
     ("unavailable", 0),
+    ("version_trap", 0),
     ("overall", 0),
 ];
 
 /// The fewest confident and right picks over the whole dataset with the default policy, per
 /// category and overall, as measured with `MATCHER` 3. A change that lowers any of them slides
 /// matching toward review or no match.
-const FLOORS: &[(&str, usize)] = &[];
+const FLOORS: &[(&str, usize)] = &[
+    ("bad_metadata", 4),
+    ("classical", 0),
+    ("cover_trap", 26),
+    ("diacritics", 19),
+    ("duplicate", 14),
+    ("explicit", 29),
+    ("featured", 35),
+    ("live", 22),
+    ("non_latin", 20),
+    ("obscure", 26),
+    ("popular", 42),
+    ("remix_remaster", 20),
+    ("same_title", 42),
+    ("unavailable", 2),
+    ("version_trap", 5),
+    ("overall", 229),
+];
 
 #[test]
 fn replay() {
@@ -331,7 +350,7 @@ fn replay() {
     }
     for group in all.keys() {
         assert!(
-            FLOORS.is_empty() || FLOORS.iter().any(|(name, _)| name == group),
+            FLOORS.iter().any(|(name, _)| name == group),
             "{group} has no floor"
         );
     }
