@@ -1,0 +1,131 @@
+{
+ "gid": "e958efc0fa334ec192b065f39755f319",
+ "name": "Ya Hit (feat. Drake, Travis Scott & Loe Shimmy)",
+ "album": {
+  "gid": "bd2c74eee1014e408d839f77724eb3f1",
+  "name": "Ya Hit (feat. Drake, Travis Scott & Loe Shimmy)",
+  "artist": [
+   {
+    "gid": "3d3d37ffbfb342a6aacd67c334545a76",
+    "name": "Future"
+   },
+   {
+    "gid": "8036938ad6c24879a29b93dd10a704c2",
+    "name": "Drake"
+   },
+   {
+    "gid": "1fd802f5b4484329a1bedf8e18eddd3e",
+    "name": "Travis Scott"
+   },
+   {
+    "gid": "e332aa11b3c543a98b3efb802d473b89",
+    "name": "Loe Shimmy"
+   }
+  ],
+  "type": "SINGLE",
+  "label": "Epic",
+  "date": {
+   "year": 2026,
+   "month": 11,
+   "day": 6
+  },
+  "cover_group": {
+   "image": [
+    {
+     "file_id": "ab67616d00001e02cd8cf79f94a1c12a26c64ac6",
+     "size": "DEFAULT",
+     "width": 300,
+     "height": 300
+    },
+    {
+     "file_id": "ab67616d00004851cd8cf79f94a1c12a26c64ac6",
+     "size": "SMALL",
+     "width": 64,
+     "height": 64
+    },
+    {
+     "file_id": "ab67616d0000b273cd8cf79f94a1c12a26c64ac6",
+     "size": "LARGE",
+     "width": 640,
+     "height": 640
+    }
+   ]
+  }
+ },
+ "artist": [
+  {
+   "gid": "3d3d37ffbfb342a6aacd67c334545a76",
+   "name": "Future"
+  },
+  {
+   "gid": "8036938ad6c24879a29b93dd10a704c2",
+   "name": "Drake"
+  },
+  {
+   "gid": "1fd802f5b4484329a1bedf8e18eddd3e",
+   "name": "Travis Scott"
+  },
+  {
+   "gid": "e332aa11b3c543a98b3efb802d473b89",
+   "name": "Loe Shimmy"
+  }
+ ],
+ "number": 1,
+ "disc_number": 1,
+ "duration": 214000,
+ "popularity": 82,
+ "explicit": true,
+ "external_id": [
+  {
+   "type": "isrc",
+   "id": "USSM12605494"
+  }
+ ],
+ "content_rating": [
+  {
+   "country": "KR",
+   "tag": [
+    "MOGEF-19+"
+   ]
+  }
+ ],
+ "original_title": "Ya Hit",
+ "artist_with_role": [
+  {
+   "artist_gid": "3d3d37ffbfb342a6aacd67c334545a76",
+   "artist_name": "Future",
+   "role": "ARTIST_ROLE_MAIN_ARTIST"
+  },
+  {
+   "artist_gid": "8036938ad6c24879a29b93dd10a704c2",
+   "artist_name": "Drake",
+   "role": "ARTIST_ROLE_MAIN_ARTIST"
+  },
+  {
+   "artist_gid": "1fd802f5b4484329a1bedf8e18eddd3e",
+   "artist_name": "Travis Scott",
+   "role": "ARTIST_ROLE_MAIN_ARTIST"
+  },
+  {
+   "artist_gid": "e332aa11b3c543a98b3efb802d473b89",
+   "artist_name": "Loe Shimmy",
+   "role": "ARTIST_ROLE_MAIN_ARTIST"
+  }
+ ],
+ "canonical_uri": "spotify:track:76jR5C9oKb1DJR3rab6dGV",
+ "track_content_rating": [
+  {
+   "tag": "CONTENT_RATING_TAG_EXPLICIT",
+   "markets": [
+    "XW"
+   ]
+  },
+  {
+   "tag": "CONTENT_RATING_TAG_MOGEF_19",
+   "markets": [
+    "KR"
+   ]
+  }
+ ],
+ "media_type": "AUDIO"
+}

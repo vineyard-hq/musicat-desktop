@@ -60,6 +60,26 @@ impl Http {
         .await
     }
 
+    /// Sends `body` as JSON in a POST with `headers` and the generic agent.
+    pub async fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &serde_json::Value,
+    ) -> Result<Answer, RetrieveError> {
+        let body = body.to_string();
+        self.send(|| {
+            headers
+                .iter()
+                .fold(self.client.post(url), |request, (name, value)| {
+                    request.header(*name, *value)
+                })
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.clone())
+        })
+        .await
+    }
+
     /// Sends the request `build` makes until it is answered, waiting out failures that pass. A
     /// 429 with a short `Retry-After` is waited out too; a long one, or one that repeats, comes
     /// back as `RateLimited`. A service that keeps failing or cannot be reached is `Offline`.

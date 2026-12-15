@@ -5902,6 +5902,7 @@ dependencies = [
  "fastrand",
  "identity",
  "image",
+ "import-sources",
  "local",
  "logic",
  "lyric-sources",

@@ -1,0 +1,319 @@
+{
+ "data": {
+  "playlistV2": {
+   "__typename": "Playlist",
+   "content": {
+    "__typename": "PlaylistItemsPage",
+    "items": [
+     {
+      "itemV3": {
+       "__typename": "EntityResponseWrapper",
+       "data": {
+        "__typename": "Entity",
+        "consumptionExperienceTrait": {
+         "__typename": "ConsumptionExperienceTrait",
+         "contentRatings": [
+          "CONTENT_RATING_EXPLICIT"
+         ],
+         "duration": {
+          "seconds": 157
+         },
+         "genre": []
+        },
+        "entityTypeTrait": {
+         "__typename": "EntityTypeTrait",
+         "type": "ENTITY_TYPE_TRACK"
+        },
+        "identityTrait": {
+         "__typename": "IdentityTrait",
+         "contentHierarchyParent": {
+          "entityTypeTrait": {
+           "__typename": "EntityTypeTrait",
+           "type": "ENTITY_TYPE_ALBUM"
+          },
+          "identityTrait": {
+           "__typename": "IdentityTrait",
+           "contentHierarchyParent": null,
+           "name": "NITROUS"
+          },
+          "uri": "spotify:album:6S8YuuASEAxf41coi4TD1x"
+         },
+         "contributors": {
+          "items": [
+           {
+            "name": "Don Toliver",
+            "uri": "spotify:artist:4Gso3d4CscCijv0lmajZWs"
+           }
+          ]
+         },
+         "description": "",
+         "name": "War Hero",
+         "type": "Song"
+        },
+        "playability": {
+         "__typename": "Playability",
+         "playable": true,
+         "reason": "PLAYABLE"
+        },
+        "typedEntity": {
+         "__typename": "TrackResponseWrapper",
+         "data": {
+          "__typename": "Track"
+         }
+        },
+        "uri": "spotify:track:1MH9aXI1L3NewjNZo9Um5P",
+        "visualIdentityTrait": {
+         "__typename": "VisualIdentityTrait",
+         "squareCoverImage": {
+          "image": {
+           "data": {
+            "__typename": "ImageV2",
+            "sources": [
+             {
+              "maxHeight": 300,
+              "maxWidth": 300,
+              "url": "https://image-cdn-ak.spotifycdn.com/image/ab67616d00001e02ad0dbb36cb180aab1a3e17ae"
+             },
+             {
+              "maxHeight": 64,
+              "maxWidth": 64,
+              "url": "https://image-cdn-ak.spotifycdn.com/image/ab67616d00004851ad0dbb36cb180aab1a3e17ae"
+             },
+             {
+              "maxHeight": 640,
+              "maxWidth": 640,
+              "url": "https://image-cdn-ak.spotifycdn.com/image/ab67616d0000b273ad0dbb36cb180aab1a3e17ae"
+             }
+            ]
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "itemV3": {
+       "__typename": "EntityResponseWrapper",
+       "data": {
+        "__typename": "Entity",
+        "consumptionExperienceTrait": {
+         "__typename": "ConsumptionExperienceTrait",
+         "contentRatings": [
+          "CONTENT_RATING_EXPLICIT"
+         ],
+         "duration": {
+          "seconds": 214
+         },
+         "genre": []
+        },
+        "entityTypeTrait": {
+         "__typename": "EntityTypeTrait",
+         "type": "ENTITY_TYPE_TRACK"
+        },
+        "identityTrait": {
+         "__typename": "IdentityTrait",
+         "contentHierarchyParent": {
+          "entityTypeTrait": {
+           "__typename": "EntityTypeTrait",
+           "type": "ENTITY_TYPE_ALBUM"
+          },
+          "identityTrait": {
+           "__typename": "IdentityTrait",
+           "contentHierarchyParent": null,
+           "name": "Ya Hit (feat. Drake, Travis Scott & Loe Shimmy)"
+          },
+          "uri": "spotify:album:5KXRJdjRBZMPrmvt4EgXAd"
+         },
+         "contributors": {
+          "items": [
+           {
+            "name": "Future",
+            "uri": "spotify:artist:1RyvyyTE3xzB2ZywiAwp0i"
+           },
+           {
+            "name": "Drake",
+            "uri": "spotify:artist:3TVXtAsR1Inumwj472S9r4"
+           },
+           {
+            "name": "Travis Scott",
+            "uri": "spotify:artist:0Y5tJX1MQlPlqiwlOH1tJY"
+           },
+           {
+            "name": "Loe Shimmy",
+            "uri": "spotify:artist:6UIpxj5ggLdOebFVCOxVax"
+           }
+          ]
+         },
+         "description": "",
+         "name": "Ya Hit (feat. Drake, Travis Scott & Loe Shimmy)",
+         "type": "Song"
+        },
+        "playability": {
+         "__typename": "Playability",
+         "playable": true,
+         "reason": "PLAYABLE"
+        },
+        "typedEntity": {
+         "__typename": "TrackResponseWrapper",
+         "data": {
+          "__typename": "Track"
+         }
+        },
+        "uri": "spotify:track:76jR5C9oKb1DJR3rab6dGV",
+        "visualIdentityTrait": {
+         "__typename": "VisualIdentityTrait",
+         "squareCoverImage": {
+          "image": {
+           "data": {
+            "__typename": "ImageV2",
+            "sources": [
+             {
+              "maxHeight": 300,
+              "maxWidth": 300,
+              "url": "https://image-cdn-ak.spotifycdn.com/image/ab67616d00001e02cd8cf79f94a1c12a26c64ac6"
+             },
+             {
+              "maxHeight": 64,
+              "maxWidth": 64,
+              "url": "https://image-cdn-ak.spotifycdn.com/image/ab67616d00004851cd8cf79f94a1c12a26c64ac6"
+             },
+             {
+              "maxHeight": 640,
+              "maxWidth": 640,
+              "url": "https://image-cdn-ak.spotifycdn.com/image/ab67616d0000b273cd8cf79f94a1c12a26c64ac6"
+             }
+            ]
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "itemV3": {
+       "__typename": "EntityResponseWrapper",
+       "data": {
+        "__typename": "Entity",
+        "consumptionExperienceTrait": {
+         "__typename": "ConsumptionExperienceTrait",
+         "contentRatings": [
+          "CONTENT_RATING_EXPLICIT"
+         ],
+         "duration": {
+          "seconds": 260
+         },
+         "genre": []
+        },
+        "entityTypeTrait": {
+         "__typename": "EntityTypeTrait",
+         "type": "ENTITY_TYPE_TRACK"
+        },
+        "identityTrait": {
+         "__typename": "IdentityTrait",
+         "contentHierarchyParent": {
+          "entityTypeTrait": {
+           "__typename": "EntityTypeTrait",
+           "type": "ENTITY_TYPE_ALBUM"
+          },
+          "identityTrait": {
+           "__typename": "IdentityTrait",
+           "contentHierarchyParent": null,
+           "name": "Burn This Shit Down (from GTAVI: The Album)"
+          },
+          "uri": "spotify:album:0jgRjaxbK29djrWFc8qcTN"
+         },
+         "contributors": {
+          "items": [
+           {
+            "name": "Travis Scott",
+            "uri": "spotify:artist:0Y5tJX1MQlPlqiwlOH1tJY"
+           },
+           {
+            "name": "Grand Theft Auto VI",
+            "uri": "spotify:artist:15o7qdDTBzs6xWRUYUtZc1"
+           }
+          ]
+         },
+         "description": "",
+         "name": "Burn This Shit Down (from GTAVI: The Album)",
+         "type": "Song"
+        },
+        "playability": {
+         "__typename": "Playability",
+         "playable": true,
+         "reason": "PLAYABLE"
+        },
+        "typedEntity": {
+         "__typename": "TrackResponseWrapper",
+         "data": {
+          "__typename": "Track"
+         }
+        },
+        "uri": "spotify:track:30YpKShBDGUAGfUx2BfVIb",
+        "visualIdentityTrait": {
+         "__typename": "VisualIdentityTrait",
+         "squareCoverImage": {
+          "image": {
+           "data": {
+            "__typename": "ImageV2",
+            "sources": [
+             {
+              "maxHeight": 300,
+              "maxWidth": 300,
+              "url": "https://image-cdn-ak.spotifycdn.com/image/ab67616d00001e022fa89435dbcfc1d7d4c2e30a"
+             },
+             {
+              "maxHeight": 64,
+              "maxWidth": 64,
+              "url": "https://image-cdn-ak.spotifycdn.com/image/ab67616d000048512fa89435dbcfc1d7d4c2e30a"
+             },
+             {
+              "maxHeight": 640,
+              "maxWidth": 640,
+              "url": "https://image-cdn-ak.spotifycdn.com/image/ab67616d0000b2732fa89435dbcfc1d7d4c2e30a"
+             }
+            ]
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    ],
+    "pagingInfo": {
+     "nextOffset": 3
+    },
+    "totalCount": 50
+   },
+   "description": "Music from Travis Scott, Don Toliver and Lil Baby.",
+   "followers": 15412067,
+   "id": "37i9dQZF1DX0XUsuxWHRQd",
+   "images": {
+    "items": [
+     {
+      "sources": [
+       {
+        "height": null,
+        "url": "https://i.scdn.co/image/ab67706f000000022ff8c7fee99b375152a6a10b",
+        "width": null
+       }
+      ]
+     }
+    ]
+   },
+   "name": "RapCaviar",
+   "ownerV2": {
+    "data": {
+     "__typename": "User",
+     "name": "Spotify",
+     "uri": "spotify:user:spotify",
+     "username": "spotify"
+    }
+   },
+   "uri": "spotify:playlist:37i9dQZF1DX0XUsuxWHRQd"
+  }
+ }
+}
