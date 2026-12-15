@@ -48,7 +48,22 @@ pub struct MusicBrainzEnricher {
     client: reqwest::Client,
     /// What a name search found, by the name's comparison key.
     artists: Mutex<HashMap<String, Option<Names>>>,
+    /// Answers every request in place of the network, in tests.
+    #[cfg(test)]
+    fake: Option<Fake>,
 }
+
+/// One exchange as the retry loop sees it: the status, the wait a busy answer asks for, and a
+/// success's body, `None` when it is larger than any MusicBrainz sends.
+struct Reply {
+    status: StatusCode,
+    retry_after: Option<Duration>,
+    body: Result<Option<String>, String>,
+}
+
+/// A transport that answers each request, by its address, from a script.
+#[cfg(test)]
+type Fake = Box<dyn Fn(&str) -> Result<Reply, String> + Send + Sync>;
 
 #[derive(Deserialize)]
 struct IsrcAnswer {
@@ -105,6 +120,8 @@ impl MusicBrainzEnricher {
         Self {
             client,
             artists: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            fake: None,
         }
     }
 
@@ -190,20 +207,9 @@ impl MusicBrainzEnricher {
                 return Err(EnrichError::Offline);
             }
             let last = attempt == ATTEMPTS;
-            let response = match self
-                .client
-                .get(&url)
-                .query(query)
-                .query(&[("fmt", "json")])
-                .header(header::USER_AGENT, musicbrainz::AGENT)
-                .header(header::ACCEPT, "application/json")
-                .timeout(TIMEOUT)
-                .send()
-                .await
-            {
-                Ok(response) => response,
+            let reply = match self.exchange(&url, query).await {
+                Ok(reply) => reply,
                 Err(error) => {
-                    let error = error.without_url();
                     log::warn!(
                         "import: a musicbrainz request failed on attempt {attempt}: {error}"
                     );
@@ -215,12 +221,12 @@ impl MusicBrainzEnricher {
                     continue;
                 }
             };
-            let status = response.status();
+            let status = reply.status;
             if matches!(
                 status,
                 StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
             ) {
-                let after = retry_after(&response).unwrap_or(wait);
+                let after = reply.retry_after.unwrap_or(wait);
                 log::warn!("import: musicbrainz busy on attempt {attempt}, retry after {after:?}");
                 // the shared hold is capped, so a long wait stalls no other lookup for long
                 musicbrainz::hold(after).await;
@@ -248,7 +254,7 @@ impl MusicBrainzEnricher {
                 log::warn!("import: musicbrainz refused with {status}");
                 return Err(EnrichError::Refused);
             }
-            match body(response).await {
+            match reply.body {
                 Ok(Some(body)) => {
                     return serde_json::from_str(&body).map_err(|error| {
                         log::warn!("import: musicbrainz answered in an unknown shape: {error}");
@@ -260,7 +266,6 @@ impl MusicBrainzEnricher {
                     return Err(EnrichError::Changed);
                 }
                 Err(error) => {
-                    let error = error.without_url();
                     log::warn!(
                         "import: a musicbrainz answer broke off on attempt {attempt}: {error}"
                     );
@@ -273,6 +278,39 @@ impl MusicBrainzEnricher {
             }
         }
         Err(EnrichError::Offline)
+    }
+
+    /// Sends one GET and reads what came back, the body only for a success. The error is the
+    /// transport's, with the address left out, since a query holds an artist's name.
+    async fn exchange(&self, url: &str, query: &[(&str, &str)]) -> Result<Reply, String> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return fake(url);
+        }
+        let response = self
+            .client
+            .get(url)
+            .query(query)
+            .query(&[("fmt", "json")])
+            .header(header::USER_AGENT, musicbrainz::AGENT)
+            .header(header::ACCEPT, "application/json")
+            .timeout(TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| error.without_url().to_string())?;
+        let status = response.status();
+        let retry_after = retry_after(&response);
+        let body = match status.is_success() {
+            true => body(response)
+                .await
+                .map_err(|error| error.without_url().to_string()),
+            false => Ok(None),
+        };
+        Ok(Reply {
+            status,
+            retry_after,
+            body,
+        })
     }
 }
 
@@ -451,6 +489,9 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU32;
+
     use music::import::Credit;
 
     use super::*;
@@ -551,5 +592,72 @@ mod tests {
     #[test]
     fn a_quote_cannot_end_a_lucene_term() {
         assert_eq!(escaped(r#"A "B" \C"#), r#"A \"B\" \\C"#);
+    }
+
+    fn fake(replies: Vec<Reply>) -> (MusicBrainzEnricher, Arc<AtomicU32>) {
+        let sent = Arc::new(AtomicU32::new(0));
+        let counted = sent.clone();
+        let replies = std::sync::Mutex::new(replies.into_iter());
+        // the client is never used to send, but building one needs a crypto provider
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let mut enricher = MusicBrainzEnricher::new(reqwest::Client::new());
+        enricher.fake = Some(Box::new(move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            replies
+                .lock()
+                .unwrap()
+                .next()
+                .ok_or_else(|| "nothing more scripted".to_owned())
+        }));
+        (enricher, sent)
+    }
+
+    fn busy() -> Reply {
+        Reply {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            retry_after: Some(Duration::from_secs(1)),
+            body: Ok(None),
+        }
+    }
+
+    /// The answers the third VM run met: busy twice with `Retry-After: 1`, then the artist.
+    #[tokio::test(start_paused = true)]
+    async fn two_busy_answers_are_waited_out_and_the_third_is_read() {
+        let (enricher, sent) = fake(vec![
+            busy(),
+            busy(),
+            Reply {
+                status: StatusCode::OK,
+                retry_after: None,
+                body: Ok(Some(YONEZU.to_owned())),
+            },
+        ]);
+        let mut source = SourceRecording::new(0, "Lemon");
+        source.artists = vec![Credit::primary("Kenshi Yonezu")];
+        source.duration = Some(Duration::from_secs(255));
+        source.year = Some(2018);
+        let start = tokio::time::Instant::now();
+        let found = tokio::time::timeout(
+            Duration::from_secs(120),
+            enricher.enrich(&source, true, &AtomicBool::new(false)),
+        )
+        .await
+        .expect("the lookup ends")
+        .expect("the third answer is read");
+        assert_eq!(found.artist.unwrap().id, "a1");
+        assert_eq!(sent.load(Ordering::Relaxed), 3);
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        // a stop pressed meanwhile sends nothing more
+        let (enricher, sent) = fake(vec![busy(), busy(), busy()]);
+        let stop = AtomicBool::new(true);
+        let mut other = source.clone();
+        other.artists = vec![Credit::primary("Someone Else")];
+        assert_eq!(
+            enricher.enrich(&other, true, &stop).await,
+            Err(EnrichError::Offline)
+        );
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
     }
 }
