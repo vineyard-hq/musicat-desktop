@@ -163,6 +163,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Screen readers hear the names of playlists, albums and artists in the library's lists.
 - Screen readers can read the message of a confirmation dialog.
 - Tab reaches every button of the New playlist and playlist details dialogs, in the order they stand.
+- Local TTML lyrics now show songwriter credits from the selected file or embedded tag.
 - Lyrics favor the right recording over a differently timed version and skip unreliable word highlights.
 - A song removed from the queue, cleared or moved out of the next spot near the end of the song before it no longer starts playing anyway.
 - Seeking just before the output device is unplugged or switched now carries on from where you sought, not from where you were.

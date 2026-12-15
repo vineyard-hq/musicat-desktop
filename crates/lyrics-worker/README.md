@@ -74,3 +74,52 @@ their sidecars under `target` and a custom `CARGO_TARGET_DIR`. When using
 Display times are estimates from arrival times, with
 no rendering or romanization cost. An excellent result passes timing and recording
 checks. Accuracy against the audio still needs listening tests.
+
+## Screening a catalogue offline
+
+Before adding a source to the worker, compare one set of separately measured
+answers with an existing recording. Use the same sample size for both commands.
+
+```sh
+cargo run --locked -p probe --example lyrics_replay -- replay 50 --db target/baseline.sqlite
+cargo run --locked -p probe --example lyrics_replay -- replay 50 --db target/baseline.sqlite --candidate target/trial.jsonl --verbose
+```
+
+Keep the candidate file under an ignored directory with the recording. It
+contains lyrics. Supply one JSON object per sample key, including misses and
+failures. Each row is limited to 1 MiB. To bound repeated timestamps before
+parsing LRC, the probe also charges each line's byte length once per opening
+square bracket against a separate 1 MiB limit per sheet.
+
+```jsonl
+{"key":"one","outcome":"hit","ms":240,"title":"Song","artist":"Band","album":"Record","duration_ms":180000,"format":"lrc","lyrics":"[00:01.00]Example"}
+{"key":"two","outcome":"miss","ms":294}
+{"key":"three","outcome":"failed"}
+```
+
+Use the catalogue's own metadata and raw `ttml` or `lrc`. Omit unknown album
+or recording duration. Never substitute the query's duration or the last vocal
+stamp. Measure `ms` from lookup start through the reply, including any search.
+Keep attribution and the original responses privately with the experiment.
+The probe prints no candidate lyrics and gives the source no trust bonus.
+Local TTML and offline samples can include Better Lyrics Composer songwriter
+credits. The worker keeps its existing credits and reply budget.
+Without a recording duration a candidate can improve a fallback, but it
+cannot qualify for immediate display as an excellent match.
+
+The comparison holds recorded arrivals fixed. It inserts matching, eligible
+sheets in arrival order after ties, up to the last core reply and before three
+seconds. The candidate gets one share of the worker's 1 MiB trial budget
+alongside the other optional sources. With a missing core reply the probe uses
+the recorded finish or, if unknown, the last observed arrival. With neither
+timestamp it excludes the candidate and keeps the track in the sample. The candidate
+row in the source table counts only inserted sheets. The separate outcome
+counts include misses, failures and exclusions on the replayed tracks.
+
+Compare first display and final grades separately. The counter voice, background
+and writer rows count sheets with each feature. A change of source alone earns
+no improvement. The placeholder name can break alphabetical ties, so use grade
+changes to judge gains. Direct queries omit relay latency and may look faster
+than the same queries through the worker. The estimate holds existing replies
+fixed, including their sizes. It cannot predict contention or audio alignment.
+Confirm a promising candidate in a separate worker trial before enabling it.

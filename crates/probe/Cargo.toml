@@ -19,6 +19,7 @@ music.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 soundcloud.workspace = true
 storage.workspace = true

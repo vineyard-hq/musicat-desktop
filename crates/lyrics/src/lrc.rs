@@ -89,7 +89,10 @@ pub fn parse(lrc: &str) -> Vec<LyricsLine> {
     let mut lines: Vec<LyricsLine> = Vec::new();
     for line in lrc.lines() {
         if let Some(ms) = offset_of(line) {
-            shift += ms;
+            let Some(total) = shift.checked_add(ms) else {
+                return Vec::new();
+            };
+            shift = total;
             continue;
         }
         if let Some(lane) = background(line) {
@@ -101,7 +104,10 @@ pub fn parse(lrc: &str) -> Vec<LyricsLine> {
         lines.extend(read(line));
     }
     if shift != 0 {
-        apply_shift(&mut lines, -shift);
+        let Some(delta) = shift.checked_neg() else {
+            return Vec::new();
+        };
+        apply_shift(&mut lines, delta);
     }
     normalize(&mut lines);
     lines
@@ -619,18 +625,25 @@ fn separate_background(line: &mut LyricsLine) {
             continue;
         }
         let words = placements.as_ref().and_then(|placements| {
-            let words = folded(line.words.as_ref()?.iter().zip(placements).filter_map(
-                |(word, placed)| {
-                    let start = placed.start.max(span.inner.start);
-                    let end = placed.end.min(span.inner.end);
-                    let text = (start < end).then(|| original[start..end].to_owned())?;
-                    Some(LyricsWord {
-                        start: word.start,
-                        end: word.end,
-                        text,
-                    })
-                },
-            ));
+            // Both sets of byte ranges are ordered and disjoint within each set.
+            // Visit only the words that intersect this background part.
+            let first = placements.partition_point(|placed| placed.end <= span.inner.start);
+            let last = placements.partition_point(|placed| placed.start < span.inner.end);
+            let words = folded(
+                line.words.as_ref()?[first..last]
+                    .iter()
+                    .zip(&placements[first..last])
+                    .filter_map(|(word, placed)| {
+                        let start = placed.start.max(span.inner.start);
+                        let end = placed.end.min(span.inner.end);
+                        let text = (start < end).then(|| original[start..end].to_owned())?;
+                        Some(LyricsWord {
+                            start: word.start,
+                            end: word.end,
+                            text,
+                        })
+                    }),
+            );
             (!words.is_empty()).then_some(words)
         });
         let start = words
@@ -731,9 +744,10 @@ fn without_spans(text: &str, spans: &[Parenthetical]) -> String {
 fn word_without_spans(text: &str, placed: &Range<usize>, spans: &[Parenthetical]) -> String {
     let mut primary = String::new();
     let mut cursor = placed.start;
-    for span in spans
+    let first = spans.partition_point(|span| span.outer.end <= placed.start);
+    for span in spans[first..]
         .iter()
-        .filter(|span| span.outer.start < placed.end && span.outer.end > placed.start)
+        .take_while(|span| span.outer.start < placed.end)
     {
         let end = span.outer.start.min(placed.end);
         if cursor < end {
@@ -1094,6 +1108,20 @@ mod tests {
             lines[0].secondary[0].sung_end(),
             Some(Duration::from_millis(2500))
         );
+    }
+
+    #[test]
+    fn two_background_parts_can_share_a_word_and_cross_a_word_boundary() {
+        let lines = parse("[00:01]<00:01>Lead (one) then (tw<00:02>o) end<00:03>");
+        let line = &lines[0];
+        assert_eq!(line.text, "Lead then end");
+        assert_eq!(line.secondary.len(), 2);
+        assert_eq!(line.secondary[0].text, "(One)");
+        assert_eq!(line.secondary[1].text, "(Two)");
+        let words = line.secondary[1].words.as_ref().unwrap();
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].start, Duration::from_secs(1));
+        assert_eq!(words[1].start, Duration::from_secs(2));
     }
 
     #[test]
