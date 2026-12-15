@@ -337,6 +337,7 @@ impl Toast {
             && self.key == other.key
             && self.name == other.name
             && self.count == other.count
+            && self.numbers == other.numbers
             && self.detail == other.detail
             && self.note == other.note
     }
@@ -670,5 +671,16 @@ mod tests {
                 .lasting()
         };
         assert!(warning().same(&warning()));
+    }
+
+    #[test]
+    fn toasts_naming_different_numbers_stay_apart() {
+        let partial = |total| {
+            Toast::new(Outcome::Failed, "toast-import-partial")
+                .count(10)
+                .number("total", total)
+        };
+        assert!(partial(20).same(&partial(20)));
+        assert!(!partial(20).same(&partial(30)));
     }
 }
