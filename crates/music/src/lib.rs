@@ -17,6 +17,7 @@ pub mod lyrics_wire;
 mod models;
 pub mod order;
 pub mod outside;
+pub mod pace;
 pub mod playlist_file;
 pub mod potoken;
 pub mod progress;
