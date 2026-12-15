@@ -6,6 +6,8 @@
 
 mod isrc;
 mod key;
+pub mod links;
+pub mod plan;
 mod source;
 
 use std::time::Duration;

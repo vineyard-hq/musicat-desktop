@@ -1,0 +1,206 @@
+//! What a pasted link names for an import, read from its text alone. Links of the services
+//! Musicat plays itself are read here; the other services' adapters recognise their own.
+
+use reqwest::Url;
+
+use super::{ListKind, SourceKind, SourceRef};
+use crate::link;
+
+/// What an import makes of a link before asking anything over the network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pasted {
+    /// A list of YouTube Music or YouTube, read through the account's own catalogue.
+    Native(SourceRef),
+    /// A SoundCloud address, a short one included. Only its public catalogue can say what it
+    /// names.
+    SoundCloud(String),
+    /// A mix YouTube puts together anew each time it is opened, which has no list to import.
+    Mix,
+    /// A link of a service Musicat has no reader for.
+    Elsewhere(SourceKind),
+}
+
+/// Reads `url` as a link an import knows, or `None` when it names nothing to import. A watch
+/// link that also names a list imports the list.
+pub fn read(url: &Url) -> Option<Pasted> {
+    if url.scheme() == "spotify" {
+        return Some(Pasted::Elsewhere(SourceKind::Spotify));
+    }
+    if !matches!(url.scheme(), "https" | "http") {
+        return None;
+    }
+    let host = link::host(url)?;
+    let youtube = match host {
+        "music.youtube.com" => Some(SourceKind::YouTubeMusic),
+        "youtube.com" | "youtu.be" => Some(SourceKind::YouTube),
+        _ => None,
+    };
+    if let Some(kind) = youtube {
+        return youtube_list(url, host, kind);
+    }
+    if link::soundcloud(url.as_str()) {
+        return Some(Pasted::SoundCloud(url.to_string()));
+    }
+    elsewhere(host).map(Pasted::Elsewhere)
+}
+
+/// What a YouTube Music or YouTube address names: its list when it names one, else a browse
+/// page's playlist or album, else one video.
+fn youtube_list(url: &Url, host: &str, kind: SourceKind) -> Option<Pasted> {
+    let named = |list: ListKind, id: &str| {
+        Pasted::Native(SourceRef {
+            kind,
+            list,
+            id: id.to_owned(),
+            region: None,
+        })
+    };
+    if let Some(list) = link::query(url, "list") {
+        return Some(match mix(&list) {
+            true => Pasted::Mix,
+            false => named(ListKind::Playlist, &list),
+        });
+    }
+    let segments = link::segments(url);
+    if host == "youtu.be" {
+        return segments.first().map(|id| named(ListKind::Track, id));
+    }
+    match segments.as_slice() {
+        ["watch", ..] => link::query(url, "v").map(|id| named(ListKind::Track, &id)),
+        ["browse", id, ..] => {
+            if let Some(list) = id.strip_prefix("VL") {
+                Some(named(ListKind::Playlist, list))
+            } else if id.starts_with("MPREb_") {
+                Some(named(ListKind::Album, id))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether a YouTube list id names a mix made on the spot rather than a saved list. Curated
+/// lists share the mixes' `RD` prefix but go on with `CLAK`.
+fn mix(list: &str) -> bool {
+    list.starts_with("RD") && !list.starts_with("RDCLAK")
+}
+
+/// The service a link of a service without a reader belongs to.
+fn elsewhere(host: &str) -> Option<SourceKind> {
+    match host {
+        "open.spotify.com" | "play.spotify.com" | "spotify.link" | "spotify.app.link" => {
+            Some(SourceKind::Spotify)
+        }
+        "music.apple.com" | "itunes.apple.com" | "apple.co" => Some(SourceKind::AppleMusic),
+        "deezer.com" | "link.deezer.com" | "deezer.page.link" => Some(SourceKind::Deezer),
+        "tidal.com" | "listen.tidal.com" | "tidal.link" => Some(SourceKind::Tidal),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_text(text: &str) -> Option<Pasted> {
+        read(&link::pasted(text)?)
+    }
+
+    fn native(kind: SourceKind, list: ListKind, id: &str) -> Option<Pasted> {
+        Some(Pasted::Native(SourceRef {
+            kind,
+            list,
+            id: id.to_owned(),
+            region: None,
+        }))
+    }
+
+    #[test]
+    fn a_watch_link_with_a_list_imports_the_list() {
+        assert_eq!(
+            read_text(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG&index=3"
+            ),
+            native(
+                SourceKind::YouTube,
+                ListKind::Playlist,
+                "PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"
+            )
+        );
+        assert_eq!(
+            read_text("https://youtu.be/dQw4w9WgXcQ?list=PL1"),
+            native(SourceKind::YouTube, ListKind::Playlist, "PL1")
+        );
+        assert_eq!(
+            read_text("https://music.youtube.com/watch?v=dQw4w9WgXcQ"),
+            native(SourceKind::YouTubeMusic, ListKind::Track, "dQw4w9WgXcQ")
+        );
+    }
+
+    #[test]
+    fn mixes_are_refused_but_curated_lists_are_not() {
+        assert_eq!(
+            read_text("https://music.youtube.com/watch?v=abc&list=RDAMVMabc"),
+            Some(Pasted::Mix)
+        );
+        assert_eq!(
+            read_text("https://www.youtube.com/playlist?list=RDTMAK5uy_x"),
+            Some(Pasted::Mix)
+        );
+        assert_eq!(
+            read_text(
+                "https://music.youtube.com/playlist?list=RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs"
+            ),
+            native(
+                SourceKind::YouTubeMusic,
+                ListKind::Playlist,
+                "RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs"
+            )
+        );
+    }
+
+    #[test]
+    fn browse_pages_name_playlists_and_albums() {
+        assert_eq!(
+            read_text("https://music.youtube.com/browse/VLPL123"),
+            native(SourceKind::YouTubeMusic, ListKind::Playlist, "PL123")
+        );
+        assert_eq!(
+            read_text("music.youtube.com/browse/MPREb_abc"),
+            native(SourceKind::YouTubeMusic, ListKind::Album, "MPREb_abc")
+        );
+        assert_eq!(read_text("https://music.youtube.com/browse/UC123"), None);
+    }
+
+    #[test]
+    fn soundcloud_and_other_services_are_told_apart() {
+        assert_eq!(
+            read_text("Listen: https://on.soundcloud.com/abc123"),
+            Some(Pasted::SoundCloud(
+                "https://on.soundcloud.com/abc123".to_owned()
+            ))
+        );
+        assert_eq!(
+            read_text("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"),
+            Some(Pasted::Elsewhere(SourceKind::Spotify))
+        );
+        assert_eq!(
+            read_text("spotify:album:4aawyAB9vmqN3uQ7FjRGTy"),
+            Some(Pasted::Elsewhere(SourceKind::Spotify))
+        );
+        assert_eq!(
+            read_text("https://music.apple.com/us/album/x/1"),
+            Some(Pasted::Elsewhere(SourceKind::AppleMusic))
+        );
+        assert_eq!(
+            read_text("https://www.deezer.com/en/playlist/908622995"),
+            Some(Pasted::Elsewhere(SourceKind::Deezer))
+        );
+        assert_eq!(
+            read_text("https://tidal.com/browse/playlist/1"),
+            Some(Pasted::Elsewhere(SourceKind::Tidal))
+        );
+        assert_eq!(read_text("https://example.com/playlist/1"), None);
+    }
+}
