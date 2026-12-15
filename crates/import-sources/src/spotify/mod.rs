@@ -300,7 +300,7 @@ impl Spotify {
                 )
             }
             failed => {
-                let (got, total, why) = match failed {
+                let (got, total, why, cut) = match failed {
                     Some(Err(stopped)) => {
                         log::warn!("import: spotify's full route stopped: {}", stopped.error);
                         if let RetrieveError::RateLimited { .. } | RetrieveError::NotFound =
@@ -313,9 +313,9 @@ impl Spotify {
                             RetrieveError::Changed => Shortfall::Changed,
                             _ => Shortfall::PageFailed,
                         };
-                        (stopped.rows, stopped.total, why)
+                        (stopped.rows, stopped.total, why, true)
                     }
-                    _ => (Vec::new(), None, Shortfall::SourceLimit),
+                    _ => (Vec::new(), None, Shortfall::SourceLimit, false),
                 };
                 let listing = page
                     .as_ref()
@@ -324,8 +324,9 @@ impl Spotify {
                 let total = total.or_else(|| listing.as_ref().and_then(|listing| listing.total));
                 let queried = got.len();
                 let rows = longest(got, listing.map(|listing| listing.rows), embedded);
-                // the query's rows, cut where it stopped, stay partial however many they are
-                let stopped = (queried > 0 && rows.len() == queried).then_some(why);
+                // the query's rows, cut where it stopped, stay partial however many they are, none
+                // included, unless a fallback read more
+                let stopped = (cut && rows.len() == queried).then_some(why);
                 // only a count the list states shows a fallback read holds all of it: an embed
                 // shorter than its limit may be a list cut short, or one the query had begun
                 if total.is_none() {
@@ -581,6 +582,11 @@ mod tests {
 
     /// The server-rendered page of the playlist, stating `total` songs or none.
     fn page_counting(total: Option<u32>) -> String {
+        page_listing(total, true)
+    }
+
+    /// Like [`page_counting`], with the fixture's rows or none.
+    fn page_listing(total: Option<u32>, rows: bool) -> String {
         use base64::Engine as _;
         let html = fixture("page_playlist.html");
         let marker = r#"<script id="initialState" type="text/plain">"#;
@@ -590,7 +596,11 @@ mod tests {
         let mut state: Value =
             serde_json::from_slice(&engine.decode(html[start..end].trim()).unwrap()).unwrap();
         let uri = format!("spotify:playlist:{ID}");
-        state["entities"]["items"][uri]["content"]["totalCount"] = json!(total);
+        let content = &mut state["entities"]["items"][uri]["content"];
+        content["totalCount"] = json!(total);
+        if !rows {
+            content["items"] = json!([]);
+        }
         let state = engine.encode(state.to_string());
         format!("{}{}{}", &html[..start], state, &html[end..])
     }
@@ -694,6 +704,15 @@ mod tests {
         });
         let read = spotify.retrieve(&playlist()).await.unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
+
+        // an empty first page that names another, stating no songs, while the page and the embed
+        // list none either: the list is not read as empty
+        let spotify = reading_page(0, Some(page_listing(Some(0), false)), |_| {
+            query(0, false, Some(100))
+        });
+        let read = spotify.retrieve(&playlist()).await.unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        assert!(read.entries.is_empty());
 
         // the pages end before the count the list states
         let spotify = reading(3, true, |_| query(50, true, None));
