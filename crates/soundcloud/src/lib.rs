@@ -232,6 +232,8 @@ impl Client {
         let http = music::tls::preconfigure(reqwest::Client::builder())
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
+            // It also downloads the audio, whose ranges and lengths must count the stored bytes.
+            .no_gzip()
             .connect_timeout(Duration::from_secs(5))
             .read_timeout(Duration::from_secs(8))
             .build()

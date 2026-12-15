@@ -212,7 +212,9 @@ quits. With nothing reading its lines any more, as after `| head -1`, it ends at
 | 2 | The command line is wrong; nothing was sent |
 | 3 | Musicat is not running |
 
-A command never starts Musicat: with none running it exits with 3.
+A command never starts Musicat: with none running it exits with 3. The one exception is
+`sonora play <files>` with local files only, which starts Musicat with them as `sonora <files>`
+does. `play` with a link or a search, `add` and every other command still exit with 3.
 
 ### Completions
 
@@ -226,7 +228,8 @@ sonora completions fish > ~/.config/fish/completions/sonora.fish
 
 A command starts a second, short-lived `sonora` process. It reads the command line, sends the
 command to the running Musicat over the instance socket, prints the answer and exits. It never
-opens a window, a log file or a runtime.
+opens a window, a log file or a runtime, except for `sonora play <files>` with none running,
+which goes on as a plain `sonora <files>` launch.
 
 ```
 sonora next                                     running Musicat

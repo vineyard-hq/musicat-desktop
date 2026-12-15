@@ -928,9 +928,11 @@ async fn download(
         .map(|(sum, _)| sum.trim().to_ascii_lowercase())
         .context("the release lists no checksum for the update")?;
 
+    // The checksum and the progress count the file as published, never a re-encoding of it.
     let mut response = http
         .get(&package.browser_download_url)
         .header("User-Agent", AGENT)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await
         .context("cannot reach the update")?

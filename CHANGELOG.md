@@ -69,6 +69,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
+- Musicat opens its window sooner, loading the Korean font after it appears.
 - YouTube Music playlists full of music videos show their first songs sooner instead of waiting for the whole page.
 - Musicat has a new icon: a cat's head drawn as a vinyl record.
 - Discord shows your status as Musicat, the provider name and badge options are gone, and the artist badge falls back to the Musicat icon.
@@ -129,6 +130,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Password fields no longer copy or cut their text to the clipboard.
+- Lyrics, covers and Discord cover lookups no longer wait forever on a source that stops answering.
+- `sonora play <files>` starts Musicat with local files when it is not running, as `sonora <files>` does.
 - A local scan tells you when playlist or favorite songs point to music files that are missing.
 - SoundCloud asks again briefly when it is busy instead of failing at once.
 - Hide details on Discord now also keeps the title and artist out of the status name.
