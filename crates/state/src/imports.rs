@@ -3206,7 +3206,7 @@ mod tests {
         let before = update::Before::new(
             vec![update::Kept {
                 original: playlist.entries[0].clone(),
-                pick: pick,
+                pick,
                 written: true,
             }],
             TrackId::clone,
