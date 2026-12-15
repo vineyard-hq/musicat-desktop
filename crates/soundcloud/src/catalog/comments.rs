@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
-use music::features::Comments;
-use music::{Comment, Contributor, Page, Pages, Track, calendar};
+use futures::StreamExt as _;
+use music::features::{CommentPages, Comments};
+use music::{Comment, Contributor, Page, Track, calendar};
 use serde_json::Value;
 
 use super::{Transport, WireCollection, fetch, links, wire};
@@ -23,8 +24,6 @@ use crate::Client;
 const COMMENT_PAGE: &str = "50";
 /// How many pages a listing reads at most.
 const PAGES: usize = 50;
-/// How many pages wait ahead of their reader.
-const AHEAD: usize = 1;
 /// How many of a track's comments its waveform carries, as many as the web player pins on it.
 const WAVEFORM: &str = "200";
 
@@ -32,9 +31,23 @@ const WAVEFORM: &str = "200";
 /// opened it.
 type Opened = Option<(Duration, String)>;
 
+/// Where a listing of a track's comments has got to, between the pages its reader asks for.
+struct Listing<T: ?Sized> {
+    transport: Arc<T>,
+    path: String,
+    artist: Option<String>,
+    /// The page to ask for next: `None` before the first, then the cursor the last one ended on.
+    next: Option<String>,
+    opened: Opened,
+    /// The cursors read so far, so one that comes back ends the listing.
+    cursors: HashSet<String>,
+    read: usize,
+    done: bool,
+}
+
 #[async_trait]
 impl Comments for Client {
-    async fn comments(&self, track: &Track) -> Result<Pages<Comment>> {
+    async fn comments(&self, track: &Track) -> Result<CommentPages> {
         let (id, artist) = target(track)?;
         Ok(comment_pages(Arc::new(self.clone()), id, artist))
     }
@@ -63,16 +76,38 @@ fn target(track: &Track) -> Result<(u64, Option<String>)> {
     Ok((id, artist))
 }
 
-/// The comments on `track`, newest first, a reply after the comment it answers, read a page at
-/// a time while the receiver is held. `artist` is whoever uploaded it.
+/// The comments on `track`, newest first, a reply after the comment it answers. A page is read
+/// only when the reader asks for it, so nothing is fetched ahead, and dropping the listing drops
+/// the request on its way. `artist` is whoever uploaded it.
 fn comment_pages<T: Transport + ?Sized + 'static>(
     transport: Arc<T>,
     track: u64,
     artist: Option<String>,
-) -> Pages<Comment> {
-    let (sink, pages) = tokio::sync::mpsc::channel(AHEAD);
-    tokio::spawn(async move {
-        let path = format!("/tracks/{track}/comments");
+) -> CommentPages {
+    let listing = Listing {
+        transport,
+        path: format!("/tracks/{track}/comments"),
+        artist,
+        next: None,
+        opened: None,
+        cursors: HashSet::new(),
+        read: 0,
+        done: false,
+    };
+    futures::stream::unfold(listing, |mut listing| async move {
+        let page = listing.page().await?;
+        Some((page, listing))
+    })
+    .boxed()
+}
+
+impl<T: Transport + ?Sized> Listing<T> {
+    /// Reads the next page, or `None` once the listing ended or broke.
+    async fn page(&mut self) -> Option<Result<Page<Comment>>> {
+        if self.done || self.read >= PAGES {
+            return None;
+        }
+        self.read += 1;
         let query = [
             ("threaded", "1"),
             ("filter_replies", "0"),
@@ -80,34 +115,29 @@ fn comment_pages<T: Transport + ?Sized + 'static>(
             ("limit", COMMENT_PAGE),
             ("linked_partitioning", "1"),
         ];
-        let mut answer = fetch::<WireCollection>(transport.as_ref(), &path, &query).await;
-        let mut opened: Opened = None;
-        let mut cursors = HashSet::new();
-        for _ in 0..PAGES {
-            let page = match answer {
-                Ok(page) => page,
-                Err(error) => {
-                    sink.send(Err(error)).await.ok();
-                    return;
-                }
-            };
-            let mut items: Vec<Comment> = page.collection.iter().filter_map(comment).collect();
-            thread(&mut items, &mut opened);
-            mark_artist(&mut items, artist.as_deref());
-            let sent = sink.send(Ok(Page { total: None, items })).await;
-            // a cursor that leaves the listing, or comes back to one already read, ends it
-            let next = page
-                .next_href
-                .as_deref()
-                .and_then(|href| links::validate_next_href(href, &path))
-                .filter(|next| cursors.insert(next.clone()));
-            let Some(next) = next.filter(|_| sent.is_ok()) else {
-                return;
-            };
-            answer = fetch::<WireCollection>(transport.as_ref(), &next, &[]).await;
-        }
-    });
-    pages
+        let answer = match self.next.as_deref() {
+            None => fetch::<WireCollection>(self.transport.as_ref(), &self.path, &query).await,
+            Some(next) => fetch::<WireCollection>(self.transport.as_ref(), next, &[]).await,
+        };
+        let page = match answer {
+            Ok(page) => page,
+            Err(error) => {
+                self.done = true;
+                return Some(Err(error));
+            }
+        };
+        let mut items: Vec<Comment> = page.collection.iter().filter_map(comment).collect();
+        thread(&mut items, &mut self.opened);
+        mark_artist(&mut items, self.artist.as_deref());
+        // a cursor that leaves the listing, or comes back to one already read, ends it
+        self.next = page
+            .next_href
+            .as_deref()
+            .and_then(|href| links::validate_next_href(href, &self.path))
+            .filter(|next| self.cursors.insert(next.clone()));
+        self.done = self.next.is_none();
+        Some(Ok(Page { total: None, items }))
+    }
 }
 
 /// The comments the web player pins along `track`'s waveform, the newest few hundred, read at
@@ -264,9 +294,9 @@ mod tests {
         }
     }
 
-    async fn drain(mut pages: music::Pages<Comment>) -> Vec<Result<Vec<Comment>>> {
+    async fn drain(mut pages: CommentPages) -> Vec<Result<Vec<Comment>>> {
         let mut read = Vec::new();
-        while let Some(page) = pages.recv().await {
+        while let Some(page) = pages.next().await {
             read.push(page.map(|page| page.items));
         }
         read
@@ -367,6 +397,82 @@ mod tests {
         let read = drain(comment_pages(looping.clone(), 42, None)).await;
         assert_eq!(read.len(), 2);
         assert_eq!(looping.asked.lock().unwrap().len(), 2);
+    }
+
+    /// Answers the first page with a cursor to a second, and holds every later request open
+    /// until it is dropped, which it notes.
+    struct Stalled {
+        asked: std::sync::atomic::AtomicUsize,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// Notes that a request it travels with was dropped before it was answered.
+    struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl Transport for Stalled {
+        async fn get_json(&self, _path: &str, query: &[(&str, &str)]) -> Result<Value> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !query.is_empty() {
+                return Ok(json!({
+                    "collection": [row(1, 5, "one", None)],
+                    "next_href": "https://api-v2.soundcloud.com/tracks/42/comments?cursor=2",
+                }));
+            }
+            let _held = Dropped(self.dropped.clone());
+            futures::future::pending::<()>().await;
+            unreachable!()
+        }
+
+        async fn expand_short_url(&self, url: Url) -> Result<Url> {
+            Err(anyhow!("unexpected expand: {url}"))
+        }
+
+        fn remember_share_url(&self, _key: ShareKey, _url: String) {}
+    }
+
+    #[tokio::test]
+    async fn reads_only_the_pages_asked_for_and_stops_a_dropped_request() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let transport = Arc::new(Stalled {
+            asked: Default::default(),
+            dropped: dropped.clone(),
+        });
+        let mut pages = comment_pages(transport.clone(), 42, None);
+        settle().await;
+        assert_eq!(
+            transport.asked.load(SeqCst),
+            0,
+            "nothing is read before it is asked"
+        );
+        assert!(pages.next().await.unwrap().is_ok());
+        settle().await;
+        assert_eq!(transport.asked.load(SeqCst), 1, "no page is read ahead");
+
+        // the reader goes away while the second page is on its way
+        let reading = tokio::spawn(async move { pages.next().await.map(|page| page.is_ok()) });
+        while transport.asked.load(SeqCst) < 2 {
+            settle().await;
+        }
+        reading.abort();
+        assert!(reading.await.unwrap_err().is_cancelled());
+        assert!(dropped.load(SeqCst), "the request on its way is dropped");
+        settle().await;
+        assert_eq!(transport.asked.load(SeqCst), 2, "nothing more is asked");
+    }
+
+    /// Lets every task that can run do so.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test]

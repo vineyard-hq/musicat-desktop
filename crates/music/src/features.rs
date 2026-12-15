@@ -62,6 +62,11 @@ pub trait GuestCatalog: Send + Sync {
 
 impl Feature for dyn GuestCatalog {}
 
+/// A song's comments or a comment's replies, a page at a time. It is lazy: a page is asked of
+/// the service only when the next one is awaited, and dropping it, or the read awaiting it,
+/// stops a request on its way. Nothing is read ahead of its reader.
+pub type CommentPages = futures::stream::BoxStream<'static, Result<crate::Page<crate::Comment>>>;
+
 /// Listeners leave comments on songs, some at a moment of the song. Only reading is offered:
 /// nothing is posted, liked or kept, and a read asks for no credentials.
 #[async_trait]
@@ -69,7 +74,7 @@ pub trait Comments: Send + Sync {
     /// The comments on `track` a page at a time, in the order the service ranks them, a reply
     /// after the comment it answers where replies are listed among them. The track is the one
     /// the service listed, so its artists tell whose comments stand out.
-    async fn comments(&self, track: &Track) -> Result<crate::Pages<crate::Comment>>;
+    async fn comments(&self, track: &Track) -> Result<CommentPages>;
 
     /// The comments the service's own player pins along `track`, read at once, which the panel
     /// pops up as playback passes them. `None` where the service keeps no such listing apart,
@@ -80,11 +85,7 @@ pub trait Comments: Send + Sync {
 
     /// The replies to a comment on `track` a page at a time, oldest first. `thread` is the
     /// comment's own, which only a service that keeps replies apart from the comments hands out.
-    async fn comment_replies(
-        &self,
-        _track: &Track,
-        _thread: &str,
-    ) -> Result<crate::Pages<crate::Comment>> {
+    async fn comment_replies(&self, _track: &Track, _thread: &str) -> Result<CommentPages> {
         anyhow::bail!("this service lists replies among the comments")
     }
 }

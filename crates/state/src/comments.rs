@@ -8,12 +8,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt as _;
 use gpui::{App, Context, Entity, Task};
-use music::features::{Comments as Reader, GuestCatalog};
-use music::{Comment, Pages, Track, TrackId};
+use music::features::{CommentPages, Comments as Reader, GuestCatalog};
+use music::{Comment, Page, Track, TrackId};
+use tokio::task::AbortHandle;
 
 use crate::library::Shelf;
-use crate::{Io, Playback, Session, SessionEvent, join};
+use crate::{Io, Network, Playback, Reconnected, Session, SessionEvent};
 
 /// What the panel has to show for the song playing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +29,14 @@ pub enum CommentsState {
     Failed(String),
 }
 
+/// A read on its way: the work on tokio and the task that hands its answer to the entity.
+/// Dropping it aborts the work, which drops the service's request with it, so a read let go of
+/// never reaches the network again and never lands.
+struct Read {
+    work: AbortHandle,
+    _apply: Task<()>,
+}
+
 /// The replies under one comment.
 #[derive(Default)]
 struct Thread {
@@ -36,9 +46,9 @@ struct Thread {
     /// Whether the service that reads replies apart was asked for these yet.
     asked: bool,
     /// The rest of the replies read apart, when there are more. It is taken while a page is read.
-    pages: Option<Pages<Comment>>,
+    pages: Option<CommentPages>,
     reading: bool,
-    task: Option<Task<()>>,
+    read: Option<Read>,
 }
 
 /// What was read of one song's comments, apart from how it was read.
@@ -58,26 +68,37 @@ struct Listing {
 pub struct Comments {
     playback: Entity<Playback>,
     session: Entity<Session>,
+    network: Entity<Network>,
     io: Io,
-    /// Whether the panel is open. Comments load only while it is.
+    /// Whether the panel shows. Comments load only while it does.
     wanted: bool,
     /// The song the comments belong to, as the queue listed it, so the service can tell its
     /// artist apart.
     song: Option<Track>,
+    /// The song that was playing when the account signed out. Its comments are not read again,
+    /// so nothing of the last account's listening reaches a service after it left.
+    signed_out: Option<TrackId>,
     state: CommentsState,
     listing: Listing,
     /// The rest of the listing, when it has more pages. It is taken while a page is read.
-    pages: Option<Pages<Comment>>,
+    pages: Option<CommentPages>,
     /// Whether a page beyond the first is being read.
     reading: bool,
-    task: Option<Task<()>>,
-    pinning: Option<Task<()>>,
+    /// Whether the pinned comments are on their way.
+    pinning: bool,
+    /// Whether the network went away while something was on its way, so what shows is short of
+    /// what was asked and is read again once the network is back.
+    stale: bool,
+    load: Option<Read>,
+    more: Option<Read>,
+    pin: Option<Read>,
 }
 
 impl Comments {
     pub fn new(
         playback: Entity<Playback>,
         session: Entity<Session>,
+        network: Entity<Network>,
         io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -85,27 +106,52 @@ impl Comments {
             .detach();
         // what one account was shown goes with it, and the next account reads afresh
         cx.subscribe(&session, |this, _, event, cx| match event {
-            SessionEvent::SignedIn | SessionEvent::SignedOut => {
+            SessionEvent::SignedIn => {
+                this.forget();
+                this.song = None;
+                this.signed_out = None;
+                this.follow(cx);
+                cx.notify();
+            }
+            SessionEvent::SignedOut => {
+                this.signed_out = this.track().cloned();
                 this.forget();
                 this.song = None;
                 this.follow(cx);
                 cx.notify();
             }
-            SessionEvent::Reconnected | SessionEvent::WentOffline | SessionEvent::LocalChanged => {}
+            SessionEvent::WentOffline => this.halt(cx),
+            SessionEvent::Reconnected => this.resume(cx),
+            SessionEvent::LocalChanged => {}
         })
         .detach();
+        // offline mode or a lost connection stops every read on its way, and its return picks
+        // up what was cut short
+        cx.observe(&network, |this, _, cx| {
+            if this.cut_off(cx) {
+                this.halt(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&network, |this, _, _: &Reconnected, cx| this.resume(cx))
+            .detach();
         Self {
             playback,
             session,
+            network,
             io,
             wanted: false,
             song: None,
+            signed_out: None,
             state: CommentsState::Idle,
             listing: Listing::default(),
             pages: None,
             reading: false,
-            task: None,
-            pinning: None,
+            pinning: false,
+            stale: false,
+            load: None,
+            more: None,
+            pin: None,
         }
     }
 
@@ -118,7 +164,7 @@ impl Comments {
         self.song.as_ref()?.id.as_ref()
     }
 
-    /// Whether the panel is open and so wants the comments.
+    /// Whether the panel shows and so wants the comments.
     pub fn wanted(&self) -> bool {
         self.wanted
     }
@@ -182,8 +228,8 @@ impl Comments {
             .is_some_and(|id| self.reader(&id, cx).is_some())
     }
 
-    /// Opens or closes the panel's interest. Opening loads the song's comments when they are not
-    /// in yet, and closing lets go of everything read.
+    /// Tells the comments whether their panel shows. Showing loads the song's comments when they
+    /// are not in yet, and hiding stops every read on its way and lets go of everything read.
     pub fn want(&mut self, wanted: bool, cx: &mut Context<Self>) {
         if self.wanted == wanted {
             return;
@@ -196,24 +242,22 @@ impl Comments {
         self.follow(cx);
     }
 
-    /// Reads the next page of the listing, unless one is on its way or none is left.
+    /// Reads the next page of the listing, unless one is on its way, none is left or the
+    /// network is out of reach.
     pub fn more(&mut self, cx: &mut Context<Self>) {
-        if self.reading || self.state != CommentsState::Ready {
+        if self.reading || self.state != CommentsState::Ready || self.cut_off(cx) {
             return;
         }
-        let Some(mut pages) = self.pages.take() else {
+        let Some(pages) = self.pages.take() else {
             return;
         };
         self.reading = true;
-        let track = self.track().cloned();
-        let read = self.io.spawn(async move {
-            let page = pages.recv().await;
-            (pages, page)
-        });
-        self.task = Some(cx.spawn(async move |this, cx| {
-            let read = read.await;
-            this.update(cx, |this, cx| {
-                if this.track() != track.as_ref() {
+        let held = self.track().cloned();
+        self.more = Some(Read::start(
+            &self.io,
+            next_page(pages),
+            move |this: &mut Self, read, cx| {
+                if this.track() != held.as_ref() {
                     return;
                 }
                 this.reading = false;
@@ -224,24 +268,27 @@ impl Comments {
                     }
                     // the listing broke on a page; what was read stays up
                     Ok((_, Some(Err(error)))) => {
-                        log::warn!("comments: cannot read more: {error:#}")
+                        if let Err(reason) = crate::settled::<()>(Err(error), cx) {
+                            log::warn!("comments: cannot read more: {reason}");
+                        }
                     }
                     Ok((_, None)) => {}
                     Err(error) => log::warn!("comments: the read stopped: {error}"),
                 }
                 cx.notify();
-            })
-            .ok();
-        }));
+            },
+            cx,
+        ));
         cx.notify();
     }
 
     /// Shows or hides the replies to `comment`. Showing them the first time asks a service that
     /// reads replies apart for them.
     pub fn toggle_thread(&mut self, comment: &Comment, cx: &mut Context<Self>) {
+        let cut_off = self.cut_off(cx);
         let thread = self.listing.threads.entry(comment.id.clone()).or_default();
         thread.open = !thread.open;
-        let first = thread.open && !thread.asked;
+        let first = thread.open && !thread.asked && !cut_off;
         if let (true, Some(from)) = (first, comment.thread.clone()) {
             thread.asked = true;
             self.read_replies(comment.id.clone(), Some(from), cx);
@@ -251,14 +298,14 @@ impl Comments {
 
     /// Reads the next page of the replies to `comment`.
     pub fn more_replies(&mut self, comment: &str, cx: &mut Context<Self>) {
-        if self.thread_reading(comment) {
+        if self.thread_reading(comment) || self.cut_off(cx) {
             return;
         }
         self.read_replies(comment.to_owned(), None, cx);
     }
 
-    /// Follows the song playing: a new one drops the comments of the last, and the panel being
-    /// open loads the new one's.
+    /// Follows the song playing: a new one drops the comments of the last, and the panel showing
+    /// loads the new one's.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let playing = self
             .playback
@@ -271,17 +318,29 @@ impl Comments {
             self.song = playing;
             cx.notify();
         }
+        if self.signed_out.is_some() && self.signed_out != id {
+            self.signed_out = None;
+        }
         if !self.wanted || self.state != CommentsState::Idle {
             return;
         }
         let Some(song) = self.song.clone() else {
             return;
         };
-        self.load(song, cx);
+        if self.signed_out.is_some() {
+            return;
+        }
+        // nothing is asked while the network is out of reach; its return reads the song then
+        if self.cut_off(cx) {
+            self.state = CommentsState::Failed("offline".into());
+            cx.notify();
+            return;
+        }
+        self.start(song, cx);
     }
 
     /// Reads the first page of the song's comments, and the ones its service pins along it.
-    fn load(&mut self, song: Track, cx: &mut Context<Self>) {
+    fn start(&mut self, song: Track, cx: &mut Context<Self>) {
         let reader = song.id.as_ref().and_then(|id| self.reader(id, cx));
         let Some(reader) = reader else {
             self.state = CommentsState::Unsupported;
@@ -289,20 +348,16 @@ impl Comments {
             return;
         };
         self.state = CommentsState::Loading;
-        self.pin(&song, reader.clone(), cx);
-        let listed = song.clone();
-        let read = self.io.spawn(async move {
-            let mut pages = reader.comments(&listed).await?;
-            let first = pages.recv().await.transpose()?;
-            Ok((pages, first))
-        });
-        let held = song.id;
-        self.task = Some(cx.spawn(async move |this, cx| {
-            let loaded = join(read).await;
-            this.update(cx, |this, cx| {
+        self.read_pinned(&song, reader.clone(), cx);
+        let held = song.id.clone();
+        self.load = Some(Read::start(
+            &self.io,
+            first_page(reader, song),
+            move |this: &mut Self, loaded, cx| {
                 if this.track() != held.as_ref() {
                     return;
                 }
+                let loaded = loaded.map_err(anyhow::Error::from).and_then(|read| read);
                 match crate::settled(loaded, cx) {
                     Ok((pages, first)) => {
                         this.state = CommentsState::Ready;
@@ -317,38 +372,39 @@ impl Comments {
                     }
                 }
                 cx.notify();
-            })
-            .ok();
-        }));
+            },
+            cx,
+        ));
         cx.notify();
     }
 
     /// Reads the comments the service pins along `song`, beside the listing, so they pop up as
     /// playback passes them however little of the listing is read.
-    fn pin(&mut self, song: &Track, reader: Arc<dyn Reader>, cx: &mut Context<Self>) {
+    fn read_pinned(&mut self, song: &Track, reader: Arc<dyn Reader>, cx: &mut Context<Self>) {
         let listed = song.clone();
-        let read = self
-            .io
-            .spawn(async move { reader.timed_comments(&listed).await });
         let held = song.id.clone();
-        self.pinning = Some(cx.spawn(async move |this, cx| {
-            let pinned = join(read).await;
-            this.update(cx, |this, cx| {
+        self.pinning = true;
+        self.pin = Some(Read::start(
+            &self.io,
+            async move { reader.timed_comments(&listed).await },
+            move |this: &mut Self, pinned, cx| {
                 if this.track() != held.as_ref() {
                     return;
                 }
+                this.pinning = false;
                 match pinned {
-                    Ok(Some(pinned)) => this.listing.pin(pinned),
-                    Ok(None) => {}
+                    Ok(Ok(Some(pinned))) => this.listing.pin(pinned),
+                    Ok(Ok(None)) => {}
                     // the timed comments of the listing stand in
-                    Err(error) => {
+                    Ok(Err(error)) => {
                         log::warn!("comments: cannot read the pinned comments: {error:#}")
                     }
+                    Err(error) => log::warn!("comments: the pinned read stopped: {error}"),
                 }
                 cx.notify();
-            })
-            .ok();
-        }));
+            },
+            cx,
+        ));
     }
 
     /// Reads a page of replies to `comment`: the first from `from`, or the next of those already
@@ -360,26 +416,18 @@ impl Comments {
         let Some(reader) = song.id.as_ref().and_then(|id| self.reader(id, cx)) else {
             return;
         };
+        let io = self.io.clone();
         let thread = self.listing.threads.entry(comment.clone()).or_default();
         let pages = thread.pages.take();
         if from.is_none() && pages.is_none() {
             return;
         }
         thread.reading = true;
-        let listed = song.clone();
-        let read = self.io.spawn(async move {
-            let mut pages = match (pages, from) {
-                (Some(pages), _) => pages,
-                (None, Some(from)) => reader.comment_replies(&listed, &from).await?,
-                (None, None) => anyhow::bail!("no replies to read"),
-            };
-            let page = pages.recv().await.transpose()?;
-            Ok((pages, page))
-        });
-        let held = song.id;
-        thread.task = Some(cx.spawn(async move |this, cx| {
-            let read = join(read).await;
-            this.update(cx, |this, cx| {
+        let held = song.id.clone();
+        thread.read = Some(Read::start(
+            &io,
+            replies_page(reader, song, pages, from),
+            move |this: &mut Self, read, cx| {
                 if this.track() != held.as_ref() {
                     return;
                 }
@@ -387,7 +435,7 @@ impl Comments {
                     return;
                 };
                 thread.reading = false;
-                match read {
+                match read.map_err(anyhow::Error::from).and_then(|read| read) {
                     Ok((pages, Some(page))) if !page.items.is_empty() => {
                         thread.replies.extend(page.items);
                         thread.pages = Some(pages);
@@ -403,9 +451,9 @@ impl Comments {
                     }
                 }
                 cx.notify();
-            })
-            .ok();
-        }));
+            },
+            cx,
+        ));
         cx.notify();
     }
 
@@ -425,15 +473,95 @@ impl Comments {
         }
     }
 
-    /// Lets go of everything read and every read on its way. Dropping a read's task drops its
-    /// listing too, which stops the service's pages.
+    /// Whether the network is out of reach or offline mode is on, so nothing is asked of it.
+    fn cut_off(&self, cx: &App) -> bool {
+        self.network.read(cx).cut_off()
+    }
+
+    /// Stops every read on its way as the network goes away, keeping what was read on screen.
+    /// What was cut short is noted, so the network's return reads it again.
+    fn halt(&mut self, cx: &mut Context<Self>) {
+        let threads = self.listing.threads.values().any(|thread| thread.reading);
+        if !(self.state == CommentsState::Loading || self.reading || self.pinning || threads) {
+            return;
+        }
+        log::debug!("comments: the network went away, stopping the reads on their way");
+        self.stale = true;
+        self.load = None;
+        self.more = None;
+        self.pin = None;
+        self.reading = false;
+        self.pinning = false;
+        for thread in self.listing.threads.values_mut() {
+            if thread.reading {
+                thread.read = None;
+                thread.reading = false;
+                thread.asked = !thread.replies.is_empty();
+            }
+        }
+        if self.state == CommentsState::Loading {
+            self.state = CommentsState::Failed("offline".into());
+        }
+        cx.notify();
+    }
+
+    /// Reads the song again once the network is back, while the panel shows and only where
+    /// the last read failed or was cut short. A listing read in full is left as it is.
+    fn resume(&mut self, cx: &mut Context<Self>) {
+        if !self.wanted || self.cut_off(cx) {
+            return;
+        }
+        if !(self.stale || matches!(self.state, CommentsState::Failed(_))) {
+            return;
+        }
+        self.forget();
+        self.follow(cx);
+        cx.notify();
+    }
+
+    /// Lets go of everything read and every read on its way, whose work stops where it is.
     fn forget(&mut self) {
         self.state = CommentsState::Idle;
         self.listing = Listing::default();
         self.pages = None;
         self.reading = false;
-        self.task = None;
-        self.pinning = None;
+        self.pinning = false;
+        self.stale = false;
+        self.load = None;
+        self.more = None;
+        self.pin = None;
+    }
+}
+
+impl Read {
+    /// Starts `work` on tokio and has `apply` take its answer on the entity's thread, unless the
+    /// read is dropped first.
+    fn start<E: 'static, T: Send + 'static>(
+        io: &Io,
+        work: impl Future<Output = T> + Send + 'static,
+        apply: impl FnOnce(&mut E, Result<T, tokio::task::JoinError>, &mut Context<E>) + 'static,
+        cx: &mut Context<E>,
+    ) -> Self {
+        let work = io.spawn(work);
+        let abort = work.abort_handle();
+        let apply = cx.spawn(async move |this, cx| {
+            let done = work.await;
+            this.update(cx, |this, cx| apply(this, done, cx)).ok();
+        });
+        Self::new(abort, apply)
+    }
+
+    fn new(work: AbortHandle, apply: Task<()>) -> Self {
+        Self {
+            work,
+            _apply: apply,
+        }
+    }
+}
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        self.work.abort();
     }
 }
 
@@ -480,9 +608,249 @@ impl Listing {
     }
 }
 
+/// The first page of `song`'s comments, and the listing to read the rest from.
+async fn first_page(
+    reader: Arc<dyn Reader>,
+    song: Track,
+) -> anyhow::Result<(CommentPages, Option<Page<Comment>>)> {
+    let mut pages = reader.comments(&song).await?;
+    let first = pages.next().await.transpose()?;
+    Ok((pages, first))
+}
+
+/// The next page of a listing, handed back with the listing.
+async fn next_page(
+    mut pages: CommentPages,
+) -> (CommentPages, Option<anyhow::Result<Page<Comment>>>) {
+    let page = pages.next().await;
+    (pages, page)
+}
+
+/// A page of replies to a comment on `song`: the next of `pages`, or else the first of those
+/// `from` opens.
+async fn replies_page(
+    reader: Arc<dyn Reader>,
+    song: Track,
+    pages: Option<CommentPages>,
+    from: Option<String>,
+) -> anyhow::Result<(CommentPages, Option<Page<Comment>>)> {
+    let mut pages = match (pages, from) {
+        (Some(pages), _) => pages,
+        (None, Some(from)) => reader.comment_replies(&song, &from).await?,
+        (None, None) => anyhow::bail!("no replies to read"),
+    };
+    let page = pages.next().await.transpose()?;
+    Ok((pages, page))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::Instant;
+
+    use async_trait::async_trait;
+
     use super::*;
+
+    /// How many requests a stalled service was asked and how many of them were dropped on
+    /// their way.
+    #[derive(Default)]
+    struct Marks {
+        asked: AtomicUsize,
+        dropped: AtomicUsize,
+    }
+
+    /// Notes that the request it travels with was dropped before it was answered.
+    struct Dropped(Arc<Marks>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.dropped.fetch_add(1, SeqCst);
+        }
+    }
+
+    /// A service whose every request stays on its way until it is dropped, apart from the first
+    /// page of a listing where `first` answers it at once.
+    struct Stalled {
+        first: bool,
+        marks: Arc<Marks>,
+    }
+
+    impl Stalled {
+        fn new(first: bool) -> (Arc<Self>, Arc<Marks>) {
+            let marks = Arc::new(Marks::default());
+            let reader = Arc::new(Self {
+                first,
+                marks: marks.clone(),
+            });
+            (reader, marks)
+        }
+    }
+
+    /// Asks a request that is never answered.
+    async fn stall(marks: Arc<Marks>) {
+        marks.asked.fetch_add(1, SeqCst);
+        let _held = Dropped(marks);
+        futures::future::pending::<()>().await;
+    }
+
+    /// A lazy listing that answers its first page at once when `first` is set, and stalls on
+    /// every page after.
+    fn stalled_pages(first: bool, marks: Arc<Marks>) -> CommentPages {
+        futures::stream::unfold(0, move |read| {
+            let marks = marks.clone();
+            async move {
+                if read == 0 && first {
+                    marks.asked.fetch_add(1, SeqCst);
+                    let page = Page {
+                        total: None,
+                        items: vec![said("a", Some(5), None)],
+                    };
+                    return Some((Ok(page), 1));
+                }
+                stall(marks).await;
+                None
+            }
+        })
+        .boxed()
+    }
+
+    #[async_trait]
+    impl Reader for Stalled {
+        async fn comments(&self, _track: &Track) -> anyhow::Result<CommentPages> {
+            Ok(stalled_pages(self.first, self.marks.clone()))
+        }
+
+        async fn timed_comments(&self, _track: &Track) -> anyhow::Result<Option<Vec<Comment>>> {
+            stall(self.marks.clone()).await;
+            Ok(None)
+        }
+
+        async fn comment_replies(
+            &self,
+            _track: &Track,
+            _thread: &str,
+        ) -> anyhow::Result<CommentPages> {
+            Ok(stalled_pages(false, self.marks.clone()))
+        }
+    }
+
+    fn song() -> Track {
+        Track {
+            id: Some(TrackId::Provider("song".into())),
+            ..Track::default()
+        }
+    }
+
+    /// Waits until `done` holds, failing the test when it never does.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(5), "never {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Starts `work` the way a read does, with nothing to apply it to.
+    fn read<T: Send + 'static>(
+        io: &Io,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> (Read, tokio::task::JoinHandle<T>) {
+        let work = io.spawn(work);
+        (Read::new(work.abort_handle(), Task::ready(())), work)
+    }
+
+    /// Drops `read` while its request is on its way, and checks the request stopped there and
+    /// nothing more was asked.
+    fn stops_on_drop<T: Send + 'static>(
+        io: &Io,
+        marks: &Marks,
+        asked: usize,
+        (read, work): (Read, tokio::task::JoinHandle<T>),
+    ) {
+        until("asked", || marks.asked.load(SeqCst) == asked);
+        assert_eq!(marks.dropped.load(SeqCst), 0);
+        drop(read);
+        until("dropped", || marks.dropped.load(SeqCst) == 1);
+        assert!(io.handle().block_on(work).err().unwrap().is_cancelled());
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(marks.asked.load(SeqCst), asked, "nothing more is asked");
+    }
+
+    #[test]
+    fn dropping_a_read_stops_the_first_page_on_its_way() {
+        let io = Io::new().unwrap();
+        let (reader, marks) = Stalled::new(false);
+        let started = read(&io, first_page(reader, song()));
+        stops_on_drop(&io, &marks, 1, started);
+    }
+
+    #[test]
+    fn dropping_a_read_stops_the_pinned_comments_on_their_way() {
+        let io = Io::new().unwrap();
+        let (reader, marks) = Stalled::new(false);
+        let listed = song();
+        let started = read(&io, async move { reader.timed_comments(&listed).await });
+        stops_on_drop(&io, &marks, 1, started);
+    }
+
+    #[test]
+    fn dropping_a_read_stops_the_next_page_and_reads_none_ahead() {
+        let io = Io::new().unwrap();
+        let (reader, marks) = Stalled::new(true);
+        let (pages, first) = io
+            .handle()
+            .block_on(io.spawn(first_page(reader, song())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.unwrap().items.len(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(marks.asked.load(SeqCst), 1, "no page is read ahead");
+        let started = read(&io, next_page(pages));
+        stops_on_drop(&io, &marks, 2, started);
+    }
+
+    #[test]
+    fn dropping_a_read_stops_the_replies_on_their_way() {
+        let io = Io::new().unwrap();
+        let (reader, marks) = Stalled::new(false);
+        let started = read(
+            &io,
+            replies_page(reader, song(), None, Some("thread".into())),
+        );
+        stops_on_drop(&io, &marks, 1, started);
+    }
+
+    #[test]
+    fn a_read_started_again_stops_the_one_it_replaces() {
+        let io = Io::new().unwrap();
+        let (reader, marks) = Stalled::new(false);
+        let (first, first_work) = read(&io, first_page(reader.clone(), song()));
+        let mut slot = Some(first);
+        until("asked", || marks.asked.load(SeqCst) == 1);
+        // the panel opens again on the same song before the first read answered
+        let (again, again_work) = read(&io, first_page(reader, song()));
+        drop(slot.replace(again));
+        until("dropped", || marks.dropped.load(SeqCst) == 1);
+        assert!(
+            io.handle()
+                .block_on(first_work)
+                .err()
+                .unwrap()
+                .is_cancelled()
+        );
+        until("asked again", || marks.asked.load(SeqCst) == 2);
+        assert!(!again_work.is_finished(), "the new read carries on");
+        drop(slot);
+        until("dropped", || marks.dropped.load(SeqCst) == 2);
+        assert!(
+            io.handle()
+                .block_on(again_work)
+                .err()
+                .unwrap()
+                .is_cancelled()
+        );
+    }
 
     fn said(id: &str, at: Option<u64>, parent: Option<&str>) -> Comment {
         Comment {

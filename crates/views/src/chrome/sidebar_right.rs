@@ -23,6 +23,10 @@ pub(crate) struct SidebarRight {
     open: bool,
     tab: SideTab,
     resize: super::SidebarResize,
+    /// Whether the window is wide enough to draw the sidebar beside the page.
+    fits: bool,
+    /// Whether the fullscreen player stands over the workspace this sidebar belongs to.
+    covered: bool,
     /// The entrance of the tab the open sidebar just switched to, the one a page makes as the
     /// listener moves to it, while it plays.
     entrance: Option<Entrance>,
@@ -72,6 +76,9 @@ impl SidebarRight {
             open,
             tab,
             resize: Default::default(),
+            // the workspace tells the room the window has as it first lays it out
+            fits: false,
+            covered: false,
             entrance: None,
         };
         sidebar.attend(cx);
@@ -89,6 +96,22 @@ impl SidebarRight {
     /// How wide the sidebar is when it shows, whether or not it shows now.
     pub(crate) fn breadth(&self) -> Pixels {
         self.resize.panel.unwrap_or(self.width)
+    }
+
+    /// Notes whether the window has room for the sidebar, which the comments need to show.
+    pub(crate) fn fit(&mut self, fits: bool, cx: &mut Context<Self>) {
+        if self.fits != fits {
+            self.fits = fits;
+            self.attend(cx);
+        }
+    }
+
+    /// Notes whether the fullscreen player covers the workspace, hiding the comments with it.
+    pub(crate) fn cover(&mut self, covered: bool, cx: &mut Context<Self>) {
+        if self.covered != covered {
+            self.covered = covered;
+            self.attend(cx);
+        }
     }
 
     /// Takes the width the workspace shows this frame, so the sidebar keeps drawing until a
@@ -224,9 +247,10 @@ impl SidebarRight {
         self.attend(cx);
     }
 
-    /// Tells the comments whether their panel shows, so they load only while it does.
+    /// Tells the comments whether their panel shows, so they load only while it does: open on
+    /// their tab, in a window wide enough for it and not under the fullscreen player.
     fn attend(&self, cx: &mut App) {
-        let shown = self.open && self.tab == SideTab::Comments;
+        let shown = self.open && self.fits && !self.covered && self.tab == SideTab::Comments;
         Musicat::global(cx)
             .comments
             .clone()

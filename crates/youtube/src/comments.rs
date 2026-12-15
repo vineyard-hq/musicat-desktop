@@ -8,30 +8,47 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
-use music::features::Comments;
-use music::{Comment, Contributor, Page, Pages, Track};
+use futures::StreamExt as _;
+use music::features::{CommentPages, Comments};
+use music::{Comment, Contributor, Page, Track};
 use serde_json::{Value, json};
 use ytmusic::parse::find_renderers;
 use ytmusic::{Client, YtMusic};
 
 /// How many pages of about twenty a listing reads at most.
 const PAGES: usize = 50;
-/// How many pages wait ahead of their reader.
-const AHEAD: usize = 2;
 /// Where the watch page keeps its comments.
 const SECTION: &str = "comment-item-section";
 
 /// Reads the comments under a song's video through the guest client, which carries no account.
 pub(crate) struct GuestComments(pub(crate) Arc<YtMusic>);
 
+/// What asks the guest web client for a watch page or a page of comments, which a test stands
+/// in for.
+#[async_trait]
+trait Ask: Send + Sync {
+    async fn next(&self, body: Value) -> Result<Value>;
+}
+
+#[async_trait]
+impl Ask for YtMusic {
+    async fn next(&self, body: Value) -> Result<Value> {
+        self.execute("next", Client::Web, body).await
+    }
+}
+
 #[async_trait]
 impl Comments for GuestComments {
-    async fn comments(&self, track: &Track) -> Result<Pages<Comment>> {
+    async fn comments(&self, track: &Track) -> Result<CommentPages> {
         comments(self.0.clone(), video(track)?).await
     }
 
-    async fn comment_replies(&self, track: &Track, thread: &str) -> Result<Pages<Comment>> {
-        Ok(replies(self.0.clone(), video(track)?, thread.to_owned()))
+    async fn comment_replies(&self, track: &Track, thread: &str) -> Result<CommentPages> {
+        Ok(pages(
+            self.0.clone(),
+            Some(thread.to_owned()),
+            video(track)?,
+        ))
     }
 }
 
@@ -45,47 +62,31 @@ fn video(track: &Track) -> Result<String> {
 
 /// The comments on `video`, in the order YouTube ranks them. A video with its comments turned
 /// off answers an empty listing.
-async fn comments(api: Arc<YtMusic>, video: String) -> Result<Pages<Comment>> {
-    let watch = api
-        .execute("next", Client::Web, json!({ "videoId": video }))
-        .await?;
+async fn comments(api: Arc<dyn Ask>, video: String) -> Result<CommentPages> {
+    let watch = api.next(json!({ "videoId": video })).await?;
     Ok(pages(api, section(&watch), video))
 }
 
-/// The replies to a comment on `video`, oldest first. `thread` is the continuation the comment
-/// carried.
-fn replies(api: Arc<YtMusic>, video: String, thread: String) -> Pages<Comment> {
-    pages(api, Some(thread), video)
-}
-
 /// A listing of comments or replies from the continuation `first` on, each page asking for the
-/// next with the continuation the one before it ended on.
-fn pages(api: Arc<YtMusic>, first: Option<String>, video: String) -> Pages<Comment> {
-    let (sink, pages) = tokio::sync::mpsc::channel(AHEAD);
-    tokio::spawn(async move {
-        let mut token = first;
-        for _ in 0..PAGES {
-            let Some(from) = token.take() else {
-                return;
-            };
-            let answer = api
-                .execute("next", Client::Web, json!({ "continuation": from }))
-                .await;
-            let page = match answer {
-                Ok(page) => page,
-                Err(error) => {
-                    sink.send(Err(error)).await.ok();
-                    return;
+/// next with the continuation the one before it ended on. A page is asked for only when the
+/// reader awaits it, so nothing is read ahead, and dropping the listing drops the request on its
+/// way.
+fn pages(api: Arc<dyn Ask>, first: Option<String>, video: String) -> CommentPages {
+    futures::stream::unfold((first, 0), move |(token, asked)| {
+        let (api, video) = (api.clone(), video.clone());
+        async move {
+            let from = token.filter(|_| asked < PAGES)?;
+            match api.next(json!({ "continuation": from })).await {
+                Ok(page) => {
+                    let items = read(&page, &video);
+                    Some((Ok(Page { total: None, items }), (further(&page), asked + 1)))
                 }
-            };
-            token = further(&page);
-            let items = read(&page, &video);
-            if sink.send(Ok(Page { total: None, items })).await.is_err() {
-                return;
+                // nothing more comes after the page a listing broke on
+                Err(error) => Some((Err(error), (None, asked + 1))),
             }
         }
-    });
-    pages
+    })
+    .boxed()
 }
 
 /// The continuation that opens the comments of a watch page, when they are on.
@@ -352,6 +353,104 @@ mod tests {
         } } });
         assert_eq!(section(&watch).as_deref(), Some("first"));
         assert_eq!(section(&json!({})), None);
+    }
+
+    /// Answers the watch page and the first page of comments as the web client does, and holds
+    /// the request for any later page open until it is dropped, which it notes.
+    struct Stalled {
+        asked: std::sync::Mutex<Vec<Value>>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// Notes that a request it travels with was dropped before it was answered.
+    struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl Ask for Stalled {
+        async fn next(&self, body: Value) -> Result<Value> {
+            self.asked.lock().unwrap().push(body.clone());
+            if body["videoId"] == "vid" {
+                return Ok(json!({ "contents": { "itemSectionRenderer": {
+                    "sectionIdentifier": SECTION,
+                    "contents": [{ "continuationItemRenderer": { "continuationEndpoint": {
+                        "continuationCommand": { "token": "first" } } } }]
+                } } }));
+            }
+            if body["continuation"] == "first" {
+                return Ok(page());
+            }
+            let _held = Dropped(self.dropped.clone());
+            futures::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    impl Stalled {
+        fn asked(&self) -> usize {
+            self.asked.lock().unwrap().len()
+        }
+    }
+
+    /// Lets every task that can run do so.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_only_the_pages_asked_for_and_stops_a_dropped_request() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let api = Arc::new(Stalled {
+            asked: Default::default(),
+            dropped: dropped.clone(),
+        });
+        let mut pages = comments(api.clone(), "vid".into()).await.unwrap();
+        settle().await;
+        assert_eq!(
+            api.asked(),
+            1,
+            "only the watch page is read before a page is asked"
+        );
+        let first = pages.next().await.unwrap().unwrap();
+        assert_eq!(first.items.len(), 2);
+        settle().await;
+        assert_eq!(api.asked(), 2, "no page is read ahead");
+
+        // the reader goes away while the second page is on its way
+        let reading = tokio::spawn(async move { pages.next().await.map(|page| page.is_ok()) });
+        while api.asked() < 3 {
+            settle().await;
+        }
+        assert_eq!(api.asked.lock().unwrap()[2]["continuation"], "page-2");
+        reading.abort();
+        assert!(reading.await.unwrap_err().is_cancelled());
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        settle().await;
+        assert_eq!(api.asked(), 3, "nothing more is asked");
+    }
+
+    #[tokio::test]
+    async fn replies_wait_for_their_reader_too() {
+        let api = Arc::new(Stalled {
+            asked: Default::default(),
+            dropped: Default::default(),
+        });
+        let mut replies = pages(api.clone(), Some("first".into()), "vid".into());
+        settle().await;
+        assert_eq!(api.asked(), 0);
+        assert!(replies.next().await.unwrap().is_ok());
+        settle().await;
+        assert_eq!(api.asked(), 1);
+        drop(replies);
+        settle().await;
+        assert_eq!(api.asked(), 1);
     }
 
     #[test]
