@@ -26,7 +26,6 @@ pub use item_id::ItemId;
 mod track_id;
 pub use track_id::{OutsideSong, TrackId, soundcloud_track};
 pub mod trouble;
-pub mod uploads;
 pub mod vault;
 pub mod version;
 pub mod watch;

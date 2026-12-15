@@ -50,7 +50,6 @@ mod sponsorblock;
 mod tags;
 mod toast;
 mod updates;
-mod uploads;
 mod vault;
 mod wake;
 mod window_shape;
@@ -122,10 +121,6 @@ pub use toast::{Outcome, Target, Toast, ToastAction, Toasts};
 pub use updates::{
     Channel, Release, UpdateState, Updates, commit, start_staged, updates_enabled, updates_itself,
     version,
-};
-pub use uploads::{
-    Decision, Failure as UploadFailure, Halt, Match, Picked, Running, Step, UploadItem, Uploads,
-    Verdict,
 };
 
 /// The name the app goes by wherever the system shows it: the window title, the taskbar, the
@@ -585,8 +580,6 @@ pub struct Musicat {
     pub settings: Entity<AppSettings>,
     pub signal: Entity<Signal>,
     pub updates: Entity<Updates>,
-    /// The owner's uploads into the signed-in provider's cloud library.
-    pub uploads: Entity<Uploads>,
     pub wake: Entity<Wake>,
     pub autostart: Entity<Autostart>,
 }
@@ -791,15 +784,6 @@ pub fn init(
             cx,
         )
     });
-    let uploads = cx.new(|cx| {
-        Uploads::new(
-            session.clone(),
-            library.clone(),
-            database.clone(),
-            io.clone(),
-            cx,
-        )
-    });
     let pins = cx.new(|cx| Pins::new(settings.clone(), library.clone(), session.clone(), cx));
     let potoken = potoken::attach(cx);
     let signal = cx.new(|cx| Signal::new(playback.clone(), outputs.clone(), equalizer.clone(), cx));
@@ -866,7 +850,6 @@ pub fn init(
         settings,
         signal,
         updates,
-        uploads,
         wake,
         autostart,
     });
