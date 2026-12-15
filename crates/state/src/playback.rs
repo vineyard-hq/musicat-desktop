@@ -1358,6 +1358,10 @@ pub struct Playback {
     /// The song an engine last reported playing. Only an outside song heard this way plays on, or
     /// stays paused, once the outside switch turns off; readiness says nothing of it.
     heard: Option<TrackId>,
+    /// The queue occurrence of the track last taken up to play, which tells two plays of the
+    /// same song apart by the sound rather than the queue's cursor: a skip refused before it
+    /// loads leaves it as it was, and a queue edit never changes it.
+    loaded: Option<String>,
     /// Whether playback stopped on a stale session and continues once it reconnects.
     awaiting_reconnect: bool,
     /// The position last written to settings for resuming.
@@ -1754,6 +1758,7 @@ impl Playback {
             pressed: None,
             resume_ready: false,
             heard: None,
+            loaded: None,
             awaiting_reconnect: false,
             stored: Duration::ZERO,
             vetting: None,
@@ -2467,6 +2472,7 @@ impl Playback {
         if self.awaits_details(track, cx) {
             // what played before stops, so the one picked is the one paused or played
             self.halt();
+            self.take_up_occurrence(track, cx);
             self.track = Some(track.clone());
             self.load = None;
             // the load was asked to play, so the answer plays it whatever played before
@@ -2496,6 +2502,7 @@ impl Playback {
         self.deferred_advance = None;
         self.deferred_open = None;
         self.play_request = None;
+        self.take_up_occurrence(track, cx);
         self.track = Some(track.clone());
         self.state = PlaybackState::Loading;
         self.position = at;
@@ -6247,11 +6254,25 @@ impl Playback {
         self.queue.read(cx).position(uid).is_some()
     }
 
-    /// Whether the queue's current entry is the track playing, so its occurrence is the one
-    /// heard. It is not after a skip whose load was refused while the song before plays on.
-    pub fn queue_follows(&self, cx: &App) -> bool {
+    /// The queue occurrence of the track last taken up to play. Unlike [`Self::occurrence`] it
+    /// stays put through a skip refused before it loads and through queue edits, so it names
+    /// the play being heard.
+    pub fn loaded_occurrence(&self) -> Option<&str> {
+        self.loaded.as_deref()
+    }
+
+    /// Notes the occurrence `track` is taken up to play as, before it replaces the current track:
+    /// the queue's current one when that is `track`. A reload of the song playing while the
+    /// queue's cursor sits on another song, as after a refused skip, keeps the one it had.
+    fn take_up_occurrence(&mut self, track: &Track, cx: &App) {
+        let queue = self.queue.read(cx);
         let id = |track: Option<&Track>| track.and_then(|track| track.id.clone());
-        id(self.queue.read(cx).current()) == id(self.track.as_ref())
+        let reloaded = id(self.track.as_ref()) == track.id;
+        self.loaded = match id(queue.current()) == track.id {
+            true => queue.current_uid().map(str::to_owned),
+            false if reloaded => self.loaded.take(),
+            false => None,
+        };
     }
 
     /// How many seeks the listener asked for since launch.
