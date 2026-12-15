@@ -265,7 +265,8 @@ fn candidate(track: &Track, previewing: Option<&TrackId>) -> Option<Candidate> {
 }
 
 /// `candidates` with each song once, leaving out the songs in `shown` already: a later copy of a
-/// track id, or of a line that reads the same (title, artists and length to the second), gives
+/// track id, or of a line that reads the same (title, artists, length to the second and whether
+/// it is explicit, so a clean and an explicit version both stay), gives
 /// way to the first, unless the later one is the song a preview holds, or has a cover where the
 /// first has none.
 fn distinct(
@@ -283,6 +284,7 @@ fn distinct(
                 song.title.to_lowercase(),
                 song.artists.to_lowercase(),
                 song.length.map(|length| length.as_secs()),
+                song.explicit,
             )
         };
         let twin = kept.iter_mut().find(|kept| {
@@ -376,6 +378,14 @@ mod tests {
             None,
         );
         assert_eq!(ids(&kept), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_clean_and_an_explicit_version_both_stay() {
+        let mut explicit = song("explicit", "Marigold", 307, false);
+        explicit.song.explicit = true;
+        let kept = distinct([song("clean", "Marigold", 307, true), explicit], None);
+        assert_eq!(ids(&kept), ["clean", "explicit"]);
     }
 
     #[test]
