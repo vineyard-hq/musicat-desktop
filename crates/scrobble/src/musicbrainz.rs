@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use music::Version;
@@ -19,14 +19,6 @@ const RELEASES: &str = "https://musicbrainz.org/ws/2/release";
 const RESULTS: &str = "10";
 /// How many releases of one recording are weighed for the one a play links to.
 const RELEASE_RESULTS: &str = "50";
-/// MusicBrainz refuses a client that does not say who it is.
-const AGENT: &str = concat!(
-    "musicat/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/vineyard-hq/musicat-desktop)"
-);
-/// MusicBrainz allows one request a second from a client, and answers 503 to one that sends more.
-const SPACING: Duration = Duration::from_secs(1);
 /// How long to wait before asking again after MusicBrainz said it was busy, which is what its
 /// `Retry-After` asks for, and how many times to ask before giving up. Under load it sheds about
 /// half of all searches.
@@ -340,10 +332,11 @@ async fn ask<T: DeserializeOwned>(url: &str, query: &[(&str, &str)]) -> Result<T
         if attempt > 0 {
             tokio::time::sleep(BUSY_WAIT).await;
         }
-        turn().await;
+        // one request a second from the whole app, imports and artwork included
+        music::musicbrainz::turn().await;
         let answer = super::http()
             .get(url)
-            .header(reqwest::header::USER_AGENT, AGENT)
+            .header(reqwest::header::USER_AGENT, music::musicbrainz::AGENT)
             .query(query)
             .timeout(REQUEST_WAIT)
             .send()
@@ -360,20 +353,6 @@ async fn ask<T: DeserializeOwned>(url: &str, query: &[(&str, &str)]) -> Result<T
             .context("cannot read the musicbrainz answer");
     }
     anyhow::bail!("musicbrainz stayed busy")
-}
-
-/// Waits until a second has passed since the last request any lookup sent.
-async fn turn() {
-    static LAST: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
-    let mut last = LAST.lock().await;
-    if let Some(sent) = *last {
-        let due = sent + SPACING;
-        let now = Instant::now();
-        if due > now {
-            tokio::time::sleep(due - now).await;
-        }
-    }
-    *last = Some(Instant::now());
 }
 
 /// What a recording has to agree with to be the play: its titles, the names its artist may be

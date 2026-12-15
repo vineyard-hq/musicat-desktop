@@ -41,7 +41,8 @@ const UPLOAD_LIMITS: CoverLimits = CoverLimits {
     side: 512,
     bytes: 1024 * 1024,
 };
-/// MusicBrainz refuses a client that does not say who it is.
+/// What the Cover Art Archive and the upload server are told the client is. MusicBrainz itself
+/// is told [`music::musicbrainz::AGENT`].
 const AGENT: &str = concat!(
     "musicat/",
     env!("CARGO_PKG_VERSION"),
@@ -304,11 +305,13 @@ impl ArtworkSearch {
             quoted(&query.album),
             quoted(&query.artist)
         );
+        // one request a second from the whole app, imports and scrobbling included
+        music::musicbrainz::turn().await;
         let found: ReleaseGroups = self
             .http
             .get(MUSICBRAINZ)
             .timeout(SEARCH_TIMEOUT)
-            .header(reqwest::header::USER_AGENT, AGENT)
+            .header(reqwest::header::USER_AGENT, music::musicbrainz::AGENT)
             .query(&[
                 ("query", terms.as_str()),
                 ("fmt", "json"),
