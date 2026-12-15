@@ -62,7 +62,7 @@
 {"key": "thrift", "acceptable": ["27WDAYaVS-s", "QK8mJJJvaes"]}
 {"key": "sidetoside", "acceptable": ["SXiSVQZLje8", "psuGCpXaDMU"]}
 {"key": "underpressure", "acceptable": ["BaxnrepwXck", "nbwn21TU4ec"], "unsure": true, "reason": "a 2017-remastered single version is accepted as the same recording"}
-{"key": "shallow", "acceptable": ["BpIf43m2ZQI", "DPXHMBKY39M", "bo_efYhYU2A"], "unsure": true, "reason": "a radio edit 2 s longer is accepted as the same recording"}
+{"key": "shallow", "acceptable": ["DPXHMBKY39M", "bo_efYhYU2A"]}
 {"key": "allthestars", "acceptable": ["JQbjS0_ZfJ0", "vdXsLt0o_9g"]}
 {"key": "sicko", "acceptable": ["6ONRf7h3Mdk", "NQbkGDoD7B0"]}
 {"key": "meporto", "acceptable": ["K0vXF7lJcWY", "saGYMhApaH8"], "soundcloud": ["1263301711"], "unsure": true, "reason": "the SoundCloud upload's account is assumed to be the artist's own"}
@@ -80,14 +80,14 @@
 {"key": "gruppakrovi", "acceptable": ["xtxjm7ciwmc"]}
 {"key": "kukushka", "acceptable": ["iXk8QXhr7Fk", "ipahkki9o5M", "nYMmfkqLj9k"]}
 {"key": "hochesh", "acceptable": ["iz6S2a94Gy4", "xpJ_fYyAeYk"]}
-{"key": "osen", "acceptable": ["C-f6JHeqrxw", "FZ-QnpzrhyM", "_bvx_1B5P38", "xBqco_WUCxk"], "soundcloud": ["298439845", "356200397", "366814907", "717581845"], "unsure": true, "reason": "the source album is a later collection; the 1992 copies are assumed to be the same recording"}
+{"key": "osen", "acceptable": ["C-f6JHeqrxw", "FZ-QnpzrhyM", "_bvx_1B5P38", "xBqco_WUCxk"], "soundcloud": ["298439845", "356200397", "717581845"], "unsure": true, "reason": "the source album is a later collection; the 1992 copies are assumed to be the same recording; the SoundCloud accounts named after the band are not verified as its own"}
 {"key": "vyhoda", "acceptable": ["SDTD4pL0mLc", "o21YLdIvlUs"]}
-{"key": "polkovnik", "acceptable": ["1u7WN2zBEDc", "ihOxsYme6pk"], "soundcloud": ["280771544", "310713449", "321147645", "338854196"]}
+{"key": "polkovnik", "acceptable": ["1u7WN2zBEDc", "ihOxsYme6pk"], "soundcloud": ["280771544", "310713449", "321147645"], "unsure": true, "reason": "the SoundCloud accounts named after the band are not verified as its own"}
 {"key": "kazhdyraz", "acceptable": ["bF-L6I2jH1w", "qyrDASgwAI8"]}
 {"key": "tamally", "acceptable": ["EgmXTmj62ic", "UuADYIYRmA8"]}
 {"key": "enta", "acceptable": ["mvJOkNKib00"], "unsure": true, "reason": "artist written Om Kolthoum; one second apart on a 59 minute recording"}
 {"key": "mounir", "acceptable": [], "absent": true}
-{"key": "arik", "acceptable": ["DU8gVHtmPuA", "jU08RZOoyh8"], "video": ["yXll9VNF118"], "unsure": true, "reason": "the romanised official video is assumed to carry the album audio"}
+{"key": "arik", "acceptable": ["DU8gVHtmPuA", "jU08RZOoyh8"], "video": ["yXll9VNF118"], "unsure": true, "reason": "the romanised official video is assumed to carry the album audio; not checked by listening"}
 {"key": "omeradam", "acceptable": ["AoKwsP0RYHI", "nMQw29nfzpg"], "soundcloud": ["1020550519"], "unsure": true, "reason": "the source is explicit and no catalog copy is marked explicit; no clean edit is known"}
 {"key": "halo", "acceptable": ["Ws0sCcEf-XQ", "bnVUHWCynig"]}
 {"key": "hoppipolla", "acceptable": ["559un6zgVq4", "JAYb8ZyjzD0", "L2eURgrgtiY", "WEu8i9Mte2w"]}
@@ -152,7 +152,7 @@
 {"key": "heroes", "acceptable": ["GdQpg--0H8w", "YLp2cW7ICCU", "lXgkuM2NhYI"]}
 {"key": "goyourown", "acceptable": ["IPBcoIlGp-8", "MTIkFwMuiTw", "W0Pmudplzd8"]}
 {"key": "stairway", "acceptable": ["QkF3oxziUI4", "iXQUu5Dti4g"]}
-{"key": "herecomes", "acceptable": ["2Vv5pkwpFzk", "KQetemT1sWc", "xUNqsfFUwhY"], "unsure": true, "reason": "the 2019 mix is accepted as the same performance"}
+{"key": "herecomes", "acceptable": ["xUNqsfFUwhY"]}
 {"key": "wishyouwere", "acceptable": ["4K6cvc27_CE", "K6qj09OHvjw"]}
 {"key": "waves", "acceptable": ["kAt6H_JkVxQ"]}
 {"key": "roses", "acceptable": ["A2T_M2FGVNk"]}
@@ -200,12 +200,12 @@
 {"key": "dontstop", "acceptable": ["1UjLFMg18cY", "ZzERTATm4aM"], "video": ["cm1t4Cyjz7A"]}
 {"key": "teenspirit_lullaby", "acceptable": ["6LRDTVvxk9U", "yMQca_R1XDM"]}
 {"key": "creep_vsq", "acceptable": ["OZ2poUsw9WY"]}
-{"key": "dynamite_inst", "acceptable": ["0rUO0pxJKdw", "87nMX5Vbwvs"], "soundcloud": ["1019123341"]}
+{"key": "dynamite_inst", "acceptable": ["0rUO0pxJKdw", "87nMX5Vbwvs"], "soundcloud": ["1019123341"], "unsure": true, "reason": "the SoundCloud account is not verified as the artist's own"}
 {"key": "dynamite", "acceptable": ["HaEYUJ2aRHs"]}
 {"key": "lose_inst", "acceptable": ["xFYQQPAOz7Y"]}
 {"key": "karma_csv", "acceptable": ["4IJI6soiQhI", "nbCOAPR33ME"], "video": ["1uYWYWPc9HU"]}
 {"key": "swapped_yellow", "acceptable": ["Oncu0bgdcXU", "k4V3Mo61fJM"]}
-{"key": "swapped_creep", "acceptable": ["7374CZQoS2Y", "LBt60dfwEBY"], "video": ["u5CVsCnxyXg"], "soundcloud": ["267047432"], "unsure": true, "reason": "the SoundCloud upload is a listener's, its length within 1 s of the album track"}
+{"key": "swapped_creep", "acceptable": ["7374CZQoS2Y", "LBt60dfwEBY"], "video": ["u5CVsCnxyXg"]}
 {"key": "typo_bohemian", "acceptable": ["BSTsnWoslP4", "fJ9rUzIMcZQ"]}
 {"key": "typo_teen", "acceptable": ["7TDeBi34OtE", "hTWKbfoikeg"]}
 {"key": "typo_artist", "acceptable": ["FhgFtXESdPk", "P160_odTwyY", "d1QgQI83PQo", "xwTPvcPYaOo"]}
