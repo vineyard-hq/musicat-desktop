@@ -185,7 +185,9 @@ impl Form {
             form.compilation = compilation(&album.value);
             form.album_text = Some(album.value.clone());
         }
-        form.year = form.year.or(enriched.year.as_ref().map(|fact| fact.value));
+        form.year = form
+            .year
+            .or_else(|| enriched.year.as_ref().map(|fact| fact.value));
         if form.isrc.is_none() {
             form.isrc = enriched
                 .isrc
