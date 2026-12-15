@@ -1897,6 +1897,12 @@ impl Writer {
     /// Places the entries at `ready` beside their written neighbours, and keeps which of them
     /// the account took. Answers whether Stop ended the write. A write whose answer was lost
     /// is read back, so the songs it put in count as written even when Stop ends the job now.
+    /// When that read fails too and Stop ends the job, the batch stays confident and unwritten,
+    /// which is safe: no review offers a confident entry ([`review`]'s `Unresolved::shown`), a
+    /// stopped job is never reopened for a second look (`store::reopen_in`) nor resumed, and an
+    /// update carries the pick over and reads the playlist back before writing
+    /// (`update::Before::carry`, then [`Writer::reconcile`]). Only the stopped toast's count may
+    /// fall short.
     async fn write(
         &mut self,
         job: &Job,
