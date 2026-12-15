@@ -98,7 +98,8 @@ impl Wallpaper {
         self.load = Some(cx.spawn(async move |root, cx| {
             let decoded = decode.await;
             root.update(cx, |root, cx| {
-                if root.wallpaper.path.as_deref() != Some(path.as_path()) {
+                let wanted = Musicat::global(cx).settings.read(cx).background_image();
+                if wanted != Some(path.as_path()) || root.wallpaper.path.as_deref() != wanted {
                     return;
                 }
                 match decoded {

@@ -2216,6 +2216,15 @@ impl AppSettings {
         self.values.appearance.background_image.as_deref()
     }
 
+    /// Captures the image and the last settings reload so a slow file picker cannot replace
+    /// a newer choice, even when two edits have brought the same path back.
+    pub fn background_selection(&self) -> (u64, Option<PathBuf>) {
+        (
+            self.reloads,
+            self.values.appearance.background_image.clone(),
+        )
+    }
+
     /// Combines the selected theme file with overrides from `settings.toml`.
     pub fn theme_overrides(&self) -> ThemeOverrides {
         let inline = &self.values.appearance.theme_overrides;
@@ -5019,6 +5028,21 @@ server_side_decorations = true
         let path = root.path().join(settings_path().file_name().unwrap());
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         AppSettings::load_from(path, store)
+    }
+
+    #[test]
+    fn a_pick_in_progress_expires_when_settings_reload_or_the_image_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = first_launch(&root);
+        let started = settings.background_selection();
+        settings.values.appearance.background_image = Some(PathBuf::from("new.png"));
+        assert_ne!(started, settings.background_selection());
+        let next = settings.background_selection();
+        settings.values.appearance.background_image = None;
+        assert_ne!(next, settings.background_selection());
+        let disk = settings.disk.clone();
+        settings.took_up_change(&mut lock(&disk));
+        assert_ne!(started, settings.background_selection());
     }
 
     #[gpui::test]

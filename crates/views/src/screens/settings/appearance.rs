@@ -465,6 +465,7 @@ impl SettingsView {
     /// Asks for an image file and lays it behind the window once it decodes. A file that does
     /// not decode is refused with a toast and leaves the current background as it was.
     fn choose_background_image(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let started = self.settings.read(cx).background_selection();
         let room = crate::chrome::wallpaper::room(window, cx);
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -488,17 +489,22 @@ impl SettingsView {
             let decoded = cx
                 .update(|cx| crate::chrome::wallpaper::decode_pick(path.clone(), room, cx))
                 .await;
-            this.update(cx, |this, cx| match decoded {
-                Ok(image) => {
-                    crate::chrome::wallpaper::hand_over(path.clone(), image, cx);
-                    this.set_background_image(Some(path), cx);
+            this.update(cx, |this, cx| {
+                if this.settings.read(cx).background_selection() != started {
+                    return;
                 }
-                Err(error) => {
-                    log::warn!(
-                        "settings: cannot show {} behind the window: {error}",
-                        path.display()
-                    );
-                    Toasts::show(Outcome::Failed, "toast-background-image-failed", cx);
+                match decoded {
+                    Ok(image) => {
+                        crate::chrome::wallpaper::hand_over(path.clone(), image, cx);
+                        this.set_background_image(Some(path), cx);
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "settings: cannot show {} behind the window: {error}",
+                            path.display()
+                        );
+                        Toasts::show(Outcome::Failed, "toast-background-image-failed", cx);
+                    }
                 }
             })
             .ok();
