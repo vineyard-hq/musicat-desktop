@@ -20,19 +20,20 @@ let
       if [[ -L "$dest" ]]; then
         dest=$(readlink -m "$dest")
       fi
-      mkdir -p "$(dirname "$dest")"
-      if [[ -f "$dest" ]]; then
-        tmp=$(mktemp "$dest.XXXXXX")
-        trap 'rm -f "$tmp"' EXIT
-        # Musicat starts on its defaults from a malformed file, so a failed merge never stops it.
-        if jq --indent 2 -s '.[0] * .[1]' "$dest" "$generated" > "$tmp"; then
-          mv "$tmp" "$dest"
-        else
-          echo "musicat: kept $dest as it is, since it could not be merged" >&2
+      # Musicat starts on its defaults whatever the file holds, so a merge that cannot run, on a
+      # malformed file or one linked into a read-only folder such as the Nix store, never stops it.
+      merge() {
+        mkdir -p "$(dirname "$dest")" || return 1
+        if [[ ! -f "$dest" ]]; then
+          install -m600 "$generated" "$dest"
+          return
         fi
-      else
-        install -m600 "$generated" "$dest"
-      fi
+        tmp=$(mktemp "$dest.XXXXXX") || return 1
+        jq --indent 2 -s '.[0] * .[1]' "$dest" "$generated" > "$tmp" && mv "$tmp" "$dest"
+      }
+      tmp=
+      trap 'rm -f "$tmp"' EXIT
+      merge || echo "musicat: kept $dest as it is, since it could not be merged" >&2
     '';
   };
   merge = "${lib.getExe apply} ${generated}";
