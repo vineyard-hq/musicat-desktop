@@ -301,13 +301,14 @@ async fn read(mut response: reqwest::Response) -> Result<Vec<u8>, Cut> {
     Ok(bytes)
 }
 
-/// A body as text, unpacked when a CDN sent it gzipped without saying so. An unpacked body
+/// A body as text, unpacked when a CDN sent it gzipped without saying so, every member of it
+/// when it came as several gzip streams one after another. An unpacked body
 /// larger than [`BODY_LIMIT`] is too large, never cut to a shorter one that may still parse.
 fn unpack(bytes: Vec<u8>) -> Result<String, Cut> {
     let bytes = match bytes.starts_with(&[0x1f, 0x8b]) {
         true => {
             let mut unpacked = Vec::new();
-            flate2::read::GzDecoder::new(bytes.as_slice())
+            flate2::read::MultiGzDecoder::new(bytes.as_slice())
                 .take(BODY_LIMIT as u64 + 1)
                 .read_to_end(&mut unpacked)
                 .map_err(|error| Cut::BrokeOff(error.to_string()))?;
@@ -455,6 +456,8 @@ pub(crate) mod tests {
             packer.finish().unwrap()
         };
         assert_eq!(unpack(pack(10)).unwrap(), "a".repeat(10));
+        // two members one after another, as a CDN may join them
+        assert_eq!(unpack([pack(3), pack(2)].concat()).unwrap(), "a".repeat(5));
         assert_eq!(unpack(pack(BODY_LIMIT)).unwrap().len(), BODY_LIMIT);
         assert!(matches!(unpack(pack(BODY_LIMIT + 1)), Err(Cut::TooLarge)));
     }
