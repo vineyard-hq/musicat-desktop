@@ -33,7 +33,8 @@ const SCHEMA: &str = "
         key TEXT PRIMARY KEY,
         version INTEGER NOT NULL,
         stored INTEGER NOT NULL,
-        value TEXT NOT NULL
+        value TEXT NOT NULL,
+        target TEXT
     );
     CREATE INDEX IF NOT EXISTS lyrics_stored ON lyrics (stored DESC);
     CREATE TABLE IF NOT EXISTS artist_pages (
@@ -72,6 +73,22 @@ const TRIM_SNAPSHOTS_BYTES: &str = "DELETE FROM snapshots WHERE key IN (SELECT k
 /// Drops all but the most recently stored lyrics, walking `lyrics_stored` rather than sorting.
 const TRIM_LYRICS: &str = "DELETE FROM lyrics WHERE key NOT IN
      (SELECT key FROM lyrics ORDER BY stored DESC LIMIT ?)";
+/// Writes one sheet, never over one stored after it. Its target always follows the new value, so
+/// a write without one leaves the row out of the background scan.
+const WRITE_LYRICS: &str = "INSERT INTO lyrics (key, version, stored, value, target)
+     VALUES (?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT(key) DO UPDATE SET version = excluded.version, stored = excluded.stored,
+         value = excluded.value, target = excluded.target
+     WHERE excluded.stored >= lyrics.stored";
+/// Replaces the value of a sheet that is still there, of the same format and stored strictly
+/// before `?3`, keeping its stored time so maintenance never makes a sheet look recently used.
+const REFRESH_LYRICS: &str = "UPDATE lyrics SET value = ?4, target = ?5
+     WHERE key = ?1 AND version = ?2 AND stored < ?3";
+/// The first sheet past `?1` in key order that the background scan may visit. It walks the
+/// primary key and reads only the key and its bounded target, never the value.
+const NEXT_LYRICS_TARGET: &str = "SELECT key, target FROM lyrics
+     WHERE key > ?1 AND version = ?2 AND target IS NOT NULL AND length(CAST(target AS BLOB)) <= ?3
+     ORDER BY key LIMIT 1";
 
 /// Drops the artist pages not opened since `?1` or kept in a format other than `?2`.
 const TRIM_ARTIST_PAGES_UNUSED: &str =
@@ -279,47 +296,112 @@ impl Cache {
 
     /// The lyrics stored under `key` by format `version`, as the json they were written in.
     pub fn lyrics(&self, key: &str, version: u32) -> Result<Option<String>> {
-        let connection = self.open()?;
-        connection
-            .prepare_cached("SELECT value FROM lyrics WHERE key = ? AND version = ?")
+        Ok(self.lyrics_entry(key, version)?.map(|(value, _)| value))
+    }
+
+    /// The sheet and whether it still needs a background target, read together.
+    pub fn lyrics_entry(&self, key: &str, version: u32) -> Result<Option<(String, bool)>> {
+        self.open()?
+            .prepare_cached(
+                "SELECT value, target IS NULL FROM lyrics WHERE key = ? AND version = ?",
+            )
             .context("cannot read cached lyrics")?
-            .query_row(params![key, version], |row| row.get(0))
+            .query_row(params![key, version], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()
             .context("cannot read cached lyrics")
     }
 
+    /// Enroll a pre-upgrade sheet only if it is still the one the player read. Neither
+    /// its eviction order nor another account's existing enrollment changes.
+    pub fn enroll_lyrics(&self, key: &str, version: u32, value: &str, target: &str) -> Result<()> {
+        self.open()?.execute(
+            "UPDATE lyrics SET target = ?4 WHERE key = ?1 AND version = ?2 AND target IS NULL AND value = ?3",
+            params![key, version, value, target],
+        ).context("cannot enroll cached lyrics")?;
+        Ok(())
+    }
+
     /// Stores `entries` as `(key, stored_at, json)` in one transaction, then drops all but the
     /// `keep` most recently stored. An entry never replaces one stored after it, so an old
-    /// answer moved in late cannot overwrite a newer one.
+    /// answer moved in late cannot overwrite a newer one. A row written here loses any background
+    /// scan target it had, since nothing says the new json still matches it.
     pub fn keep_lyrics(
         &self,
         version: u32,
         entries: impl IntoIterator<Item = (String, i64, String)>,
         keep: usize,
     ) -> Result<()> {
+        let entries = entries
+            .into_iter()
+            .map(|(key, stored, value)| (key, stored, value, None));
+        self.write_lyrics(version, entries, [], keep).map(drop)
+    }
+
+    /// Stores `writes` and `refreshes` as `(key, stamp, json, target)` in one transaction, then
+    /// drops all but the `keep` most recently stored, and answers how many rows changed.
+    ///
+    /// A write behaves as in [`Cache::keep_lyrics`] and keeps `target`, an opaque bounded
+    /// description the caller checked against the json, beside it. A refresh only replaces the
+    /// value and target of a row that is still there in `version` and was stored strictly before
+    /// its stamp. It never brings back a row that was trimmed or cleared and never moves the
+    /// row's stored time, so background maintenance cannot keep a sheet alive or overwrite a
+    /// sheet a lookup saved after the refresh began.
+    pub fn write_lyrics(
+        &self,
+        version: u32,
+        writes: impl IntoIterator<Item = (String, i64, String, Option<String>)>,
+        refreshes: impl IntoIterator<Item = (String, i64, String, Option<String>)>,
+        keep: usize,
+    ) -> Result<usize> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction()
             .context("cannot start writing lyrics")?;
+        let mut changed = 0;
         {
             let mut insert = transaction
-                .prepare(
-                    "INSERT INTO lyrics (key, version, stored, value) VALUES (?, ?, ?, ?)
-                     ON CONFLICT(key) DO UPDATE SET version = excluded.version,
-                         stored = excluded.stored, value = excluded.value
-                     WHERE excluded.stored >= lyrics.stored",
-                )
+                .prepare(WRITE_LYRICS)
                 .context("cannot prepare a lyrics write")?;
-            for (key, stored, value) in entries {
-                insert
-                    .execute(params![key, version, stored, value])
+            for (key, stored, value, target) in writes {
+                changed += insert
+                    .execute(params![key, version, stored, value, target])
                     .context("cannot write cached lyrics")?;
+            }
+            let mut refresh = transaction
+                .prepare(REFRESH_LYRICS)
+                .context("cannot prepare a lyrics refresh")?;
+            for (key, before, value, target) in refreshes {
+                changed += refresh
+                    .execute(params![key, version, before, value, target])
+                    .context("cannot refresh cached lyrics")?;
             }
         }
         transaction
             .execute(TRIM_LYRICS, params![keep as i64])
             .context("cannot trim cached lyrics")?;
-        transaction.commit().context("cannot save cached lyrics")
+        transaction.commit().context("cannot save cached lyrics")?;
+        Ok(changed)
+    }
+
+    /// The first `(key, target)` past `after` in key order among the sheets of `version` that
+    /// carry a target of at most `limit` bytes, or `None` past the last one. It never reads a
+    /// sheet's value, so a caller can walk the whole table a row at a time.
+    pub fn next_lyrics_target(
+        &self,
+        version: u32,
+        after: &str,
+        limit: usize,
+    ) -> Result<Option<(String, String)>> {
+        let connection = self.open()?;
+        connection
+            .prepare_cached(NEXT_LYRICS_TARGET)
+            .context("cannot scan cached lyrics")?
+            .query_row(
+                params![after, version, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .context("cannot scan cached lyrics")
     }
 
     /// Deletes every sheet stored by a format other than `version`, which a reader would skip
@@ -441,8 +523,17 @@ fn prefix_end(prefix: &str) -> Value {
 }
 
 /// Adds the banner column to an older folder index and drops its rows so the next scan lists
-/// every folder once to pick up existing artist banners.
+/// every folder once to pick up existing artist banners, and adds the empty background scan
+/// target to sheets an older build stored.
 fn migrate(connection: &Connection) -> Result<()> {
+    let has_target: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lyrics') WHERE name = 'target')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_target {
+        connection.execute_batch("ALTER TABLE lyrics ADD COLUMN target TEXT;")?;
+    }
     let has_banner: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_dirs') WHERE name = 'banner')",
         [],
@@ -558,6 +649,192 @@ mod tests {
         cache.write("px/c", "3", 999).unwrap();
         assert_eq!(cache.max_saved_at("p_/").unwrap(), Some(300));
         assert_eq!(cache.max_saved_at("other/").unwrap(), None);
+    }
+
+    fn lyric(cache: &Cache, key: &str) -> Option<(i64, String, Option<String>)> {
+        cache
+            .open()
+            .unwrap()
+            .query_row(
+                "SELECT stored, value, target FROM lyrics WHERE key = ?",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    fn row(
+        key: &str,
+        stamp: i64,
+        value: &str,
+        target: Option<&str>,
+    ) -> (String, i64, String, Option<String>) {
+        (
+            key.to_owned(),
+            stamp,
+            value.to_owned(),
+            target.map(str::to_owned),
+        )
+    }
+
+    /// A cache written before scan targets existed gains the column with every sheet intact and
+    /// out of the scan.
+    #[test]
+    fn an_older_lyrics_table_gains_an_empty_target() {
+        let path = std::env::temp_dir().join(format!(
+            "musicat-cache-test-lyrics-migrate-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE lyrics (key TEXT PRIMARY KEY, version INTEGER NOT NULL,
+                         stored INTEGER NOT NULL, value TEXT NOT NULL);
+                     INSERT INTO lyrics VALUES ('a', 7, 5, 'old');",
+                )
+                .unwrap();
+        }
+        let cache = Cache::at(path);
+        assert_eq!(lyric(&cache, "a"), Some((5, "old".to_owned(), None)));
+        assert_eq!(cache.lyrics("a", 7).unwrap().as_deref(), Some("old"));
+        assert_eq!(cache.next_lyrics_target(7, "", 64).unwrap(), None);
+        cache
+            .write_lyrics(7, [row("b", 6, "new", Some("t"))], [], 10)
+            .unwrap();
+        assert_eq!(
+            cache.next_lyrics_target(7, "", 64).unwrap(),
+            Some(("b".to_owned(), "t".to_owned()))
+        );
+        cache.enroll_lyrics("a", 7, "different", "bad").unwrap();
+        assert_eq!(
+            cache.lyrics_entry("a", 7).unwrap(),
+            Some(("old".into(), true))
+        );
+        cache.enroll_lyrics("a", 7, "old", "first").unwrap();
+        cache.enroll_lyrics("a", 7, "old", "second").unwrap();
+        assert_eq!(
+            lyric(&cache, "a"),
+            Some((5, "old".into(), Some("first".into())))
+        );
+    }
+
+    /// A refresh never brings back a sheet that was trimmed or cleared, never moves its stored
+    /// time and never replaces one a lookup saved after it began, while a plain write still
+    /// refuses to go back in time and drops a target it was not given.
+    #[test]
+    fn lyrics_refreshes_only_touch_rows_that_are_still_there() {
+        let cache = cache("lyrics-refresh");
+        cache
+            .write_lyrics(
+                7,
+                [
+                    row("a", 10, "a1", Some("ta")),
+                    row("b", 20, "b1", Some("tb")),
+                ],
+                [],
+                10,
+            )
+            .unwrap();
+        // refreshes a sheet in place without touching its stored time
+        let changed = cache
+            .write_lyrics(7, [], [row("a", 15, "a2", Some("ta2"))], 10)
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(
+            lyric(&cache, "a"),
+            Some((10, "a2".to_owned(), Some("ta2".to_owned())))
+        );
+        // a lookup saved at or after the refresh began wins
+        let changed = cache
+            .write_lyrics(
+                7,
+                [],
+                [row("b", 20, "b2", None), row("b", 19, "b3", None)],
+                10,
+            )
+            .unwrap();
+        assert_eq!(changed, 0);
+        assert_eq!(
+            lyric(&cache, "b"),
+            Some((20, "b1".to_owned(), Some("tb".to_owned())))
+        );
+        // a trimmed, cleared or other-format sheet stays gone
+        cache
+            .write_lyrics(7, [row("c", 30, "c1", None)], [], 2)
+            .unwrap();
+        assert_eq!(lyric(&cache, "a"), None);
+        cache
+            .write_lyrics(7, [], [row("a", 99, "a3", Some("ta"))], 2)
+            .unwrap();
+        assert_eq!(lyric(&cache, "a"), None);
+        cache.drop_lyrics_except(8).unwrap();
+        cache
+            .write_lyrics(7, [], [row("b", 99, "b4", None)], 2)
+            .unwrap();
+        assert_eq!(lyric(&cache, "b"), None);
+        cache
+            .write_lyrics(8, [row("d", 40, "d1", Some("td"))], [], 2)
+            .unwrap();
+        cache
+            .write_lyrics(7, [], [row("d", 99, "d2", None)], 2)
+            .unwrap();
+        assert_eq!(cache.lyrics("d", 8).unwrap().as_deref(), Some("d1"));
+        // a plain write never goes back in time, and one without a target clears it
+        cache
+            .write_lyrics(8, [row("d", 39, "late", None)], [], 2)
+            .unwrap();
+        assert_eq!(
+            lyric(&cache, "d"),
+            Some((40, "d1".to_owned(), Some("td".to_owned())))
+        );
+        cache
+            .keep_lyrics(8, [("d".to_owned(), 41, "d3".to_owned())], 2)
+            .unwrap();
+        assert_eq!(lyric(&cache, "d"), Some((41, "d3".to_owned(), None)));
+    }
+
+    /// The scan walks targeted sheets of one format in key order, past whatever is too large,
+    /// untargeted or of another format, and answers `None` at the end so a caller can wrap.
+    #[test]
+    fn the_lyrics_scan_walks_targets_in_key_order() {
+        let cache = cache("lyrics-scan");
+        let long = "x".repeat(65);
+        cache
+            .write_lyrics(
+                7,
+                [
+                    row("c", 1, "c", Some("tc")),
+                    row("a", 2, "a", Some("ta")),
+                    row("b", 3, "b", None),
+                    row("d", 4, "d", Some(&long)),
+                    row("e", 5, "e", Some("te")),
+                ],
+                [],
+                10,
+            )
+            .unwrap();
+        cache
+            .write_lyrics(6, [row("bb", 6, "bb", Some("tbb"))], [], 10)
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut after = String::new();
+        while let Some((key, target)) = cache.next_lyrics_target(7, &after, 64).unwrap() {
+            seen.push(target);
+            after = key;
+        }
+        assert_eq!(seen, ["ta", "tc", "te"]);
+        let connection = cache.open().unwrap();
+        let plan: String = connection
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {NEXT_LYRICS_TARGET}"),
+                params!["", 7, 64],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("SEARCH"), "{plan}");
     }
 
     /// A prefix query walks the primary key rather than every snapshot in the cache.

@@ -784,7 +784,11 @@ pub fn init(
             session.clone(),
             settings.clone(),
             lyrics_providers,
-            io.clone(),
+            lyrics::Upkeep {
+                downloads: downloads.clone(),
+                network: network.clone(),
+                io: io.clone(),
+            },
             cx,
         )
     });

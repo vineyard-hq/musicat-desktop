@@ -107,6 +107,7 @@ const SCHEMA: &str = "
         done INTEGER NOT NULL,
         added_at INTEGER NOT NULL,
         track TEXT,
+        lyrics TEXT,
         PRIMARY KEY (provider, track_id)
     );
     CREATE INDEX IF NOT EXISTS downloads_provider_added
@@ -394,6 +395,16 @@ fn migrate(connection: &Connection) -> Result<()> {
     if !has_track {
         connection.execute_batch("ALTER TABLE downloads ADD COLUMN track TEXT;")?;
     }
+    // A downloaded song's own lyrics copy lives on its row, so removing the last membership
+    // or purging the list removes it with the row.
+    let has_lyrics: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('downloads') WHERE name = 'lyrics')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_lyrics {
+        connection.execute_batch("ALTER TABLE downloads ADD COLUMN lyrics TEXT;")?;
+    }
     // imports kept by a build from before an import's parts shared a batch
     let has_imports: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_jobs')",
@@ -584,6 +595,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, ("old-track".to_owned(), true, true, 100, None));
+        let lyrics: Option<String> = connection
+            .query_row("SELECT lyrics FROM downloads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(lyrics, None);
 
         connection
             .execute(
@@ -604,6 +619,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved.as_deref(), Some("{\"name\":\"Song\"}"));
+        drop(reopened);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.as_os_str().to_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(file));
+        }
+    }
+    /// A downloads table from before downloaded lyrics gains a nullable column, keeps every
+    /// row and its metadata, and a row's lyrics go with the row when it is deleted.
+    #[test]
+    fn downloads_table_from_before_lyrics_upgrades_safely() {
+        let path = temp_path("downloads-lyrics-upgrade");
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE downloads (
+                        provider TEXT NOT NULL,
+                        track_id TEXT NOT NULL,
+                        single INTEGER NOT NULL,
+                        done INTEGER NOT NULL,
+                        added_at INTEGER NOT NULL,
+                        track TEXT,
+                        PRIMARY KEY (provider, track_id)
+                    );
+                    INSERT INTO downloads (provider, track_id, single, done, added_at, track)
+                    VALUES ('youtube', 'kept', 1, 1, 100, '{}');",
+                )
+                .unwrap();
+        }
+        let connection = Database::at(path.clone()).open().unwrap();
+        let row: (bool, Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT done, track, lyrics FROM downloads WHERE track_id = 'kept'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (true, Some("{}".to_owned()), None));
+        connection
+            .execute(
+                "UPDATE downloads SET lyrics = 'encoded' WHERE track_id = 'kept'",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        // Reopening runs the migration again without touching the saved copy.
+        let reopened = Database::at(path.clone()).open().unwrap();
+        let lyrics: Option<String> = reopened
+            .query_row(
+                "SELECT lyrics FROM downloads WHERE track_id = 'kept'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(lyrics.as_deref(), Some("encoded"));
+        reopened
+            .execute("DELETE FROM downloads WHERE track_id = 'kept'", [])
+            .unwrap();
+        reopened
+            .execute(
+                "INSERT INTO downloads (provider, track_id, single, done, added_at)
+                 VALUES ('youtube', 'kept', 1, 0, 200)",
+                [],
+            )
+            .unwrap();
+        let lyrics: Option<String> = reopened
+            .query_row(
+                "SELECT lyrics FROM downloads WHERE track_id = 'kept'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(lyrics, None);
         drop(reopened);
 
         for suffix in ["", "-wal", "-shm"] {

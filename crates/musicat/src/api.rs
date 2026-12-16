@@ -2399,7 +2399,7 @@ async fn catalogued(catalog: &dyn MusicApi, song: &TrackId) -> Result<Row> {
 }
 
 /// Whether `id` has the form of a YouTube video id.
-fn video_id(id: &str) -> bool {
+pub(crate) fn video_id(id: &str) -> bool {
     id.len() == 11 && id.bytes().all(id_byte)
 }
 

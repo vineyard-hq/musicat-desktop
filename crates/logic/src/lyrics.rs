@@ -183,11 +183,7 @@ pub async fn gather_with_revision(
                     // Hits for another track are dropped here, before the lookup holds and
                     // copies them.
                     found.retain(|hit| lyrics::matched(&query, hit));
-                    log::debug!(
-                        "lyrics: {name} returned {} matching answer(s) for {}",
-                        found.len(),
-                        query.title
-                    );
+                    log::debug!("lyrics: {name} returned {} matching answer(s)", found.len());
                     found
                 });
             (name, found, pending, stale, revision)

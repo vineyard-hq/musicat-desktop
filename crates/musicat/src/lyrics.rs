@@ -4,8 +4,8 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use music::lyrics_wire::{
-    CHECK_TIME, Event, HANDLE, ONLINE, RESPONSE_LIMIT, Request, Revision, SOURCES, answers,
-    valid_handle,
+    BACKGROUND_HEADER, Background, BackgroundRequest, CHECK_TIME, Event, HANDLE, ONLINE,
+    RESPONSE_LIMIT, Request, Revision, SOURCES, answers, valid_handle,
 };
 use music::{LyricsHit, LyricsProvider, LyricsQuery, Streamed, TrackKey};
 use reqwest::header::{
@@ -36,9 +36,11 @@ impl LyricsProvider for MusicatLyrics {
         NAME
     }
 
-    /// A Musicat track is asked about here and nowhere else.
+    /// Only the retired uploads are private. The browser account's public catalog
+    /// shares their slug prefix, but is a separate provider.
     fn sole(&self, track: &TrackKey) -> bool {
         music::credentials::kind(track.provider) == SLUG
+            && !(track.is_musicat_catalog() && crate::api::video_id(&track.id))
     }
 
     async fn search(&self, _query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
@@ -60,6 +62,9 @@ enum Refusal {
     /// The handle, tag or body could not be trusted, or the check failed in transit. One
     /// ordinary lookup may replace it.
     Recover,
+    /// The server answered 404: it no longer knows the handle. In the foreground this is one
+    /// more reason to recover, in the background the one sign the handle is gone.
+    Gone,
     /// The lookup was cancelled or the server refused this client. Asking again would be a
     /// second request it does not want.
     Stop(anyhow::Error),
@@ -84,11 +89,13 @@ impl OnlineLyrics {
     /// lookup completed. A dropped connection must not cache a failure as an empty answer.
     /// Returns whether the completed answer was a saved one the server marked stale, and, when
     /// `keep` is set, the revision a fresh complete answer with a handle can be checked by later.
+    /// A `background` lookup is marked as such and, stale or not, needs a clean end.
     async fn receive(
         &self,
         query: &LyricsQuery,
         replies: UnboundedSender<Batch>,
         keep: bool,
+        background: bool,
     ) -> Result<(bool, Option<Revision>)> {
         ensure!(!query.title.trim().is_empty(), "missing lyrics title");
         let client = self
@@ -96,9 +103,11 @@ impl OnlineLyrics {
             .as_ref()
             .map_err(|_| anyhow::anyhow!("cannot build lyrics client"))?;
         let request = Request::from(query);
-        let mut response = client
-            .post(&self.endpoint)
-            .json(&request)
+        let mut post = client.post(&self.endpoint).json(&request);
+        if background {
+            post = post.header(BACKGROUND_HEADER, "1");
+        }
+        let mut response = post
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("cannot fetch lyrics"))?;
@@ -130,7 +139,7 @@ impl OnlineLyrics {
             ensure!(stream.received == end, "invalid lyrics stream ending");
             // Freshness needs a clean EOF within the existing request deadline. Stale answers
             // only start a retry cooldown and can be used as soon as Done arrives.
-            if keep && !stale {
+            if (keep && !stale) || background {
                 ensure!(
                     matches!(response.chunk().await, Ok(None)),
                     "invalid lyrics stream ending"
@@ -149,18 +158,25 @@ impl OnlineLyrics {
 
     /// Ask whether `prior` is still the representation the server holds for `request`. Returns
     /// the revision to replay: `prior` itself after a matching 304, or the validated new one
-    /// after a 200. Nothing from the response is trusted before it is validated whole.
-    async fn check(&self, request: &Request, prior: &Revision) -> Result<Revision, Refusal> {
+    /// after a 200. Nothing from the response is trusted before it is validated whole. A
+    /// `background` check is marked as such.
+    async fn check(
+        &self,
+        request: &Request,
+        prior: &Revision,
+        background: bool,
+    ) -> Result<Revision, Refusal> {
         let client = self.check.as_ref().map_err(|_| Refusal::Recover)?;
-        let response = client
+        let mut get = client
             .get(&self.endpoint)
             .header(HANDLE, prior.handle())
             .header(IF_NONE_MATCH, prior.etag())
             .header(ACCEPT_ENCODING, "identity")
-            .timeout(CHECK_TIME)
-            .send()
-            .await
-            .map_err(|_| Refusal::Recover)?;
+            .timeout(CHECK_TIME);
+        if background {
+            get = get.header(BACKGROUND_HEADER, "1");
+        }
+        let response = get.send().await.map_err(|_| Refusal::Recover)?;
         let status = response.status();
         match status {
             StatusCode::NOT_MODIFIED => {
@@ -188,6 +204,7 @@ impl OnlineLyrics {
                     false => Err(Refusal::Recover),
                 }
             }
+            StatusCode::NOT_FOUND => Err(Refusal::Gone),
             StatusCode::UNAUTHORIZED
             | StatusCode::FORBIDDEN
             | StatusCode::TOO_MANY_REQUESTS
@@ -207,7 +224,7 @@ impl LyricsProvider for OnlineLyrics {
 
     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        self.receive(query, tx, false).await?;
+        self.receive(query, tx, false, false).await?;
         let mut all = Vec::new();
         while let Some((_, mut hits)) = rx.recv().await {
             all.append(&mut hits);
@@ -220,7 +237,7 @@ impl LyricsProvider for OnlineLyrics {
         query: &LyricsQuery,
         replies: UnboundedSender<(&'static str, Vec<LyricsHit>)>,
     ) -> Result<Streamed> {
-        let (stale, _) = self.receive(query, replies, false).await?;
+        let (stale, _) = self.receive(query, replies, false, false).await?;
         Ok(Streamed {
             hits: Vec::new(),
             stale,
@@ -241,7 +258,7 @@ impl LyricsProvider for OnlineLyrics {
         // A stored revision is trusted only once it is shown to be this recording and intact.
         if let Some(prior) = prior.filter(|prior| prior.matches(&request) && prior.valid()) {
             ensure!(!replies.is_closed(), "lyrics lookup cancelled");
-            match self.check(&request, &prior).await {
+            match self.check(&request, &prior, false).await {
                 Ok(revision) => {
                     // Both status paths have already validated the whole body. Replaying the
                     // batches keeps the same source coverage and matching as a fresh lookup.
@@ -250,13 +267,13 @@ impl LyricsProvider for OnlineLyrics {
                     return Ok((Streamed::default(), Some(revision)));
                 }
                 Err(Refusal::Stop(error)) => return Err(error),
-                Err(Refusal::Recover) => {
+                Err(Refusal::Recover | Refusal::Gone) => {
                     log::debug!("lyrics: conditional check unusable, asking once more");
                 }
             }
         }
         ensure!(!replies.is_closed(), "lyrics lookup cancelled");
-        let (stale, revision) = self.receive(query, replies, true).await?;
+        let (stale, revision) = self.receive(query, replies, true, false).await?;
         Ok((
             Streamed {
                 hits: Vec::new(),
@@ -264,6 +281,42 @@ impl LyricsProvider for OnlineLyrics {
             },
             revision,
         ))
+    }
+
+    /// With `prior`, exactly one marked conditional GET for that held revision and nothing
+    /// else: a matching 304 or a validated whole 200 is fresh, a 404 is gone, and anything else
+    /// fails. Without it, exactly one marked discovery POST, collected whole. Neither retries,
+    /// falls back or logs.
+    async fn background(
+        &self,
+        query: &LyricsQuery,
+        request: BackgroundRequest,
+    ) -> Result<Background> {
+        ensure!(!query.title.trim().is_empty(), "missing lyrics title");
+        let BackgroundRequest::Check(prior) = request else {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (stale, revision) = self.receive(query, tx, true, true).await?;
+            let mut replies = Vec::new();
+            while let Ok(batch) = rx.try_recv() {
+                replies.push(batch);
+            }
+            return Ok(Background::Discovery {
+                stale,
+                revision,
+                replies,
+            });
+        };
+        let request = Request::from(query);
+        ensure!(
+            prior.matches(&request) && prior.valid(),
+            "held lyrics revision does not fit"
+        );
+        match self.check(&request, &prior, true).await {
+            Ok(revision) => Ok(Background::Fresh(revision)),
+            Err(Refusal::Gone) => Ok(Background::Gone),
+            Err(Refusal::Stop(error)) => Err(error),
+            Err(Refusal::Recover) => anyhow::bail!("lyrics check unusable"),
+        }
     }
 }
 
@@ -692,6 +745,7 @@ mod tests {
             assert_eq!(get.header(HANDLE), Some(HANDLE_A));
             assert_eq!(get.header("if-none-match"), Some(prior.etag()));
             assert_eq!(get.header("accept-encoding"), Some("identity"));
+            assert!(get.header(BACKGROUND_HEADER).is_none());
             assert!(get.body.is_empty());
             // Neither the URL nor any header carries what the recording is.
             assert!(
@@ -916,6 +970,292 @@ mod tests {
             let log = log.lock().unwrap();
             assert_eq!(log.len(), 1);
             assert_eq!(log[0].method, "POST");
+            assert!(log[0].header(BACKGROUND_HEADER).is_none());
+        }
+
+        fn methods(log: &Log) -> Vec<String> {
+            log.lock()
+                .unwrap()
+                .iter()
+                .map(|seen| seen.method.clone())
+                .collect()
+        }
+
+        /// Every request was marked as background work and none named the recording outside
+        /// a POST body.
+        fn all_marked(log: &Log) {
+            for seen in log.lock().unwrap().iter() {
+                assert_eq!(seen.header(BACKGROUND_HEADER), Some("1"));
+                assert!(seen.header("authorization").is_none());
+                assert!(seen.header("cookie").is_none());
+                assert!(!seen.path.contains("Synthetic"));
+                assert!(!seen.headers.iter().any(|(_, v)| v.contains("Synthetic")));
+            }
+        }
+
+        #[tokio::test]
+        async fn a_background_304_is_fresh_after_one_marked_get() {
+            let prior = revision(HANDLE_A, Some("held"));
+            let tag = prior.etag().to_owned();
+            let (base, log) =
+                serve(move |_| http("304 Not Modified", &[("etag", &tag)], b"")).await;
+            let answer = OnlineLyrics::new(&base)
+                .background(&query(), BackgroundRequest::Check(prior.clone()))
+                .await
+                .unwrap();
+            let Background::Fresh(kept) = answer else {
+                panic!("expected fresh");
+            };
+            assert!(kept.same_content(&prior));
+            assert_eq!(methods(&log), ["GET"]);
+            all_marked(&log);
+            let log = log.lock().unwrap();
+            assert_eq!(log[0].header(HANDLE), Some(HANDLE_A));
+            assert_eq!(log[0].header("if-none-match"), Some(prior.etag()));
+            assert!(log[0].body.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_background_200_is_the_validated_new_revision() {
+            let prior = revision(HANDLE_A, Some("old"));
+            let next = revision(HANDLE_A, Some("corrected"));
+            let expected = next.clone();
+            let (base, log) = serve(move |_| {
+                http(
+                    "200 OK",
+                    &[("etag", expected.etag())],
+                    expected.body().as_bytes(),
+                )
+            })
+            .await;
+            let answer = OnlineLyrics::new(&base)
+                .background(&query(), BackgroundRequest::Check(prior))
+                .await
+                .unwrap();
+            let Background::Fresh(kept) = answer else {
+                panic!("expected fresh");
+            };
+            assert!(kept.same_content(&next));
+            assert_eq!(kept.hits().unwrap()[0].title, "corrected");
+            assert_eq!(methods(&log), ["GET"]);
+            all_marked(&log);
+        }
+
+        #[tokio::test]
+        async fn only_a_404_says_a_background_handle_is_gone() {
+            let prior = revision(HANDLE_A, None);
+            let (base, log) = serve(|seen| match seen.method.as_str() {
+                "GET" => http("404 Not Found", &[], b""),
+                _ => discovery(Some(HANDLE_B), Some("posted")),
+            })
+            .await;
+            let answer = OnlineLyrics::new(&base)
+                .background(&query(), BackgroundRequest::Check(prior))
+                .await
+                .unwrap();
+            assert!(matches!(answer, Background::Gone));
+            // A gone handle is reported, never recovered here with a metadata POST.
+            assert_eq!(methods(&log), ["GET"]);
+            all_marked(&log);
+        }
+
+        /// Malformed, mismatched, refused, overloaded and failed checks are errors. None falls
+        /// back to a POST and none leaks the handle, the tag or the server in its message.
+        #[tokio::test]
+        async fn a_failed_background_check_never_falls_back_or_leaks() {
+            let prior = revision(HANDLE_A, Some("held"));
+            let next = revision(HANDLE_A, Some("changed"));
+            let held = prior.etag().to_owned();
+            let changed = next.etag().to_owned();
+            let wrong = [
+                http("304 Not Modified", &[("etag", &changed)], b""),
+                http("304 Not Modified", &[], b""),
+                http("200 OK", &[("etag", &held)], next.body().as_bytes()),
+                http(
+                    "200 OK",
+                    &[("etag", &changed)],
+                    &next.body().as_bytes()[..40],
+                ),
+                http(
+                    "200 OK",
+                    &[("etag", &changed), ("content-encoding", "gzip")],
+                    next.body().as_bytes(),
+                ),
+                http("200 OK", &[("etag", &changed)], b"{not json}\n"),
+                http("302 Found", &[("location", "http://127.0.0.1:1/x")], b""),
+                http("403 Forbidden", &[], b""),
+                http("410 Gone", &[], b""),
+                http("429 Too Many Requests", &[], b""),
+                http("500 Internal Server Error", &[], b""),
+                http("503 Service Unavailable", &[], b""),
+            ];
+            for (case, answer) in wrong.into_iter().enumerate() {
+                let (base, log) = serve(move |seen| match seen.method.as_str() {
+                    "GET" => answer.clone(),
+                    _ => discovery(Some(HANDLE_B), Some("posted")),
+                })
+                .await;
+                let error = OnlineLyrics::new(&base)
+                    .background(&query(), BackgroundRequest::Check(prior.clone()))
+                    .await
+                    .unwrap_err();
+                let text = format!("{error:#}");
+                for secret in [
+                    HANDLE_A,
+                    held.as_str(),
+                    changed.as_str(),
+                    "127.0.0.1",
+                    "held",
+                ] {
+                    assert!(!text.contains(secret), "case {case}");
+                }
+                assert_eq!(methods(&log), ["GET"], "case {case}");
+                all_marked(&log);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_background_prior_that_does_not_fit_is_never_sent() {
+            let other = LyricsQuery {
+                title: "Another Song".to_owned(),
+                ..query()
+            };
+            let foreign =
+                Revision::new(Request::from(&other).fingerprint(), HANDLE_A, &body(None)).unwrap();
+            let (base, log) = serve(|_| discovery(Some(HANDLE_B), None)).await;
+            let online = OnlineLyrics::new(&base);
+            assert!(
+                online
+                    .background(&query(), BackgroundRequest::Check(foreign))
+                    .await
+                    .is_err()
+            );
+            let untitled = LyricsQuery {
+                title: " ".to_owned(),
+                ..query()
+            };
+            assert!(
+                online
+                    .background(&untitled, BackgroundRequest::Backfill)
+                    .await
+                    .is_err()
+            );
+            assert!(log.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn background_discovery_is_one_marked_post_collected_whole() {
+            let expected = revision(HANDLE_B, Some("posted"));
+            let (base, log) = serve(|_| discovery(Some(HANDLE_B), Some("posted"))).await;
+            let answer = OnlineLyrics::new(&base)
+                .background(&query(), BackgroundRequest::Backfill)
+                .await
+                .unwrap();
+            let Background::Discovery {
+                stale,
+                revision,
+                replies,
+            } = answer
+            else {
+                panic!("expected discovery");
+            };
+            assert!(!stale);
+            assert!(revision.unwrap().same_content(&expected));
+            assert_eq!(titles(&replies), ["posted"]);
+            let mut sources: Vec<_> = replies.iter().map(|(source, _)| *source).collect();
+            sources.sort_unstable();
+            let mut core = SOURCES.to_vec();
+            core.sort_unstable();
+            assert_eq!(sources, core);
+            assert_eq!(methods(&log), ["POST"]);
+            all_marked(&log);
+            let log = log.lock().unwrap();
+            assert!(log[0].header(HANDLE).is_none() && log[0].header("if-none-match").is_none());
+        }
+
+        /// A server without handles, or one answering from a saved lookup, still backfills a
+        /// download. Neither answer yields a revision.
+        #[tokio::test]
+        async fn background_discovery_backfills_from_legacy_and_stale_servers() {
+            let stale = [
+                &body(Some("saved"))[..body(Some("saved")).len() - 16],
+                b"{\"type\":\"done\",\"stale\":true}\n",
+            ]
+            .concat();
+            let cases = [
+                (discovery(None, Some("legacy")), false, "legacy"),
+                (http("200 OK", &[(HANDLE, HANDLE_B)], &stale), true, "saved"),
+            ];
+            for (answer, expect_stale, title) in cases {
+                let (base, log) = serve(move |_| answer.clone()).await;
+                let answer = OnlineLyrics::new(&base)
+                    .background(&query(), BackgroundRequest::Backfill)
+                    .await
+                    .unwrap();
+                let Background::Discovery {
+                    stale,
+                    revision,
+                    replies,
+                } = answer
+                else {
+                    panic!("expected discovery");
+                };
+                assert_eq!(stale, expect_stale, "{title}");
+                assert!(revision.is_none(), "{title}");
+                assert_eq!(titles(&replies), [title]);
+                assert_eq!(methods(&log), ["POST"]);
+                all_marked(&log);
+            }
+        }
+
+        /// Discovery succeeds only after a clean end, whether fresh or stale, and an overloaded
+        /// or refusing server is a single failed request.
+        #[tokio::test]
+        async fn background_discovery_fails_on_any_unclean_or_refused_answer() {
+            let fresh = body(Some("posted"));
+            let stale = [
+                &fresh[..fresh.len() - 16],
+                b"{\"type\":\"done\",\"stale\":true}\n",
+            ]
+            .concat();
+            let cases = [
+                http(
+                    "200 OK",
+                    &[(HANDLE, HANDLE_B)],
+                    &[&fresh[..], b"trailing"].concat(),
+                ),
+                http("200 OK", &[], &[&stale[..], b"trailing"].concat()),
+                http("200 OK", &[], &fresh[..fresh.len() - 16]),
+                http("200 OK", &[], b"{\"type\":\"done\"}\n"),
+                http("200 OK", &[], b"{broken\n"),
+                http("503 Service Unavailable", &[], b""),
+                http("429 Too Many Requests", &[], b""),
+                http("302 Found", &[("location", "http://127.0.0.1:1/x")], b""),
+            ];
+            for (case, answer) in cases.into_iter().enumerate() {
+                let (base, log) = serve(move |_| answer.clone()).await;
+                let error = OnlineLyrics::new(&base)
+                    .background(&query(), BackgroundRequest::Backfill)
+                    .await
+                    .unwrap_err();
+                let text = format!("{error:#}");
+                assert!(
+                    !text.contains("posted") && !text.contains("127.0.0.1"),
+                    "case {case}"
+                );
+                assert_eq!(methods(&log), ["POST"], "case {case}");
+                all_marked(&log);
+            }
+        }
+
+        #[tokio::test]
+        async fn sources_without_revisions_refuse_background_work_offline() {
+            assert!(
+                MusicatLyrics::new()
+                    .background(&query(), BackgroundRequest::Backfill)
+                    .await
+                    .is_err()
+            );
         }
     }
 }

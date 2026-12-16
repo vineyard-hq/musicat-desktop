@@ -631,6 +631,17 @@ pub trait LyricsProvider: Send + Sync {
         Ok((self.search_stream(query, replies).await?, None))
     }
 
+    /// One background request for `query`, without retries or fallback to discovery.
+    /// The caller cancels by dropping the future and checks permission before calling. Defaults
+    /// to an error without any network request, for a source that keeps no revisions.
+    async fn background(
+        &self,
+        _query: &LyricsQuery,
+        _request: lyrics_wire::BackgroundRequest,
+    ) -> Result<lyrics_wire::Background> {
+        anyhow::bail!("lyrics source has no background check")
+    }
+
     /// Whether this source alone may be asked about `track`, because the track belongs to a
     /// service that decides itself where its title and artist may go. While any source says
     /// so, no other source is asked about the track and no other source's stored sheet is shown

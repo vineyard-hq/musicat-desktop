@@ -22,9 +22,12 @@ impl LyricsProvider for Outside {
     }
 }
 
+const UPLOAD: &str = "00000000-0000-4000-8000-000000000000";
+const VIDEO: &str = "abcdefghijk";
+
 /// A lookup for a track of the account `provider`, run the way the app runs one. Returns how
 /// often the outside sources were asked.
-fn outside_calls(provider: &'static str) -> usize {
+fn outside_calls(provider: &'static str, kind: &'static str, id: &str) -> usize {
     let outside = [
         Arc::new(Outside("LrcLib", AtomicUsize::new(0))),
         Arc::new(Outside("Kugou", AtomicUsize::new(0))),
@@ -41,8 +44,8 @@ fn outside_calls(provider: &'static str) -> usize {
         artist: "Singer".to_owned(),
         track: Some(TrackKey {
             provider,
-            kind: provider,
-            id: "00000000-0000-4000-8000-000000000000".to_owned(),
+            kind,
+            id: id.to_owned(),
         }),
         ..LyricsQuery::default()
     };
@@ -66,10 +69,24 @@ fn outside_calls(provider: &'static str) -> usize {
 /// network, which is the empty answer an outside source must still not be asked after.
 #[test]
 fn a_musicat_track_reaches_no_outside_source() {
-    assert_eq!(outside_calls("musicat-unused0"), 0);
+    assert_eq!(outside_calls("musicat-unused0", "musicat", UPLOAD), 0);
+    assert_eq!(outside_calls("musicat-unused0", music::YOUTUBE, VIDEO), 0);
 }
 
 #[test]
 fn a_track_of_another_provider_reaches_every_outside_source() {
-    assert_eq!(outside_calls("jellyfin"), 3);
+    assert_eq!(outside_calls("jellyfin", "jellyfin", UPLOAD), 3);
+}
+
+/// The browser account plays the public catalog. Its downloads can ask for online lyrics.
+#[test]
+fn the_browser_accounts_public_catalog_can_get_lyrics() {
+    assert_eq!(
+        outside_calls(music::MUSICAT_ACCOUNT, music::YOUTUBE, UPLOAD),
+        0
+    );
+    assert_eq!(
+        outside_calls(music::MUSICAT_ACCOUNT, music::YOUTUBE, VIDEO),
+        3
+    );
 }

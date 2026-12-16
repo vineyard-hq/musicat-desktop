@@ -92,7 +92,11 @@ reply that the streamed lookup lacked.
 
 A match returns `304 Not Modified` with the ETag and no body. Otherwise the
 worker returns `200 OK` with the body and its ETag. An expired or missing
-publication or an unknown handle returns `404`. Handles live in a bounded
+publication, an unknown handle or a worker without a cache returns `404`. A
+cache read that fails or takes over 50 ms also returns `404` to an unmarked
+request, whose client looks the song up anyway. Every `404`, `400` and `503`
+from `GET` is bodyless with `Cache-Control: no-store` and gives no reason.
+Handles live in a bounded
 table in one worker process. Restarting it loses the handles but preserves
 the SQLite answers. Desktop can recover with one ordinary POST. Without a
 handle, including on older servers, lookups continue to use POST.
@@ -115,6 +119,40 @@ sheet, Copy Lyrics can also retry after the cooldown.
 File lyrics still get the first chance to display, and offline and local metadata
 permissions still apply. The first automatic sheet stays locked through pauses
 and seeks. A better answer can appear on a later play.
+
+## Background maintenance
+
+Desktop marks background revalidation and offline backfill with a single
+`Lyrics-Background: 1` header on `GET` or `POST /lyrics`. Requests without it,
+including those from older clients, are foreground. Any other value, or the field
+more than once, returns `400` before the worker takes a slot or asks a source. The
+API forwards only one valid marker. Keep it out of logs alongside handles and
+recording metadata.
+
+Every request shares the worker's 64 slots and holds one through cache validation,
+blocking work and the body transfer, or until the client disconnects. A marked
+request is admitted only while fewer than an eighth of all slots are taken, eight
+by default and at least one. Otherwise it receives `503` at once without a log line,
+and Desktop retries later. One atomic check admits it, so simultaneous attempts
+cannot overshoot the limit. Foreground admission is unchanged: it may take any
+free slot.
+
+The threshold counts every slot in use, so background work starts only on a quiet
+worker and at most an eighth of the slots are ever background. It never preempts
+or cancels a request already running. A background `GET` or `POST` admitted
+while the worker was quiet keeps its slot until its body is sent or its client
+disconnects, even if listeners arrive meanwhile. A burst of background rechecks
+alone therefore leaves at least seven eighths of the slots to listeners. This
+does not guarantee a listener a slot: once foreground requests and admitted
+background work fill all 64, a further listener receives `503` like any other.
+
+A marked `GET` also receives a bodyless `503` with `Cache-Control: no-store` when
+the cache read fails, takes over 50 ms or its check stops unexpectedly, since the
+kept answer may still be there. Desktop then leaves its saved revision alone and
+backs off rather than posting a new lookup. An unmarked `GET` gets `404` in that
+case, as before. A marked request otherwise behaves like an unmarked one, with
+the same handles, validators, stale marker and cache. There is no change feed,
+cursor or listing endpoint, and each request names one recording.
 
 ## Timing experiment
 
