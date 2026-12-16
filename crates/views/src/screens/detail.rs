@@ -5,7 +5,7 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable as _, Hsla,
-    Pixels, Point, Render, ScrollHandle, SharedString, Task, WeakEntity, Window, div,
+    Pixels, Point, Render, ScrollHandle, SharedString, Task, WeakEntity, Window, div, point,
 };
 
 use i18n::t;
@@ -1213,7 +1213,13 @@ impl Render for DetailView {
                                     .exit(exit)
                                     .end(self.review_end.clone())
                                     .on_reveal(move |area, window, cx| {
-                                        keep_in_view(&bar, area, window, cx)
+                                        // the area is laid out at the scroll of this frame, and
+                                        // the page moves on the next
+                                        let seen = -bar.read(cx).scroll().offset().y;
+                                        let bar = bar.clone();
+                                        window.on_next_frame(move |window, cx| {
+                                            keep_in_view(&bar, area, seen, window, cx)
+                                        });
                                     }),
                             )
                     }))
@@ -1444,19 +1450,26 @@ fn hold_place(
     });
 }
 
-/// Scrolls the page so `area`, in window coordinates, stands between the song list's sticky
-/// header and the player bar, its top first when it is taller than the room, and clear of the
-/// bar by the page's inset, as a grid tile the keys reach is. A page that got shorter, as when a
-/// review's Find another closes, is settled back within its reach. A glide an earlier key set
-/// off stops when the part needs no scroll.
-fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+/// Scrolls the page so `area`, in window coordinates as laid out while the page stood scrolled
+/// `seen` down, stands between the song list's sticky header and the player bar, its top first
+/// when it is taller than the room, and clear of the bar by the page's inset, as a grid tile the
+/// keys reach is. A page that got shorter, as when a review's Find another closes, is settled
+/// back within its reach. A glide an earlier key set off stops when the part needs no scroll.
+fn keep_in_view(
+    bar: &Entity<Scrollbar>,
+    area: Bounds<Pixels>,
+    seen: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let metrics = cx.theme().metrics;
     let (head, foot) = (metrics.header, Chrome::bottom(cx) + metrics.inset);
     bar.update(cx, |bar, _| {
         let scroll = bar.scroll().clone();
         let view = scroll.bounds();
-        let shift = into_view(area, view.top() + head, view.bottom() - foot);
         let scrolled = -scroll.offset().y;
+        let area = since(area, seen, scrolled);
+        let shift = into_view(area, view.top() + head, view.bottom() - foot);
         let goal = (scrolled + shift)
             .min(scroll.max_offset().y)
             .max(Pixels::ZERO);
@@ -1475,6 +1488,16 @@ fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Wind
 fn pushed(was: Option<Pixels>, at: Pixels, held: bool) -> Option<Pixels> {
     was.map(|was| at - was)
         .filter(|shift| held && *shift != Pixels::ZERO)
+}
+
+/// Where `area`, laid out while the page stood scrolled `seen` down, stands in the window now
+/// that the page stands scrolled `scrolled` down: a glide's step or the review's follow may have
+/// moved the page between the frame that measured the area and the one that acts on it.
+fn since(area: Bounds<Pixels>, seen: Pixels, scrolled: Pixels) -> Bounds<Pixels> {
+    Bounds {
+        origin: point(area.origin.x, area.origin.y - (scrolled - seen)),
+        size: area.size,
+    }
 }
 
 /// How far to scroll down so `area` stands between `top` and `bottom`, all in window
@@ -1500,6 +1523,44 @@ mod tests {
         assert_eq!(pushed(Some(px(900.)), px(940.), false), None);
         assert_eq!(pushed(Some(px(900.)), px(900.), true), None);
         assert_eq!(pushed(None, px(940.), true), None);
+    }
+
+    #[test]
+    fn a_song_added_above_the_review_moves_the_page_once() {
+        // the review measured frame after frame: the song lands, then nothing moves again
+        let mut last = None;
+        let shifts: Vec<_> = [900., 940., 940., 940.]
+            .into_iter()
+            .map(|at| pushed(last.replace(px(at)), px(at), true))
+            .collect();
+        assert_eq!(shifts, [None, Some(px(40.)), None, None]);
+    }
+
+    #[test]
+    fn a_control_already_in_view_scrolls_nothing() {
+        // Skip seen at 550 to 576 in a room from 100 to 700
+        let skip = Bounds::new(point(px(0.), px(550.)), size(px(80.), px(26.)));
+        assert_eq!(
+            into_view(since(skip, px(300.), px(300.)), px(100.), px(700.)),
+            Pixels::ZERO
+        );
+        // nor after the page followed a song added above, by the 40 it moved, which carried
+        // the control as far
+        assert_eq!(
+            into_view(since(skip, px(300.), px(340.)), px(100.), px(700.)),
+            Pixels::ZERO
+        );
+    }
+
+    #[test]
+    fn a_control_measured_before_the_page_moved_is_placed_where_it_stands_now() {
+        // laid out at 650 to 676 with the page 300 down, then a glide carried the page 100
+        // further, so the control stands at 550 and needs no scroll rather than 76
+        let control = Bounds::new(point(px(0.), px(650.)), size(px(80.), px(26.)));
+        let now = since(control, px(300.), px(400.));
+        assert_eq!(now.top(), px(550.));
+        assert_eq!(into_view(now, px(100.), px(700.)), Pixels::ZERO);
+        assert_eq!(into_view(control, px(100.), px(600.)), px(76.));
     }
 
     #[test]

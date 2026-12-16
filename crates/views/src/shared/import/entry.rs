@@ -22,7 +22,8 @@ type Listen = Rc<dyn Fn(&TrackId, &mut Window, &mut App)>;
 /// What Try again calls for the whole section.
 type Again = Rc<dyn Fn(&mut Window, &mut App)>;
 /// What a part of the section calls with its bounds in the window, so the page scrolls them into
-/// view.
+/// view. It is called while the part is laid out, with the bounds of that layout, so the page
+/// moves itself on the next frame and counts any scroll made in between.
 pub(super) type Reveal = Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App)>;
 
 /// Which entry of an import a row stands for. It stays the same across frames and while other

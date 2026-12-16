@@ -103,10 +103,11 @@ fn watch(
     let due = spot.due;
     tracked.relative().child(
         canvas(
-            move |bounds, window, _| {
+            move |bounds, window, cx| {
+                // the page reads its own scroll alongside these bounds, so it can tell how far
+                // it moved by the time it acts on them
                 if due.replace(false) {
-                    let reveal = reveal.clone();
-                    window.on_next_frame(move |window, cx| reveal(bounds, window, cx));
+                    reveal(bounds, window, cx);
                 }
             },
             |_, _, _, _| {},
