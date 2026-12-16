@@ -1143,10 +1143,11 @@ impl Render for DetailView {
         let list = self.table.read(cx).focus_handle(cx);
         match LeftReview::of(self.review_held, review.is_some(), list.is_focused(window)) {
             Some(LeftReview::Focus) => {
-                let (list, table) = (list.clone(), self.table.clone());
+                // the list takes the focus in this frame, since nothing holds it until it does
+                window.focus(&list, cx);
+                let table = self.table.clone();
                 window.on_next_frame(move |window, cx| {
-                    window.focus(&list, cx);
-                    table.update(cx, |table, cx| table.show_caret(window, cx));
+                    table.update(cx, |table, cx| table.show_caret(window, cx))
                 });
             }
             Some(LeftReview::Show) => {

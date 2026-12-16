@@ -498,6 +498,9 @@ fn around(back: bool, on_list: bool) -> Around {
 /// take its place, only notes, the focus goes to the page's `exit`, its song list. A review left
 /// with no notes either is not drawn at all, so the page around it hands the focus on. Notes
 /// which row holds the focus now for the next frame.
+///
+/// The focus moves in the same frame the row leaves, never a frame later, since a frame can
+/// wait while the window is idle and nothing would hold the focus until it came.
 fn hand_on(
     key: &ElementId,
     entries: &[ReviewEntry],
@@ -530,8 +533,11 @@ fn hand_on(
             Heir::Row(row) => Some(focuses[row].row.clone()),
             Heir::Exit => exit.cloned(),
         };
+        // At once, in the frame that draws the rows without it: the row that held the focus
+        // is gone, so until the focus moves nothing holds it, and a Tab or Shift-Tab pressed
+        // meanwhile would walk the whole window from its end rather than the section.
         if let Some(next) = next {
-            window.on_next_frame(move |window, cx| window.focus(&next, cx));
+            window.focus(&next, cx);
         }
     }
     held.update(cx, |held, _| held.0 = now);
@@ -637,5 +643,167 @@ mod tests {
     fn without_an_exit_the_empty_stop_is_never_left_holding_the_focus() {
         assert_eq!(settle(Landing::Edge, false), Settle::Beyond);
         assert_eq!(settle(Landing::Outside, false), Settle::Stay);
+    }
+
+    /// A stop before a review of three rows, which is also the review's exit, as the page's song
+    /// list is.
+    struct Review {
+        entries: Vec<ReviewEntry>,
+        before: FocusHandle,
+        end: FocusHandle,
+    }
+
+    impl Render for Review {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            use ui::TabThroughWindow as _;
+            let handlers = ReviewHandlers::default()
+                .on_accept(|_, _, _, _| {})
+                .on_skip(|_, _, _| {})
+                .on_retry(|_, _| {})
+                .on_reveal(|_, _, _| {});
+            let choosing = self.entries.iter().any(|entry| entry.busy);
+            div()
+                .id("page")
+                .tabs_through_window()
+                .size_full()
+                .child(div().id("before").track_focus(&self.before).h_4())
+                .child(
+                    ImportReview::new("review", Rc::new(self.entries.clone()))
+                        .handlers(handlers)
+                        .choosing(choosing)
+                        .exit(self.before.clone())
+                        .end(self.end.clone()),
+                )
+        }
+    }
+
+    fn entry(id: u64) -> ReviewEntry {
+        let song = super::super::entry::Song {
+            title: format!("Song {id}").into(),
+            ..Default::default()
+        };
+        ReviewEntry {
+            id: EntryId::new(id),
+            source: music::import::SourceKind::Spotify,
+            original: song.clone(),
+            query: song.title.clone(),
+            proposal: Some(super::super::entry::Candidate {
+                track: music::TrackId::from(format!("t{id}").as_str()),
+                song,
+                previewing: false,
+            }),
+            doubt: None,
+            alternatives: Vec::new(),
+            search: super::super::entry::Search::Idle,
+            busy: false,
+        }
+    }
+
+    /// Where Shift-Tab goes from the Accept of the row at `busy` once that row's choice is
+    /// being applied: the stop before the row, as if it were not busy.
+    async fn shift_tab_from_a_busy_row(busy: usize, cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(ui::Theme::dark()));
+        let (view, cx) = cx.add_window_view(|_, cx| Review {
+            entries: (0..3).map(entry).collect(),
+            before: cx.focus_handle().tab_stop(true),
+            end: cx.focus_handle().tab_stop(true),
+        });
+        cx.run_until_parked();
+        let before = view.read_with(cx, |view, _| view.before.clone());
+        cx.update(|window, cx| window.focus(&before, cx));
+        cx.run_until_parked();
+        // every stop in order: the one before, then Try again, then Accept, Find another and Skip
+        // of each row
+        let mut stops = vec![before.clone()];
+        for _ in 0..10 {
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            stops.push(cx.update(|window, cx| window.focused(cx)).expect("a stop"));
+        }
+        let accept = stops[2 + busy * 3].clone();
+        cx.update(|window, cx| window.focus(&accept, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.entries[busy].busy = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(PreviousField);
+        cx.run_until_parked();
+        // the row before's Skip, or from the first row, past Try again held still while the
+        // choice is applied, the stop before the section
+        let expected = match busy {
+            0 => &stops[0],
+            _ => &stops[1 + busy * 3],
+        };
+        let focused = cx.update(|window, cx| window.focused(cx));
+        assert_eq!(
+            focused.as_ref(),
+            Some(expected),
+            "Shift-Tab from busy row {busy}"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_focus_moves_on_in_the_frame_the_accepted_row_leaves(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_global(ui::Theme::dark()));
+        let (view, cx) = cx.add_window_view(|_, cx| Review {
+            entries: (0..3).map(entry).collect(),
+            before: cx.focus_handle().tab_stop(true),
+            end: cx.focus_handle().tab_stop(true),
+        });
+        cx.run_until_parked();
+        let before = view.read_with(cx, |view, _| view.before.clone());
+        cx.update(|window, cx| window.focus(&before, cx));
+        cx.run_until_parked();
+        let mut stops = vec![before.clone()];
+        for _ in 0..10 {
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            stops.push(cx.update(|window, cx| window.focused(cx)).expect("a stop"));
+        }
+        cx.update(|window, cx| window.focus(&stops[5], cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.entries[1].busy = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.entries.remove(1);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // no frame after it is needed: the row now second, until then the third, holds it
+        let at = cx.update(|window, cx| window.focused(cx));
+        assert_eq!(at.as_ref(), Some(&stops[8]), "the next row's Accept");
+        // and Shift-Tab goes back to the Skip of the row before, inside the section
+        cx.dispatch_action(PreviousField);
+        cx.run_until_parked();
+        let after = cx.update(|window, cx| window.focused(cx));
+        assert_eq!(after.as_ref(), Some(&stops[4]), "the first row's Skip");
+    }
+
+    #[gpui::test]
+    async fn shift_tab_from_the_first_row_while_busy_leaves_the_section(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        shift_tab_from_a_busy_row(0, cx).await;
+    }
+
+    #[gpui::test]
+    async fn shift_tab_from_a_middle_row_while_busy_goes_to_the_row_before(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        shift_tab_from_a_busy_row(1, cx).await;
+    }
+
+    #[gpui::test]
+    async fn shift_tab_from_the_last_row_while_busy_goes_to_the_row_before(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        shift_tab_from_a_busy_row(2, cx).await;
     }
 }
