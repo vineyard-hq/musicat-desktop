@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, SharedString};
 use music::ItemId;
 
-use crate::Musicat;
+use crate::{Musicat, SessionEvent};
 
 /// The stage each import under way last announced to screen readers, and the line that said
 /// it. Every progress line is a live node that announces as it appears, so without this a line
 /// drawn again, as the library switches between Grid and List or the playlist's page opens,
-/// would say the same stage once more. An import's record goes when the import does.
+/// would say the same stage once more. An import's record goes when the import does, and every
+/// record when the account signs out.
 #[derive(Default)]
 pub struct ImportSaid {
     said: HashMap<ItemId, Said>,
@@ -34,7 +35,14 @@ impl ImportSaid {
             return said.0.clone();
         }
         let imports = Musicat::global(cx).imports.clone();
+        let session = Musicat::global(cx).session.clone();
         let said = cx.new(|cx: &mut Context<Self>| {
+            cx.subscribe(&session, |said: &mut Self, _, event, _| {
+                if matches!(event, SessionEvent::SignedOut) {
+                    said.said.clear();
+                }
+            })
+            .detach();
             cx.observe(&imports, |said: &mut Self, imports, cx| {
                 let imports = imports.read(cx);
                 said.said
