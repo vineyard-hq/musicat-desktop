@@ -58,6 +58,19 @@ enum Heir {
     Exit,
 }
 
+/// What takes the keyboard from the stopped import's notice as one of its buttons is pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterNotice {
+    /// The heading's Try again.
+    Retry,
+    /// A control, by its place in its row, of a row of the section.
+    Control { row: usize, control: usize },
+    /// A row itself, while none of its controls can be pressed.
+    Row(usize),
+    /// The page's exit, its song list.
+    Exit,
+}
+
 /// Where one step of Tab or Shift-Tab from inside the section landed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Landing {
@@ -268,9 +281,8 @@ impl RenderOnce for ImportReview {
             cx,
         );
         // the notice's buttons move the focus on as they are pressed, before Continue turns
-        // disabled and lets go of it, so it never rests on the page while the notice goes:
-        // Continue to the page's exit, since the section goes once the import runs, and Dismiss
-        // to the heading when the section has more to say, else to the exit
+        // disabled and lets go of it, so it never rests on the window while the notice goes, and
+        // only ever onto a control that can hold it, as `after_notice` chooses
         let notice_focus = window
             .use_keyed_state(named("notice-focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
@@ -279,15 +291,43 @@ impl RenderOnce for ImportReview {
             .use_keyed_state(named("heading-focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
+        let retry_focus = window
+            .use_keyed_state(named("retry-focus"), cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            })
+            .read(cx)
+            .clone();
+        let retry_shown = handlers.retry.is_some() && listed;
+        let controls: Vec<_> = entries
+            .iter()
+            .zip(&focuses)
+            .map(|(entry, focus)| focus.controls(entry, &handlers))
+            .collect();
+        let pressable: Vec<[bool; 3]> = controls
+            .iter()
+            .map(|controls| controls.each_ref().map(|(_, can)| *can))
+            .collect();
+        let retry_free = retry_shown && !(retrying || choosing);
+        let successor = |press| match after_notice(press, retry_free, &pressable) {
+            AfterNotice::Retry => Some(retry_focus.clone()),
+            AfterNotice::Control { row, control } => Some(controls[row][control].0.clone()),
+            AfterNotice::Row(row) => Some(focuses[row].row.clone()),
+            AfterNotice::Exit => exit.clone(),
+        };
+        let (after_continue, after_dismiss) = (
+            successor(NoticePress::Continue),
+            successor(NoticePress::Dismiss),
+        );
         let rest = !entries.is_empty() || unavailable > 0 || repeats > 0;
         let stopped = stopped.map(|notice| {
-            let (heading, exit) = (heading_focus.clone(), exit.clone());
             notice.on_press(move |press, window, cx| {
-                let next = match (press, rest, &exit) {
-                    (NoticePress::Dismiss, true, _) | (_, _, None) => &heading,
-                    (_, _, Some(exit)) => exit,
+                let next = match press {
+                    NoticePress::Continue => &after_continue,
+                    NoticePress::Dismiss => &after_dismiss,
                 };
-                window.focus(next, cx);
+                if let Some(next) = next {
+                    window.focus(next, cx);
+                }
             })
         });
         // with nothing to say the section draws nothing, once it has handed the focus on
@@ -318,22 +358,26 @@ impl RenderOnce for ImportReview {
                         .text_color(theme.muted_foreground),
                 )
             })
-            .when_some(handlers.retry.clone().filter(|_| listed), |this, retry| {
-                this.child(div().flex_1()).child(
-                    Button::new("import-review-retry")
-                        .outline()
-                        .small()
-                        .reachable()
-                        .icon("icons/refresh-cw.svg")
-                        .label(match retrying {
-                            true => t!("import-review-retrying"),
-                            false => t!("import-review-retry"),
-                        })
-                        .name(t!("import-review-retry-named"))
-                        .disabled(retrying || choosing)
-                        .on_click(move |_, window, cx| retry(window, cx)),
-                )
-            })
+            .when_some(
+                handlers.retry.clone().filter(|_| retry_shown),
+                |this, retry| {
+                    this.child(div().flex_1()).child(
+                        Button::new("import-review-retry")
+                            .outline()
+                            .small()
+                            .reachable()
+                            .focus(&retry_focus)
+                            .icon("icons/refresh-cw.svg")
+                            .label(match retrying {
+                                true => t!("import-review-retrying"),
+                                false => t!("import-review-retry"),
+                            })
+                            .name(t!("import-review-retry-named"))
+                            .disabled(retrying || choosing)
+                            .on_click(move |_, window, cx| retry(window, cx)),
+                    )
+                },
+            )
             .keeps_in_view(
                 named("heading-spot"),
                 &heading_focus,
@@ -575,6 +619,23 @@ fn hand_on(
     held.update(cx, |held, _| held.0 = now);
 }
 
+/// What takes the keyboard from the notice as `press` goes, given whether Try again can be
+/// pressed and which controls of each row can: Continue leaves for the page's exit, since the
+/// section goes once the import runs; Dismiss goes to the next control below the notice, Try
+/// again or else the first row's first control that can be pressed, and to the exit when the
+/// section has none. Never the heading, which holds no keyboard stop.
+fn after_notice(press: NoticePress, retry: bool, pressable: &[[bool; 3]]) -> AfterNotice {
+    match (press, retry) {
+        (NoticePress::Continue, _) => AfterNotice::Exit,
+        (NoticePress::Dismiss, true) => AfterNotice::Retry,
+        (NoticePress::Dismiss, false) => match heir(0, pressable) {
+            Heir::Control { row, control } => AfterNotice::Control { row, control },
+            Heir::Row(row) => AfterNotice::Row(row),
+            Heir::Exit => AfterNotice::Exit,
+        },
+    }
+}
+
 /// Where the focus goes once the row at `place` left, given which controls of each row still
 /// there can be pressed.
 fn heir(place: usize, pressable: &[[bool; 3]]) -> Heir {
@@ -675,5 +736,39 @@ mod tests {
     fn without_an_exit_the_empty_stop_is_never_left_holding_the_focus() {
         assert_eq!(settle(Landing::Edge, false), Settle::Beyond);
         assert_eq!(settle(Landing::Outside, false), Settle::Stay);
+    }
+
+    #[test]
+    fn a_pressed_notice_hands_the_keyboard_to_a_control_that_can_hold_it() {
+        let rows = [[false, true, true], [true, true, true]];
+        // Continue: the section goes once the import runs, so the song list
+        assert_eq!(
+            after_notice(NoticePress::Continue, true, &rows),
+            AfterNotice::Exit
+        );
+        assert_eq!(
+            after_notice(NoticePress::Continue, false, &[]),
+            AfterNotice::Exit
+        );
+        // Dismiss with Try again offered: Try again, the next control below the notice
+        assert_eq!(
+            after_notice(NoticePress::Dismiss, true, &rows),
+            AfterNotice::Retry
+        );
+        // without Try again: the first row's first control that can be pressed
+        assert_eq!(
+            after_notice(NoticePress::Dismiss, false, &rows),
+            AfterNotice::Control { row: 0, control: 1 }
+        );
+        // a row whose choice is being applied holds it itself
+        assert_eq!(
+            after_notice(NoticePress::Dismiss, false, &[[false, false, false]]),
+            AfterNotice::Row(0)
+        );
+        // no rows, only notes: the song list
+        assert_eq!(
+            after_notice(NoticePress::Dismiss, false, &[]),
+            AfterNotice::Exit
+        );
     }
 }
