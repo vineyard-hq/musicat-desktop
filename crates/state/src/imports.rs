@@ -1247,7 +1247,8 @@ impl Imports {
                         if !jobs.is_empty() {
                             log::info!("imports: an earlier run left {} to finish", jobs.len());
                         }
-                        merge_loaded(&mut jobs, std::mem::take(&mut this.jobs));
+                        let held = std::mem::take(&mut this.jobs);
+                        merge_loaded(&mut jobs, held, &this.starting);
                         this.jobs = jobs;
                         this.run(cx);
                     }
@@ -3016,8 +3017,11 @@ fn further_parts(
 
 /// Takes the jobs accepted while the saved ones were read into `loaded`: each may be in the read
 /// or not yet, and one the listener stopped meanwhile stays stopped, even when the read holds it
-/// as it was before.
-fn merge_loaded(loaded: &mut Vec<Job>, held: Vec<Job>) {
+/// as it was before. A job of an import still in `starting`, saved before the read or not, is
+/// left out of it: it joins the queue through [`admit`] alone, once and in the order it was
+/// accepted.
+fn merge_loaded(loaded: &mut Vec<Job>, held: Vec<Job>, starting: &[Job]) {
+    loaded.retain(|job| starting.iter().all(|saving| saving.batch != job.batch));
     for job in held {
         match loaded.iter_mut().find(|kept| kept.id == job.id) {
             Some(kept) => kept.stop_asked |= job.stop_asked,
@@ -3822,6 +3826,42 @@ mod tests {
     }
 
     #[test]
+    fn an_import_a_sign_in_reads_back_while_it_waits_its_turn_runs_once_after_the_one_before() {
+        let accepted = |batch: &str| {
+            let mut job = job(1, batch);
+            job.id = format!("{batch}-1");
+            job.batch = batch.to_owned();
+            job
+        };
+        let (first, second) = (accepted("a"), accepted("b"));
+        let ids = |jobs: &[Job]| -> Vec<String> { jobs.iter().map(|job| job.id.clone()).collect() };
+        // A then B are accepted while the sign-in's read of the saved jobs is pending, and B's
+        // save ends first: it waits behind A
+        let mut starting = vec![first.clone(), second.clone()];
+        let mut saved = HashMap::from([("b".to_owned(), vec![second.clone()])]);
+        let mut jobs = Vec::new();
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert!(jobs.is_empty());
+        // the read finds B on disk, but leaves it to its admission rather than running it now
+        let mut loaded = vec![second.clone()];
+        merge_loaded(&mut loaded, std::mem::take(&mut jobs), &starting);
+        jobs = loaded;
+        assert!(jobs.is_empty(), "B must not run before A");
+        // A's save ends: A, then B, each once
+        saved.insert("a".to_owned(), vec![first]);
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert_eq!(ids(&jobs), ["a-1", "b-1"]);
+        // B finishing later is never brought back by an admission still waiting
+        jobs.retain(|job| job.id != "b-1");
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert_eq!(ids(&jobs), ["a-1"]);
+        // a job of an import no longer being saved is taken from the read as before
+        let mut loaded = vec![second];
+        merge_loaded(&mut loaded, Vec::new(), &starting);
+        assert_eq!(ids(&loaded), ["b-1"]);
+    }
+
+    #[test]
     fn a_job_read_back_before_its_save_answered_counts_once_and_never_waits_for_itself() {
         let fresh = job(1, "fresh");
         // the read of the saved jobs took it on while its save had not answered yet
@@ -3850,7 +3890,7 @@ mod tests {
         let mut loaded = vec![job(1, "one"), job(2, "two")];
         let mut stopped = job(2, "two");
         stopped.stop_asked = true;
-        merge_loaded(&mut loaded, vec![stopped, job(3, "three")]);
+        merge_loaded(&mut loaded, vec![stopped, job(3, "three")], &[]);
         let asked: Vec<(u32, bool)> = loaded
             .iter()
             .map(|job| (job.part, job.stop_asked))
