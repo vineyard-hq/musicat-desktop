@@ -8,6 +8,7 @@ mod flights;
 mod handles;
 mod lookup;
 mod server;
+mod slots;
 mod snapshot;
 mod store;
 

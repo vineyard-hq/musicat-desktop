@@ -57,6 +57,21 @@ handle and `If-None-Match` to `GET /lyrics` on the same API. A matching ETag
 lets it reuse the lyrics without downloading them again. If the handle expires,
 Desktop can repeat the original lookup.
 
+While lyrics are enabled and the network is available, Desktop checks one saved
+response at a time on `api.musicat.studio`. It resumes after reconnecting. The
+cursor and account scope stay on the device. Each background check sends only the
+handle and validator, with `Lyrics-Background: 1`. If a check returns 404, Desktop
+keeps the sheet and asks again on a later play. A foreground lookup, prefetch or
+Copy Lyrics request interrupts the scan.
+
+Downloaded songs keep a separate copy in `state.sqlite`, including the native
+timing, voices, sources and credits. Clearing or evicting the disposable cache
+leaves these copies available offline. A completed download can also use the
+usual metadata lookup in the background to fill a missing copy or recover an
+expired handle. Desktop skips local files, stations and private uploads. Removing
+the last download of a song or clearing downloads removes its permanent copy.
+Disabling lyrics stops lookups and hides the lyrics without removing downloads.
+
 Desktop prepares lyrics for the next playable song. On a cold lookup the player
 gives word timing up to 1.3 seconds, including time already spent looking ahead,
 before showing an available fallback. An excellent match appears immediately. Once lyrics

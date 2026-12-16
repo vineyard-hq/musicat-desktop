@@ -9,7 +9,7 @@ use futures::{Stream, StreamExt as _};
 use music::LyricsQuery;
 use music::lyrics_wire::{Request, Revision};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::flights::{Flights, Output};
@@ -70,8 +70,8 @@ impl Cache {
     pub async fn revalidate(
         &self,
         handle: &str,
-        slot: OwnedSemaphorePermit,
-    ) -> Option<(Revision, OwnedSemaphorePermit)> {
+        slot: crate::slots::Slot,
+    ) -> Option<(Revision, crate::slots::Slot)> {
         let store = self.store.as_ref()?;
         let target = self.handles.resolve(handle)?;
         let entry = tokio::time::timeout(READ_LIMIT, store.get(target.key))
@@ -585,7 +585,9 @@ pub(crate) mod tests {
     impl Cache {
         /// Check the cached body with one request slot, without serving it over HTTP.
         pub(crate) async fn revision(&self, handle: &str) -> Option<Revision> {
-            let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            let slot = crate::slots::Slots::new(1)
+                .try_take(crate::slots::Class::Foreground)
+                .unwrap();
             self.revalidate(handle, slot)
                 .await
                 .map(|(revision, _)| revision)

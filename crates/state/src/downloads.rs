@@ -10,7 +10,7 @@ use gpui::{App, Context, Entity, EventEmitter, SharedString, Task};
 use music::features::{DownloadGap, PlainDownloads};
 use music::vault::Vault;
 use music::{Album, AlbumDetail, Fraction, ItemId, Playlist, PlaylistDetail, Track};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use storage::Database;
 
@@ -45,6 +45,10 @@ const SYNC_SETTLE: Duration = Duration::from_secs(5);
 /// Back off persistent storage failures without occupying a blocking worker between attempts.
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(30);
+/// The largest encoded lyrics copy one downloaded song keeps or reads back, in bytes.
+const LYRICS_LIMIT: usize = 16 * 1024 * 1024;
+/// How long a lyrics read waits behind the queued downloads list edits before giving up.
+const LYRICS_WAIT: Duration = Duration::from_millis(350);
 
 /// A recovery scan must not see a new marker before its stamp has advanced. No SQLite work or
 /// foreground account lookup takes this lock.
@@ -300,9 +304,14 @@ struct Entry {
     added_at: i64,
     /// Monotonic sequence breaking ties within the same second.
     order: u64,
-    /// Persisted track metadata for a Musicat download so it stays accessible offline and under
-    /// the Downloaded filter after a restart, even when the track was never liked.
+    /// Persisted track metadata, so a Musicat download stays accessible offline and under the
+    /// Downloaded filter after a restart, and any download can find its lyrics offline.
     track: Option<Track>,
+    /// Whether `track` is shown under [`Downloads::completed_tracks`], which only a session that
+    /// keeps track metadata for its listener does.
+    listed: bool,
+    /// Ends with this entry, so a lyrics owner of a removed download never matches a later one.
+    membership: Membership,
 }
 
 impl Entry {
@@ -405,12 +414,11 @@ pub struct Downloads {
     /// SQLite write so a late write from before a purge never lands after it.
     stamp: Stamp,
     tracks: HashMap<String, Entry>,
-    /// Completed tracks with persisted metadata in enlistment order, borrowed by views without
+    /// Completed tracks with listed metadata in enlistment order, borrowed by views without
     /// cloning. Kept in sync with `tracks`.
-    completed: Vec<Track>,
-    /// The `(added_at, order)` of each track in `completed`, side by side, so one finished
-    /// download is placed with a binary search rather than a rebuild of the whole list.
-    completed_keys: Vec<(i64, u64)>,
+    completed: Ordered,
+    /// The other sessions keep only enough metadata to look up a downloaded song.
+    unlisted: Ordered,
     /// Monotonic counter assigning deterministic order to restored and enlisted entries.
     next_order: u64,
     sets: HashMap<(Collection, ItemId), Set>,
@@ -574,8 +582,8 @@ impl Downloads {
             provider: None,
             stamp: Stamp::default(),
             tracks: HashMap::new(),
-            completed: Vec::new(),
-            completed_keys: Vec::new(),
+            completed: Ordered::default(),
+            unlisted: Ordered::default(),
             next_order: 0,
             sets: HashMap::new(),
             songs: HashMap::new(),
@@ -645,7 +653,76 @@ impl Downloads {
     /// Musicat accounts so standalone unliked downloads stay accessible offline and under the
     /// Downloaded filter after restart.
     pub fn completed_tracks(&self) -> &[Track] {
-        &self.completed
+        &self.completed.tracks
+    }
+
+    /// The active list belongs to one provider. A session that lists downloads in the
+    /// library already has their metadata, so the sweep borrows that same slice.
+    pub(crate) fn lyrics_tracks(&self) -> &[Track] {
+        if self.completed.tracks.is_empty() {
+            &self.unlisted.tracks
+        } else {
+            self.completed_tracks()
+        }
+    }
+
+    /// The owner of completed download `id` of the list that is up, for a lyrics copy saved
+    /// with it. `None` while the song is not downloaded. Reads only memory.
+    pub(crate) fn lyrics_owner(&self, id: &str) -> Option<LyricsOwner> {
+        if self.clearing.is_some() || self.awaiting_release.contains_key(id) {
+            return None;
+        }
+        let provider = self.provider.clone()?;
+        let entry = self.tracks.get(id).filter(|entry| entry.done)?;
+        Some(LyricsOwner {
+            provider,
+            stamp: self.stamp,
+            id: id.to_owned(),
+            live: entry.membership.0.clone(),
+            reader: Reader {
+                store: self.store.clone(),
+                io: self.io.clone(),
+            },
+        })
+    }
+
+    /// Whether `owner` still names a completed download of the list that is up: the same
+    /// download, never one removed and asked for again, and not cleared, purged or signed out
+    /// since. Reads only memory and the purge stamps.
+    pub(crate) fn lyrics_current(&self, owner: &LyricsOwner) -> bool {
+        self.clearing.is_none()
+            && !self.awaiting_release.contains_key(&owner.id)
+            && self.provider.as_ref() == Some(&owner.provider)
+            && self.stamp == owner.stamp
+            && Arc::ptr_eq(&self.store.writes, &owner.reader.store.writes)
+            && owner.live.get()
+            && self.tracks.get(&owner.id).is_some_and(|entry| {
+                entry.done && Arc::ptr_eq(&entry.membership.0.0, &owner.live.0)
+            })
+            && stamp_of(&self.store.database, &owner.provider) == owner.stamp
+    }
+
+    /// Keeps the lyrics `encode` makes with the download `owner` names, while it is still
+    /// current. `encode` runs once on the storage thread, in line with the list's other edits, and
+    /// its answer is kept across a retry. Only that download's existing completed row changes,
+    /// so a copy never outlives or precedes its download. `None`, or a copy over the size limit,
+    /// keeps whatever was there. Only a committed first attempt acknowledges the write.
+    pub(crate) fn save_lyrics(
+        &self,
+        owner: &LyricsOwner,
+        encode: impl FnOnce(Option<String>) -> Option<String> + Send + 'static,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        if !self.lyrics_current(owner) {
+            return None;
+        }
+        let (edit, committed) = save_edit(
+            owner.provider.clone(),
+            owner.id.clone(),
+            owner.live.clone(),
+            encode,
+        );
+        self.write_for(owner.provider.clone(), edit);
+        Some(committed)
     }
 
     /// Whether the active session persists per-track download metadata for offline access.
@@ -653,17 +730,31 @@ impl Downloads {
         self.session.read(cx).on_musicat()
     }
 
-    /// Rebuilds the ordered slice of completed tracks from `self.tracks`.
+    /// Rebuilds the ordered slices of completed tracks from `self.tracks`.
     fn rebuild_completed(&mut self) {
-        let mut done: Vec<((i64, u64), &Track)> = self
+        let mut done: Vec<((i64, u64), bool, &Track)> = self
             .tracks
             .values()
             .filter(|entry| entry.done)
-            .filter_map(|entry| Some(((entry.added_at, entry.order), entry.track.as_ref()?)))
+            .filter_map(|entry| {
+                Some((
+                    (entry.added_at, entry.order),
+                    entry.listed,
+                    entry.track.as_ref()?,
+                ))
+            })
             .collect();
-        done.sort_unstable_by_key(|(key, _)| *key);
-        self.completed_keys = done.iter().map(|(key, _)| *key).collect();
-        self.completed = done.into_iter().map(|(_, track)| track.clone()).collect();
+        done.sort_unstable_by_key(|(key, _, _)| *key);
+        self.completed = done
+            .iter()
+            .filter(|(_, listed, _)| *listed)
+            .map(|(key, _, track)| (*key, (*track).clone()))
+            .collect();
+        self.unlisted = done
+            .into_iter()
+            .filter(|(_, listed, _)| !listed)
+            .map(|(key, _, track)| (key, track.clone()))
+            .collect();
     }
 
     /// Places the one track that just finished into `completed`, in the spot a rebuild would
@@ -676,12 +767,10 @@ impl Downloads {
             return;
         };
         let key = (entry.added_at, entry.order);
-        match self.completed_keys.binary_search(&key) {
-            Ok(at) => self.completed[at] = track,
-            Err(at) => {
-                self.completed_keys.insert(at, key);
-                self.completed.insert(at, track);
-            }
+        if entry.listed {
+            self.completed.place(key, track);
+        } else {
+            self.unlisted.place(key, track);
         }
     }
 
@@ -972,7 +1061,7 @@ impl Downloads {
             [] => None,
             tracks => Some(About::Songs(tracks.len())),
         };
-        self.persist(provider, None, tracks, keep_meta, Vec::new());
+        self.persist(provider, None, tracks, Vec::new());
         self.pump(cx);
         if let Some(about) = about {
             Toasts::post(about.started(), cx);
@@ -1532,7 +1621,6 @@ impl Downloads {
             provider,
             Some((Collection::Playlist, id, fresh)),
             added,
-            keep_meta,
             gone,
         );
         self.pump(cx);
@@ -1557,13 +1645,7 @@ impl Downloads {
         }
         self.rebuild_completed();
         self.sets.insert((kind, id.clone()), set.clone());
-        self.persist(
-            provider,
-            Some((kind, id, set)),
-            tracks,
-            keep_meta,
-            Vec::new(),
-        );
+        self.persist(provider, Some((kind, id, set)), tracks, Vec::new());
         self.pump(cx);
         cx.emit(DownloadsChanged);
         cx.notify();
@@ -1596,7 +1678,6 @@ impl Downloads {
             provider,
             Some((kind, id.to_owned(), set)),
             tracks,
-            keep_meta,
             Vec::new(),
         );
         self.pump(cx);
@@ -1610,7 +1691,6 @@ impl Downloads {
         let Some(id) = track.provider_id().map(str::to_owned) else {
             return;
         };
-        let meta = keep_meta.then(|| track.clone());
         let resumed = self
             .removed_during_restore
             .as_mut()
@@ -1626,10 +1706,15 @@ impl Downloads {
         }
         match self.tracks.get_mut(&id) {
             Some(entry) => {
-                entry.single |= single;
-                if let Some(meta) = meta {
-                    entry.track = Some(meta);
+                if resumed {
+                    entry.membership = Membership::default();
                 }
+                entry.single |= single;
+                // Only a listed copy is refreshed, as before every download kept metadata.
+                if keep_meta || entry.track.is_none() {
+                    entry.track = Some(kept_track(track, keep_meta));
+                }
+                entry.listed |= keep_meta;
                 if !entry.done && (self.failed.remove(&id) || resumed) {
                     self.queue.push_back(id);
                 }
@@ -1645,7 +1730,9 @@ impl Downloads {
                         done: false,
                         added_at: now(),
                         order,
-                        track: meta,
+                        track: Some(kept_track(track, keep_meta)),
+                        listed: keep_meta,
+                        membership: Membership::default(),
                     },
                 );
                 self.queue.push_back(id);
@@ -1653,13 +1740,13 @@ impl Downloads {
         }
     }
 
-    /// Writes new entries and, for a whole album or playlist, the set itself.
+    /// Writes new entries and, for a whole album or playlist, the set itself. Every entry keeps
+    /// its track metadata, so its lyrics can be found offline whatever the provider.
     fn persist(
         &mut self,
         provider: Arc<str>,
         set: Option<(Collection, ItemId, Set)>,
         tracks: Vec<Track>,
-        keep_meta: bool,
         released: Vec<String>,
     ) {
         let rows: Vec<_> = tracks
@@ -1667,7 +1754,12 @@ impl Downloads {
             .filter_map(|track| {
                 let id = track.provider_id()?.to_owned();
                 let entry = self.tracks.get(&id)?;
-                Some(entry.row(id, keep_meta.then_some(track)))
+                let kept = if entry.listed {
+                    track
+                } else {
+                    kept_track(&track, false)
+                };
+                Some(entry.row(id, Some(kept)))
             })
             .collect();
         if let Some((kind, id, set)) = set {
@@ -1868,16 +1960,20 @@ impl Downloads {
                 }
                 let song = self.songs.remove(&id);
                 let keep_meta = self.keeps_track_metadata(cx);
-                let fallback = keep_meta
+                let fallback = self
+                    .tracks
+                    .get(&id)
+                    .is_some_and(|entry| entry.track.is_none())
                     .then(|| song.or_else(|| find_in_sets(&self.sets, &id)))
                     .flatten();
                 if let Some(provider) = self.provider.clone()
                     && let Some(track) = self.tracks.get_mut(&id).map(|entry| {
                         entry.done = true;
-                        if keep_meta && entry.track.is_none() {
-                            entry.track = fallback;
+                        if entry.track.is_none() {
+                            entry.track = fallback.map(|track| kept_track(&track, keep_meta));
                         }
-                        keep_meta.then(|| entry.track.clone()).flatten()
+                        entry.listed |= keep_meta;
+                        entry.track.clone()
                     })
                 {
                     self.complete_one(&id);
@@ -2287,6 +2383,15 @@ impl Downloads {
                 for (kind, id, set) in sets {
                     this.sets.entry((kind, id)).or_insert(set);
                 }
+                // A row from before every download kept metadata borrows it from a set.
+                let mut in_sets: HashMap<&str, &Track> = HashMap::new();
+                if tracks.iter().any(|row| row.track.is_none()) {
+                    for track in this.sets.values().flat_map(|set| set.tracks.iter()) {
+                        if let Some(id) = track.provider_id() {
+                            in_sets.entry(id).or_insert(track);
+                        }
+                    }
+                }
                 let shift = tracks.len() as u64;
                 if !this.tracks.is_empty() && shift > 0 {
                     for entry in this.tracks.values_mut() {
@@ -2308,13 +2413,13 @@ impl Downloads {
                     if !done && !this.tracks.contains_key(&id) && !this.queue.contains(&id) {
                         this.queue.push_back(id.clone());
                     }
-                    let track = keep_meta
-                        .then(|| track.or_else(|| find_in_sets(&this.sets, &id)))
-                        .flatten();
+                    let track =
+                        track.or_else(|| in_sets.get(id.as_str()).map(|&track| track.clone()));
                     let order = index as u64;
                     match this.tracks.get_mut(&id) {
                         Some(entry) => {
                             entry.merge_restored(single, done, track);
+                            entry.listed |= keep_meta;
                         }
                         None => {
                             this.tracks.insert(
@@ -2326,11 +2431,14 @@ impl Downloads {
                                     added_at,
                                     order,
                                     track,
+                                    listed: keep_meta,
+                                    membership: Membership::default(),
                                 },
                             );
                         }
                     }
                 }
+                drop(in_sets);
                 this.next_order = this.next_order.max(shift);
                 if !removed.uncertain.is_empty() {
                     let held = this.held_by_sets();
@@ -2545,8 +2653,8 @@ impl Downloads {
     /// `self.provider` selected, for `remove_all`.
     fn clear_active(&mut self) {
         self.tracks.clear();
-        self.completed.clear();
-        self.completed_keys.clear();
+        self.completed = Ordered::default();
+        self.unlisted = Ordered::default();
         self.songs.clear();
         self.sets.clear();
         self.queue.clear();
@@ -2649,6 +2757,191 @@ impl Downloads {
             }));
         }
     }
+}
+
+/// Tracks in enlistment order, with the `(added_at, order)` of each side by side, so one
+/// finished download is placed with a binary search rather than a rebuild of the whole list.
+#[derive(Default)]
+struct Ordered {
+    keys: Vec<(i64, u64)>,
+    tracks: Vec<Track>,
+}
+
+impl Ordered {
+    /// Puts `track` where a rebuild would, replacing the one already at `key`.
+    fn place(&mut self, key: (i64, u64), track: Track) {
+        match self.keys.binary_search(&key) {
+            Ok(at) => self.tracks[at] = track,
+            Err(at) => {
+                self.keys.insert(at, key);
+                self.tracks.insert(at, track);
+            }
+        }
+    }
+}
+
+impl FromIterator<((i64, u64), Track)> for Ordered {
+    /// Takes tracks already sorted by key.
+    fn from_iter<I: IntoIterator<Item = ((i64, u64), Track)>>(iter: I) -> Self {
+        let (keys, tracks) = iter.into_iter().unzip();
+        Self { keys, tracks }
+    }
+}
+
+/// Whether one download is still the same membership, shared by every [`LyricsOwner`] of it.
+/// Only the [`Membership`] of its entry sets it, once, when the entry goes.
+#[derive(Clone)]
+struct Live(Arc<AtomicBool>);
+
+impl Live {
+    fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for Live {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Live {}
+
+/// One download from when it is enlisted until its entry is removed, cleared with its list or
+/// replaced by a later restore. A removed and requested download is a new membership.
+struct Membership(Live);
+
+impl Default for Membership {
+    fn default() -> Self {
+        Self(Live(Arc::new(AtomicBool::new(true))))
+    }
+}
+
+impl Drop for Membership {
+    fn drop(&mut self) {
+        self.0.0.store(false, Ordering::Release);
+    }
+}
+
+/// What a [`LyricsOwner`] reads through: the downloads list it came from and the runtime that
+/// drains that list's queue.
+#[derive(Clone)]
+struct Reader {
+    store: Store,
+    io: Io,
+}
+
+impl PartialEq for Reader {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store.writes, &other.store.writes)
+    }
+}
+
+impl Eq for Reader {}
+
+/// One completed download a lyrics copy belongs to: its list, the purge epoch that list was
+/// adopted at, the song and the membership. Taken with [`Downloads::lyrics_owner`] before any
+/// work and checked with [`Downloads::lyrics_current`] before its result is used, it never
+/// matches a download that was removed, asked for again, purged or signed out since.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct LyricsOwner {
+    provider: Arc<str>,
+    stamp: Stamp,
+    id: String,
+    live: Live,
+    reader: Reader,
+}
+
+impl LyricsOwner {
+    /// Reads the lyrics copy kept with this download, behind every list edit already queued,
+    /// so a row a removal or a purge is about to delete is never read for a later download.
+    /// `None` when there is none or the download is gone. Blocks, so it runs on a background
+    /// thread and never inside a downloads list edit. Fails when the list stays busy or
+    /// unreadable for a while.
+    pub(crate) fn read(&self) -> Result<Option<String>> {
+        if !self.live.get() {
+            return Ok(None);
+        }
+        let (edit, read) = read_edit(self.provider.clone(), self.id.clone(), self.live.clone());
+        let store = &self.reader.store;
+        if store.enqueue_write(self.provider.clone(), self.stamp, edit) && store.drain_once() {
+            let store = store.clone();
+            drop(self.reader.io.spawn(async move {
+                retry_storage(move || !store.drain_once()).await;
+            }));
+        }
+        match read.recv_timeout(LYRICS_WAIT) {
+            Ok(read) => Ok(read?.filter(|_| self.live.get())),
+            // A purge moved the stamp on and the read was dropped with the rest.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                anyhow::bail!("the downloads list is busy")
+            }
+        }
+    }
+}
+
+/// The queued edit that keeps one download's lyrics copy. It encodes once, keeps the answer
+/// for a retry, and skips a download that went before its turn came.
+fn save_edit(
+    provider: Arc<str>,
+    id: String,
+    live: Live,
+    encode: impl FnOnce(Option<String>) -> Option<String> + Send + 'static,
+) -> (Edit, tokio::sync::oneshot::Receiver<()>) {
+    let (send, committed) = tokio::sync::oneshot::channel();
+    let mut send = Some(send);
+    let mut encode = Some(encode);
+    let mut encoded = None;
+    let edit = move |store: &Store| {
+        // A failed attempt may retry locally, but cannot authorize a late upload.
+        let send = send.take();
+        if !live.get() {
+            return Ok(());
+        }
+        // Read directly on the current queue turn. Enqueuing another read here
+        // would wait for the very edit that is holding the queue.
+        if encode.is_some() {
+            let previous = store.read_lyrics(&provider, &id)?;
+            encoded = encode.take().and_then(|make| make(previous));
+        }
+        let Some(lyrics) = encoded.as_deref() else {
+            return Ok(());
+        };
+        if lyrics.len() > LYRICS_LIMIT {
+            log::warn!("downloads: lyrics copy is too large to keep");
+            return Ok(());
+        }
+        if store.save_lyrics(&provider, &id, lyrics)?
+            && let Some(send) = send
+        {
+            let _ = send.send(());
+        }
+        Ok(())
+    };
+    (Box::new(edit), committed)
+}
+
+/// The queued edit that reads one download's lyrics copy, and where its answer arrives. The
+/// edit answers once and always succeeds, so a failed read never holds back the queue.
+fn read_edit(
+    provider: Arc<str>,
+    id: String,
+    live: Live,
+) -> (Edit, std::sync::mpsc::Receiver<Result<Option<String>>>) {
+    let (sent, read) = std::sync::mpsc::sync_channel(1);
+    let mut sent = Some(sent);
+    let edit: Edit = Box::new(move |store: &Store| {
+        if let Some(sent) = sent.take() {
+            let lyrics = match live.get() {
+                true => store.read_lyrics(&provider, &id),
+                false => Ok(None),
+            };
+            let _ = sent.send(lyrics);
+        }
+        Ok(())
+    });
+    (edit, read)
 }
 
 /// Why a download is taken out, which decides what becomes of its file.
@@ -3222,6 +3515,22 @@ pub fn downloaded(id: &str, cx: &App) -> bool {
         .is_some_and(|musicat| musicat.downloads.read(cx).has(id))
 }
 
+/// Keep all library fields only for a provider that lists downloaded tracks. Other
+/// downloads need no artwork URLs, provider metadata or account links to find lyrics.
+fn kept_track(track: &Track, listed: bool) -> Track {
+    if listed {
+        return track.clone();
+    }
+    Track {
+        id: track.id.clone(),
+        name: track.name.clone(),
+        artists: track.artists.clone(),
+        album: track.album.clone(),
+        duration: track.duration,
+        ..Track::default()
+    }
+}
+
 /// Whether a track can be downloaded at all. It has to play and be a song of the streaming
 /// provider rather than a file on disk or a station.
 fn downloadable(track: &Track) -> bool {
@@ -3578,6 +3887,44 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps a lyrics copy on the completed row of `id`, and never adds a row.
+    fn save_lyrics(&self, provider: &str, id: &str, lyrics: &str) -> Result<bool> {
+        let written = self.open()?.execute(
+            "UPDATE downloads SET lyrics = ?3
+             WHERE provider = ?1 AND track_id = ?2 AND done = 1",
+            params![provider, id, lyrics],
+        )?;
+        Ok(written == 1)
+    }
+
+    /// The lyrics copy kept on the completed row of `id`, if any. A copy over the size limit
+    /// reads as none rather than being loaded.
+    fn read_lyrics(&self, provider: &str, id: &str) -> Result<Option<String>> {
+        let row = self
+            .open()?
+            .query_row(
+                "SELECT length(CAST(lyrics AS BLOB)),
+                        CASE WHEN length(CAST(lyrics AS BLOB)) <= ?3 THEN lyrics END
+                 FROM downloads
+                 WHERE provider = ?1 AND track_id = ?2 AND done = 1",
+                params![provider, id, LYRICS_LIMIT as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((size, lyrics)) = row else {
+            return Ok(None);
+        };
+        if size.is_some() && lyrics.is_none() {
+            log::warn!("downloads: kept lyrics copy is too large to read");
+        }
+        Ok(lyrics)
+    }
+
     fn unpin(&self, provider: &str, ids: &[String]) -> Result<()> {
         let connection = self.open()?;
         for id in ids {
@@ -3883,6 +4230,8 @@ mod tests {
             added_at: 0,
             order: 0,
             track: None,
+            listed: false,
+            membership: Membership::default(),
         };
         entry.merge_restored(true, true, None);
         assert!(entry.single && entry.done);
@@ -4632,6 +4981,8 @@ mod tests {
             added_at: 123,
             order: 0,
             track: Some(track.clone()),
+            listed: false,
+            membership: Membership::default(),
         };
         store
             .keep_set(
@@ -4799,6 +5150,8 @@ mod tests {
             added_at: 0,
             order: 0,
             track: None,
+            listed: false,
+            membership: Membership::default(),
         };
         entry.merge_restored(true, true, None);
         let tracks = HashMap::from([("pin".into(), entry)]);
@@ -5232,5 +5585,337 @@ mod tests {
         gate.close();
         assert!(release_pass(ids(&["gone", "kept"]), &shelf, &gate, || true).is_empty());
         assert_eq!(*shelf.discarded.lock().unwrap(), ids(&["kept"]));
+    }
+
+    fn lyrics_of(store: &Store, provider: &str, id: &str) -> Option<String> {
+        let _worker = download_io();
+        store.read_lyrics(provider, id).unwrap()
+    }
+
+    fn rows(database: &Database) -> i64 {
+        database
+            .open()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM downloads", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn completed(store: &Store, provider: &str, id: &str) {
+        store.enlist(provider, &[(id.into(), true, None)]).unwrap();
+        store.done(provider, id, None).unwrap();
+    }
+
+    fn owner_of(
+        store: &Store,
+        provider: &str,
+        id: &str,
+        live: &Membership,
+        io: &Io,
+    ) -> LyricsOwner {
+        LyricsOwner {
+            provider: provider.into(),
+            stamp: stamp_of(&store.database, provider),
+            id: id.into(),
+            live: live.0.clone(),
+            reader: Reader {
+                store: store.clone(),
+                io: io.clone(),
+            },
+        }
+    }
+
+    #[test]
+    fn lyrics_land_only_on_a_completed_row_and_go_with_it() {
+        let (_dir, db, store) = test_store();
+        store.save_lyrics("owner", "absent", "copy").unwrap();
+        assert_eq!(rows(&db), 0, "a lyrics save never adds a download");
+        store.enlist("owner", &[("t1".into(), true, None)]).unwrap();
+        store.save_lyrics("owner", "t1", "early").unwrap();
+        assert_eq!(lyrics_of(&store, "owner", "t1"), None);
+        store.done("owner", "t1", None).unwrap();
+        store.save_lyrics("owner", "t1", "copy").unwrap();
+        assert_eq!(lyrics_of(&store, "owner", "t1").as_deref(), Some("copy"));
+        // Another account's song of the same id stays apart.
+        completed(&store, "other", "t1");
+        assert_eq!(lyrics_of(&store, "other", "t1"), None);
+        // Later list writes keep the copy while the download stays.
+        store
+            .save_tracks(
+                "owner",
+                &[DownloadRow {
+                    id: "t1".into(),
+                    single: true,
+                    done: true,
+                    added_at: 1,
+                    track: Some(sample_track("t1", "One")),
+                }],
+            )
+            .unwrap();
+        store.unpin("owner", &["t1".into()]).unwrap();
+        assert_eq!(lyrics_of(&store, "owner", "t1").as_deref(), Some("copy"));
+        store.forget("owner", &["t1".into()]).unwrap();
+        completed(&store, "owner", "t1");
+        assert_eq!(
+            lyrics_of(&store, "owner", "t1"),
+            None,
+            "re-download starts empty"
+        );
+        assert_eq!(lyrics_of(&store, "other", "t1"), None);
+    }
+
+    #[test]
+    fn removing_the_last_set_owner_clears_its_songs_lyrics() {
+        let (_dir, _db, store) = test_store();
+        let set = sample_playlist_set("list");
+        store
+            .commit_set(
+                "owner",
+                Collection::Playlist,
+                "list",
+                Some(&set),
+                &[],
+                &[DownloadRow {
+                    id: "t1".into(),
+                    single: false,
+                    done: true,
+                    added_at: 1,
+                    track: None,
+                }],
+            )
+            .unwrap();
+        store.save_lyrics("owner", "t1", "copy").unwrap();
+        assert_eq!(lyrics_of(&store, "owner", "t1").as_deref(), Some("copy"));
+        let released = store
+            .commit_set(
+                "owner",
+                Collection::Playlist,
+                "list",
+                None,
+                &["t1".into()],
+                &[],
+            )
+            .unwrap();
+        assert!(released.contains("t1"));
+        store
+            .save_tracks(
+                "owner",
+                &[DownloadRow {
+                    id: "t1".into(),
+                    single: true,
+                    done: true,
+                    added_at: 2,
+                    track: None,
+                }],
+            )
+            .unwrap();
+        assert_eq!(lyrics_of(&store, "owner", "t1"), None);
+    }
+
+    #[test]
+    fn purging_an_account_clears_its_lyrics_and_drops_its_reads() {
+        let (_dir, db, store) = test_store();
+        let io = Io::new().unwrap();
+        completed(&store, "lyrics-purged", "t1");
+        completed(&store, "lyrics-kept", "t1");
+        store.save_lyrics("lyrics-purged", "t1", "gone").unwrap();
+        store.save_lyrics("lyrics-kept", "t1", "kept").unwrap();
+        let membership = Membership::default();
+        let owner = owner_of(&store, "lyrics-purged", "t1", &membership, &io);
+        let other = Membership::default();
+        let kept = owner_of(&store, "lyrics-kept", "t1", &other, &io);
+        assert_eq!(owner.read().unwrap().as_deref(), Some("gone"));
+        let finish = forget_provider(db, "lyrics-purged".into());
+        // The read of the old epoch is dropped with the other stale edits.
+        assert_eq!(owner.read().unwrap(), None);
+        finish();
+        assert_eq!(lyrics_of(&store, "lyrics-purged", "t1"), None);
+        assert_eq!(kept.read().unwrap().as_deref(), Some("kept"));
+        drop(other);
+        assert_eq!(
+            kept.read().unwrap(),
+            None,
+            "a removed download reads nothing"
+        );
+    }
+
+    #[test]
+    fn a_read_after_remove_and_redownload_never_sees_the_old_row() {
+        let (_dir, _db, store) = test_store();
+        completed(&store, "owner", "t1");
+        let old = Membership::default();
+        let stamp = Stamp::default();
+        let queue = |edit: Edit| {
+            store.enqueue_write("owner".into(), stamp, edit);
+        };
+        // The old download's save, removal and re-download are all still queued.
+        let (edit, mut committed) = save_edit("owner".into(), "t1".into(), old.0.clone(), |_| {
+            Some("old".into())
+        });
+        queue(edit);
+        let (stale, stale_read) = read_edit("owner".into(), "t1".into(), old.0.clone());
+        queue(stale);
+        queue(Box::new(|store: &Store| {
+            store.forget("owner", &["t1".into()])
+        }));
+        drop(old);
+        let new = Membership::default();
+        queue(Box::new(|store: &Store| {
+            store.enlist("owner", &[("t1".into(), true, None)])?;
+            store.done("owner", "t1", None)
+        }));
+        let (fresh, fresh_read) = read_edit("owner".into(), "t1".into(), new.0.clone());
+        queue(fresh);
+        let (gone, gone_read) =
+            read_edit("owner".into(), "t1".into(), Membership::default().0.clone());
+        queue(gone);
+        assert!(!store.drain_once());
+        assert!(committed.try_recv().is_err());
+        // The old read ran before the removal, but its membership had already ended.
+        assert_eq!(stale_read.recv().unwrap().unwrap(), None);
+        assert_eq!(fresh_read.recv().unwrap().unwrap(), None);
+        assert_eq!(gone_read.recv().unwrap().unwrap(), None);
+        assert_eq!(lyrics_of(&store, "owner", "t1"), None);
+    }
+
+    #[test]
+    fn a_save_queued_before_removal_is_deleted_with_the_row() {
+        let (_dir, _db, store) = test_store();
+        completed(&store, "owner", "t1");
+        let old = Membership::default();
+        let stamp = Stamp::default();
+        let (edit, mut committed) = save_edit("owner".into(), "t1".into(), old.0.clone(), |_| {
+            Some("old".into())
+        });
+        assert!(committed.try_recv().is_err());
+        store.enqueue_write("owner".into(), stamp, edit);
+        store.enqueue_write(
+            "owner".into(),
+            stamp,
+            Box::new(|store: &Store| store.forget("owner", &["t1".into()])),
+        );
+        store.enqueue_write(
+            "owner".into(),
+            stamp,
+            Box::new(|store: &Store| {
+                store.enlist("owner", &[("t1".into(), true, None)])?;
+                store.done("owner", "t1", None)
+            }),
+        );
+        assert!(!store.drain_once());
+        committed.try_recv().unwrap();
+        assert_eq!(lyrics_of(&store, "owner", "t1"), None);
+    }
+
+    #[test]
+    fn a_failed_lyrics_save_retries_with_the_same_encoding() {
+        let (_dir, db, store) = test_store();
+        completed(&store, "owner", "t1");
+        let conn = db.open().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_lyrics BEFORE UPDATE OF lyrics ON downloads
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        let encodings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let membership = Membership::default();
+        let (mut edit, mut committed) =
+            save_edit("owner".into(), "t1".into(), membership.0.clone(), {
+                let encodings = encodings.clone();
+                move |_| {
+                    encodings.fetch_add(1, Ordering::SeqCst);
+                    Some("copy".into())
+                }
+            });
+        assert!(edit(&store).is_err());
+        assert!(matches!(
+            committed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        conn.execute_batch("DROP TRIGGER reject_lyrics").unwrap();
+        edit(&store).unwrap();
+        assert_eq!(encodings.load(Ordering::SeqCst), 1);
+        assert_eq!(lyrics_of(&store, "owner", "t1").as_deref(), Some("copy"));
+        // Nothing to keep leaves the copy, and an ended membership writes nothing.
+        save_edit("owner".into(), "t1".into(), membership.0.clone(), |_| None).0(&store).unwrap();
+        assert_eq!(lyrics_of(&store, "owner", "t1").as_deref(), Some("copy"));
+        let live = membership.0.clone();
+        drop(membership);
+        save_edit("owner".into(), "t1".into(), live, |_| Some("late".into())).0(&store).unwrap();
+        assert_eq!(lyrics_of(&store, "owner", "t1").as_deref(), Some("copy"));
+    }
+
+    #[test]
+    fn an_oversized_lyrics_copy_reads_as_none() {
+        let (_dir, db, store) = test_store();
+        completed(&store, "owner", "t1");
+        db.open()
+            .unwrap()
+            .execute(
+                "UPDATE downloads SET lyrics = printf('%.*c', ?1, 'x') WHERE track_id = 't1'",
+                params![LYRICS_LIMIT as i64 + 1],
+            )
+            .unwrap();
+        assert_eq!(lyrics_of(&store, "owner", "t1"), None);
+        let membership = Membership::default();
+        save_edit("owner".into(), "t1".into(), membership.0.clone(), |_| {
+            Some("x".repeat(LYRICS_LIMIT + 1))
+        })
+        .0(&store)
+        .unwrap();
+        save_edit("owner".into(), "t1".into(), membership.0.clone(), |_| {
+            Some("x".repeat(LYRICS_LIMIT))
+        })
+        .0(&store)
+        .unwrap();
+        assert_eq!(
+            lyrics_of(&store, "owner", "t1").map(|lyrics| lyrics.len()),
+            Some(LYRICS_LIMIT)
+        );
+    }
+
+    #[test]
+    fn lyrics_survive_reopening_the_database() {
+        let (dir, _db, store) = test_store();
+        completed(&store, "owner", "t1");
+        store.save_lyrics("owner", "t1", "copy").unwrap();
+        drop(store);
+        let reopened = Store {
+            database: Database::at(dir.path().join("state.sqlite")),
+            writes: Arc::default(),
+        };
+        assert_eq!(lyrics_of(&reopened, "owner", "t1").as_deref(), Some("copy"));
+        let restored = reopened.restore("owner").unwrap();
+        assert!(restored.tracks[0].done);
+    }
+
+    #[test]
+    fn owners_match_only_their_own_membership() {
+        let (_dir, _db, store) = test_store();
+        let io = Io::new().unwrap();
+        let first = Membership::default();
+        let owner = owner_of(&store, "owner", "t1", &first, &io);
+        assert!(owner == owner.clone());
+        let second = Membership::default();
+        assert!(owner != owner_of(&store, "owner", "t1", &second, &io));
+        let (_other_dir, _, other) = test_store();
+        assert!(owner != owner_of(&other, "owner", "t1", &first, &io));
+        assert!(owner.live.get());
+        drop(first);
+        assert!(!owner.live.get());
+        assert!(second.0.get());
+    }
+
+    #[test]
+    fn a_download_outside_the_library_keeps_only_its_recording_details() {
+        let mut track = sample_track("song", "Song");
+        track.cover = Some("https://example.invalid/cover".into());
+        let kept = super::kept_track(&track, false);
+        assert_eq!(kept.id, track.id);
+        assert_eq!(kept.name, track.name);
+        assert_eq!(kept.artists, track.artists);
+        assert_eq!(kept.album, track.album);
+        assert_eq!(kept.duration, track.duration);
+        assert!(kept.cover.is_none());
+        assert_eq!(super::kept_track(&track, true), track);
     }
 }

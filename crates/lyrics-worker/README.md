@@ -116,6 +116,27 @@ File lyrics still get the first chance to display, and offline and local metadat
 permissions still apply. The first automatic sheet stays locked through pauses
 and seeks. A better answer can appear on a later play.
 
+## Background maintenance
+
+Desktop marks background revalidation and offline backfill with a single
+`Lyrics-Background: 1` header on `GET` or `POST /lyrics`. Requests without it,
+including those from older clients, are foreground. Any other value, or the field
+more than once, returns `400` before the worker takes a slot or asks a source. The
+API forwards only one valid marker. Keep it out of logs alongside handles and
+recording metadata.
+
+Every request shares the worker's 64 slots and holds one through cache validation,
+blocking work and the body transfer, or until the client disconnects. A marked
+request is admitted only while fewer than an eighth of all slots are taken, eight
+by default and at least one. Otherwise it receives `503` at once without a log line,
+and Desktop retries later. One atomic check admits it, so simultaneous attempts
+cannot overshoot the limit or briefly hold a slot a foreground lookup needs. A
+burst of background rechecks therefore cannot turn away a listener's lookup.
+Foreground admission is unchanged: it may take any free slot. A marked request
+otherwise behaves like an unmarked one, with the same handles, validators, stale
+marker and cache. There is no change feed, cursor or listing endpoint, and each
+request names one recording.
+
 ## Timing experiment
 
 Run these from the repository root with the development API selected.

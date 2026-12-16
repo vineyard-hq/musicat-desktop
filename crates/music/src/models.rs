@@ -1199,6 +1199,13 @@ pub struct TrackKey {
     pub id: String,
 }
 
+impl TrackKey {
+    /// The public YouTube catalog of the browser account, distinct from retired uploads.
+    pub fn is_musicat_catalog(&self) -> bool {
+        self.provider == crate::MUSICAT_ACCOUNT && self.kind == crate::YOUTUBE
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LyricsQuery {
     pub title: String,

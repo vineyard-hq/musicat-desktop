@@ -18,6 +18,9 @@ pub const ONLINE: &str = "Musicat Online";
 pub const CHECK_TIME: Duration = Duration::from_secs(3);
 /// The public relay caps the entire response, including newlines and the closing event.
 pub const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+/// The request header, sent with the value `1`, that marks a lookup as background maintenance
+/// a server may turn away in favour of foreground playback. Older servers ignore it.
+pub const BACKGROUND_HEADER: &str = "lyrics-background";
 /// Core replies required to count a streamed lookup as complete.
 pub const SOURCES: &[&str] = &["Apple Music", "Kugou", "NetEase", "LrcLib", "YouTube Music"];
 
@@ -113,6 +116,42 @@ impl Request {
                 kind: "youtube",
                 id,
             }),
+        })
+    }
+}
+
+/// A conditional check cannot send recording metadata, even if the kept revision is damaged.
+/// Only an explicit backfill of a completed download starts a discovery lookup.
+pub enum BackgroundRequest {
+    Check(Revision),
+    Backfill,
+}
+
+/// What one background request established about a recording. The caller decides what to keep
+/// and when the next play may use it.
+pub enum Background {
+    /// The held revision is still current after a matching 304, or this whole validated
+    /// revision replaced it after a 200.
+    Fresh(Revision),
+    /// The server returned 404. The handle cannot validate a fresh row.
+    Gone,
+    /// One complete discovery lookup. `stale` says the server answered from a saved lookup that
+    /// is due to be asked again, `revision` is the checkable revision of a fresh answer with a
+    /// handle, and `replies` are the answering sources' unmatched sheets, which the caller
+    /// still checks for coverage and filters for this recording.
+    Discovery {
+        stale: bool,
+        revision: Option<Revision>,
+        replies: Vec<(&'static str, Vec<LyricsHit>)>,
+    },
+}
+
+impl std::fmt::Debug for Background {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Fresh(_) => "Fresh",
+            Self::Gone => "Gone",
+            Self::Discovery { .. } => "Discovery",
         })
     }
 }

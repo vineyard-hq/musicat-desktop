@@ -2,6 +2,8 @@
 //! source that answered, then a closing `Done` line. With a persistent cache it also names the
 //! lookup with an opaque `Lyrics-Handle`, and `GET /lyrics` with that handle serves the kept
 //! answer under a strong ETag, or `304 Not Modified` when the client already holds it.
+//! Either request may carry `Lyrics-Background: 1`, which admits it only while the worker is
+//! quiet, so background maintenance never takes a slot a listener's lookup needs.
 
 use std::convert::Infallible;
 use std::io::{self, Write};
@@ -17,10 +19,10 @@ use axum::routing::{get, post};
 use futures::{Stream, StreamExt as _};
 pub use music::lyrics_wire::RESPONSE_LIMIT;
 use music::lyrics_wire::{Event, HANDLE, OPTIONAL_SOURCES, Request, Revision, valid_handle};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cache::Cache;
 use crate::lookup::{Answer, Sources};
+use crate::slots::{Class, Slot, Slots};
 use crate::store::Store;
 
 /// How many lookups the worker runs at once. A request past it is turned away at once rather
@@ -36,18 +38,20 @@ const NDJSON: &str = "application/x-ndjson";
 const REVALIDATE: &str = "private, no-cache, no-transform";
 /// The handle field as `Vary` names it. Field names compare without case.
 const VARY: &str = "Lyrics-Handle";
+/// Marks background maintenance. The only value is `1`; anything else is refused.
+const BACKGROUND: &str = music::lyrics_wire::BACKGROUND_HEADER;
 
 /// What every request handler shares: the sources and the lookup slots.
 #[derive(Clone)]
 pub struct Worker {
     cache: Cache,
-    lookups: Arc<Semaphore>,
+    lookups: Arc<Slots>,
 }
 
 /// Keep the lookup slot until the last body bytes leave the worker or the client disconnects.
 struct Transfer {
     revision: Revision,
-    _slot: OwnedSemaphorePermit,
+    _slot: Slot,
 }
 
 impl AsRef<[u8]> for Transfer {
@@ -60,8 +64,18 @@ impl Worker {
     pub fn new(sources: Sources, max_lookups: usize, store: Option<Store>) -> Self {
         Self {
             cache: Cache::new(sources, store),
-            lookups: Arc::new(Semaphore::new(max_lookups)),
+            lookups: Slots::new(max_lookups),
         }
+    }
+
+    /// A slot for a request of `class`, or `None` to answer `503` at once. Only a turned-away
+    /// listener is logged; a busy worker turning background work away is routine.
+    fn admit(&self, class: Class) -> Option<Slot> {
+        let slot = self.lookups.try_take(class);
+        if slot.is_none() && class == Class::Foreground {
+            log::warn!("lyrics-worker: turned a request away, every slot is busy");
+        }
+        slot
     }
 }
 
@@ -75,12 +89,18 @@ pub fn router(worker: Worker) -> Router {
 }
 
 /// Looks the song up and streams each source's answer as it lands.
-async fn lyrics(State(worker): State<Worker>, Json(request): Json<Request>) -> Response {
+async fn lyrics(
+    State(worker): State<Worker>,
+    headers: HeaderMap,
+    Json(request): Json<Request>,
+) -> Response {
+    let Some(class) = class_of(&headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let Ok(query) = request.into_query() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Ok(slot) = worker.lookups.clone().try_acquire_owned() else {
-        log::warn!("lyrics-worker: turned a lookup away, every slot is busy");
+    let Some(slot) = worker.admit(class) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let handle = worker.cache.handle(&query);
@@ -97,17 +117,26 @@ async fn lyrics(State(worker): State<Worker>, Json(request): Json<Request>) -> R
 /// source. Every reason there is none answers the same `404`, so the client posts the lookup
 /// again and learns nothing about why.
 async fn kept(State(worker): State<Worker>, headers: HeaderMap) -> Response {
-    let Some(handle) = handle_of(&headers) else {
+    let (Some(class), Some(handle)) = (class_of(&headers), handle_of(&headers)) else {
         return bare(StatusCode::BAD_REQUEST);
     };
-    let Ok(slot) = worker.lookups.clone().try_acquire_owned() else {
-        log::warn!("lyrics-worker: turned a revalidation away, every slot is busy");
+    let Some(slot) = worker.admit(class) else {
         return bare(StatusCode::SERVICE_UNAVAILABLE);
     };
     match worker.cache.revalidate(handle, slot).await {
         Some((revision, slot)) => representation(revision, &headers, slot),
         None => bare(StatusCode::NOT_FOUND),
     }
+}
+
+/// Whether the request is background maintenance: `Foreground` without the field, `Background`
+/// with exactly one field reading `1`, and `None`, to refuse, for any other value or several.
+fn class_of(headers: &HeaderMap) -> Option<Class> {
+    let mut values = headers.get_all(BACKGROUND).iter();
+    let Some(value) = values.next() else {
+        return Some(Class::Foreground);
+    };
+    (value.as_bytes() == b"1" && values.next().is_none()).then_some(Class::Background)
 }
 
 /// The one well-formed handle the request carries, or `None` if it carries none, several or
@@ -120,7 +149,7 @@ fn handle_of(headers: &HeaderMap) -> Option<&str> {
 
 /// `200` with the canonical body, or a bodyless `304` when `If-None-Match` matches it. Both
 /// carry the same tag and caching fields.
-fn representation(revision: Revision, headers: &HeaderMap, slot: OwnedSemaphorePermit) -> Response {
+fn representation(revision: Revision, headers: &HeaderMap, slot: Slot) -> Response {
     let unchanged = crate::conditional::unchanged(headers, revision.etag());
     let builder = Response::builder()
         .header(header::ETAG, revision.etag())
@@ -164,10 +193,7 @@ pub fn replies<S: Stream<Item = Answer>>(answers: S) -> impl Stream<Item = Bytes
 }
 
 /// Keep the request slot until the subscriber finishes reading or disconnects.
-fn ndjson(
-    lines: impl Stream<Item = Bytes> + Send + 'static,
-    slot: OwnedSemaphorePermit,
-) -> Response {
+fn ndjson(lines: impl Stream<Item = Bytes> + Send + 'static, slot: Slot) -> Response {
     let lines = lines.map(move |line| {
         let _slot = &slot;
         Ok::<_, Infallible>(line)
@@ -223,10 +249,7 @@ mod tests {
 
     use super::*;
 
-    fn response_for(
-        answers: impl Stream<Item = Answer> + Send + 'static,
-        slot: OwnedSemaphorePermit,
-    ) -> Response {
+    fn response_for(answers: impl Stream<Item = Answer> + Send + 'static, slot: Slot) -> Response {
         let done = crate::snapshot::done();
         ndjson(
             replies(answers).chain(stream::once(async move { done })),
@@ -240,8 +263,8 @@ mod tests {
 
     #[tokio::test]
     async fn answers_stream_as_ndjson_and_end_with_done() {
-        let slots = Arc::new(Semaphore::new(1));
-        let slot = slots.clone().try_acquire_owned().unwrap();
+        let slots = Slots::new(1);
+        let slot = slots.try_take(Class::Foreground).unwrap();
         let hit = LyricsHit {
             source: "Kugou",
             ..LyricsHit::default()
@@ -259,7 +282,7 @@ mod tests {
         let response = response_for(answers, slot);
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], NDJSON);
-        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(slots.occupied(), 1);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -267,7 +290,7 @@ mod tests {
             + &text(&Event::reply("LrcLib", Vec::new()))
             + &text(&Event::DONE);
         assert_eq!(String::from_utf8(body.to_vec()).unwrap(), expected);
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(slots.occupied(), 0);
     }
 
     #[test]
@@ -300,7 +323,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_replies_leave_room_for_later_core_answers_and_done() {
-        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let slot = Slots::new(1).try_take(Class::Foreground).unwrap();
         let large = |source, size| Answer {
             source,
             hits: vec![LyricsHit {
@@ -328,8 +351,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_lookup_without_answers_sends_only_done() {
-        let slots = Arc::new(Semaphore::new(1));
-        let slot = slots.clone().try_acquire_owned().unwrap();
+        let slots = Slots::new(1);
+        let slot = slots.try_take(Class::Foreground).unwrap();
         let response = response_for(stream::empty(), slot);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -342,17 +365,17 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_body_frees_the_lookup_slot() {
-        let slots = Arc::new(Semaphore::new(1));
-        let slot = slots.clone().try_acquire_owned().unwrap();
+        let slots = Slots::new(1);
+        let slot = slots.try_take(Class::Foreground).unwrap();
         let response = response_for(stream::pending(), slot);
-        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(slots.occupied(), 1);
         drop(response);
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(slots.occupied(), 0);
     }
 
     mod revalidation {
         use axum::http::header::{ETAG, IF_NONE_MATCH};
-        use std::sync::atomic::Ordering;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use super::*;
         use crate::cache::Cache;
@@ -363,21 +386,65 @@ mod tests {
         fn serving(cache: Cache) -> Worker {
             Worker {
                 cache,
-                lookups: Arc::new(Semaphore::new(MAX_LOOKUPS)),
+                lookups: Slots::new(MAX_LOOKUPS),
             }
         }
 
         async fn post(worker: &Worker) -> Response {
-            lyrics(State(worker.clone()), Json(Request::from(&query()))).await
+            post_marked(worker, &[]).await
+        }
+
+        async fn post_marked(worker: &Worker, marks: &[&'static str]) -> Response {
+            let headers = marked(HeaderMap::new(), marks);
+            lyrics(
+                State(worker.clone()),
+                headers,
+                Json(Request::from(&query())),
+            )
+            .await
         }
 
         async fn get(worker: &Worker, handle: &str, tags: &[&str]) -> Response {
+            get_marked(worker, handle, tags, &[]).await
+        }
+
+        async fn get_marked(
+            worker: &Worker,
+            handle: &str,
+            tags: &[&str],
+            marks: &[&'static str],
+        ) -> Response {
             let mut headers = HeaderMap::new();
             headers.insert(HANDLE, HeaderValue::from_str(handle).unwrap());
             for tag in tags {
                 headers.append(IF_NONE_MATCH, HeaderValue::from_str(tag).unwrap());
             }
-            kept(State(worker.clone()), headers).await
+            kept(State(worker.clone()), marked(headers, marks)).await
+        }
+
+        fn marked(mut headers: HeaderMap, marks: &[&'static str]) -> HeaderMap {
+            for mark in marks {
+                headers.append(BACKGROUND, HeaderValue::from_static(mark));
+            }
+            headers
+        }
+
+        /// A worker holding one fresh kept answer, and the handle that names it.
+        async fn kept_answer(store: &Store) -> (Worker, String, Arc<AtomicUsize>) {
+            let (cache, gate, calls) = worker(store, false);
+            let worker = serving(cache.clone());
+            gate.notify_one();
+            let posted = post(&worker).await;
+            let handle = posted.headers()[HANDLE].to_str().unwrap().to_owned();
+            body(posted).await;
+            settled(&cache).await;
+            (worker, handle, calls)
+        }
+
+        fn hold(worker: &Worker, count: usize) -> Vec<Slot> {
+            (0..count)
+                .map(|_| worker.lookups.try_take(Class::Foreground).unwrap())
+                .collect()
         }
 
         async fn body(response: Response) -> Bytes {
@@ -565,15 +632,183 @@ mod tests {
                 kept(State(worker.clone()), twice).await.status(),
                 StatusCode::BAD_REQUEST
             );
-            let _busy = worker
-                .lookups
-                .clone()
-                .try_acquire_many_owned(MAX_LOOKUPS as u32)
-                .unwrap();
+            let _busy: Vec<_> = (0..MAX_LOOKUPS)
+                .map(|_| worker.lookups.try_take(Class::Foreground).unwrap())
+                .collect();
             assert_eq!(
                 get(&worker, ABSENT, &[]).await.status(),
                 StatusCode::SERVICE_UNAVAILABLE
             );
+        }
+
+        #[tokio::test]
+        async fn a_background_mark_must_be_a_single_one_on_get_and_post() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+            let (worker, handle, calls) = kept_answer(&store).await;
+            let looked_up = calls.load(Ordering::SeqCst);
+            let refused: [&[&'static str]; 7] = [
+                &["0"],
+                &["true"],
+                &["01"],
+                &[""],
+                &["1, 1"],
+                &["1 "],
+                &["1", "1"],
+            ];
+            for marks in refused {
+                let got = get_marked(&worker, &handle, &[], marks).await;
+                assert_eq!(got.status(), StatusCode::BAD_REQUEST, "{marks:?}");
+                assert_eq!(got.headers()[header::CACHE_CONTROL], "no-store");
+                let posted = post_marked(&worker, marks).await;
+                assert_eq!(posted.status(), StatusCode::BAD_REQUEST, "{marks:?}");
+                assert!(posted.headers().get(HANDLE).is_none());
+            }
+            assert_eq!(worker.lookups.occupied(), 0);
+            assert_eq!(calls.load(Ordering::SeqCst), looked_up);
+            let mut upper = HeaderMap::new();
+            upper.insert(HANDLE, HeaderValue::from_str(&handle).unwrap());
+            upper.insert("LYRICS-BACKGROUND", HeaderValue::from_static("1"));
+            assert_eq!(
+                kept(State(worker.clone()), upper).await.status(),
+                StatusCode::OK
+            );
+            let posted = post_marked(&worker, &["1"]).await;
+            assert_eq!(posted.status(), StatusCode::OK);
+            assert_eq!(posted.headers()[HANDLE], handle.as_str());
+            body(posted).await;
+        }
+
+        #[tokio::test]
+        async fn background_waits_for_a_quiet_worker_and_foreground_is_unchanged() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+            let (worker, handle, _) = kept_answer(&store).await;
+            let tag = get(&worker, &handle, &[]).await.headers()[ETAG]
+                .to_str()
+                .unwrap()
+                .to_owned();
+
+            let mut playing = hold(&worker, MAX_LOOKUPS / 8 - 1);
+            let unchanged = get_marked(&worker, &handle, &[&tag], &["1"]).await;
+            assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(unchanged.headers()[ETAG], tag.as_str());
+            let full = get_marked(&worker, &handle, &[], &["1"]).await;
+            assert_eq!(full.status(), StatusCode::OK);
+            assert_eq!(worker.lookups.occupied(), MAX_LOOKUPS / 8);
+            // The unread body keeps its slot, so the worker is no longer quiet.
+            let busy = get_marked(&worker, &handle, &[&tag], &["1"]).await;
+            assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(busy.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                post_marked(&worker, &["1"]).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            let warm = post(&worker).await;
+            assert_eq!(warm.status(), StatusCode::OK);
+            assert_eq!(
+                get(&worker, &handle, &[&tag]).await.status(),
+                StatusCode::NOT_MODIFIED
+            );
+            assert!(!body(full).await.is_empty());
+            assert!(!body(warm).await.is_empty());
+            assert_eq!(worker.lookups.occupied(), MAX_LOOKUPS / 8 - 1);
+            assert_eq!(
+                get_marked(&worker, &handle, &[&tag], &["1"]).await.status(),
+                StatusCode::NOT_MODIFIED
+            );
+
+            playing.extend(hold(&worker, MAX_LOOKUPS - playing.len()));
+            assert_eq!(
+                get(&worker, &handle, &[]).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                post_marked(&worker, &["1"]).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            playing.truncate(MAX_LOOKUPS - 1);
+            assert_eq!(
+                get(&worker, &handle, &[&tag]).await.status(),
+                StatusCode::NOT_MODIFIED
+            );
+            drop(playing);
+            assert_eq!(worker.lookups.occupied(), 0);
+        }
+
+        /// The burst F.2 left open: many simultaneous rechecks of one recording once took every
+        /// slot and turned a cold lookup away. Marked, they take an eighth at most, and the
+        /// listener's lookup and rechecks still find room while their bodies are in flight.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_simultaneous_background_burst_leaves_room_for_playback() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+            let (worker, handle, _) = kept_answer(&store).await;
+            let start = Arc::new(tokio::sync::Barrier::new(MAX_LOOKUPS));
+            let burst = (0..MAX_LOOKUPS).map(|_| {
+                let (worker, handle, start) = (worker.clone(), handle.clone(), start.clone());
+                tokio::spawn(async move {
+                    start.wait().await;
+                    get_marked(&worker, &handle, &[], &["1"]).await
+                })
+            });
+            let held: Vec<Response> = futures::future::join_all(burst)
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            let served = |status| held.iter().filter(|r| r.status() == status).count();
+            assert_eq!(served(StatusCode::OK), MAX_LOOKUPS / 8);
+            assert_eq!(
+                served(StatusCode::SERVICE_UNAVAILABLE),
+                MAX_LOOKUPS - MAX_LOOKUPS / 8
+            );
+            assert_eq!(worker.lookups.occupied(), MAX_LOOKUPS / 8);
+
+            let cold = post(&worker).await;
+            assert_eq!(cold.status(), StatusCode::OK);
+            let rechecks = (1..MAX_LOOKUPS - MAX_LOOKUPS / 8).map(|_| {
+                let (worker, handle) = (worker.clone(), handle.clone());
+                tokio::spawn(async move { get(&worker, &handle, &[]).await })
+            });
+            let rechecks: Vec<Response> = futures::future::join_all(rechecks)
+                .await
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            assert!(rechecks.iter().all(|r| r.status() == StatusCode::OK));
+            assert_eq!(worker.lookups.occupied(), MAX_LOOKUPS);
+            assert!(body(cold).await.ends_with(&crate::snapshot::done()));
+            drop((held, rechecks));
+            assert_eq!(worker.lookups.occupied(), 0);
+        }
+
+        /// A background recheck dropped mid-validation keeps its one slot until the blocking
+        /// work it handed it to ends, then gives it back.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cancelled_background_recheck_returns_its_slot() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+            let (worker, handle, _) = kept_answer(&store).await;
+            for _ in 0..32 {
+                let pending = get_marked(&worker, &handle, &[], &["1"]);
+                let mut pending = Box::pin(pending);
+                let _ = futures::poll!(pending.as_mut());
+                assert!(worker.lookups.occupied() <= 1);
+                drop(pending);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while worker.lookups.occupied() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            let response = get_marked(&worker, &handle, &[], &["1"]).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(worker.lookups.occupied(), 1);
+            drop(response);
+            assert_eq!(worker.lookups.occupied(), 0);
         }
     }
 }
