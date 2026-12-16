@@ -45,7 +45,7 @@ use crate::{
 pub use file::{FileFacts, FileFormat, LIST_EXTENSIONS, M3U_EXTENSIONS};
 pub use read::Problem;
 use read::Reach;
-pub use review::{Left, ReviewKey, Searched, Unresolved};
+pub use review::{Left, ReviewKey, Searched, Stopped, Unresolved};
 
 /// How many times in a row a job may fail for a reason other than a lost connection before it
 /// gives up.
@@ -1122,25 +1122,28 @@ impl Imports {
             let reopened = join(io.spawn_blocking(read)).await;
             this.update(cx, |this, cx| {
                 this.revisit_task = None;
-                this.taken_in(reopened, scope.as_deref(), cx)
+                this.taken_in(reopened, scope.as_deref(), true, cx)
             })
             .ok();
         }));
     }
 
-    /// Adds the jobs a second look reopened, unless the account changed meanwhile. `reopened`
-    /// holds the ids of every job the reopening committed and those of them read back.
+    /// Adds the jobs a second look reopened, or Continue import carried on, unless the account
+    /// changed meanwhile. `reopened` holds the ids of every job the reopening committed and
+    /// those of them read back. A `second_look` ends without a toast of its own; a carried on
+    /// import ends as any import does.
     fn taken_in(
         &mut self,
         reopened: Result<(Vec<String>, Vec<Job>)>,
         scope: Option<&str>,
+        second_look: bool,
         cx: &mut Context<Self>,
     ) {
         match reopened.map(|(_, jobs)| jobs) {
             Ok(jobs) if self.scope.as_deref() == scope => {
                 for mut job in jobs {
                     if self.jobs.iter().all(|held| held.id != job.id) {
-                        job.revisit = true;
+                        job.revisit |= second_look;
                         self.jobs.push(job);
                     }
                 }
@@ -1614,6 +1617,13 @@ impl Phase {
     /// or one under way or failed.
     fn reopens(self) -> bool {
         matches!(self, Self::Done | Self::NeedsAttention)
+    }
+
+    /// Whether an import that ended so can be carried on with Continue import, as
+    /// `store::resume` reads it: only one the listener stopped. Neither Try again, a second look
+    /// nor a restart carries one on.
+    fn continues(self) -> bool {
+        self == Self::Stopped
     }
 
     fn key(self) -> &'static str {
@@ -2182,10 +2192,10 @@ impl Writer {
     /// is read back, so the songs it put in count as written even when Stop ends the job now.
     /// When that read fails too and Stop ends the job, the batch stays confident and unwritten,
     /// which is safe: no review offers a confident entry ([`review`]'s `Unresolved::shown`), a
-    /// stopped job is never reopened for a second look (`store::reopen_in`) nor resumed, and an
-    /// update carries the pick over and reads the playlist back before writing
-    /// (`update::Before::carry`, then [`Writer::reconcile`]). Only the stopped toast's count may
-    /// fall short.
+    /// stopped job is never reopened for a second look (`store::reopen_in`) nor carried on at
+    /// a restart, Continue import and an update both read the playlist back before writing
+    /// ([`Writer::reconcile`]), and an update carries the pick over (`update::Before::carry`).
+    /// Only the stopped toast's count and the stopped notice's may fall short.
     async fn write(
         &mut self,
         job: &Job,
@@ -3410,11 +3420,38 @@ fn reopen_jobs(
     playlist: &str,
     unkept: &Mutex<UnkeptStops>,
 ) -> Result<(Vec<String>, Vec<Job>)> {
+    new_runs(database, scope, unkept, || {
+        store::reopen(database, scope, matcher, playlist)
+    })
+}
+
+/// Carries on the import into `playlist` the listener stopped, as Continue import asks, ending
+/// the run it was stopped in in `unkept`, and answers the id of the job carried on with the job
+/// read back, as [`reopen_jobs`] does.
+fn resume_jobs(
+    database: &storage::Database,
+    scope: &store::Admitted,
+    playlist: &str,
+    unkept: &Mutex<UnkeptStops>,
+) -> Result<(Vec<String>, Vec<Job>)> {
+    new_runs(database, scope, unkept, || {
+        store::resume(database, scope, playlist)
+    })
+}
+
+/// Starts a new run of the jobs `reopen` sends back under way, ending their runs before in
+/// `unkept` as it commits, and answers their ids with the jobs read back.
+fn new_runs(
+    database: &storage::Database,
+    scope: &store::Admitted,
+    unkept: &Mutex<UnkeptStops>,
+    reopen: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<(Vec<String>, Vec<Job>)> {
     // the runs before end as the reopening commits, under the lock the save at quit holds, so
     // that save never writes a Stop of them over the run the reopening began
     let reopened = {
         let mut unkept = lock(unkept);
-        let reopened = store::reopen(database, scope, matcher, playlist)?;
+        let reopened = reopen()?;
         unkept.reopened(reopened.iter().map(String::as_str));
         reopened
     };
@@ -3849,6 +3886,63 @@ mod tests {
         unkept.hold(scope, "a".to_owned());
         unkept.reopened(["a"]);
         assert!(unkept.stops.is_empty());
+    }
+
+    #[test]
+    fn continuing_a_stopped_import_is_a_new_run_that_an_older_stop_is_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = storage::Database::at(dir.path().join("state.sqlite"));
+        let scope = store::admit("musicat:continue");
+        let mut stopped = job(1, "playlist");
+        stopped.id = "s".to_owned();
+        stopped.created = true;
+        stopped.phase = Phase::Stopped;
+        store::save_job(&database, &scope, &stopped).unwrap();
+        store::save_entries(
+            &database,
+            &scope,
+            "s",
+            &[entry(0, EntryOutcome::Pending, false)],
+        )
+        .unwrap();
+        let unkept = Mutex::new(UnkeptStops::default());
+        // the Stop's own save failed, so it waits for the save at quit
+        lock(&unkept).hold(scope.clone(), "s".to_owned());
+        // a playlist with nothing stopped carries nothing on and retires no Stop
+        let (ids, jobs) = resume_jobs(&database, &scope, "elsewhere", &unkept).unwrap();
+        assert!(ids.is_empty() && jobs.is_empty());
+        assert_eq!(lock(&unkept).stops.len(), 1);
+        // Continue import starts a new run, which ends the Stop of the run before
+        let (ids, jobs) = resume_jobs(&database, &scope, "playlist", &unkept).unwrap();
+        assert_eq!(ids, ["s"]);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].phase, Phase::Matching);
+        assert!(!jobs[0].stop_asked && !jobs[0].revisit);
+        assert!(
+            lock(&unkept).stops.is_empty(),
+            "quit must not stop the new run"
+        );
+        // a Stop pressed in the carried on run is kept for the save at quit
+        let held = lock(&unkept).hold(scope, "s".to_owned());
+        assert_eq!(held.run, 1);
+        assert_eq!(lock(&unkept).stops, [held]);
+    }
+
+    #[test]
+    fn only_a_stopped_import_offers_continue() {
+        assert!(Phase::Stopped.continues());
+        for phase in [
+            Phase::Retrieving,
+            Phase::Matching,
+            Phase::Saving,
+            Phase::Done,
+            Phase::NeedsAttention,
+            Phase::Failed,
+        ] {
+            assert!(!phase.continues(), "{phase:?}");
+        }
+        // and never both: Try again is for an import that ended unstopped
+        assert!(!Phase::Stopped.reopens());
     }
 
     #[test]
