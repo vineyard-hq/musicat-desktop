@@ -15,12 +15,14 @@ use ui::{
 use super::entry::{EntryId, ReviewEntry, ReviewHandlers};
 use super::reveal::KeepsInView as _;
 use super::row::{ORIGINAL, ReviewRow, RowFocus, first_enabled, from};
+use super::stopped::StoppedNotice;
 use crate::chrome::Chrome;
 
 /// The recordings of an import that were not added, under a heading with their count and one
 /// quiet line saying why, each as a [`ReviewRow`] with a rule between them, one plain line
 /// counting the songs no longer available that cannot be looked for and one counting the songs
-/// the list repeats, which went in once. With no rows the heading reads as a note about the
+/// the list repeats, which went in once. A notice that the import was stopped, when it was, goes
+/// under the heading. With no rows the heading reads as a note about the
 /// import rather than a list to work through, and with nothing to say it draws nothing at all. Tab and Shift-Tab walk its controls in reading order and, past its last
 /// control or before its first, hand the focus to the `exit` the page gives, such as its song
 /// list. From `Room::Wide` up the two sides are named once, over the rows. With a retry handler
@@ -37,6 +39,7 @@ pub struct ImportReview {
     choosing: bool,
     exit: Option<FocusHandle>,
     end: Option<FocusHandle>,
+    stopped: Option<StoppedNotice>,
 }
 
 /// The row that held the focus last frame and where it stood, so the focus can move on to the
@@ -101,7 +104,15 @@ impl ImportReview {
             choosing: false,
             exit: None,
             end: None,
+            stopped: None,
         }
+    }
+
+    /// The notice that the import was stopped, under the heading, with its buttons in the
+    /// section's Tab order. With it the section is drawn even with nothing else to say.
+    pub fn stopped(mut self, notice: StoppedNotice) -> Self {
+        self.stopped = Some(notice);
+        self
     }
 
     pub fn handlers(mut self, handlers: ReviewHandlers) -> Self {
@@ -195,6 +206,7 @@ impl RenderOnce for ImportReview {
             choosing,
             exit,
             end,
+            stopped,
         } = self;
         let theme = *cx.theme();
         let overrides = std::mem::take(base.style());
@@ -255,14 +267,29 @@ impl RenderOnce for ImportReview {
             window,
             cx,
         );
+        // the notice's buttons, and whether they held the focus last frame, so a dismissed
+        // notice leaves the focus on the section rather than nowhere
+        let notice_focus = window
+            .use_keyed_state(named("notice-focus"), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let notice_held = window.use_keyed_state(named("notice-held"), cx, |_, _| false);
+        let notice_left = *notice_held.read(cx) && stopped.is_none();
+        let holds = stopped.is_some() && notice_focus.contains_focused(window, cx);
+        notice_held.update(cx, |held, _| *held = holds);
         // with nothing to say the section draws nothing, once it has handed the focus on
-        if entries.is_empty() && unavailable == 0 && repeats == 0 {
+        if entries.is_empty() && unavailable == 0 && repeats == 0 && stopped.is_none() {
             return div().into_any_element();
         }
         let heading_focus = window
             .use_keyed_state(named("heading-focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
+        if notice_left {
+            let heading_focus = heading_focus.clone();
+            window.on_next_frame(move |window, cx| window.focus(&heading_focus, cx));
+        }
+        let notice = stopped.map(|notice| div().track_focus(&notice_focus).child(notice));
 
         let heading = div()
             .flex()
@@ -378,8 +405,12 @@ impl RenderOnce for ImportReview {
         // Tab and Shift-Tab arrive as actions, since the review's key context binds them, so the
         // section walks its controls here rather than on the key itself
         let walk = {
-            let (end, heading_focus, rows_held) =
-                (end.clone(), heading_focus.clone(), rows_held.clone());
+            let (end, heading_focus, notice_focus, rows_held) = (
+                end.clone(),
+                heading_focus.clone(),
+                notice_focus,
+                rows_held.clone(),
+            );
             Rc::new(move |back: bool, window: &mut Window, cx: &mut App| {
                 // a menu or a popover over the page keeps the focus where it is
                 if Menu::any_open(cx) {
@@ -394,6 +425,7 @@ impl RenderOnce for ImportReview {
                     true => Landing::Edge,
                     false
                         if heading_focus.contains_focused(window, cx)
+                            || notice_focus.contains_focused(window, cx)
                             || rows_held.iter().any(|row| row.contains_focused(window, cx)) =>
                     {
                         Landing::Inside
@@ -442,6 +474,7 @@ impl RenderOnce for ImportReview {
             .on_action(move |_: &NextField, window, cx| walk(false, window, cx))
             .on_action(move |_: &PreviousField, window, cx| walk_back(true, window, cx))
             .child(heading)
+            .children(notice)
             .children(explain)
             .children(gone)
             .children(repeated)

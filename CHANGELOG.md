@@ -19,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import a playlist in New playlist from a YouTube Music, YouTube, SoundCloud, Spotify, Apple Music or Deezer link, or from a CSV or M3U file, while you keep listening.
 - Review the songs an import wasn't sure about under the playlist, preview the playable suggestions outside Listen Together, and accept, swap or skip them.
 - Update a playlist you imported earlier, keeping the songs you added or took out.
+- See on a playlist's page that its import was stopped and how far it got, and continue it from where it stopped.
 - Choose a playlist file to import from a file dialog that lists only playlist files, with CSV, TSV and text lists or M3U playlists to pick between.
 - Hear notifications and a playlist import's progress announced by your screen reader as they appear.
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
