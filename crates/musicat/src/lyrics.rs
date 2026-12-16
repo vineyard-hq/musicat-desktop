@@ -4,7 +4,8 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use music::lyrics_wire::{
-    Event, HANDLE, ONLINE, RESPONSE_LIMIT, Request, Revision, SOURCES, answers, valid_handle,
+    CHECK_TIME, Event, HANDLE, ONLINE, RESPONSE_LIMIT, Request, Revision, SOURCES, answers,
+    valid_handle,
 };
 use music::{LyricsHit, LyricsProvider, LyricsQuery, Streamed, TrackKey};
 use reqwest::header::{
@@ -15,9 +16,6 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::{NAME, SLUG};
 
-/// A conditional check is a shortcut, so it gives up well inside the lookup's own deadline and
-/// leaves time for the one ordinary lookup that replaces it.
-const CHECK_TIME: Duration = Duration::from_secs(3);
 type Batch = (&'static str, Vec<LyricsHit>);
 
 /// Keeps a track of the retired Musicat project from every other lyrics source. Musicat decided

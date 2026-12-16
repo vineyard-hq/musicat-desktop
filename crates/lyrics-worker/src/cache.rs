@@ -9,7 +9,7 @@ use futures::{Stream, StreamExt as _};
 use music::LyricsQuery;
 use music::lyrics_wire::{Request, Revision};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::flights::{Flights, Output};
@@ -67,7 +67,11 @@ impl Cache {
     /// The current kept answer `handle` names, as a revision, if it is complete and still
     /// fresh. Never asks a source. An unknown, forgotten or malformed handle, a missing, stale,
     /// damaged or unreadable entry and a worker without a cache all give `None` alike.
-    pub async fn revision(&self, handle: &str) -> Option<Revision> {
+    pub async fn revalidate(
+        &self,
+        handle: &str,
+        slot: OwnedSemaphorePermit,
+    ) -> Option<(Revision, OwnedSemaphorePermit)> {
         let store = self.store.as_ref()?;
         let target = self.handles.resolve(handle)?;
         let entry = tokio::time::timeout(READ_LIMIT, store.get(target.key))
@@ -78,9 +82,14 @@ impl Cache {
             return None;
         }
         let handle = handle.to_owned();
-        tokio::task::spawn_blocking(move || Revision::new(target.recording, &handle, &entry.body))
-            .await
-            .ok()?
+        // Dropping the HTTP handler cannot cancel blocking work. Hand its slot to the
+        // validator and return it with the body so it stays held through the transfer.
+        tokio::task::spawn_blocking(move || {
+            let revision = Revision::new(target.recording, &handle, &entry.body)?;
+            Some((revision, slot))
+        })
+        .await
+        .ok()?
     }
 
     pub fn stream(&self, query: LyricsQuery) -> impl Stream<Item = Bytes> + Send + 'static + use<> {
@@ -570,6 +579,16 @@ pub(crate) mod tests {
         Cache {
             store: None,
             ..cache
+        }
+    }
+
+    impl Cache {
+        /// Check the cached body with one request slot, without serving it over HTTP.
+        pub(crate) async fn revision(&self, handle: &str) -> Option<Revision> {
+            let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+            self.revalidate(handle, slot)
+                .await
+                .map(|(revision, _)| revision)
         }
     }
 

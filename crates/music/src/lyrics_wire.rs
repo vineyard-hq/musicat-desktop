@@ -14,6 +14,8 @@ pub use revision::{HANDLE, Revision, valid_handle};
 
 /// Cache identity of the lookup itself. Each sheet keeps its original source for credits.
 pub const ONLINE: &str = "Musicat Online";
+/// Extra time for a conditional GET before the ordinary lookup's full budget.
+pub const CHECK_TIME: Duration = Duration::from_secs(3);
 /// The public relay caps the entire response, including newlines and the closing event.
 pub const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 /// Core replies required to count a streamed lookup as complete.

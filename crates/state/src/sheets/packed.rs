@@ -94,10 +94,19 @@ mod tests {
 
     #[test]
     fn an_oversized_expansion_is_refused() {
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&vec![b' '; EXPANDED_LIMIT + 1]).unwrap();
-        let bomb = STANDARD.encode(encoder.finish().unwrap());
-        assert!(bomb.len() <= ENCODED_LIMIT);
-        assert_eq!(unpack(&bomb), None);
+        let revision = super::super::tests::revision(&music::LyricsHit::default());
+        let mut json = serde_json::to_vec(&revision).unwrap();
+        for size in [EXPANDED_LIMIT, EXPANDED_LIMIT + 1] {
+            // Trailing JSON whitespace changes only the expanded size.
+            json.resize(size, b' ');
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&json).unwrap();
+            let packed = STANDARD.encode(encoder.finish().unwrap());
+            assert!(packed.len() <= ENCODED_LIMIT);
+            assert_eq!(
+                unpack(&packed).as_ref(),
+                (size == EXPANDED_LIMIT).then_some(&revision)
+            );
+        }
     }
 }

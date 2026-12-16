@@ -159,6 +159,8 @@ pub struct Lyrics {
     /// apart from one of an answer it replaced.
     stamp: u64,
     save: Option<Task<()>>,
+    /// Completion of the last batch sent to SQLite, independent of the debounce timer.
+    written: Option<tokio::sync::oneshot::Receiver<()>>,
     /// Moves the old lyrics.json into the cache database, once.
     _migration: Task<()>,
 }
@@ -281,6 +283,7 @@ impl Lyrics {
             romanizing: None,
             stamp: 0,
             save: None,
+            written: None,
             _migration: migration,
         }
     }
@@ -1542,13 +1545,26 @@ impl Lyrics {
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            let Ok((store, unsaved)) = this.update(cx, |this, _| {
-                (this.store.clone(), std::mem::take(&mut this.unsaved))
+            // Two batches can have the same stored second. Order them before dispatch so
+            // a delayed Copy write cannot overwrite a newer correction after playback.
+            let (done, written) = tokio::sync::oneshot::channel();
+            let Ok((store, unsaved, previous)) = this.update(cx, |this, _| {
+                (
+                    this.store.clone(),
+                    std::mem::take(&mut this.unsaved),
+                    this.written.replace(written),
+                )
             }) else {
                 return;
             };
             cx.background_executor()
-                .spawn(async move { store.save(unsaved) })
+                .spawn(async move {
+                    if let Some(previous) = previous {
+                        let _ = previous.await;
+                    }
+                    store.save(unsaved);
+                    let _ = done.send(());
+                })
                 .detach();
         }));
     }

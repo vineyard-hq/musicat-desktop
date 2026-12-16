@@ -297,7 +297,7 @@ mod tests {
     }
 
     /// A complete body from every core source, with `hit` in its own source's reply.
-    fn revision(hit: &LyricsHit) -> Revision {
+    pub(super) fn revision(hit: &LyricsHit) -> Revision {
         let mut body = String::new();
         for source in SOURCES {
             let hits = match *source == hit.source {

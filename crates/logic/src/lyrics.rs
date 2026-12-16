@@ -160,34 +160,36 @@ pub async fn gather_with_revision(
             let mut pending = false;
             let mut stale = false;
             let mut revision = None;
-            let found = tokio::time::timeout(
-                SOURCE_TIME_LIMIT,
-                provider.revalidate(&query, updates, prior),
-            )
-            .await
-            .unwrap_or_else(|_| Err(anyhow!("timed out after {SOURCE_TIME_LIMIT:?}")))
-            .inspect_err(|error| {
-                pending = error.downcast_ref::<music::LyricsPending>().is_some();
-                match pending {
-                    true => log::debug!("lyrics: {name} is still looking"),
-                    false => log::warn!("lyrics: {name} did not answer: {error:#}"),
-                }
-            })
-            .ok()
-            .map(|(streamed, revised)| {
-                stale = streamed.stale;
-                revision = revised.filter(|_| online);
-                let mut found = streamed.hits;
-                // Hits for another track are dropped here, before the lookup holds and
-                // copies them.
-                found.retain(|hit| lyrics::matched(&query, hit));
-                log::debug!(
-                    "lyrics: {name} returned {} matching answer(s) for {}",
-                    found.len(),
-                    query.title
-                );
-                found
-            });
+            // A failed conditional GET must leave time for the full discovery POST.
+            let limit = match prior.is_some() {
+                true => SOURCE_TIME_LIMIT + music::lyrics_wire::CHECK_TIME,
+                false => SOURCE_TIME_LIMIT,
+            };
+            let found = tokio::time::timeout(limit, provider.revalidate(&query, updates, prior))
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {limit:?}")))
+                .inspect_err(|error| {
+                    pending = error.downcast_ref::<music::LyricsPending>().is_some();
+                    match pending {
+                        true => log::debug!("lyrics: {name} is still looking"),
+                        false => log::warn!("lyrics: {name} did not answer: {error:#}"),
+                    }
+                })
+                .ok()
+                .map(|(streamed, revised)| {
+                    stale = streamed.stale;
+                    revision = revised.filter(|_| online);
+                    let mut found = streamed.hits;
+                    // Hits for another track are dropped here, before the lookup holds and
+                    // copies them.
+                    found.retain(|hit| lyrics::matched(&query, hit));
+                    log::debug!(
+                        "lyrics: {name} returned {} matching answer(s) for {}",
+                        found.len(),
+                        query.title
+                    );
+                    found
+                });
             (name, found, pending, stale, revision)
         });
     }

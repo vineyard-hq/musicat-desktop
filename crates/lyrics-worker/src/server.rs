@@ -104,8 +104,8 @@ async fn kept(State(worker): State<Worker>, headers: HeaderMap) -> Response {
         log::warn!("lyrics-worker: turned a revalidation away, every slot is busy");
         return bare(StatusCode::SERVICE_UNAVAILABLE);
     };
-    match worker.cache.revision(handle).await {
-        Some(revision) => representation(revision, &headers, slot),
+    match worker.cache.revalidate(handle, slot).await {
+        Some((revision, slot)) => representation(revision, &headers, slot),
         None => bare(StatusCode::NOT_FOUND),
     }
 }
