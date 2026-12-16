@@ -61,6 +61,7 @@ struct Named {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Detail {
     Performance(Version, String),
+    Arrangement(Vec<String>),
     Variant(String),
 }
 
@@ -347,12 +348,39 @@ fn distinctions(title: &str, album: Option<&str>, versions: &[Named]) -> Vec<Det
             labels.push(Detail::Variant(take_key(&part)));
         }
     }
+    let mut arrangement = Vec::new();
     for label in version::qualifiers(title) {
         if names_take(&label) {
             labels.push(Detail::Variant(take_key(&label)));
             continue;
         }
-        if !version::named_by(&label).is_empty() {
+        let kinds = version::named_by(&label);
+        // The version kind alone cannot distinguish two arrangements or two
+        // re-recordings. Ignore release wording and years attached to remasters.
+        if kinds.contains(&Version::Arranged) {
+            for word in label.split(|c: char| !c.is_alphanumeric()) {
+                if version::named_by(word).contains(&Version::Arranged) {
+                    let name = match word {
+                        "orchestral" => "orchestra",
+                        other => other,
+                    };
+                    arrangement.push(name.to_owned());
+                }
+            }
+        }
+        if kinds.contains(&Version::Rerecorded) {
+            let key = music::text::key(&label);
+            let mut words = key.split_whitespace().peekable();
+            while let Some(word) = words.next() {
+                if word.len() == 4
+                    && word.bytes().all(|b| b.is_ascii_digit())
+                    && words.peek() == Some(&"version")
+                {
+                    labels.push(Detail::Performance(Version::Rerecorded, word.to_owned()));
+                }
+            }
+        }
+        if !kinds.is_empty() {
             continue;
         }
         let key = music::text::key(&label);
@@ -368,6 +396,11 @@ fn distinctions(title: &str, album: Option<&str>, versions: &[Named]) -> Vec<Det
         } else if key.starts_with("part ") || key.starts_with("pt ") {
             labels.push(Detail::Variant(key.replacen("pt ", "part ", 1)));
         }
+    }
+    if !arrangement.is_empty() {
+        arrangement.sort();
+        arrangement.dedup();
+        labels.push(Detail::Arrangement(arrangement));
     }
     labels.sort();
     labels.dedup();
@@ -706,6 +739,28 @@ mod tests {
         assert!(!apart(&live, "Song (Live)", None));
         assert!(!confirmed(&live, "Song (Live)", None));
         assert!(!confirmed(&live, "Song", Some("Live Forever")));
+    }
+
+    #[test]
+    fn arrangements_and_dated_recordings_are_distinct() {
+        let piano = query("Song (Piano Version)");
+        assert!(apart(&piano, "Song (Orchestral Version)", None));
+        let duet = query("Song (Piano Duet Version)");
+        assert!(apart(&duet, &piano.title, None));
+        assert!(apart(&piano, &duet.title, None));
+        assert!(confirmed(&duet, "Song (Duet) (Piano)", None));
+        assert!(!apart(&duet, "Song", None));
+        assert!(confirmed(&piano, "Song - Piano", None));
+        assert!(confirmed(
+            &query("Song (Orchestra)"),
+            "Song (Orchestral)",
+            None
+        ));
+        let new = query("Song (2024 Version)");
+        assert!(apart(&new, "Song (2020 Version)", None));
+        assert!(confirmed(&new, "Song (2024 Version) (2025 Remaster)", None));
+        assert!(!apart(&new, "Song (Re-recorded)", None));
+        assert!(!confirmed(&new, "Song (Re-recorded)", None));
     }
 
     #[test]

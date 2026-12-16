@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use music::{Lyrics, LyricsLine, LyricsWord, Voice};
 
+const LRCLIB: &str = "LrcLib";
 /// The fewest sung lines a sheet needs before its timing can be trusted, so one timed line
 /// cannot pass for a timed song.
 const LEAST_LINES: usize = 4;
@@ -43,7 +44,7 @@ const DISTINCT_LINES: f64 = 0.8;
 /// spread across their lines afterwards. Syllables, characters of a CJK line, duet voices and
 /// timed background lanes all count, since each is timed on its own. A zero `duration` skips the
 /// check against the track's end.
-pub(crate) fn native(lyrics: &Lyrics, duration: Duration) -> bool {
+pub fn native(lyrics: &Lyrics, duration: Duration) -> bool {
     let Lyrics::Synced { lines } = lyrics else {
         return false;
     };
@@ -132,12 +133,115 @@ pub fn line_end(lines: &[LyricsLine], i: usize) -> Option<Duration> {
 
 /// Clean a candidate before deciding whether it has native timing. A source can
 /// check a shared copy without changing the sheet it returns.
-pub(super) fn prepare(lyrics: &mut Lyrics, duration: Duration) -> bool {
+pub(super) fn prepare(source: &str, lyrics: &mut Lyrics, duration: Duration) -> bool {
     if !lyrics.worded() {
         return false;
     }
+    if source == LRCLIB
+        && let Lyrics::Synced { lines } = lyrics
+    {
+        close_starts(lines);
+    }
     clean(lyrics, duration);
     native(lyrics, duration)
+}
+
+/// After closing, contiguous LRCLIB words cannot be distinguished from starts
+/// alone. Keep them as word timing, but let sheets with independent ends arrive.
+pub(super) fn starts_only(source: &str, lyrics: &Lyrics) -> bool {
+    let Lyrics::Synced { lines } = lyrics else {
+        return false;
+    };
+    source == LRCLIB
+        && lines
+            .iter()
+            .filter_map(|line| line.words.as_ref())
+            .all(|words| {
+                words
+                    .windows(2)
+                    .all(|pair| pair[0].end == pair[0].start || pair[0].end == pair[1].start)
+            })
+}
+
+/// LRCLIB lyricsfiles can supply only word starts and a final line end. Their
+/// missing ends arrive equal to the starts. Close only that pattern on the
+/// display copy, before checking for interpolation, without moving any onset.
+fn close_starts(lines: &mut std::sync::Arc<[LyricsLine]>) {
+    for index in 0..lines.len() {
+        let line = &lines[index];
+        let starts = |words: &[LyricsWord]| words.first().is_some_and(|w| w.start == w.end);
+        if !line.words.as_deref().is_some_and(starts)
+            && !line
+                .secondary
+                .iter()
+                .any(|lane| lane.words.as_deref().is_some_and(starts))
+        {
+            continue;
+        }
+        // The next line may now be attached as a backing lane, or a
+        // preceding backing line may have been attached to this one.
+        let backing: HashSet<_> = line.secondary.iter().map(|lane| lane.start).collect();
+        let next = lines.get(index + 1).map(|line| line.start);
+        let start = line.start;
+        let borrowed = |end: Option<Duration>| {
+            end.is_some_and(|at| at == start || Some(at) == next || backing.contains(&at))
+        };
+        let end = line.end.filter(|_| !borrowed(line.end));
+        let line = &mut std::sync::Arc::make_mut(lines)[index];
+        // Normalization can move the last phrase, including its closing
+        // stamp, into a background lane. Its first onset ends the lead.
+        let trailing = line.secondary.iter().find(|lane| {
+            lane.end == end
+                && lane.words.as_deref().is_some_and(|words| {
+                    words.first().is_some_and(|w| w.start == lane.start)
+                        && words
+                            .last()
+                            .is_some_and(|w| Some(w.end) == end && w.end > w.start)
+                })
+        });
+        close_lane(
+            &mut line.words,
+            line.end,
+            borrowed(line.end),
+            trailing.map(|lane| lane.start),
+        );
+        for lane in &mut line.secondary {
+            close_lane(&mut lane.words, lane.end, borrowed(lane.end), None);
+        }
+    }
+}
+
+/// Accept only strictly increasing starts with a known closing boundary.
+fn close_lane(
+    timing: &mut Option<Vec<LyricsWord>>,
+    end: Option<Duration>,
+    borrowed: bool,
+    trailing: Option<Duration>,
+) {
+    let Some(words) = timing else { return };
+    if !words
+        .windows(2)
+        .all(|pair| pair[0].end == pair[0].start && pair[0].start < pair[1].start)
+    {
+        return;
+    }
+    let Some(last) = words.last_mut() else { return };
+    if last.end == last.start {
+        let Some(next) = trailing.filter(|next| *next > last.start) else {
+            return;
+        };
+        last.end = next;
+    } else if last.end < last.start || Some(last.end) != end {
+        return;
+    } else if borrowed && words.len() > 1 {
+        // Normalization can borrow the next line's start. Even a two-word
+        // phrase would otherwise hold its final word across the entire gap.
+        *timing = None;
+        return;
+    }
+    for i in 1..words.len() {
+        words[i - 1].end = words[i].start;
+    }
 }
 
 /// Drop bad spans only from the ranked copy. On an interpolated sheet keep phrases
