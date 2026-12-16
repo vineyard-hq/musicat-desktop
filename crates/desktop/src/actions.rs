@@ -378,15 +378,19 @@ fn should_close_window(cx: &mut App) -> bool {
 }
 
 /// Whether Musicat may keep running once its last window closes, which it only does when the
-/// desktop has a tray to bring it back from. A close from a tray click (`hiding`) proves there is
-/// one. Otherwise the tray is asked, a pending answer counts as no for this close, and only a
-/// finished answer is kept.
+/// desktop has a tray to bring it back from and Musicat's icon is in it. A close from a tray
+/// click (`hiding`) proves there is one. Otherwise an icon the tray icon setting took out, or one
+/// that could not be placed, means no, and then the tray is asked, a pending answer counts as
+/// no for this close, and only a finished answer is kept.
 fn lingers(hiding: bool, cx: &mut App) -> bool {
     let Some(TrayHosted(hosted)) = cx.try_global::<TrayHosted>() else {
         return false;
     };
     if hiding {
         return true;
+    }
+    if !crate::tray::placed(cx) {
+        return false;
     }
     if let Some(hosted) = *hosted {
         return hosted;

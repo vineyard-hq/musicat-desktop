@@ -84,7 +84,7 @@ impl Shown {
 }
 
 struct Installed {
-    _tray: Entity<Tray>,
+    tray: Entity<Tray>,
 }
 
 impl Global for Installed {}
@@ -101,8 +101,15 @@ pub fn install(
         return false;
     };
     let tray = cx.new(|cx| Tray::new(icon, receiver, show, toggle, cx));
-    cx.set_global(Installed { _tray: tray });
+    cx.set_global(Installed { tray });
     true
+}
+
+/// Whether the icon is in the tray now. With the tray icon setting off, or an icon that could
+/// not be placed, there is nothing to bring a closed window back from.
+pub fn placed(cx: &App) -> bool {
+    cx.try_global::<Installed>()
+        .is_some_and(|installed| installed.tray.read(cx).placed)
 }
 
 /// Whether the desktop has a tray to bring Musicat back from. On Linux the session bus is asked
