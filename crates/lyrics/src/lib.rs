@@ -862,6 +862,34 @@ mod tests {
     }
 
     #[test]
+    fn lrclib_preserves_a_measured_lead_end_before_a_backing_phrase() {
+        let mut lines = vec![timed(
+            1,
+            &[
+                (0, 0, "alpha "),
+                (400, 800, "bravo "),
+                (1100, 1100, "(charlie "),
+                (1700, 2300, "delta)"),
+            ],
+        )];
+        let mut next = timed(2, &PHRASE);
+        next.start = Duration::from_millis(1800);
+        lines.push(next);
+        lrc::normalize(&mut lines);
+        let mut hit = measured("Jaded", 263);
+        hit.source = "LrcLib";
+        hit.lyrics = sheet(lines);
+        let ranked = rank_with_priority(&query(), vec![hit], &[], true);
+        let Lyrics::Synced { lines } = &ranked[0].lyrics else {
+            panic!()
+        };
+        let lead = lines[0].words.as_ref().unwrap();
+        assert_eq!(active_word(lead, Duration::from_millis(1100)), Some(0));
+        assert_eq!(lead[1].end, Duration::from_millis(1800));
+        assert_eq!(active_word(lead, Duration::from_millis(1900)), None);
+    }
+
+    #[test]
     fn lrclib_does_not_hold_the_last_word_until_the_next_line() {
         for (third, fourth) in [("charlie ", "delta"), ("(charlie ", "delta)")] {
             let mut lines = (0..12)

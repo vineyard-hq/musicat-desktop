@@ -146,8 +146,8 @@ pub(super) fn prepare(source: &str, lyrics: &mut Lyrics, duration: Duration) -> 
     native(lyrics, duration)
 }
 
-/// After closing, contiguous LRCLIB words cannot be distinguished from starts
-/// alone. Keep them as word timing, but let sheets with independent ends arrive.
+/// Contiguous LRCLIB lead words cannot be distinguished from starts alone.
+/// Independent backing ends do not establish how long the lead was sung.
 pub(super) fn starts_only(source: &str, lyrics: &Lyrics) -> bool {
     let Lyrics::Synced { lines } = lyrics else {
         return false;
@@ -212,6 +212,7 @@ fn close_starts(lines: &mut std::sync::Arc<[LyricsLine]>) {
 }
 
 /// Accept only strictly increasing starts with a known closing boundary.
+/// A measured lead can finish before the backing phrase closes the line.
 fn close_lane(
     timing: &mut Option<Vec<LyricsWord>>,
     end: Option<Duration>,
@@ -231,8 +232,13 @@ fn close_lane(
             return;
         };
         last.end = next;
-    } else if last.end < last.start || Some(last.end) != end {
+    } else if last.end < last.start {
         return;
+    } else if Some(last.end) != end {
+        // Only the line end can have been borrowed during normalization.
+        if trailing.is_none_or(|start| last.end >= start) {
+            return;
+        }
     } else if borrowed && words.len() > 1 {
         // Normalization can borrow the next line's start. Even a two-word
         // phrase would otherwise hold its final word across the entire gap.

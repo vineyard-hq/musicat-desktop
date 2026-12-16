@@ -370,13 +370,17 @@ fn distinctions(title: &str, album: Option<&str>, versions: &[Named]) -> Vec<Det
         }
         if kinds.contains(&Version::Rerecorded) {
             let key = music::text::key(&label);
-            let mut words = key.split_whitespace().peekable();
+            let mut words = key.split_whitespace();
             while let Some(word) = words.next() {
-                if word.len() == 4
-                    && word.bytes().all(|b| b.is_ascii_digit())
-                    && words.peek() == Some(&"version")
-                {
-                    labels.push(Detail::Performance(Version::Rerecorded, word.to_owned()));
+                if word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit()) {
+                    let mut after = words.clone();
+                    if matches!(
+                        (after.next(), after.next()),
+                        (Some("version" | "rerecorded" | "rerecording"), _)
+                            | (Some("re"), Some("recorded" | "recording"))
+                    ) {
+                        labels.push(Detail::Performance(Version::Rerecorded, word.to_owned()));
+                    }
                 }
             }
         }
@@ -758,6 +762,15 @@ mod tests {
         ));
         let new = query("Song (2024 Version)");
         assert!(apart(&new, "Song (2020 Version)", None));
+        assert!(crate::same_recording(
+            &new,
+            "Song (2024 Re-recorded Version)",
+            "Artist",
+            None,
+            None
+        ));
+        assert!(apart(&new, "Song (2020 Rerecording)", None));
+        assert!(!confirmed(&new, "Song (Re-recorded, 2024 Remaster)", None));
         assert!(confirmed(&new, "Song (2024 Version) (2025 Remaster)", None));
         assert!(!apart(&new, "Song (Re-recorded)", None));
         assert!(!confirmed(&new, "Song (Re-recorded)", None));
