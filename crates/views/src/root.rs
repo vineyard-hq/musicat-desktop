@@ -393,6 +393,10 @@ impl Root {
         // up again. One that leaves an open dialog hands it to another control of the dialog,
         // since the page behind never hears a key while the dialog is up.
         cx.on_focus_lost(window, |_, window, cx| {
+            // a menu that went away while it held the keyboard hands it back to what had it
+            if ui::Menu::recover_focus(window, cx) {
+                return;
+            }
             if ui::Modal::recover_focus(window, cx) {
                 return;
             }

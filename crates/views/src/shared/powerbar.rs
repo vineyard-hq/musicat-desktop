@@ -176,7 +176,9 @@ impl Powerbar {
             })
             .detach();
             let field = input.read(cx).focus_handle(cx);
-            cx.on_blur(&field, window, |this: &mut Powerbar, _, cx| {
+            // The field's own context menu holds the keyboard inside the field, so only focus
+            // leaving the field and that menu puts quick search away.
+            cx.on_focus_out(&field, window, |this: &mut Powerbar, _, _, cx| {
                 if this.open {
                     this.open = false;
                     this.restore = None;
