@@ -39,7 +39,7 @@ struct Target {
 }
 
 impl Lyrics {
-    fn report_target(&self, cx: &App) -> Option<Target> {
+    pub(super) fn public_asset(&self, cx: &App) -> Option<[u8; 32]> {
         let Play::Local(play) = self.play else {
             return None;
         };
@@ -48,7 +48,6 @@ impl Lyrics {
         let session = self.session.read(cx);
         let track = playback.track()?;
         if !self.enabled
-            || !self.locked
             || self.offline_now(cx)
             || session.signing_out()
             || session.local_only()
@@ -65,12 +64,24 @@ impl Lyrics {
         if id.provider()? != video {
             return None;
         }
+        Some(asset(video))
+    }
+
+    fn report_target(&self, cx: &App) -> Option<Target> {
+        if !self.locked {
+            return None;
+        }
+        let Play::Local(play) = self.play else {
+            return None;
+        };
+        let playback = self.playback.read(cx);
+        let session = self.session.read(cx);
         Some(Target {
             play,
             request: playback.lyrics_request()?,
             session: session.streaming_epoch()?,
             candidate: displayed(self.current()?)?,
-            asset: asset(video),
+            asset: self.public_asset(cx)?,
         })
     }
 
@@ -258,7 +269,7 @@ fn displayed(hit: &LyricsHit) -> Option<Candidate> {
 }
 
 /// Recomputable from the public catalog id alone. Encoding changes are tracked separately.
-fn asset(video: &str) -> [u8; 32] {
+pub(super) fn asset(video: &str) -> [u8; 32] {
     Sha256::new()
         .chain_update(b"musicat-youtube-v1\0")
         .chain_update(video)

@@ -16,11 +16,13 @@ use state::{ImportLeft, Imports, Musicat, Playback, ReviewKey, Searched, Unresol
 use super::doubt::Doubt;
 use super::entry::{Candidate, EntryId, Reveal, ReviewEntry, ReviewHandlers, Search, Song};
 use super::section::ImportReview;
+use super::stopped::{StoppedImport, StoppedNotice};
 
 /// The review section of `playlist`, drawn from what its latest import left for the listener.
 /// It reads the songs from the app's database and asks the network only when the listener
-/// presses a control: a preview, Accept, Use this, Find another's search or Try again. With
-/// nothing to review it draws an empty box, so the page keeps its children in one order.
+/// presses a control: a preview, Accept, Use this, Find another's search or Try again. An import
+/// the listener stopped adds a notice with Continue import. With nothing to review and no notice
+/// it draws an empty box, so the page keeps its children in one order.
 #[derive(IntoElement)]
 pub(crate) struct PlaylistReview {
     id: ElementId,
@@ -64,14 +66,15 @@ impl PlaylistReview {
         self
     }
 
-    /// Whether the section has anything to say for `playlist`: rows, or only the counts of songs
-    /// no longer available and of songs the list repeats, which a page asks before it brings the
-    /// section into view.
+    /// Whether the section has anything to say for `playlist`: rows, only the counts of songs
+    /// no longer available and of songs the list repeats, or the notice of a stopped import,
+    /// which a page asks before it brings the section into view.
     pub(crate) fn shown(playlist: &ItemId, cx: &App) -> bool {
         let imports = Musicat::global(cx).imports.read(cx);
         !imports.unresolved(playlist).is_empty()
             || imports.unavailable_unnamed(playlist) > 0
             || imports.repeats(playlist) > 0
+            || imports.stopped(playlist).is_some()
     }
 
     /// Ends the preview the section started, if one plays, and puts back what the listener had
@@ -115,15 +118,33 @@ impl RenderOnce for PlaylistReview {
         let (retrying, choosing) = (held.retrying(), held.choosing());
         // a stopped import is never reopened, so its section keeps its choices but no Try again
         let retryable = held.retryable();
+        let stopped = held.stopped(&playlist).map(|stopped| {
+            let notice = StoppedImport {
+                added: stopped.added,
+                left: stopped.left,
+            };
+            let (resume, dismiss) = (imports.clone(), imports.clone());
+            let (resumed, dismissed) = (playlist.clone(), playlist.clone());
+            // continuing is said by the playlist's import line, once the import is under way
+            StoppedNotice::new("import-stopped", notice)
+                .continuing(held.continuing())
+                .on_continue(move |_, cx| {
+                    resume.update(cx, |imports, cx| imports.resume(&resumed, cx))
+                })
+                .on_dismiss(move |_, cx| {
+                    dismiss.update(cx, |imports, cx| imports.dismiss_stopped(&dismissed, cx))
+                })
+        });
         let entries: Vec<ReviewEntry> = unresolved
             .iter()
             .map(|entry| review_entry(entry, previewing.as_ref()))
             .collect();
         let keys: Rc<Vec<ReviewKey>> =
             Rc::new(unresolved.iter().map(|entry| entry.key().clone()).collect());
+        let shown = !entries.is_empty() || unnamed > 0 || repeats > 0 || stopped.is_some();
 
         let mut section = base
-            .when(!entries.is_empty() || unnamed > 0 || repeats > 0, |this| {
+            .when(shown, |this| {
                 let mut handlers = handlers(&imports, &playback, &playlist, keys);
                 handlers.reveal = reveal;
                 if !retryable {
@@ -138,6 +159,7 @@ impl RenderOnce for PlaylistReview {
                         .choosing(choosing)
                         .when_some(exit, ImportReview::exit)
                         .when_some(end, ImportReview::end)
+                        .when_some(stopped, ImportReview::stopped)
                         .handlers(handlers),
                 )
             })

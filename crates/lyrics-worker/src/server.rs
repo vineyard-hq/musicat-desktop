@@ -70,7 +70,7 @@ impl Worker {
 
     /// A slot for a request of `class`, or `None` to answer `503` at once. Only a turned-away
     /// listener is logged; a busy worker turning background work away is routine.
-    fn admit(&self, class: Class) -> Option<Slot> {
+    pub(crate) fn admit(&self, class: Class) -> Option<Slot> {
         let slot = self.lookups.try_take(class);
         if slot.is_none() && class == Class::Foreground {
             log::warn!("lyrics-worker: turned a request away, every slot is busy");
@@ -85,6 +85,10 @@ pub fn router(worker: Worker) -> Router {
         .route("/lyrics", post(lyrics).get(kept))
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .route(
+            "/studio/check",
+            post(crate::studio::check).layer(DefaultBodyLimit::max(RESPONSE_LIMIT)),
+        )
         .with_state(worker)
 }
 

@@ -402,6 +402,21 @@ import-review-repeats =
         [one] 1 song appears more than once in the list and was added once
        *[other] { $count } songs appear more than once in the list and were added once
     }
+import-stopped-title = Import stopped
+import-stopped-added =
+    { $added ->
+        [0] No songs were added before the import stopped.
+        [one] 1 song was added before the import stopped.
+       *[other] { $added } songs were added before the import stopped.
+    }
+import-stopped-left =
+    { $left ->
+        [one] 1 more song from the list wasn't added yet.
+       *[other] { $left } more songs from the list weren't added yet.
+    }
+import-stopped-continue = Continue import
+import-stopped-continuing = Continuing…
+import-stopped-dismiss-named = Dismiss the stopped import notice
 import-review-entry = { $song }, not added yet
 import-review-song = { $title } by { $artists }
 import-review-from =

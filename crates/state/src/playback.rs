@@ -1384,8 +1384,8 @@ pub struct Playback {
     blocked_until: Option<Instant>,
     /// Loads that failed since audio last played or the user last chose a track.
     failures: u8,
-    /// The failure toast that offers another version, kept up until the listener closes it or
-    /// a later failure takes its place.
+    /// The failure toast that offers another version, closed early when a later failure takes
+    /// its place.
     failed_toast: Option<usize>,
     /// Loads the provider turned down for now since audio last played or the user last picked a
     /// track. It sets how long the next retry waits.
@@ -7870,14 +7870,12 @@ impl Playback {
                         // another recording is the listener's choice: the button only searches
                         // for the song, and nothing plays until they pick one
                         let offers = failed.as_ref().and_then(versions_query);
-                        let lasting = offers.is_some();
+                        let searches = offers.is_some();
                         if let Some(asked) = offers {
-                            toast = toast
-                                .open("toast-find-version", Target::Search(asked))
-                                .lasting();
+                            toast = toast.open("toast-find-version", Target::Search(asked));
                         }
                         let id = Toasts::post(toast, cx);
-                        self.failed_toast = lasting.then_some(id);
+                        self.failed_toast = searches.then_some(id);
                     }
                 }
                 self.tell(PlaybackEvent::EndedPlayback, cx);

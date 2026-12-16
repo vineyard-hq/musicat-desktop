@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Lyrics, LyricsHit, LyricsQuery, TrackKey};
 
+mod approval;
 mod report;
 mod revision;
 
+pub use approval::{Approval, ApprovalRequest};
 pub use report::{Candidate, Issue, Report, ShownTiming};
 pub use revision::{HANDLE, Revision, valid_handle};
 

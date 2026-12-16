@@ -82,7 +82,7 @@ pub use imports::{
     Arriving as ImportArriving, FileFacts as ImportFile, FileFormat as ImportFileFormat, Found,
     Imports, LIST_EXTENSIONS as IMPORT_LIST_EXTENSIONS, Left as ImportLeft,
     M3U_EXTENSIONS as IMPORT_M3U_EXTENSIONS, Problem as ImportProblem, Progress as ImportProgress,
-    Recognition, ReviewKey, Searched, Start as ImportStart, Unresolved,
+    Recognition, ReviewKey, Searched, Start as ImportStart, Stopped as ImportStopped, Unresolved,
 };
 pub use library::{
     Addition, CoverEdit, Leaving, Library, LibraryEvent, LibraryPart, LibraryState, Problem,

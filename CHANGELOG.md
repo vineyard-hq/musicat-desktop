@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- See reviewed lyrics for the exact audio version on a later play.
 - Move lyrics earlier or later for one song and reset the timing whenever you like.
 - Report the wrong song, incorrect words or a timing problem from the lyrics panel.
 - Keep lyrics with downloaded songs for offline playback, even after clearing the cache.
@@ -19,6 +20,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Import a playlist in New playlist from a YouTube Music, YouTube, SoundCloud, Spotify, Apple Music or Deezer link, or from a CSV or M3U file, while you keep listening.
 - Review the songs an import wasn't sure about under the playlist, preview the playable suggestions outside Listen Together, and accept, swap or skip them.
 - Update a playlist you imported earlier, keeping the songs you added or took out.
+- See on a playlist's page that its import was stopped and how far it got, and continue it from where it stopped.
 - Choose a playlist file to import from a file dialog that lists only playlist files, with CSV, TSV and text lists or M3U playlists to pick between.
 - Hear notifications and a playlist import's progress announced by your screen reader as they appear.
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
@@ -167,6 +169,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Notifications with buttons, such as a finished playlist import's Review, now close by themselves, and those and any saying something went wrong stay long enough to read. A notification stays while you point at it or move to its buttons with Tab.
 - Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
 - Screen readers hear the names of playlists, albums and artists in the library's lists.
 - Screen readers say how many items a list, grid, rail or set of choices holds, across the sidebar, the queue, Home, artist, folder, profile, release and settings pages.
