@@ -2,8 +2,14 @@
 //! answer back as it lands. It listens on loopback only by default; api.musicat.studio proxies
 //! `POST /lyrics` to it.
 
+mod cache;
+mod conditional;
+mod flights;
+mod handles;
 mod lookup;
 mod server;
+mod snapshot;
+mod store;
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -48,7 +54,15 @@ async fn serve() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {address}"))?;
     log::info!("lyrics-worker: listening on {address}");
-    let worker = server::Worker::new(sources()?, server::MAX_LOOKUPS);
+    // Persistent guest results belong only in a private, explicitly chosen directory.
+    let store = std::env::var_os("MUSICAT_LYRICS_CACHE")
+        .filter(|path| !path.is_empty())
+        .and_then(|path| {
+            store::Store::open(std::path::Path::new(&path))
+                .inspect_err(|_| log::warn!("lyrics-worker: cache unavailable, using live lookups"))
+                .ok()
+        });
+    let worker = server::Worker::new(sources()?, server::MAX_LOOKUPS, store);
     axum::serve(listener, server::router(worker))
         .with_graceful_shutdown(stopped())
         .await

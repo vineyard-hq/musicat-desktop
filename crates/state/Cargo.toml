@@ -14,6 +14,7 @@ base64.workspace = true
 dirs.workspace = true
 discord-rich-presence.workspace = true
 fastrand.workspace = true
+flate2.workspace = true
 futures.workspace = true
 gpui.workspace = true
 i18n.workspace = true

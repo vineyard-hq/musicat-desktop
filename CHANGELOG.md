@@ -82,6 +82,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Musicat can check saved lyrics for updates without downloading unchanged lyrics again.
+- Musicat checks older lyrics in the background and keeps the current song's lyrics steady while you listen.
 - More of Musicat is translated into Persian, Spanish, Turkish, Korean, Indonesian, Russian and Traditional Chinese, including folders, playback plans and launch at login.
 - Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
 - History, and the listening history of the service you play from, now count a song only once it has played as long as a scrobble needs, so skipped songs leave no entry.
@@ -160,6 +162,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Lyrics prepare for the next playable song, including when the queue repeats, and check for improvements after a quick skip.
 - Local TTML lyrics now show songwriter credits from the selected file or embedded tag.
 - Lyrics favor the right recording over a differently timed version and skip unreliable word highlights.
 - A song removed from the queue, cleared or moved out of the next spot near the end of the song before it no longer starts playing anyway.

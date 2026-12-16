@@ -582,6 +582,14 @@ pub trait MusicApi: Send + Sync {
     }
 }
 
+/// How a streamed lyrics lookup ended: the batch a single source returns at the end, and
+/// whether the source said its whole answer was a saved one due to be asked again.
+#[derive(Debug, Default)]
+pub struct Streamed {
+    pub hits: Vec<LyricsHit>,
+    pub stale: bool,
+}
+
 #[async_trait]
 pub trait LyricsProvider: Send + Sync {
     fn name(&self) -> &'static str;
@@ -602,8 +610,25 @@ pub trait LyricsProvider: Send + Sync {
         &self,
         query: &LyricsQuery,
         _replies: tokio::sync::mpsc::UnboundedSender<(&'static str, Vec<LyricsHit>)>,
-    ) -> Result<Vec<LyricsHit>> {
-        self.search(query).await
+    ) -> Result<Streamed> {
+        Ok(Streamed {
+            hits: self.search(query).await?,
+            stale: false,
+        })
+    }
+
+    /// [`search_stream`](Self::search_stream) for a source that can check a held complete
+    /// lookup, `prior`, instead of fetching it again, and that returns the revision of a whole
+    /// fresh answer for the next lookup. A held revision that is still current is replayed as
+    /// a complete lookup through the same `replies`. Defaults to an ordinary stream that keeps
+    /// no revision.
+    async fn revalidate(
+        &self,
+        query: &LyricsQuery,
+        replies: tokio::sync::mpsc::UnboundedSender<(&'static str, Vec<LyricsHit>)>,
+        _prior: Option<lyrics_wire::Revision>,
+    ) -> Result<(Streamed, Option<lyrics_wire::Revision>)> {
+        Ok((self.search_stream(query, replies).await?, None))
     }
 
     /// Whether this source alone may be asked about `track`, because the track belongs to a

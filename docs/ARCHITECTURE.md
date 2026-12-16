@@ -52,8 +52,14 @@ limit which services receive a lookup. Desktop reads embedded lyrics locally. Tu
 off **Look up lyrics for local files** to keep local track metadata out of online
 lyrics requests.
 
-On a cold lookup the player gives word timing up to 1.3 seconds to arrive before
-showing an available fallback. An excellent match appears immediately. Once lyrics
+When Desktop has a complete saved response, it can send an opaque recording
+handle and `If-None-Match` to `GET /lyrics` on the same API. A matching ETag
+lets it reuse the lyrics without downloading them again. If the handle expires,
+Desktop can repeat the original lookup.
+
+Desktop prepares lyrics for the next playable song. On a cold lookup the player
+gives word timing up to 1.3 seconds, including time already spent looking ahead,
+before showing an available fallback. An excellent match appears immediately. Once lyrics
 appear, they stay in place for that play. Later results can improve the cached
 lyrics for the next play.
 

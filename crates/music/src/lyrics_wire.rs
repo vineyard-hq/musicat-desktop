@@ -8,8 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Lyrics, LyricsHit, LyricsQuery, TrackKey};
 
+mod revision;
+
+pub use revision::{HANDLE, Revision, valid_handle};
+
 /// Cache identity of the lookup itself. Each sheet keeps its original source for credits.
 pub const ONLINE: &str = "Musicat Online";
+/// Extra time for a conditional GET before the ordinary lookup's full budget.
+pub const CHECK_TIME: Duration = Duration::from_secs(3);
+/// The public relay caps the entire response, including newlines and the closing event.
+pub const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 /// Core replies required to count a streamed lookup as complete.
 pub const SOURCES: &[&str] = &["Apple Music", "Kugou", "NetEase", "LrcLib", "YouTube Music"];
 
@@ -34,7 +42,7 @@ pub fn answers(source: &str, found: bool) -> bool {
 }
 
 /// Only recording metadata crosses the network. Local paths and account identifiers stay local.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     title: String,
@@ -66,6 +74,17 @@ impl From<&LyricsQuery> for Request {
 }
 
 impl Request {
+    /// The SHA-256 digest that binds a revision to this exact bounded recording request. It is
+    /// opaque: no field can be read back from it.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let bytes = serde_json::to_vec(&("lyrics-request-v1", self))
+            .expect("lyrics requests contain only JSON metadata");
+        ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 digests are 32 bytes")
+    }
+
     /// Validate again inside the worker, even when called without the public API.
     pub fn into_query(self) -> Result<LyricsQuery> {
         ensure!(
@@ -102,8 +121,17 @@ impl Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Reply { source: String, hits: Vec<Sheet> },
-    Done,
+    Reply {
+        source: String,
+        hits: Vec<Sheet>,
+    },
+    /// The end of a lookup. `stale` says the answer came from a saved lookup that is due to be
+    /// asked again. It is left out of the JSON when false, so a fresh end reads exactly as the
+    /// old unit `{"type":"done"}` did, and an older client ignores it either way.
+    Done {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stale: bool,
+    },
 }
 
 /// The response groups sheets by source, so individual sheets cannot override attribution.
@@ -120,6 +148,9 @@ pub struct Sheet {
 }
 
 impl Event {
+    /// The end of a lookup answered just now.
+    pub const DONE: Self = Self::Done { stale: false };
+
     pub fn reply(source: &'static str, hits: Vec<LyricsHit>) -> Self {
         Self::Reply {
             source: source.to_owned(),
@@ -220,6 +251,95 @@ mod tests {
                 .track
                 .is_none()
         );
+    }
+
+    /// The event as the client before `stale` read it.
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Old {
+        Done,
+    }
+
+    #[test]
+    fn a_fresh_end_is_the_old_end_byte_for_byte() {
+        assert_eq!(
+            serde_json::to_string(&Event::DONE).unwrap(),
+            r#"{"type":"done"}"#
+        );
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"done"}"#).unwrap(),
+            Event::Done { stale: false }
+        ));
+    }
+
+    #[test]
+    fn a_stale_end_is_read_by_new_clients_and_ignored_by_old_ones() {
+        let json = serde_json::to_string(&Event::Done { stale: true }).unwrap();
+        assert_eq!(json, r#"{"type":"done","stale":true}"#);
+        assert!(matches!(
+            serde_json::from_str(&json).unwrap(),
+            Event::Done { stale: true }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Old>(&json).unwrap(),
+            Old::Done
+        ));
+        assert!(serde_json::from_str::<Event>(r#"{"type":"done","stale":"yes"}"#).is_err());
+        assert!(Event::Done { stale: true }.into_reply().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_fingerprint_covers_every_bounded_field() {
+        let base = LyricsQuery {
+            title: "Synthetic".to_owned(),
+            artist: "Singer".to_owned(),
+            duration: Duration::from_secs(180),
+            ..LyricsQuery::default()
+        };
+        let print = |query: &LyricsQuery| Request::from(query).fingerprint();
+        let id = |id: &str| {
+            Some(TrackKey {
+                provider: "youtube",
+                kind: "youtube",
+                id: id.to_owned(),
+            })
+        };
+        let variants = [
+            LyricsQuery {
+                artist: "Other".to_owned(),
+                ..base.clone()
+            },
+            LyricsQuery {
+                album: Some(String::new()),
+                ..base.clone()
+            },
+            LyricsQuery {
+                duration: Duration::from_millis(180_001),
+                ..base.clone()
+            },
+            LyricsQuery {
+                track: id("abc"),
+                ..base.clone()
+            },
+        ];
+        for variant in &variants {
+            assert_ne!(print(variant), print(&base));
+        }
+        // a local file id never reaches the request, so it cannot change the digest
+        let local = LyricsQuery {
+            track: Some(TrackKey {
+                provider: "local",
+                kind: "local",
+                id: "file-path".to_owned(),
+            }),
+            ..base.clone()
+        };
+        assert_eq!(print(&local), print(&base));
+        let long = |extra: &str| LyricsQuery {
+            title: "a".repeat(512) + extra,
+            ..base.clone()
+        };
+        assert_eq!(print(&long("b")), print(&long("c")));
     }
 
     #[test]
