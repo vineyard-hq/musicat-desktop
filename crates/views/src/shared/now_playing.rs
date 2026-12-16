@@ -6,7 +6,10 @@ use gpui::{
 use i18n::t;
 use router::Destination;
 use state::{Playback, QueuePosition};
-use ui::{ActiveTheme as _, Badge, ClippedText, Perch, Pinnable, Sparkle, Tails as _};
+use ui::{
+    ActiveTheme as _, Badge, ClippedText, KeyboardStop as _, Perch, Pinnable, Sparkle, Stop,
+    Tails as _,
+};
 
 use crate::shared::ahead::LinkAhead as _;
 use crate::shared::artist_links::ArtistLinks as _;
@@ -48,7 +51,8 @@ pub(crate) fn track_details<V: 'static>(
                     Some(album_id) => this
                         .aria_label(name.clone())
                         .hover(|style| style.underline())
-                        .link_ahead(Destination::Album(album_id.text().into())),
+                        .link_ahead(Destination::Album(album_id.text().into()))
+                        .keyboard_stop(Stop::Link, cx),
                     None => this.role(Role::Label).aria_value(name.clone()),
                 })
                 .on_mouse_down(
@@ -147,6 +151,7 @@ pub(crate) fn track_details<V: 'static>(
                         muted,
                     )
                     .text_size(artists)
+                    .reachable(cx)
                     .when(centered, |this| this.justify_center())
                     .truncate(),
                 )

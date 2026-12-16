@@ -128,7 +128,7 @@ pub(crate) fn volume_slider<V: VolumeHost>(
             div()
                 .w(width)
                 .flex_none()
-                .child(volume_scrubber(slider, level, bubble, cx)),
+                .child(volume_scrubber(slider, level, bubble, cx).reachable()),
         )
 }
 
@@ -254,6 +254,7 @@ fn mute_button<V: VolumeHost>(level: f32, cx: &mut Context<V>) -> Button {
         .small()
         .icon(volume_icon(level))
         .snapping()
+        .reachable()
         .on_click(cx.listener(|this: &mut V, _, _, cx| {
             this.playback()
                 .update(cx, |playback, cx| playback.toggle_muted(cx));

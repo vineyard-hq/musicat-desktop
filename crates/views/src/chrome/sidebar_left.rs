@@ -4,24 +4,26 @@ use std::rc::Rc;
 
 use ui::InSet as _;
 use ui::{
-    ActiveTheme as _, Card, Deck, DraggedPin, Edge, Expands as _, Label, MenuItem, Panel, Picker,
-    Pin, PinKind, Pinnable as _, Popup, SNUG, Scroller, Shield, Side, Spot, Text, Vacancy,
-    drop_gap, drop_into, drop_marker,
+    ActiveTheme as _, Card, Deck, DraggedPin, Edge, Expands as _, KeyboardStop as _, Label,
+    MenuItem, Panel, Picker, Pin, PinKind, Pinnable as _, Popup, Region, Regioned as _, Roving,
+    SNUG, Scroller, SelectFirst, SelectLast, SelectNext, SelectPrevious, Shield, Side, Spot, Step,
+    Stop, Text, Vacancy, drop_gap, drop_into, drop_marker,
 };
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, DragMoveEvent, Entity, FontWeight, MouseButton,
+    AnyElement, App, Bounds, Context, DragMoveEvent, Entity, FocusHandle, FontWeight, MouseButton,
     MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, svg,
 };
 use gpui::{Window, div, px};
+use input::NAV_LIST_CONTEXT;
 use music::features::OutsideInPlaylists;
 use music::{ItemId, Shape, Track, TrackId};
 use router::{Destination, Navigation, NavigationEvent, navigate};
 use state::{
-    Addition, AppSettings, Leaving, Library, Musicat, Origin, Outcome, PinSort, Pins, Playback,
-    Shelf, Slot, Toast, Toasts, Variant,
+    Addition, AppSettings, Item, Leaving, Library, Musicat, Origin, Outcome, PinSort, Pins,
+    Playback, Shelf, Slot, Toast, Toasts, Variant,
 };
 
 use crate::chrome::panels;
@@ -78,6 +80,18 @@ pub(crate) struct SidebarLeft {
     context_menu: Option<(Pin, Point<Pixels>)>,
     scrollbar: Entity<ui::Scrollbar>,
     popovers: ui::Popovers,
+    /// The navigation rows and the pinned section's toggle, one stop for Tab that the arrow keys
+    /// walk.
+    rows: Roving<Row>,
+}
+
+/// One row of the sidebar's list for the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Row {
+    /// The button of an item in one of the sidebar's slots.
+    Item(Item),
+    /// The toggle that opens and closes the pinned section.
+    Pins,
 }
 
 impl SidebarLeft {
@@ -145,6 +159,14 @@ impl SidebarLeft {
             context_menu: None,
             scrollbar,
             popovers: ui::Popovers::default(),
+            rows: Roving::default(),
+        }
+    }
+
+    /// Moves the keyboard `step` along the sidebar's rows.
+    fn step(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rows.step(step, window, cx) {
+            cx.propagate();
         }
     }
 
@@ -303,7 +325,7 @@ impl SidebarLeft {
     /// The sidebar's two slots of navigation rows, on the rail and in the full sidebar alike: the
     /// rows on top, then the library's under a heading, or a rule on the rail. While the bars are
     /// arranged both slots show as tiles, empty or not.
-    fn navigation(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn navigation(&mut self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let folded = self.folded();
         let variant = match folded {
             true => Variant::Compact,
@@ -329,15 +351,44 @@ impl SidebarLeft {
             rows.push(self.gap(cx));
             return rows;
         }
-        let draw = |slot: Slot, cx: &App| {
-            let drawn = panels::items(slot, cx)
+        // The rows are laid out first, so the one Tab stops on is known before any row takes
+        // its focus handle.
+        let built = |slot: Slot, cx: &App| -> Vec<(Item, Option<ui::Button>)> {
+            panels::items(slot, cx)
                 .into_iter()
                 .map(|item| (item, panels::control(item, slot, variant, window, cx)))
+                .collect()
+        };
+        let (top, library) = (built(Slot::Sidebar, cx), built(Slot::Library, cx));
+        let shown = top.iter().chain(&library);
+        let order: Vec<Row> = shown
+            .clone()
+            .filter(|(_, control)| control.is_some())
+            .map(|(item, _)| Row::Item(*item))
+            // The toggle of the pinned section closes the list.
+            .chain([Row::Pins])
+            .collect();
+        let home = shown
+            .filter(|(_, control)| control.is_some())
+            .find(|(item, _)| panels::is_on(*item, cx))
+            .map(|(item, _)| Row::Item(*item));
+        self.rows.arrange(order, home, window);
+        let mut draw = |slot: Slot, built: Vec<(Item, Option<ui::Button>)>, cx: &mut App| {
+            let drawn = built
+                .into_iter()
+                .map(|(item, control)| {
+                    let control = control.map(|button| {
+                        button
+                            .focus(&self.rows.focus(&Row::Item(item), cx))
+                            .into_any_element()
+                    });
+                    (item, control)
+                })
                 .collect();
             panels::lay_out(slot, drawn, cx)
         };
-        let top = draw(Slot::Sidebar, cx);
-        let library = draw(Slot::Library, cx);
+        let top = draw(Slot::Sidebar, top, cx);
+        let library = draw(Slot::Library, library, cx);
         let (some_top, some_library) = (!top.is_empty(), !library.is_empty());
         rows.extend(top);
         match folded {
@@ -391,8 +442,8 @@ impl SidebarLeft {
     }
 
     /// The pinned section: its header, and its entries once it is expanded.
-    fn pins(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let header = self.pins_header(cx);
+    fn pins(&self, focus: FocusHandle, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let header = self.pins_header(focus, cx);
         if !self.pinned_open {
             return vec![header];
         }
@@ -458,7 +509,9 @@ impl SidebarLeft {
         cx.notify();
     }
 
-    fn pins_header(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The pinned section's header: its toggle, which holds `focus` as the last row of the
+    /// sidebar's list, and the order it sorts by.
+    fn pins_header(&self, focus: FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let open = self.pinned_open;
         let folded = self.folded();
@@ -474,9 +527,11 @@ impl SidebarLeft {
                 theme.sidebar_accent,
             )
             .reveals(open)
+            .reachable()
+            .focus(&focus)
             .on_click(cx.listener(|this, _, _, cx| this.flip_pins(cx)))
             .into_any_element(),
-            false => self.pins_toggle(cx),
+            false => self.pins_toggle(focus, cx),
         };
 
         div()
@@ -526,7 +581,7 @@ impl SidebarLeft {
             .into_any_element()
     }
 
-    fn pins_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn pins_toggle(&self, focus: FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let open = self.pinned_open;
 
@@ -534,6 +589,8 @@ impl SidebarLeft {
             .id("sidebar-pins-toggle")
             .role(Role::Button)
             .aria_label(i18n::lookup("nav-pinned", None))
+            .track_focus(&focus)
+            .keyboard_stop(Stop::Press, cx)
             .expands(open, cx.listener(|this, _, _, cx| this.flip_pins(cx)))
             .flex()
             .flex_1()
@@ -911,7 +968,8 @@ impl Render for SidebarLeft {
 
         panels::animate(window, cx);
         let mut rows = self.navigation(window, cx);
-        rows.extend(self.pins(window, cx));
+        let pins = self.rows.focus(&Row::Pins, cx);
+        rows.extend(self.pins(pins, window, cx));
 
         let overlaid = self.overlays();
         let rail = self.folded();
@@ -993,6 +1051,7 @@ impl Render for SidebarLeft {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .region(Region::Sidebar)
                     .child(
                         Scroller::new("sidebar-left-rows", &self.scrollbar)
                             .bottom_inset(bottom)
@@ -1015,6 +1074,22 @@ impl Render for SidebarLeft {
                                 div()
                                     .id("sidebar-navigation")
                                     .role(Role::Navigation)
+                                    .aria_label(i18n::lookup("region-sidebar", None))
+                                    .key_context(NAV_LIST_CONTEXT)
+                                    .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                                        this.step(Step::Next, window, cx)
+                                    }))
+                                    .on_action(cx.listener(
+                                        |this, _: &SelectPrevious, window, cx| {
+                                            this.step(Step::Previous, window, cx)
+                                        },
+                                    ))
+                                    .on_action(cx.listener(|this, _: &SelectFirst, window, cx| {
+                                        this.step(Step::First, window, cx)
+                                    }))
+                                    .on_action(cx.listener(|this, _: &SelectLast, window, cx| {
+                                        this.step(Step::Last, window, cx)
+                                    }))
                                     .flex()
                                     .flex_col()
                                     .gap(panels::spacing(window))

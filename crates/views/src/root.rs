@@ -19,8 +19,9 @@ use state::{
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ui::WindowFrame;
 use ui::{
-    ActiveTheme as _, Dismiss, Entrance, FORM_CONTEXT, FocusAfterFrame as _, INPUT_CONTEXT, Look,
-    Modal, Springs, Sprung, Stillness, Theme, ThemeKind, Themed, clear_listing,
+    ActiveTheme as _, Dismiss, Entrance, FORM_CONTEXT, FocusAfterFrame as _, INPUT_CONTEXT,
+    JumpsRegions as _, Look, Modal, Springs, Sprung, Stillness, TabThroughWindow as _, Theme,
+    ThemeKind, Themed, clear_listing,
 };
 
 use crate::chrome::{
@@ -2024,6 +2025,10 @@ impl Render for Root {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 |_, _, cx| forward(cx),
             )
+            // Tab walks the window's stops and F6 its regions from the title bar and the toasts
+            // too, which lie outside the shells.
+            .tabs_through_window()
+            .jumps_regions()
             // A held toggle key would open and close its screen on every repeat.
             .throttle_toggles()
             .on_action(cx.listener(|_, _: &NavigateBack, _, cx| back(cx)))

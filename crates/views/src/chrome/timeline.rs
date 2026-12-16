@@ -330,6 +330,9 @@ impl Render for Timeline {
                             theme.foreground.opacity(0.4),
                         )
                         .enabled(seekable)
+                        // Left and Right seek by the shortcuts' set time on the bar too.
+                        .reachable()
+                        .leaves_arrows()
                         .when_some(bubble, |this, (at, text)| this.bubble(at, text))
                         .when_some(lift, |this, lift| this.lift(lift))
                         .when_some(above, |this, above| this.reach_above(above))

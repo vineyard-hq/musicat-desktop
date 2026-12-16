@@ -348,7 +348,8 @@ impl PlayerBar {
                 let element = match item {
                     Item::Sessions => panels::present(item, window, cx)
                         .then(|| self.sessions.clone().into_any_element()),
-                    item => panels::control(item, Slot::Player, Variant::Compact, window, cx),
+                    item => panels::control(item, Slot::Player, Variant::Compact, window, cx)
+                        .map(IntoElement::into_any_element),
                 };
                 (item, element)
             })
@@ -366,6 +367,7 @@ impl PlayerBar {
             .small()
             .icon("icons/maximize.svg")
             .tooltip_above("player-fullscreen")
+            .reachable()
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleFullscreen), cx));
         ShellSwap::global(cx).handoff(button, Phase::Closing)
     }

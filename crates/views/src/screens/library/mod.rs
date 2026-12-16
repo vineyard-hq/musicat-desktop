@@ -1924,6 +1924,7 @@ impl Tooled for LibraryView {
                 .tooltip("menu-new-playlist")
                 .small()
                 .ghost()
+                .reachable()
                 .on_click(move |_, window, cx| {
                     created
                         .update(cx, |view, cx| view.create_playlist(window, cx))

@@ -28,6 +28,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
 - Move through the library's albums, playlists and artists with the arrow keys, Home, End and the page keys, and open the marked tile with Enter or Space.
+- Move through the title bar, sidebar, page, side panel, player bar and notifications with Tab and Shift+Tab, or jump between them with F6 and Shift+F6.
+- Walk the sidebar's pages with the arrow keys, Home and End, and seek or change the volume from the keyboard on the player bar's sliders.
+- Reach a notification's buttons from the keyboard and press Escape to go back to where you were.
 - Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.
 - Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.

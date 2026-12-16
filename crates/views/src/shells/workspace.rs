@@ -7,12 +7,13 @@ use gpui::{
     StyleRefinement, px,
 };
 use gpui::{Window, deferred, div, linear_color_stop, linear_gradient};
+use i18n::t;
 use input::WORKSPACE_CONTEXT;
 use state::{AppSettings, Musicat, Playback, Queue, SideTab};
 use ui::{
-    Activate, ActiveTheme as _, Deselect, Entrance, Listing, PageDown, PageUp, Remove,
-    SelectAllRows, SelectFirst, SelectLast, SelectNext, SelectPrevious, Sprung,
-    TabThroughWindow as _, VeilEdge, VeilRamp, Veiled as _, shown_listing, veil,
+    Activate, ActiveTheme as _, Deselect, Entrance, Listing, PageDown, PageUp, Region,
+    Regioned as _, Remove, SelectAllRows, SelectFirst, SelectLast, SelectNext, SelectPrevious,
+    Sprung, TabThroughWindow as _, VeilEdge, VeilRamp, Veiled as _, shown_listing, veil,
 };
 
 use crate::chrome::{
@@ -579,6 +580,7 @@ impl Render for Workspace {
                                     .when(hidden > 0., |this| this.overflow_hidden())
                                     .child(
                                         div()
+                                            .region(Region::Page)
                                             .absolute()
                                             .map(place)
                                             .top_0()
@@ -589,7 +591,16 @@ impl Render for Workspace {
                                                 true => this.entering(hidden),
                                                 false => this.veiled(hidden),
                                             })
-                                            .child(content),
+                                            .child(
+                                                div()
+                                                    .id("page")
+                                                    .role(Role::Region)
+                                                    .aria_label(t!("region-page"))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .size_full()
+                                                    .child(content),
+                                            ),
                                     )
                                     .when(scrim > 0., |this| {
                                         this.child(
@@ -617,6 +628,7 @@ impl Render for Workspace {
             )
             .child(
                 div()
+                    .region(Region::PlayerBar)
                     .relative()
                     .map(|bar| match (island, underlap) {
                         (Some((left, width)), _) => bar.absolute().bottom_0().left(left).w(width),

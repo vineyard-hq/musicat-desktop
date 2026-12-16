@@ -12,13 +12,14 @@ use ui::WindowDrag as _;
 use ui::{
     ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Popup, RailScroll, Spin,
 };
+use ui::{Region, Regioned as _};
 
 use crate::chrome::SidebarRight;
 use crate::chrome::downloads::DownloadsButton;
 use crate::chrome::panels;
 use crate::shared::confirm::Confirm;
 use i18n::t;
-use input::Refresh;
+use input::{Refresh, WORKSPACE_CONTEXT};
 use router::{Destination, Navigation, navigate, open_settings};
 use state::{AppSettings, Item, Musicat, Slot};
 
@@ -162,6 +163,7 @@ impl TitleBar {
     fn refresh(&self, slot: Slot, turn: f32, cx: &App) -> AnyElement {
         let id = SharedString::from(format!("{}-refresh", slot.id()));
         panels::face(Item::Refresh, slot, slot.variant(), id, cx)
+            .reachable()
             .turned(turn)
             .disabled(!self.navigation.read(cx).current().refreshes())
             .on_click(|_, window, cx| window.dispatch_action(Box::new(Refresh), cx))
@@ -190,7 +192,8 @@ impl TitleBar {
             .map(|item| {
                 let element = match item {
                     Item::Refresh => Some(self.refresh(slot, turn, cx)),
-                    item => panels::control(item, slot, slot.variant(), window, cx),
+                    item => panels::control(item, slot, slot.variant(), window, cx)
+                        .map(IntoElement::into_any_element),
                 };
                 (item, element)
             })
@@ -267,6 +270,7 @@ impl TitleBar {
                         false => "icons/panel-right-open.svg",
                     })
                     .tooltip("nav-sidebar-right")
+                    .reachable()
                     .reveals(open)
                     .on_click(
                         cx.listener(|_, _, _, cx| cx.emit(TitleBarEvent::ToggleSidebarRight)),
@@ -340,6 +344,7 @@ impl TitleBar {
                     .small()
                     .icon(icon)
                     .tooltip("nav-sidebar")
+                    .reachable()
                     .reveals(self.options.sidebar_open)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TitleBarEvent::ToggleSidebar))),
             )
@@ -391,6 +396,10 @@ impl Render for TitleBar {
         div()
             .id("title-bar")
             .role(Role::Banner)
+            .aria_label(t!("region-title-bar"))
+            // The bar's controls answer the window's shortcuts as the page's do, so Space still
+            // plays and pauses with the keyboard on one of them.
+            .when(navigation, |this| this.key_context(WORKSPACE_CONTEXT))
             .flex()
             .items_center()
             .w_full()
@@ -425,6 +434,7 @@ impl Render for TitleBar {
             )
             .child(
                 div()
+                    .region(Region::TitleBar)
                     .flex()
                     .flex_none()
                     .min_w_0()
@@ -473,6 +483,7 @@ impl Render for TitleBar {
                             .when(navigation, |this| {
                                 this.child(
                                     div()
+                                        .region(Region::TitleBar)
                                         .flex_none()
                                         .occlude()
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -481,12 +492,18 @@ impl Render for TitleBar {
                                         .child(self.downloads.clone()),
                                 )
                             })
+                            // The page's own controls stand in the bar, and the keyboard reaches
+                            // them with the page, ahead of what the page shows.
                             .map(|this| match (navigation, content) {
-                                (true, Some(content)) => {
-                                    this.child(content).child(Self::segment_rule(cx))
-                                }
+                                (true, Some(content)) => this
+                                    .child(
+                                        div().region(Region::Page).flex().min_w_0().child(content),
+                                    )
+                                    .child(Self::segment_rule(cx)),
                                 (_, content) => this.when_some(content, |row, tools| {
-                                    row.child(div().flex().flex_none().child(tools))
+                                    row.child(
+                                        div().region(Region::Page).flex().flex_none().child(tools),
+                                    )
                                 }),
                             })
                             .map(|this| match navigation || sidebar_right.is_some() {
@@ -505,6 +522,7 @@ impl Render for TitleBar {
                     .when(navigation || sidebar_right.is_some(), |this| {
                         this.child(
                             div()
+                                .region(Region::TitleBar)
                                 .flex()
                                 .flex_none()
                                 .items_center()
