@@ -267,24 +267,38 @@ impl RenderOnce for ImportReview {
             window,
             cx,
         );
-        // the notice's buttons, and whether they held the focus last frame, so a dismissed
-        // notice leaves the focus on the section rather than nowhere
+        // the notice's buttons, and whether the keyboard is theirs, so a notice that goes leaves
+        // the focus on the section, or on the page's exit once the section goes with it, rather
+        // than nowhere. A press of Continue or Dismiss makes it theirs until the focus reaches
+        // the section's heading or rows or the exit, since a button pressed turns disabled and
+        // lets go of the focus while it waits, to no control or to one no longer drawn.
         let notice_focus = window
             .use_keyed_state(named("notice-focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let notice_held = window.use_keyed_state(named("notice-held"), cx, |_, _| false);
-        let notice_left = *notice_held.read(cx) && stopped.is_none();
-        let holds = stopped.is_some() && notice_focus.contains_focused(window, cx);
-        notice_held.update(cx, |held, _| *held = holds);
-        // with nothing to say the section draws nothing, once it has handed the focus on
-        if entries.is_empty() && unavailable == 0 && repeats == 0 && stopped.is_none() {
-            return div().into_any_element();
-        }
         let heading_focus = window
             .use_keyed_state(named("heading-focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
+        let owner = window.use_keyed_state(named("notice-owner"), cx, |_, _| false);
+        let elsewhere = heading_focus.contains_focused(window, cx)
+            || rows_held.iter().any(|row| row.contains_focused(window, cx))
+            || exit.as_ref().is_some_and(|exit| exit.is_focused(window));
+        let owned = *owner.read(cx) && !elsewhere;
+        let notice_left = owned && stopped.is_none();
+        let holds = stopped.is_some() && (owned || notice_focus.contains_focused(window, cx));
+        owner.update(cx, |owned, _| *owned = holds);
+        let stopped = stopped.map(|notice| {
+            let owner = owner.clone();
+            notice.on_press(move |_, cx| owner.update(cx, |owned, _| *owned = true))
+        });
+        // with nothing to say the section draws nothing, once it has handed the focus on
+        if entries.is_empty() && unavailable == 0 && repeats == 0 && stopped.is_none() {
+            if let Some(exit) = exit.filter(|_| notice_left) {
+                window.on_next_frame(move |window, cx| window.focus(&exit, cx));
+            }
+            return div().into_any_element();
+        }
         if notice_left {
             let heading_focus = heading_focus.clone();
             window.on_next_frame(move |window, cx| window.focus(&heading_focus, cx));

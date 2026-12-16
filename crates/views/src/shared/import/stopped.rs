@@ -32,6 +32,7 @@ pub struct StoppedNotice {
     continuing: bool,
     on_continue: Option<Press>,
     on_dismiss: Option<Press>,
+    on_press: Option<Press>,
 }
 
 impl StoppedNotice {
@@ -43,7 +44,15 @@ impl StoppedNotice {
             continuing: false,
             on_continue: None,
             on_dismiss: None,
+            on_press: None,
         }
+    }
+
+    /// Called before Continue import's or the dismiss button's own handler, for the section
+    /// placing the notice to know the keyboard was on it as it goes.
+    pub(super) fn on_press(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_press = Some(Rc::new(handler));
+        self
     }
 
     /// Holds Continue import still, reading Continuing…, while the import is being carried on.
@@ -80,6 +89,7 @@ impl RenderOnce for StoppedNotice {
             continuing,
             on_continue,
             on_dismiss,
+            on_press,
         } = self;
         let theme = *cx.theme();
         let overrides = std::mem::take(base.style());
@@ -132,7 +142,15 @@ impl RenderOnce for StoppedNotice {
                             false => t!("import-stopped-continue"),
                         })
                         .disabled(continuing)
-                        .on_click(move |_, window, cx| resume(window, cx)),
+                        .on_click({
+                            let on_press = on_press.clone();
+                            move |_, window, cx| {
+                                if let Some(pressed) = &on_press {
+                                    pressed(window, cx);
+                                }
+                                resume(window, cx)
+                            }
+                        }),
                 )
             })
             .when_some(on_dismiss, |this, dismiss| {
@@ -146,7 +164,12 @@ impl RenderOnce for StoppedNotice {
                         .tooltip("common-dismiss")
                         .name(t!("import-stopped-dismiss-named"))
                         .disabled(continuing)
-                        .on_click(move |_, window, cx| dismiss(window, cx)),
+                        .on_click(move |_, window, cx| {
+                            if let Some(pressed) = &on_press {
+                                pressed(window, cx);
+                            }
+                            dismiss(window, cx)
+                        }),
                 )
             });
         notice.style().refine(&overrides);
