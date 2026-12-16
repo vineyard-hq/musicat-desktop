@@ -54,6 +54,7 @@ use ui::{
     AnnouncedArea, Announcement, Button, Card, Checkbox, DraggedPin, Expands as _, Field, Form,
     Glowing as _, Hint, InSet as _, Input, Label, OptionCard, OtpInput, Pin, PinKind,
     Pinnable as _, Radio, RangeScrubber, RangeState, Scrubber, ScrubberState, Spot, Theme, Toast,
+    ToastFocus,
 };
 
 /// Formats what the frame builder would put in the tree for `element`.
@@ -371,6 +372,31 @@ async fn toast_is_a_status_that_does_not_repeat_its_announcement(cx: &mut TestAp
             "{card} the card is no plain status, or repeats what its announcement says: {lines:?}"
         );
     }
+}
+
+#[gpui::test]
+async fn toast_whose_buttons_hold_focus_handles_reads_the_same(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let card = |focus: Option<&ToastFocus>| {
+            Toast::new("imported", "Playlist imported")
+                .when_some(focus, Toast::focus)
+                .cancel("Open playlist", |_, _, _| {})
+                .action("Review 2 songs", |_, _, _| {})
+        };
+        let focus = ToastFocus::new(cx);
+        let plain = card(None).render(window, cx).into_element();
+        let held = card(Some(&focus)).render(window, cx).into_element();
+        format!(
+            "{}\n{}",
+            snapshot("toast", &plain),
+            snapshot("toast", &held)
+        )
+    });
+    let lines = each_snapshot(&lines, "toast-focus");
+    // the stack gives the buttons handles only to see where keyboard focus is, which changes
+    // nothing a screen reader is told
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0], lines[1], "{lines:?}");
 }
 
 #[gpui::test]

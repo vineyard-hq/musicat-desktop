@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, HighlightStyle, Hsla, InteractiveText,
-    Interactivity, Pixels, SharedString, Stateful, StyleRefinement, StyledText, UnderlineStyle,
-    Window, div, px, svg,
+    AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, FontWeight, HighlightStyle, Hsla,
+    InteractiveText, Interactivity, Pixels, SharedString, Stateful, StyleRefinement, StyledText,
+    UnderlineStyle, Window, div, px, svg,
 };
 
 use crate::announcement::Announcement;
@@ -46,6 +46,34 @@ struct Stacking {
     under: bool,
 }
 
+/// The focus handles of one toast's buttons, kept by whatever keeps the toast across frames so
+/// it can tell when keyboard focus is on one of them, as the toast stack does to stop the toast's
+/// clock. Each toast on screen needs its own.
+#[derive(Clone)]
+pub struct ToastFocus {
+    action: FocusHandle,
+    cancel: FocusHandle,
+    dismiss: FocusHandle,
+}
+
+impl ToastFocus {
+    pub fn new(cx: &App) -> Self {
+        let stop = || cx.focus_handle().tab_stop(true);
+        Self {
+            action: stop(),
+            cancel: stop(),
+            dismiss: stop(),
+        }
+    }
+
+    /// Whether keyboard focus is on one of the toast's buttons.
+    pub fn holds(&self, window: &Window) -> bool {
+        [&self.action, &self.cancel, &self.dismiss]
+            .into_iter()
+            .any(|handle| handle.is_focused(window))
+    }
+}
+
 /// One toast card: an optional icon, a message with an optional muted line under it, up to two
 /// buttons and a close button. The card fills the width it is given, and a caller that sets its
 /// height clips the contents, which is how the toast stack piles cards behind the front one. The
@@ -74,6 +102,7 @@ pub struct Toast {
     measure: Option<Measure>,
     inert: bool,
     urgent: bool,
+    focus: Option<ToastFocus>,
 }
 
 impl Toast {
@@ -102,6 +131,7 @@ impl Toast {
             measure: None,
             inert: false,
             urgent: false,
+            focus: None,
         }
     }
 
@@ -196,6 +226,13 @@ impl Toast {
         self
     }
 
+    /// Gives the buttons the handles in `focus`, so the caller can tell when keyboard focus is
+    /// on one of them.
+    pub fn focus(mut self, focus: &ToastFocus) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
     /// How much of the contents show, from 0 to 1, while the card itself stays. A card stacked
     /// behind another hides its contents.
     pub fn contents(mut self, shown: f32) -> Self {
@@ -262,6 +299,7 @@ impl RenderOnce for Toast {
             measure,
             inert,
             urgent,
+            focus,
         } = self;
 
         let theme = *cx.theme();
@@ -380,6 +418,7 @@ impl RenderOnce for Toast {
                 .gap_1p5()
                 .children(cancel.map(|(label, press)| {
                     Button::new((id.clone(), "cancel"))
+                        .when_some(focus.as_ref(), |button, focus| button.focus(&focus.cancel))
                         .map(|button| match cancel_outlined {
                             true => button.outline(),
                             false => button.ghost(),
@@ -391,6 +430,7 @@ impl RenderOnce for Toast {
                 }))
                 .children(action.map(|(label, press)| {
                     Button::new((id.clone(), "action"))
+                        .when_some(focus.as_ref(), |button, focus| button.focus(&focus.action))
                         .outline()
                         .small()
                         .label(label)
@@ -441,6 +481,7 @@ impl RenderOnce for Toast {
             })
             .children(dismiss.map(|dismiss| {
                 Button::new((id.clone(), "dismiss"))
+                    .when_some(focus.as_ref(), |button, focus| button.focus(&focus.dismiss))
                     .ghost()
                     .small()
                     .icon("icons/x.svg")

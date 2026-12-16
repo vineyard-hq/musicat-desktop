@@ -12,7 +12,7 @@ use gpui::{
 };
 use router::{Destination, SettingsPage, navigate};
 use state::{Outcome, Target, ToastAction, Toasts};
-use ui::{ActiveTheme as _, Springs, Sprung, Toast};
+use ui::{ActiveTheme as _, Springs, Sprung, Toast, ToastFocus};
 
 /// The toast width in multiples of the font size.
 const WIDTH: f32 = 26.;
@@ -92,12 +92,18 @@ pub struct ToastStack {
     slots: Vec<Slot>,
     measured: Rc<RefCell<HashMap<usize, Pixels>>>,
     hovered: bool,
+    /// Whether keyboard focus is on a button of a toast still shown, which stops the clocks as
+    /// the pointer over the stack does.
+    focused: bool,
     swipe: Option<Swipe>,
 }
 
 /// One toast on screen, kept after the toast is dismissed for as long as it takes to fade out.
 struct Slot {
     toast: state::Toast,
+    /// The focus handles of the toast's buttons, which tell the stack when keyboard focus is on
+    /// one of them.
+    focus: ToastFocus,
     height: Option<Pixels>,
     index: usize,
     /// Whether the toast is fully shown and so takes presses. A toast piled behind the front one
@@ -234,6 +240,7 @@ impl ToastStack {
             slots: Vec::new(),
             measured: Rc::new(RefCell::new(HashMap::new())),
             hovered: false,
+            focused: false,
             swipe: None,
         }
     }
@@ -268,11 +275,24 @@ impl ToastStack {
         self.hold(cx);
     }
 
-    /// Stops the clocks while the stack is spread out and starts them again once it piles up.
+    /// Follows keyboard focus onto and off the buttons of the toasts still shown, read every
+    /// frame since moving focus redraws the window.
+    fn follow_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let focused = self
+            .slots
+            .iter()
+            .any(|slot| !slot.leaving && slot.focus.holds(window));
+        if self.focused != focused {
+            self.focused = focused;
+            self.hold(cx);
+        }
+    }
+
+    /// Stops the clocks while the stack is spread out or keyboard focus is on one of its
+    /// buttons, and starts them again once neither is so.
     fn hold(&mut self, cx: &mut Context<Self>) {
-        let expanded = self.expanded();
-        self.toasts
-            .update(cx, |toasts, cx| toasts.pause(expanded, cx));
+        let held = self.expanded() || self.focused;
+        self.toasts.update(cx, |toasts, cx| toasts.pause(held, cx));
         cx.notify();
     }
 
@@ -390,7 +410,7 @@ impl ToastStack {
         for toast in shown {
             match self.slots.iter_mut().find(|slot| slot.toast.id == toast.id) {
                 Some(slot) => slot.toast = toast,
-                None => self.slots.push(Slot::new(toast)),
+                None => self.slots.push(Slot::new(toast, cx)),
             }
         }
         // the toast shown or settled last is in front
@@ -526,6 +546,7 @@ impl ToastStack {
         let theme = *cx.theme();
 
         let card = Toast::new(("toast", id), message)
+            .focus(&slot.focus)
             .when(leads_on, Toast::outlined_cancel)
             .absolute()
             .left_0()
@@ -692,14 +713,16 @@ impl Render for ToastStack {
         let theme = *cx.theme();
         self.sync(cx);
         if self.slots.is_empty() {
-            if self.hovered || self.swipe.is_some() {
+            if self.hovered || self.focused || self.swipe.is_some() {
                 self.hovered = false;
+                self.focused = false;
                 self.swipe = None;
                 self.hold(cx);
             }
             self.stand = None;
             return div();
         }
+        self.follow_focus(window, cx);
         let footing = self.footing(cx);
         let viewport = window.viewport_size().width;
         let (left, width) = footing.span.unwrap_or((Pixels::ZERO, viewport));
@@ -792,9 +815,10 @@ impl Render for ToastStack {
 }
 
 impl Slot {
-    fn new(toast: state::Toast) -> Self {
+    fn new(toast: state::Toast, cx: &App) -> Self {
         Self {
             toast,
+            focus: ToastFocus::new(cx),
             height: None,
             index: 0,
             active: false,

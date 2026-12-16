@@ -439,8 +439,7 @@ fn show_reconcile_failed(
                 })
                 .detach();
             })
-            .device_retry()
-            .lasting(),
+            .device_retry(),
         cx,
     );
 }
