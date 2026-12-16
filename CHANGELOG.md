@@ -171,6 +171,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Screen readers hear the names of playlists, albums and artists in the library's lists.
 - Screen readers say how many items a list, grid, rail or set of choices holds, across the sidebar, the queue, Home, artist, folder, profile, release and settings pages.
 - Screen readers no longer give table cells, column headers, buttons on tiles or a menu's search field a count meant for the list around them.
+- Screen readers name each song table after its playlist, album or section.
 - After Accept or Skip in an import review, the next song's buttons stay in view above the player bar, also when songs are added to the list above.
 - Screen readers no longer announce an import's progress again when you switch the library between Grid and List or open the playlist.
 - After you choose a playlist file with the mouse in New playlist, the keyboard stays in the dialog on Choose file.

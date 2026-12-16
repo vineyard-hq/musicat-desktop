@@ -1112,6 +1112,14 @@ impl Render for DetailView {
             cx.defer(move |cx| detail.update(cx, |detail, cx| detail.reload_released_album(cx)));
         }
         let countdown = countdown.map(|left| countdown::pill("album-release-countdown", left, cx));
+        // The table is named after the playlist or album it lists, "Songs" until that loads.
+        let listed = self
+            .detail
+            .read(cx)
+            .header()
+            .map(|header| SharedString::from(header.title.clone()))
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| t!("table-songs"));
         let review = self
             .review_playlist(cx)
             .filter(|id| PlaylistReview::shown(id, cx));
@@ -1125,7 +1133,7 @@ impl Render for DetailView {
             .child(div().when_some(countdown, |this, pill| {
                 this.flex().px(inset).pb_6().child(pill)
             }))
-            .table(&self.table);
+            .table(&self.table, listed);
         // the section follows the table
         let review_place = page.next_place();
         if let Some(id) = &review {

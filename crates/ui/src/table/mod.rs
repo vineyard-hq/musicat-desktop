@@ -1202,6 +1202,8 @@ pub struct TableState<S: TableSource> {
     corners: Corners<Pixels>,
     /// The corners the head rounds while it sits against the top of the viewport.
     stuck: Corners<Pixels>,
+    /// What a screen reader calls the table, given by the page that places it.
+    name: Option<SharedString>,
     focus: FocusHandle,
     scroll: Option<ScrollHandle>,
     /// The scrolling region the table sits in, which a page key glides instead of cutting to.
@@ -1369,6 +1371,7 @@ impl<S: TableSource> TableState<S> {
             viewport: Viewport::default(),
             corners: Corners::default(),
             stuck: Corners::default(),
+            name: None,
             focus: cx.focus_handle(),
             scroll: None,
             bar: None,
@@ -3167,6 +3170,7 @@ impl<S: TableSource> Render for TableState<S> {
             // The table has to be a node for the row the arrow keys reached to claim focus.
             .id("table")
             .role(gpui::accesskit::Role::Table)
+            .aria_label(self.name.clone().unwrap_or_else(|| t!("table-songs")))
             .aria_row_count(self.delegate.row_count())
             .set_size(self.delegate.row_count())
             .aria_column_count(self.delegate.columns.len())
@@ -3272,9 +3276,17 @@ pub struct Table<S: TableSource> {
     base: Div,
     state: Entity<TableState<S>>,
     stuck: Corners<Pixels>,
+    name: Option<SharedString>,
 }
 
 impl<S: TableSource> Table<S> {
+    /// Names the table for screen readers after the playlist, album or section it lists. A
+    /// table left unnamed is called "Songs".
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
     /// Rounds the head's top corners while it is stuck to the top of the viewport, for a
     /// table that fills a page whose own top corners are rounded.
     pub fn stuck_corners(mut self, corners: Corners<Pixels>) -> Self {
@@ -3299,9 +3311,11 @@ impl<S: TableSource> RenderOnce for Table<S> {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let corners = radii(self.base.style(), window.rem_size());
         let stuck = self.stuck;
+        let name = self.name.take();
         self.state.update(cx, |state, _| {
             state.corners = corners;
             state.stuck = stuck;
+            state.name = name;
         });
 
         self.base.child(self.state)
@@ -3313,6 +3327,7 @@ pub fn table<S: TableSource>(state: &Entity<TableState<S>>) -> Table<S> {
         base: div(),
         state: state.clone(),
         stuck: Corners::default(),
+        name: None,
     }
 }
 

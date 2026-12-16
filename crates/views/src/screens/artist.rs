@@ -913,6 +913,7 @@ impl ArtistView {
             .gap_2()
             .child(
                 table(&self.table)
+                    .name(t!("artist-popular"))
                     .rounded(theme.radius)
                     .border_1()
                     .border_color(theme.border),
