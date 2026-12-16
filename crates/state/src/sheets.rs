@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use music::lyrics_wire::{Request, Revision};
+use music::lyrics_wire::{Candidate, Request, Revision};
 use music::{Lyrics as Sheet, LyricsHit, TrackId};
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +68,14 @@ struct Held {
     duration: Option<Duration>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     writers: Vec<String>,
+    /// The exact server reply this sheet arrived in. Rows saved before it was kept have none,
+    /// and a damaged one costs only itself, never the sheet.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "candidate"
+    )]
+    candidate: Option<Candidate>,
 }
 
 /// A sheet kept for a downloaded track, bound to the exact request it answers. `version` comes
@@ -467,6 +475,7 @@ impl Held {
             album: hit.album.clone(),
             duration: hit.duration,
             writers: hit.writers.clone(),
+            candidate: hit.candidate,
         }
     }
 
@@ -482,6 +491,10 @@ impl Held {
             album: self.album,
             duration: self.duration,
             writers: self.writers,
+            // Only a source the server can answer for ever had a server reply.
+            candidate: self
+                .candidate
+                .filter(|_| music::lyrics_wire::source(source).is_some()),
         })
     }
 }
@@ -501,7 +514,7 @@ fn stored(kept: Kept, known: &[&'static str]) -> Stored {
         .iter()
         .filter_map(|source| known.iter().copied().find(|name| name == source))
         .collect();
-    let hits = kept
+    let mut hits: Vec<_> = kept
         .hits
         .into_iter()
         .filter_map(|held| held.hit(known))
@@ -515,6 +528,22 @@ fn stored(kept: Kept, known: &[&'static str]) -> Stored {
         }
         valid
     });
+    // An older cache or download may still contain the exact source reply. Only a
+    // unique match of the entire original hit can recover its index. A validator can
+    // also belong to a weaker publication than the sheet we decided to keep.
+    if hits.iter().any(|hit| hit.candidate.is_none())
+        && let Some(served) = revision.as_ref().and_then(Revision::hits)
+        && hits.len().saturating_mul(served.len()) <= 4096
+    {
+        for held in hits.iter_mut().filter(|hit| hit.candidate.is_none()) {
+            let mut matches = served.iter().filter(|hit| *hit == held);
+            if let Some(hit) = matches.next()
+                && matches.next().is_none()
+            {
+                held.candidate = hit.candidate;
+            }
+        }
+    }
     Stored {
         backfill: Backfill::default(),
         hits,
@@ -529,6 +558,14 @@ fn stored(kept: Kept, known: &[&'static str]) -> Stored {
         changed: kept.changed,
         revision,
     }
+}
+
+/// A kept candidate, or none when the stored value is missing, null or malformed.
+fn candidate<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Candidate>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 fn u64_is_zero(value: &u64) -> bool {
@@ -946,5 +983,81 @@ mod tests {
         assert_eq!(kept.hits, [sheet()]);
         assert!(!kept.answered.contains(&music::lyrics_wire::ONLINE));
         assert!(Sheets::offline(&value, &at(185), KNOWN).is_none());
+    }
+
+    /// A candidate survives storage. Legacy copies can recover it from an exact reply.
+    #[test]
+    fn a_candidate_is_kept_with_its_sheet_and_older_rows_still_read() {
+        let revision = revision(&sheet());
+        let bound = revision.hits().unwrap().remove(0);
+        let candidate = bound.candidate.expect("a served sheet is bound");
+        let candidate_of = |hits: &[LyricsHit]| hits[0].candidate;
+
+        let value = saved(Some(revision.clone()));
+        assert!(
+            !value.contains("candidate"),
+            "an unbound sheet writes nothing"
+        );
+        let row = serde_json::to_string(
+            &unsaved("k", std::slice::from_ref(&bound), Some(revision.clone())).kept,
+        )
+        .unwrap();
+        let cached = read(&row, KNOWN).unwrap();
+        assert_eq!(cached.hits, [sheet()]);
+        assert_eq!(candidate_of(&cached.hits), Some(candidate));
+
+        let download = unsaved("k", std::slice::from_ref(&bound), Some(revision))
+            .offline(request())
+            .unwrap();
+        let offline = Sheets::offline(&download, &request(), KNOWN).unwrap();
+        assert_eq!(candidate_of(&offline.hits), Some(candidate));
+
+        // Bind legacy rows and downloads only to the exact sheet.
+        let mut older: serde_json::Value = serde_json::from_str(&row).unwrap();
+        older["hits"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("candidate");
+        let older = read(&older.to_string(), KNOWN).unwrap();
+        assert_eq!(older.hits, [sheet()]);
+        assert_eq!(candidate_of(&older.hits), Some(candidate));
+        let mut different = sheet();
+        different.writers.clear();
+        let value = saved(Some(self::revision(&different)));
+        assert_eq!(candidate_of(&read(&value, KNOWN).unwrap().hits), None);
+        assert_eq!(candidate_of(&read(&saved(None), KNOWN).unwrap().hits), None);
+        let mut copy: serde_json::Value = serde_json::from_str(&download).unwrap();
+        copy["sheet"]["hits"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("candidate");
+        let copy = Sheets::offline(&copy.to_string(), &request(), KNOWN).unwrap();
+        assert_eq!(candidate_of(&copy.hits), Some(candidate));
+
+        // a damaged candidate is dropped, never the sheet
+        for shape in [
+            serde_json::Value::Null,
+            serde_json::json!("text"),
+            serde_json::json!({"revision": "zz", "index": 0}),
+            serde_json::json!({"revision": "ab".repeat(32), "index": 70_000}),
+            serde_json::json!({"revision": "AB".repeat(32), "index": 0}),
+            serde_json::json!({"revision": "ab".repeat(32), "index": 0, "extra": 1}),
+        ] {
+            let mut damaged: serde_json::Value = serde_json::from_str(&row).unwrap();
+            damaged["hits"][0]["candidate"] = shape;
+            let stored = read(&damaged.to_string(), KNOWN).unwrap();
+            assert_eq!(stored.hits, [sheet()]);
+            assert_eq!(candidate_of(&stored.hits), Some(candidate));
+        }
+
+        // a source no server answers for never had a server reply
+        let local = LyricsHit {
+            source: "Local",
+            ..bound
+        };
+        let row =
+            serde_json::to_string(&unsaved("k", std::slice::from_ref(&local), None).kept).unwrap();
+        let stored = read(&row, &["Local"]).unwrap();
+        assert_eq!(candidate_of(&stored.hits), None);
     }
 }

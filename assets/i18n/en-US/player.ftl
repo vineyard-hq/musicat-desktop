@@ -133,3 +133,35 @@ lyrics-source = Lyrics from { $source }
 lyrics-source-local = Lyrics from the local file
 lyrics-writers = Written by { $writers }
 lyrics-instrumental-break = Instrumental break
+lyrics-tune = Lyrics timing
+lyrics-timing = Timing
+lyrics-timing-earlier = Show lyrics 0.1 seconds earlier
+lyrics-timing-later = Show lyrics 0.1 seconds later
+lyrics-timing-reset = Reset
+lyrics-timing-reset-name = Reset lyrics timing
+lyrics-timing-value = { $direction ->
+    [later] +{ $ms } ms
+    [earlier] −{ $ms } ms
+   *[none] 0 ms
+}
+lyrics-timing-spoken = { $direction ->
+    [later] Lyrics appear { $ms } milliseconds later
+    [earlier] Lyrics appear { $ms } milliseconds earlier
+   *[none] Lyrics appear at their original time
+}
+lyrics-timing-note = Only affects this song, on this computer.
+lyrics-report-open = Report a problem
+lyrics-report-title = Report a problem with these lyrics
+lyrics-report-question = What's wrong?
+lyrics-report-issue-song = They're for a different song
+lyrics-report-issue-words = Some words are wrong
+lyrics-report-issue-timing = The timing is off
+lyrics-report-disclosure = Musicat receives your choice, timing mode, position ({ $position }), adjustment ({ $offset }) and fingerprints of the song, audio and lyrics. No audio or lyrics text is uploaded.
+lyrics-report-send = Send report
+lyrics-report-cancel = Cancel
+lyrics-report-sending = Sending your report…
+lyrics-report-sent = Thanks! Your report was sent.
+lyrics-report-done = Done
+lyrics-report-failed = Your report couldn't be sent. Please try again.
+lyrics-report-retry = Try again
+lyrics-report-audio-unavailable = Musicat couldn't verify this audio version. If the song is still loading, try again in a moment.

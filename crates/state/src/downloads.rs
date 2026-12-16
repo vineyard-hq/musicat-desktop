@@ -5991,7 +5991,10 @@ mod tests {
         );
         assert!(started.elapsed() < LYRICS_WAIT * 4);
         drop(busy);
-        assert_eq!(owner.read().unwrap().as_deref(), Some("copy"));
+        // Other tests also take the global download lock. Check eventual
+        // recovery separately from the timeout we measured above.
+        let recovered = owner.read_within(Duration::from_secs(5)).unwrap();
+        assert_eq!(recovered.as_deref(), Some("copy"));
     }
 
     #[test]

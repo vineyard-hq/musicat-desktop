@@ -106,15 +106,16 @@ impl Revision {
         self.0.recording == other.0.recording && self.0.etag == other.0.etag
     }
 
-    /// Every sheet in the body, unranked and unmatched, in canonical source order, or `None` if
-    /// a line no longer reads. Callers keep only the hits that match their query. It decodes
+    /// Every sheet in the body, unranked and unmatched, in canonical source order, each bound to
+    /// the [`super::Candidate`] of the exact line that carried it, or `None` if a line no longer
+    /// reads. Callers keep only the hits that match their query. It decodes
     /// every sheet, so call it off the UI thread.
     pub fn hits(&self) -> Option<Vec<LyricsHit>> {
         let replies = self.0.body.strip_suffix(DONE_LINE)?;
         let mut hits = Vec::new();
         for line in replies.split_terminator('\n') {
             let event: Event = serde_json::from_str(line).ok()?;
-            hits.extend(event.into_reply().ok()??.1);
+            hits.extend(event.into_received(line.as_bytes()).ok()??.1);
         }
         Some(hits)
     }
@@ -197,7 +198,10 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Lyrics, LyricsLine, LyricsQuery};
+    use crate::{
+        Lyrics, LyricsLane, LyricsLine, LyricsQuery, LyricsWord, RomanizedText, Voice,
+        WritingSystem,
+    };
 
     const HANDLE_A: &str = "0123456789abcdef0123456789abcdef";
     const HANDLE_B: &str = "fedcba9876543210fedcba9876543210";
@@ -453,5 +457,143 @@ mod tests {
         assert!(!shown.contains(&revision.etag()[1..10]));
         assert!(!shown.contains("Synthetic") && !shown.contains("la"));
         assert!(!shown.contains(&hex(&fingerprint())[..10]));
+    }
+
+    /// The synthetic sheet of `test/lyrics-sheet.test.ts` in the API, as Desktop holds it.
+    fn digest_fixture() -> LyricsHit {
+        let at = |secs, nanos| Duration::new(secs, nanos);
+        let word = |start, end, text: &str| LyricsWord {
+            start,
+            end,
+            text: text.to_owned(),
+        };
+        LyricsHit {
+            source: "Kugou",
+            trust: 3,
+            lyrics: Lyrics::Synced {
+                lines: vec![
+                    LyricsLine {
+                        start: at(1, 0),
+                        end: Some(at(3, 500_000_000)),
+                        text: "First synthetic line".to_owned(),
+                        romanized: Some(RomanizedText {
+                            text: "fāsuto".to_owned(),
+                            writing_system: WritingSystem::Other,
+                        }),
+                        words: Some(vec![
+                            word(at(1, 0), at(1, 400_000_000), "First"),
+                            word(at(1, 400_000_000), at(2, 0), "synthetic"),
+                            word(at(2, 0), at(3, 500_000_000), "line"),
+                        ]),
+                        secondary: vec![LyricsLane {
+                            start: at(2, 0),
+                            text: "(echo)".to_owned(),
+                            ..LyricsLane::default()
+                        }],
+                        voice: Voice::Lead,
+                    },
+                    LyricsLine {
+                        start: at(4, 250_000_000),
+                        text: "Counter \"cue\" é".to_owned(),
+                        voice: Voice::Counter,
+                        ..LyricsLine::default()
+                    },
+                ]
+                .into(),
+            },
+            title: "Song".to_owned(),
+            artist: "Artist".to_owned(),
+            writers: vec!["Writer One".to_owned(), "Writer Two".to_owned()],
+            ..LyricsHit::default()
+        }
+    }
+
+    /// The API's normalized sheet tuple, spelled out here until Desktop computes it itself.
+    fn sheet_tuple(hit: &LyricsHit) -> serde_json::Value {
+        use serde_json::{Value, json};
+        let time = |at: Duration| json!([at.as_secs(), at.subsec_nanos()]);
+        let end = |at: Option<Duration>| at.map_or(Value::Null, time);
+        let words = |words: &Option<Vec<LyricsWord>>| {
+            words
+                .iter()
+                .flatten()
+                .map(|word| json!([time(word.start), time(word.end), word.text]))
+                .collect::<Vec<_>>()
+        };
+        let lyrics = match &hit.lyrics {
+            Lyrics::Plain { text, .. } => json!([0, text]),
+            Lyrics::Synced { lines } => json!([
+                1,
+                lines
+                    .iter()
+                    .map(|line| json!([
+                        time(line.start),
+                        end(line.end),
+                        line.text,
+                        u8::from(!line.voice.lead()),
+                        words(&line.words),
+                        line.secondary
+                            .iter()
+                            .map(|lane| json!([
+                                time(lane.start),
+                                end(lane.end),
+                                lane.text,
+                                words(&lane.words)
+                            ]))
+                            .collect::<Vec<_>>(),
+                    ]))
+                    .collect::<Vec<_>>(),
+            ]),
+        };
+        json!([hit.instrumental, hit.writers, lyrics])
+    }
+
+    #[test]
+    fn a_synthetic_sheet_has_the_fixed_cross_language_digest() {
+        let hit = digest_fixture();
+        let wire = serde_json::to_value(Event::reply("Kugou", vec![hit.clone()])).unwrap();
+        assert_eq!(
+            wire["hits"][0],
+            serde_json::json!({
+                "trust": 3,
+                "lyrics": {"Synced": {"lines": [
+                    {
+                        "start": {"secs": 1, "nanos": 0},
+                        "end": {"secs": 3, "nanos": 500_000_000},
+                        "text": "First synthetic line",
+                        "romanized": {"text": "fāsuto", "writing_system": "Other"},
+                        "words": [
+                            {"start": {"secs": 1, "nanos": 0}, "end": {"secs": 1, "nanos": 400_000_000}, "text": "First"},
+                            {"start": {"secs": 1, "nanos": 400_000_000}, "end": {"secs": 2, "nanos": 0}, "text": "synthetic"},
+                            {"start": {"secs": 2, "nanos": 0}, "end": {"secs": 3, "nanos": 500_000_000}, "text": "line"}
+                        ],
+                        "secondary": [{"start": {"secs": 2, "nanos": 0}, "text": "(echo)"}]
+                    },
+                    {"start": {"secs": 4, "nanos": 250_000_000}, "text": "Counter \"cue\" é", "voice": "Counter"}
+                ]}},
+                "instrumental": false,
+                "title": "Song",
+                "artist": "Artist",
+                "album": null,
+                "duration": null,
+                "writers": ["Writer One", "Writer Two"]
+            })
+        );
+        let canonical = serde_json::to_string(&sheet_tuple(&hit)).unwrap();
+        assert_eq!(
+            canonical,
+            concat!(
+                r#"[false,["Writer One","Writer Two"],[1,[[[1,0],[3,500000000],"First synthetic line",0,"#,
+                r#"[[[1,0],[1,400000000],"First"],[[1,400000000],[2,0],"synthetic"],[[2,0],[3,500000000],"line"]],"#,
+                r#"[[[2,0],null,"(echo)",[]]]],[[4,250000000],null,"Counter \"cue\" é",1,[],[]]]]]"#,
+            )
+        );
+        let mut input = Context::new(&SHA256);
+        input.update(b"musicat-lyrics-sheet-v1\0");
+        input.update(canonical.as_bytes());
+        assert_eq!(
+            hex(input.finish().as_ref()),
+            "0d6c68d7e52cfb895fdfc82d9c40acc8d88af68f3c26700c564d7b48e8a41ee3"
+        );
     }
 }

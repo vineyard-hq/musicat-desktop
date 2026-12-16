@@ -152,6 +152,7 @@ mod tests {
             album: None,
             duration: duration.map(Duration::from_secs),
             writers: Vec::new(),
+            candidate: None,
         }
     }
 

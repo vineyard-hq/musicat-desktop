@@ -9,6 +9,8 @@ pub mod connect;
 pub mod cover;
 pub mod credentials;
 pub mod escape;
+mod evidence;
+pub use evidence::{AudioEvidence, EncodedAudio, MOST_ENCODED};
 pub mod features;
 pub mod import;
 mod item_id;
@@ -642,6 +644,21 @@ pub trait LyricsProvider: Send + Sync {
         anyhow::bail!("lyrics source has no background check")
     }
 
+    /// On explicit Send only, give the relay a chance to see a cached candidate again.
+    /// This best-effort read cannot change the chosen sheet or the report.
+    async fn replay_for_report(
+        &self,
+        _prior: &lyrics_wire::Revision,
+        _candidate: lyrics_wire::Candidate,
+    ) {
+    }
+
+    /// Submit one report the listener chose to send. Only the guest lyrics service accepts
+    /// reports. Other sources never receive a request.
+    async fn report(&self, _report: &lyrics_wire::Report) -> Result<()> {
+        anyhow::bail!("lyrics source does not accept reports")
+    }
+
     /// Whether this source alone may be asked about `track`, because the track belongs to a
     /// service that decides itself where its title and artist may go. While any source says
     /// so, no other source is asked about the track and no other source's stored sheet is shown
@@ -1057,6 +1074,14 @@ pub trait Player: Send + Sync {
     }
 
     fn spectrum(&self) -> Option<Spectrum> {
+        None
+    }
+
+    /// What the track heard here right now is, for a lyrics report: `None` unless the sound
+    /// being heard is `track_id` played under `request`, and the engine can name its encoded
+    /// file. It reads no bytes and asks no network; hashing waits for
+    /// [`AudioEvidence::version`].
+    fn audio_evidence(&self, _track_id: &TrackId, _request: PlayRequest) -> Option<AudioEvidence> {
         None
     }
 
@@ -1669,6 +1694,11 @@ pub trait MusicProvider: Send + Sync {
     /// can tell the two apart. A provider without an anonymous sign-in never says yes.
     fn stored_guest(&self) -> bool {
         false
+    }
+    /// A stable, opaque owner for per-song timing when the provider's visible profile
+    /// can describe more than one channel. This never scopes downloads or sign-out.
+    fn stored_timing_owner(&self) -> Option<String> {
+        None
     }
     /// The id of the account whose sign-in is stored, the same id its profile carries once
     /// signed in, read from what is stored with no network, so what is kept per account can be

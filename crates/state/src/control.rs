@@ -1370,6 +1370,7 @@ fn lyrics(playback: &Playback, reply: oneshot::Sender<Reply>, cx: &App) {
         None => playback.live_position(),
     };
     let state = held.state().clone();
+    let at = held.sheet_time(at);
     let enabled = musicat.settings.read(cx).lyrics_enabled();
     let hit = held.current().cloned();
     cx.background_executor()
@@ -1387,7 +1388,7 @@ fn lyrics_snapshot(
     state: &LyricsState,
     enabled: bool,
     hit: Option<&LyricsHit>,
-    at: Duration,
+    at: Option<Duration>,
 ) -> wire::LyricsSnapshot {
     let status = match (enabled, state) {
         (false, _) => LyricsStatus::Disabled,
@@ -1427,7 +1428,7 @@ fn lyrics_snapshot(
             snapshot.bounded(false, lines, None)
         }
         Sheet::Synced { lines } => {
-            let active = lyrics::active(lines, at);
+            let active = at.and_then(|position| lyrics::active(lines, position));
             let lines = lines
                 .iter()
                 .map(|line| wire::LyricsLine {
@@ -1855,7 +1856,7 @@ mod tests {
             &LyricsState::Ready,
             true,
             Some(hit),
-            Duration::from_secs(seconds),
+            Some(Duration::from_secs(seconds)),
         )
     }
 
@@ -1874,12 +1875,13 @@ mod tests {
             (LyricsState::Instrumental, true, LyricsStatus::Instrumental),
             (LyricsState::Ready, false, LyricsStatus::Disabled),
         ] {
-            let snapshot = lyrics_snapshot(&state, enabled, Some(&held), Duration::ZERO);
+            let snapshot = lyrics_snapshot(&state, enabled, Some(&held), Some(Duration::ZERO));
             assert_eq!(snapshot.state, expected);
             assert!(snapshot.lines.is_empty() && snapshot.source.is_none());
             assert!(snapshot.current.is_none() && snapshot.next.is_none());
         }
-        let snapshot = lyrics_snapshot(&LyricsState::Instrumental, true, None, Duration::ZERO);
+        let snapshot =
+            lyrics_snapshot(&LyricsState::Instrumental, true, None, Some(Duration::ZERO));
         assert!(snapshot.instrumental);
     }
 

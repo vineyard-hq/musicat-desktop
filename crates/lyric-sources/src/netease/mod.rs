@@ -265,6 +265,7 @@ fn hit(song: &Song, sheet: &Sheet) -> Option<LyricsHit> {
                 }
                 writers
             }),
+        candidate: None,
     })
 }
 

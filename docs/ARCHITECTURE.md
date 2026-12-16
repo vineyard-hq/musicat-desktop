@@ -43,7 +43,8 @@ Sidebar pins stay on this computer, separate for each account. [Profile edits](.
 last until you quit. Desktop keeps metadata from the retired Musicat catalogue out
 of requests to outside lyrics services.
 
-Desktop sends online lyrics lookups to `POST /lyrics` on the Musicat API, including
+Desktop uses only `api.musicat.studio` for online lyrics. A different sign-in API
+disables online lyrics in Desktop. Lookups use `POST /lyrics` and include
 the title, artist, album, duration and YouTube video ID when available. The private
 [lyrics worker](../crates/lyrics-worker) asks lrc.red, KuGou, NetEase, LRCLIB and
 YouTube Music. During a private trial the worker can also ask QQ Music and Kuwo.
@@ -79,6 +80,27 @@ gives word timing up to 1.3 seconds, including time already spent looking ahead,
 before showing an available fallback. An excellent match appears immediately. Once lyrics
 appear, they stay in place for that play. Later results can improve the cached
 lyrics for the next play.
+
+The timing control moves synchronized lyrics earlier or later in 100 ms steps,
+up to ten seconds either way. A positive adjustment delays the lyrics. Desktop
+saves the adjustment for that song on this device, separately from cached and
+downloaded lyrics. Reset removes the adjustment. The panels and mini player
+apply it to the playback clock, and clicking a line seeks to its adjusted time.
+The original words, timestamps and credits stay intact.
+
+While playing a supported public YouTube track on this device, you can report
+a wrong song, incorrect words or a timing problem. Opening the form records
+the current position, adjustment and displayed lyrics on this device. Only
+**Send report** contacts `api.musicat.studio` for this purpose. For a saved
+sheet Desktop can first request the source reply once by handle, so the service
+can verify the exact candidate. The report includes the issue,
+position, adjustment, timing mode and fingerprints identifying the public song,
+encoded audio and exact lyrics candidate. The song fingerprint can be matched
+to a known video. Desktop sends no audio, lyrics text, account or file path.
+Reports are unavailable for local files, remote playback and sheets whose
+origin Desktop cannot verify. A seek that needs a separate audio download
+also disables reporting for that load. Retrying sends the same report.
+A report never changes the lyrics automatically.
 
 For local music, **Find covers online** lets Desktop search Deezer, iTunes and
 MusicBrainz by song, artist or album for Discord status. It may fetch artwork from

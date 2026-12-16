@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Lyrics, LyricsHit, LyricsQuery, TrackKey};
 
+mod report;
 mod revision;
 
+pub use report::{Candidate, Issue, Report, ShownTiming};
 pub use revision::{HANDLE, Revision, valid_handle};
 
 /// Cache identity of the lookup itself. Each sheet keeps its original source for credits.
@@ -229,9 +231,21 @@ impl Event {
                     album: hit.album,
                     duration: hit.duration,
                     writers: hit.writers,
+                    candidate: None,
                 })
                 .collect(),
         )))
+    }
+
+    /// [`Event::into_reply`] for an event read from `line`, the exact reply line the server
+    /// sent without its closing line feed, with each hit bound to its [`Candidate`] in the
+    /// order the line lists them. Call it on receipt, before anything ranks or reshapes them.
+    pub fn into_received(self, line: &[u8]) -> Result<Option<(&'static str, Vec<LyricsHit>)>> {
+        let Some((source, mut hits)) = self.into_reply()? else {
+            return Ok(None);
+        };
+        Candidate::bind(line, &mut hits);
+        Ok(Some((source, hits)))
     }
 }
 

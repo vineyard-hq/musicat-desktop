@@ -6702,6 +6702,24 @@ impl Playback {
         self.plays
     }
 
+    /// A reload can keep the same lyrics play while changing the encoded media.
+    pub(crate) fn lyrics_request(&self) -> Option<music::PlayRequest> {
+        self.play_request
+    }
+
+    /// Evidence of the recording heard here now, for a lyrics report, taken without reading
+    /// it. Only an account's song heard on this device's own engine under the play request
+    /// taken up last answers; a file, a station, an outside song, a preview, a pending or
+    /// replaced load, a track another device plays and an engine that cannot name its file all
+    /// answer `None`. The position is where the output is, not the shown clock.
+    pub(crate) fn lyrics_audio(&self, cx: &App) -> Option<music::AudioEvidence> {
+        if self.preview.is_some() || self.steered(cx).is_some() {
+            return None;
+        }
+        let id = self.track.as_ref()?.id.as_ref()?;
+        heard_evidence(self.engine.as_deref(), id, self.play_request)
+    }
+
     /// How many seeks the listener asked for since launch.
     pub fn seeks(&self) -> u64 {
         self.seeks.listener
@@ -8731,6 +8749,19 @@ fn check_ordered_start(
     .map_err(Some)
 }
 
+/// Asks `engine`, the account's, for evidence of `id` heard under `request`. A song of any other
+/// lane, or no request taken up, answers `None` before the engine is asked.
+fn heard_evidence(
+    engine: Option<&dyn Player>,
+    id: &TrackId,
+    request: Option<music::PlayRequest>,
+) -> Option<music::AudioEvidence> {
+    if Lane::of(id) != Lane::Account {
+        return None;
+    }
+    engine?.audio_evidence(id, request?)
+}
+
 /// What `Playback::begin` does with a selected track before mutating the queue or steering
 /// another device.
 #[derive(Debug, PartialEq)]
@@ -9046,7 +9077,7 @@ mod tests {
         request_pending_play, resolve_collection_source, seek_target, switched_off,
         unavailable_toast, volume_after,
     };
-    use super::{local_seek, taken_up};
+    use super::{heard_evidence, local_seek, taken_up};
 
     #[test]
     fn incoming_seek_invalidates_previews_without_echoing_to_listeners() {
@@ -10941,5 +10972,60 @@ mod tests {
         );
         assert_eq!(next(&order, Repeat::Off), None);
         assert_eq!(next(&order, Repeat::All).as_deref(), Some("a"));
+    }
+
+    /// Lyrics evidence is asked only of the account's engine, for a song of the account and
+    /// the play request taken up for it, never for a file, a station or a load not yet taken up.
+    #[test]
+    fn lyrics_evidence_asks_the_account_engine_for_the_request_taken_up() {
+        #[derive(Default)]
+        struct Asked(std::sync::Mutex<Vec<(TrackId, music::PlayRequest)>>);
+
+        impl music::Player for Asked {
+            fn load(
+                &self,
+                _: &TrackId,
+                _: Duration,
+                _: bool,
+            ) -> anyhow::Result<music::PlayRequest> {
+                anyhow::bail!("not loaded in this test")
+            }
+            fn load_paused_at(
+                &self,
+                _: &TrackId,
+                _: Duration,
+            ) -> anyhow::Result<music::PlayRequest> {
+                anyhow::bail!("not loaded in this test")
+            }
+            fn preload(&self, _: &TrackId, _: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn play(&self) {}
+            fn pause(&self) {}
+            fn seek(&self, _: Duration) {}
+            fn set_gain(&self, _: f32) {}
+            fn audio_evidence(
+                &self,
+                id: &TrackId,
+                request: music::PlayRequest,
+            ) -> Option<music::AudioEvidence> {
+                self.0.lock().unwrap().push((id.clone(), request));
+                None
+            }
+        }
+
+        let engine = Asked::default();
+        let song = TrackId::Provider("song".to_owned());
+        let taken = music::PlayRequest::fresh();
+        let file = TrackId::Local("song.flac".into());
+        let station = TrackId::Station("radio.example".to_owned());
+        assert!(heard_evidence(Some(&engine), &song, None).is_none());
+        assert!(heard_evidence(Some(&engine), &file, Some(taken)).is_none());
+        assert!(heard_evidence(Some(&engine), &station, Some(taken)).is_none());
+        assert!(heard_evidence(None, &song, Some(taken)).is_none());
+        assert!(engine.0.lock().unwrap().is_empty());
+
+        assert!(heard_evidence(Some(&engine), &song, Some(taken)).is_none());
+        assert_eq!(*engine.0.lock().unwrap(), vec![(song, taken)]);
     }
 }

@@ -1339,6 +1339,7 @@ mod tests {
             },
         };
         let hit = LyricsHit {
+            candidate: None,
             source: "LrcLib",
             trust: 0,
             lyrics: Lyrics::Plain {

@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use music::lyrics_wire::{
     BACKGROUND_HEADER, Background, BackgroundRequest, CHECK_TIME, Event, HANDLE, ONLINE,
-    RESPONSE_LIMIT, Request, Revision, SOURCES, answers, valid_handle,
+    RESPONSE_LIMIT, Report, Request, Revision, SOURCES, answers, valid_handle,
 };
 use music::{LyricsHit, LyricsProvider, LyricsQuery, Streamed, TrackKey};
 use reqwest::header::{
@@ -17,6 +17,8 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use crate::{NAME, SLUG};
 
 type Batch = (&'static str, Vec<LyricsHit>);
+/// The whole budget of one lyrics report, connection included.
+const REPORT_TIME: Duration = Duration::from_secs(10);
 
 /// Keeps a track of the retired Musicat project from every other lyrics source. Musicat decided
 /// which of its uploads could be looked up elsewhere, so such a track is still claimed here
@@ -55,6 +57,11 @@ pub struct OnlineLyrics {
     /// Conditional checks read the exact bytes the tag was computed over, so this client never
     /// decompresses on its own.
     check: reqwest::Result<reqwest::Client>,
+    /// Where voluntary lyrics reports go.
+    reports: String,
+    /// Reports travel on a client of their own, so they never queue behind or share a
+    /// connection with a lookup, and are never retried, redirected or decompressed.
+    report: reqwest::Result<reqwest::Client>,
 }
 
 /// Why a conditional check gave no usable answer.
@@ -82,6 +89,14 @@ impl OnlineLyrics {
             endpoint: format!("{api}/lyrics"),
             http: client().build(),
             check: client().no_gzip().build(),
+            reports: format!("{api}/lyrics/reports"),
+            report: music::tls::preconfigure(reqwest::Client::builder())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(REPORT_TIME)
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .no_gzip()
+                .build(),
         }
     }
 
@@ -222,6 +237,56 @@ impl LyricsProvider for OnlineLyrics {
         ONLINE
     }
 
+    /// A local replay or a 304 left the API no line to pin. Ask once by handle, without
+    /// metadata or a validator. Only the original line digest can support the report.
+    async fn replay_for_report(&self, prior: &Revision, candidate: music::lyrics_wire::Candidate) {
+        let Ok(client) = &self.report else { return };
+        if !prior.valid()
+            || !prior.body().split_terminator('\n').any(|line| {
+                music::lyrics_wire::Candidate::of_line(line.as_bytes(), candidate.index().into())
+                    == Some(candidate)
+            })
+        {
+            return;
+        }
+        if let Ok(response) = client
+            .get(&self.endpoint)
+            .header(HANDLE, prior.handle())
+            .header(BACKGROUND_HEADER, "1")
+            .header(ACCEPT_ENCODING, "identity")
+            .timeout(CHECK_TIME)
+            .send()
+            .await
+            && response.status() == StatusCode::OK
+        {
+            // Drain the bounded reply so all complete lines reach the relay. Never adopt it.
+            let _ = read_body(response).await;
+        }
+    }
+
+    /// Sends one voluntary lyrics report, once. Only a 204 counts as delivered: anything else,
+    /// a redirect included, is a failure the listener may retry by hand with the same report.
+    /// Errors never carry the report, the address or what the server said beyond its status.
+    async fn report(&self, report: &Report) -> Result<()> {
+        let client = self
+            .report
+            .as_ref()
+            .map_err(|_| anyhow::anyhow!("cannot build lyrics report client"))?;
+        let response = client
+            .post(&self.reports)
+            .json(report)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("cannot send lyrics report"))?;
+        let status = response.status();
+        ensure!(
+            status == StatusCode::NO_CONTENT,
+            "lyrics report returned {}",
+            status.as_u16()
+        );
+        Ok(())
+    }
+
     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         self.receive(query, tx, false, false).await?;
@@ -350,14 +415,17 @@ impl Stream {
             // The parser's message can quote the line, and the line can hold lyrics.
             let event = serde_json::from_slice::<Event>(&self.line)
                 .map_err(|_| anyhow::anyhow!("cannot parse lyrics event"))?;
-            self.line.clear();
+            let line = std::mem::take(&mut self.line);
             if let Event::Done { stale } = event {
                 ensure!(self.answered, "no core lyrics source answered");
                 let complete = SOURCES.iter().all(|source| self.seen.contains(source));
                 return Ok(Some(stale && complete));
             }
             // A newer worker may know sources this build cannot credit yet.
-            let Ok(Some((source, hits))) = event.into_reply() else {
+            // Each hit is bound to the exact bytes of its line, carriage return included,
+            // before anything ranks or reshapes it.
+            let exact = line.strip_suffix(b"\n").unwrap_or(&line);
+            let Ok(Some((source, hits))) = event.into_received(exact) else {
                 continue;
             };
             ensure!(self.seen.insert(source), "duplicate lyrics answer");
@@ -568,6 +636,8 @@ mod tests {
 
     mod conditional {
         use std::sync::{Arc, Mutex};
+
+        use music::lyrics_wire::{Candidate, Issue};
 
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
         use tokio::net::TcpListener;
@@ -1256,6 +1326,289 @@ mod tests {
                     .await
                     .is_err()
             );
+        }
+
+        /// A body whose Kugou reply always holds the same sheet and whose LrcLib reply holds
+        /// two sheets titled after `words`, each line ending with `end`.
+        fn paired(words: &'static str, end: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
+            let mut lines = Vec::new();
+            for &source in SOURCES.iter().rev() {
+                let hits = match source {
+                    "Kugou" => vec![sheet("Kugou")],
+                    "LrcLib" => vec![
+                        LyricsHit {
+                            title: format!("{words} one"),
+                            ..sheet("LrcLib")
+                        },
+                        LyricsHit {
+                            title: format!("{words} two"),
+                            ..sheet("LrcLib")
+                        },
+                    ],
+                    _ => vec![],
+                };
+                lines.push(serde_json::to_vec(&Event::reply(source, hits)).unwrap());
+            }
+            let mut out = Vec::new();
+            for exact in &lines {
+                out.extend_from_slice(exact);
+                out.extend_from_slice(end.as_bytes());
+            }
+            out.extend_from_slice(b"{\"type\":\"done\"}");
+            out.extend_from_slice(end.as_bytes());
+            (out, lines)
+        }
+
+        /// Each hit's candidate as `(source, title, candidate)`, in arrival order.
+        fn bound(batches: &[Batch]) -> Vec<(&'static str, String, Option<Candidate>)> {
+            batches
+                .iter()
+                .flat_map(|(source, hits)| {
+                    hits.iter()
+                        .map(|hit| (*source, hit.title.clone(), hit.candidate))
+                })
+                .collect()
+        }
+
+        /// What each hit of `lines`, the exact reply lines without their ends, must carry.
+        fn expected(
+            lines: &[Vec<u8>],
+            words: &str,
+        ) -> Vec<(&'static str, String, Option<Candidate>)> {
+            let at = |source: &str| SOURCES.iter().rev().position(|s| *s == source).unwrap();
+            let kugou = &lines[at("Kugou")];
+            let lrclib = &lines[at("LrcLib")];
+            let mut all = vec![
+                (
+                    "Kugou",
+                    "Synthetic".to_owned(),
+                    Candidate::of_line(kugou, 0),
+                ),
+                (
+                    "LrcLib",
+                    format!("{words} one"),
+                    Candidate::of_line(lrclib, 0),
+                ),
+                (
+                    "LrcLib",
+                    format!("{words} two"),
+                    Candidate::of_line(lrclib, 1),
+                ),
+            ];
+            all.sort_by_key(|(source, ..)| at(source));
+            all
+        }
+
+        /// A versioned answer binds each hit to its exact line and place, and the kept
+        /// revision and its replay after a 304 bind them identically.
+        #[tokio::test]
+        async fn every_server_hit_is_bound_to_its_exact_line_and_place() {
+            let (body, lines) = paired("posted", "\n");
+            let answer = http("200 OK", &[(HANDLE, HANDLE_B)], &body);
+            let (base, _) = serve(move |_| answer.clone()).await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_, kept) = OnlineLyrics::new(&base)
+                .revalidate(&query(), tx, None)
+                .await
+                .unwrap();
+            let received = bound(&drain(&mut rx));
+            assert_eq!(received, expected(&lines, "posted"));
+            assert!(received.iter().all(|(.., candidate)| candidate.is_some()));
+            // the two sheets of one line share its digest but not their place
+            assert_eq!(
+                received[0].2.unwrap().revision(),
+                received[1].2.unwrap().revision()
+            );
+            assert_ne!(received[0].2, received[1].2);
+
+            let kept = kept.unwrap();
+            let mut stored: Vec<_> = kept
+                .hits()
+                .unwrap()
+                .into_iter()
+                .map(|hit| (hit.source, hit.title, hit.candidate))
+                .collect();
+            let mut sorted = received.clone();
+            stored.sort_by(|a, b| a.1.cmp(&b.1));
+            sorted.sort_by(|a, b| a.1.cmp(&b.1));
+            assert_eq!(stored, sorted);
+
+            let tag = kept.etag().to_owned();
+            let (base, _) = serve(move |_| http("304 Not Modified", &[("etag", &tag)], b"")).await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            OnlineLyrics::new(&base)
+                .revalidate(&query(), tx, Some(kept))
+                .await
+                .unwrap();
+            let mut replayed = bound(&drain(&mut rx));
+            replayed.sort_by(|a, b| a.1.cmp(&b.1));
+            assert_eq!(replayed, sorted);
+        }
+
+        /// An early server answered without a handle, possibly with CRLF line ends. Its hits
+        /// are still bound, with the carriage return counted as part of each line.
+        #[tokio::test]
+        async fn an_early_legacy_answer_binds_its_carriage_returns_too() {
+            let (body, lines) = paired("legacy", "\r\n");
+            let answer = http("200 OK", &[], &body);
+            let (base, _) = serve(move |_| answer.clone()).await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_, kept) = OnlineLyrics::new(&base)
+                .revalidate(&query(), tx, None)
+                .await
+                .unwrap();
+            assert!(kept.is_none());
+            let with_cr: Vec<Vec<u8>> = lines
+                .iter()
+                .map(|line| [line.as_slice(), b"\r"].concat())
+                .collect();
+            let received = bound(&drain(&mut rx));
+            assert_eq!(received, expected(&with_cr, "legacy"));
+            assert_ne!(received, expected(&lines, "legacy"));
+        }
+
+        /// A later answer that changed one reply binds that reply's hits anew and leaves the
+        /// unchanged reply's candidate exactly as it was.
+        #[tokio::test]
+        async fn a_changed_later_reply_binds_only_its_own_hits_anew() {
+            let recording = Request::from(&query()).fingerprint();
+            let (old, _) = paired("old", "\n");
+            let prior = Revision::new(recording, HANDLE_A, &old).unwrap();
+            let (new, lines) = paired("corrected", "\n");
+            let next = Revision::new(recording, HANDLE_A, &new).unwrap();
+            let sent = next.clone();
+            let (base, _) =
+                serve(move |_| http("200 OK", &[("etag", sent.etag())], sent.body().as_bytes()))
+                    .await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            OnlineLyrics::new(&base)
+                .revalidate(&query(), tx, Some(prior.clone()))
+                .await
+                .unwrap();
+            let mut received = bound(&drain(&mut rx));
+            let mut want = expected(&lines, "corrected");
+            received.sort_by(|a, b| a.1.cmp(&b.1));
+            want.sort_by(|a, b| a.1.cmp(&b.1));
+            assert_eq!(received, want);
+
+            let before = prior.hits().unwrap();
+            let after = next.hits().unwrap();
+            let kugou = |hits: &[LyricsHit]| {
+                hits.iter()
+                    .find(|hit| hit.source == "Kugou")
+                    .unwrap()
+                    .candidate
+            };
+            assert_eq!(kugou(&before), kugou(&after));
+            let lrclib = |hits: &[LyricsHit]| -> Vec<_> {
+                hits.iter()
+                    .filter(|hit| hit.source == "LrcLib")
+                    .map(|hit| hit.candidate.unwrap())
+                    .collect()
+            };
+            assert_ne!(lrclib(&before)[0].revision(), lrclib(&after)[0].revision());
+            assert_eq!(lrclib(&after)[1].index(), 1);
+        }
+
+        fn report() -> Report {
+            let candidate = Candidate::of_line(b"{\"type\":\"reply\"}", 3).unwrap();
+            Report::new(
+                candidate,
+                [0x5a; 32],
+                [0xc3; 32],
+                Issue::WrongWords,
+                music::lyrics_wire::ShownTiming::Plain,
+                Duration::from_millis(42_000),
+                -300,
+            )
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn only_a_held_line_can_prompt_one_anonymous_report_replay() {
+            let prior = revision(HANDLE_A, Some("held"));
+            let candidate = prior.hits().unwrap().remove(0).candidate.unwrap();
+            let (base, log) = serve(|_| http("404 Not Found", &[], b"")).await;
+            let online = OnlineLyrics::new(&base);
+            online
+                .replay_for_report(&prior, Candidate::of_line(b"foreign", 0).unwrap())
+                .await;
+            assert!(log.lock().unwrap().is_empty());
+            online.replay_for_report(&prior, candidate).await;
+            let log = log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            let get = &log[0];
+            assert_eq!((get.method.as_str(), get.path.as_str()), ("GET", "/lyrics"));
+            assert_eq!(get.header(HANDLE), Some(HANDLE_A));
+            assert_eq!(get.header(BACKGROUND_HEADER), Some("1"));
+            assert!(get.body.is_empty());
+            for absent in ["cookie", "authorization", "if-none-match"] {
+                assert!(get.header(absent).is_none());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_report_is_one_bare_post_and_only_a_204_delivers_it() {
+            let (base, log) = serve(|_| http("204 No Content", &[], b"")).await;
+            OnlineLyrics::new(&base).report(&report()).await.unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            let post = &log[0];
+            assert_eq!(
+                (post.method.as_str(), post.path.as_str()),
+                ("POST", "/lyrics/reports")
+            );
+            assert_eq!(post.body, serde_json::to_vec(&report()).unwrap());
+            assert_eq!(post.header("content-type"), Some("application/json"));
+            for absent in ["cookie", "authorization", BACKGROUND_HEADER, HANDLE] {
+                assert!(post.header(absent).is_none(), "{absent}");
+            }
+        }
+
+        /// Anything but a 204 fails after exactly one request, never following a redirect or
+        /// retrying, and the error names neither the report nor the server.
+        #[tokio::test]
+        async fn a_report_answered_otherwise_fails_once_without_leaking() {
+            let answers = [
+                "200 OK",
+                "202 Accepted",
+                "400 Bad Request",
+                "429 Too Many Requests",
+                "500 Internal Server Error",
+                "503 Service Unavailable",
+            ];
+            for status in answers {
+                let (base, log) = serve(move |_| http(status, &[], b"secret words")).await;
+                let error = OnlineLyrics::new(&base)
+                    .report(&report())
+                    .await
+                    .unwrap_err();
+                let text = format!("{error:#}");
+                for secret in ["5a5a", "c3c3", "127.0.0.1", "secret", "reports"] {
+                    assert!(!text.contains(secret), "{status}: {text}");
+                }
+                assert_eq!(methods(&log), ["POST"], "{status}");
+            }
+            let (base, log) = serve(|seen| match seen.path.as_str() {
+                "/lyrics/reports" => http("307 Temporary Redirect", &[("location", "/moved")], b""),
+                _ => http("204 No Content", &[], b""),
+            })
+            .await;
+            assert!(OnlineLyrics::new(&base).report(&report()).await.is_err());
+            assert_eq!(methods(&log), ["POST"]);
+
+            // nothing listens here, so the send itself fails, quietly
+            let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
+            drop(closed);
+            let text = format!(
+                "{:#}",
+                OnlineLyrics::new(&base)
+                    .report(&report())
+                    .await
+                    .unwrap_err()
+            );
+            assert!(!text.contains("127.0.0.1") && !text.contains("5a5a"));
         }
     }
 }

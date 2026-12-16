@@ -369,6 +369,16 @@ const SHELVED: usize = 4;
 
 /// The `app_state` row of the resumed track's position, newer than the runtime state's own.
 const RESUME_POSITION: &str = "resume_position";
+/// The `app_state` rows of personal lyric delays: this prefix, then the song's opaque key. Each
+/// song has a row of its own beside the runtime state, so a build that rewrites the runtime row
+/// keeps them and a change writes one row.
+const LYRIC_OFFSET: &str = "lyric_offset:";
+/// The first key past every [`LYRIC_OFFSET`] row, since `;` follows `:`.
+const LYRIC_OFFSET_END: &str = "lyric_offset;";
+/// The length of a song's key: a SHA-256 digest in unpadded base64url.
+const LYRIC_OFFSET_KEY: usize = 43;
+/// The largest delay kept either way, in milliseconds.
+const LYRIC_OFFSET_LIMIT: i32 = 10_000;
 const SAVE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const SAVE_RETRIES: usize = 3;
 /// How long the watcher waits for files to go quiet before reading them.
@@ -1175,6 +1185,9 @@ struct StateValues {
     repeat: Repeat,
     radio: bool,
     provider: String,
+    /// YouTube's last authenticated timing scope for offline starts. No account text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    youtube_timing: Option<String>,
     tables: HashMap<String, Layout>,
     sorting: HashMap<String, Option<Sorting>>,
     filters: HashMap<String, HashMap<String, FilterValue>>,
@@ -1220,6 +1233,7 @@ impl Default for StateValues {
             radio: true,
             // a new profile starts at Musicat's welcome
             provider: "musicat".to_owned(),
+            youtube_timing: None,
             tables: HashMap::new(),
             sorting: HashMap::new(),
             filters: HashMap::new(),
@@ -1269,22 +1283,27 @@ struct StateStore {
     staged: Mutex<Staged>,
 }
 
-/// The state waiting to be written: the encoded runtime state, and the position the resumed
-/// track has moved to since it was encoded.
+/// The state waiting to be written: the encoded runtime state, the position the resumed
+/// track has moved to since it was encoded, and the lyric delays changed since the last write.
 #[derive(Default)]
 struct Staged {
     runtime: Option<String>,
     position: Option<f32>,
+    /// The latest delay of each changed song, where zero removes its row.
+    offsets: BTreeMap<String, i32>,
 }
 
 impl Staged {
     fn is_empty(&self) -> bool {
-        self.runtime.is_none() && self.position.is_none()
+        self.runtime.is_none() && self.position.is_none() && self.offsets.is_empty()
     }
 
     /// Puts back what a failed write took, under anything newer staged meanwhile. A newer
-    /// runtime state carries a newer position too.
+    /// runtime state carries a newer position too, and a song staged again keeps its newer delay.
     fn restore(&mut self, failed: Staged) {
+        for (song, ms) in failed.offsets {
+            self.offsets.entry(song).or_insert(ms);
+        }
         if self.runtime.is_some() {
             return;
         }
@@ -1350,19 +1369,57 @@ impl StateStore {
     }
 
     /// Encodes `state` as the next value to write, replacing one no writer has taken yet. It
-    /// carries the position, so a position staged before it is dropped.
+    /// carries the position, so a position staged before it is dropped. Staged lyric delays are
+    /// not part of it and stay.
     fn stage(&self, state: &StateValues) -> Result<()> {
         let encoded = serde_json::to_string(state).context("cannot encode app state")?;
-        *lock(&self.staged) = Staged {
-            runtime: Some(encoded),
-            position: None,
-        };
+        let mut staged = lock(&self.staged);
+        staged.runtime = Some(encoded);
+        staged.position = None;
         Ok(())
     }
 
     /// Stages where the resumed track has moved to, without encoding the rest of the state.
     fn stage_position(&self, position: f32) {
         lock(&self.staged).position = Some(position);
+    }
+
+    /// Stages one song's delay for the next write, over one staged for it before. Zero removes
+    /// its row.
+    fn stage_offset(&self, song: &str, ms: i32) {
+        lock(&self.staged).offsets.insert(song.to_owned(), ms);
+    }
+
+    /// Every song's saved lyric delay. Rows another build left that do not read as a key and a
+    /// nonzero delay within the limit are skipped and left as they are.
+    fn load_offsets(&self) -> Result<HashMap<String, i32>> {
+        self.with(|connection| {
+            let mut statement = connection
+                .prepare("SELECT key, value FROM app_state WHERE key >= ? AND key < ?")
+                .context("cannot read lyric offsets")?;
+            let rows = statement
+                .query_map(params![LYRIC_OFFSET, LYRIC_OFFSET_END], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .context("cannot read lyric offsets")?;
+            let mut offsets = HashMap::new();
+            for row in rows {
+                let (key, value) = row.context("cannot read lyric offsets")?;
+                let Some(song) = key.strip_prefix(LYRIC_OFFSET) else {
+                    continue;
+                };
+                match (
+                    offset_key(song),
+                    value.parse::<i32>().ok().filter(|ms| offset_ms(*ms)),
+                ) {
+                    (true, Some(ms)) => {
+                        offsets.insert(song.to_owned(), ms);
+                    }
+                    _ => log::debug!("settings: skipping an unreadable lyric offset row"),
+                }
+            }
+            Ok(offsets)
+        })
     }
 
     /// Takes the latest staged values while holding the connection and writes them in order.
@@ -1456,6 +1513,11 @@ pub struct AppSettings {
     save_state: Option<Task<()>>,
     /// The debounced write of the resumed track's position alone.
     save_position: Option<Task<()>>,
+    /// Each song's personal lyric delay, read from its own `state.sqlite` row at launch. Changes
+    /// are staged per song, never with the runtime state.
+    lyric_offsets: HashMap<String, i32>,
+    /// The debounced write of changed lyric delays alone.
+    save_offsets: Option<Task<()>>,
     /// Set from a runtime state change until the debounce stages it for writing.
     state_changed: bool,
     watch: Option<Subscription>,
@@ -1546,6 +1608,10 @@ impl AppSettings {
                 StateValues::default()
             }
         };
+        let lyric_offsets = store.load_offsets().unwrap_or_else(|error| {
+            log::warn!("settings: cannot load lyric offsets: {error:#}");
+            HashMap::new()
+        });
         // Lyrics may stay open across moves in the current run, but never reopen on launch.
         if state.sidebar_right_tab == SideTab::Lyrics {
             state.sidebar_right_open = false;
@@ -1566,6 +1632,8 @@ impl AppSettings {
             save: None,
             save_state: None,
             save_position: None,
+            lyric_offsets,
+            save_offsets: None,
             state_changed: false,
             watch: None,
             writable,
@@ -2718,6 +2786,62 @@ impl AppSettings {
         self.save_state_quietly(cx);
     }
 
+    pub(crate) fn youtube_timing(&self) -> Option<&str> {
+        self.state.youtube_timing.as_deref()
+    }
+
+    pub(crate) fn set_youtube_timing(&mut self, owner: Option<String>, cx: &mut Context<Self>) {
+        if self.state.youtube_timing != owner {
+            self.state.youtube_timing = owner;
+            self.save_state_quietly(cx);
+        }
+    }
+
+    /// The listener's lyric delay for `song`, an opaque key, in milliseconds. Zero when unset.
+    pub(crate) fn lyric_offset(&self, song: &str) -> i32 {
+        self.lyric_offsets.get(song).copied().unwrap_or_default()
+    }
+
+    /// Saves the delay for `song` on its own row after a short debounce, clamped to the limit.
+    /// Zero removes it. Other songs and the runtime state are not rewritten.
+    pub(crate) fn set_lyric_offset(&mut self, song: &str, ms: i32, cx: &mut Context<Self>) {
+        if !self.change_lyric_offset(song, ms) {
+            return;
+        }
+        self.save_offsets = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let Ok(store) = this.update(cx, |this, _| this.store.clone()) else {
+                return;
+            };
+            let written = cx
+                .background_executor()
+                .spawn(async move { store.write_staged() })
+                .await;
+            if let Err(error) = written {
+                log::error!("settings: cannot save lyric offsets: {error:#}");
+            }
+        }));
+    }
+
+    /// Applies a delay in memory and stages its row, answering whether anything changed. A key
+    /// that is not a song key is refused, so no other text lands under the prefix.
+    fn change_lyric_offset(&mut self, song: &str, ms: i32) -> bool {
+        if !offset_key(song) {
+            log::warn!("settings: refusing a lyric offset under a malformed key");
+            return false;
+        }
+        let ms = ms.clamp(-LYRIC_OFFSET_LIMIT, LYRIC_OFFSET_LIMIT);
+        if self.lyric_offset(song) == ms {
+            return false;
+        }
+        match ms {
+            0 => self.lyric_offsets.remove(song),
+            ms => self.lyric_offsets.insert(song.to_owned(), ms),
+        };
+        self.store.stage_offset(song, ms);
+        true
+    }
+
     pub fn view_or(&self, table: &str, fallback: Mode) -> Mode {
         self.state.views.get(table).copied().unwrap_or(fallback)
     }
@@ -3485,6 +3609,7 @@ impl AppSettings {
             }
             this.save_state = None;
             this.save_position = None;
+            this.save_offsets = None;
             if this.state_changed {
                 this.stage_state();
             }
@@ -4156,7 +4281,27 @@ fn write_state(connection: &rusqlite::Connection, staged: &Staged) -> rusqlite::
     if let Some(position) = staged.position {
         put(RESUME_POSITION, &position.to_string())?;
     }
+    for (song, ms) in &staged.offsets {
+        let key = format!("{LYRIC_OFFSET}{song}");
+        match ms {
+            0 => transaction.execute("DELETE FROM app_state WHERE key = ?", params![key])?,
+            ms => put(&key, &ms.to_string())?,
+        };
+    }
     transaction.commit()
+}
+
+/// Whether `song` is a lyric offset key: a SHA-256 digest in unpadded base64url.
+fn offset_key(song: &str) -> bool {
+    song.len() == LYRIC_OFFSET_KEY
+        && song
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Whether `ms` is worth a row: a delay within the limit other than none.
+fn offset_ms(ms: i32) -> bool {
+    ms != 0 && (-LYRIC_OFFSET_LIMIT..=LYRIC_OFFSET_LIMIT).contains(&ms)
 }
 
 /// Locks `mutex` even after a panic elsewhere poisoned it, since neither the kept connection nor
@@ -5889,6 +6034,200 @@ server_side_decorations = true
                 .sidebar_tab(),
             SideTab::Queue
         );
+    }
+
+    /// A well-formed lyric offset key made of `c`.
+    fn song(c: char) -> String {
+        c.to_string().repeat(LYRIC_OFFSET_KEY)
+    }
+
+    /// The lyric offset rows in `database`, as stored.
+    fn offset_rows(database: &Database) -> Vec<(String, String)> {
+        let connection = database.open().unwrap();
+        let mut statement = connection
+            .prepare("SELECT key, value FROM app_state WHERE key LIKE 'lyric_offset%' ORDER BY key")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn lyric_offsets_save_reopen_and_reset_one_song_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        let database = Database::at(root.path().join("state.sqlite"));
+        let (a, b) = (song('a'), song('b'));
+
+        let mut settings = AppSettings::load_from(path.clone(), StateStore::new(database.clone()));
+        assert_eq!(settings.lyric_offset(&a), 0);
+        assert!(settings.change_lyric_offset(&a, -200));
+        assert!(settings.change_lyric_offset(&b, 15_000));
+        assert!(!settings.change_lyric_offset(&b, 10_000));
+        assert!(!settings.change_lyric_offset("short", 300));
+        assert!(!settings.change_lyric_offset(&"a!".repeat(22)[..43], 300));
+        settings.store.write_staged().unwrap();
+
+        let mut settings = AppSettings::load_from(path.clone(), StateStore::new(database.clone()));
+        assert_eq!(settings.lyric_offset(&a), -200);
+        assert_eq!(settings.lyric_offset(&b), 10_000);
+        assert!(settings.change_lyric_offset(&a, 0));
+        settings.store.write_staged().unwrap();
+
+        let settings = AppSettings::load_from(path, StateStore::new(database.clone()));
+        assert_eq!(settings.lyric_offset(&a), 0);
+        assert_eq!(settings.lyric_offset(&b), 10_000);
+        assert_eq!(
+            offset_rows(&database),
+            [(format!("{LYRIC_OFFSET}{b}"), "10000".to_owned())]
+        );
+    }
+
+    #[test]
+    fn lyric_offsets_survive_a_runtime_rewrite_and_stay_out_of_it() {
+        let root = tempfile::tempdir().unwrap();
+        let database = Database::at(root.path().join("state.sqlite"));
+        let store = StateStore::new(database.clone());
+        store.stage_offset(&song('a'), 250);
+        store.save(&StateValues::default()).unwrap();
+        let runtime: String = database
+            .open()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM app_state WHERE key = ?",
+                params![RUNTIME],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!runtime.contains("lyric"));
+
+        // an older build replaces the runtime row with what it knows and drops the position
+        let connection = database.open().unwrap();
+        write_state(
+            &connection,
+            &Staged {
+                runtime: Some("{}".to_owned()),
+                ..Staged::default()
+            },
+        )
+        .unwrap();
+        StateStore::new(database.clone())
+            .save(&StateValues::default())
+            .unwrap();
+
+        let offsets = StateStore::new(database).load_offsets().unwrap();
+        assert_eq!(offsets, HashMap::from([(song('a'), 250)]));
+    }
+
+    #[test]
+    fn lyric_offsets_coalesce_per_song_and_ride_along_with_runtime_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let database = Database::at(root.path().join("state.sqlite"));
+        let store = StateStore::new(database.clone());
+        store.stage_offset(&song('a'), 100);
+        store.stage_offset(&song('a'), 200);
+        store.stage_offset(&song('b'), 300);
+        store.stage_offset(&song('b'), 0);
+        store.stage_position(4.0);
+        store.stage(&StateValues::default()).unwrap();
+        {
+            let staged = lock(&store.staged);
+            assert_eq!(
+                staged.offsets,
+                BTreeMap::from([(song('a'), 200), (song('b'), 0)])
+            );
+            assert!(staged.runtime.is_some() && staged.position.is_none());
+        }
+        store.write_staged().unwrap();
+        assert!(lock(&store.staged).is_empty());
+        assert_eq!(
+            offset_rows(&database),
+            [(format!("{LYRIC_OFFSET}{}", song('a')), "200".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_failed_lyric_offset_write_keeps_newer_values_and_writes_nothing() {
+        let mut staged = Staged {
+            offsets: BTreeMap::from([(song('a'), 500)]),
+            ..Staged::default()
+        };
+        staged.restore(Staged {
+            runtime: Some("{}".to_owned()),
+            offsets: BTreeMap::from([(song('a'), 100), (song('b'), 0)]),
+            ..Staged::default()
+        });
+        assert_eq!(
+            staged.offsets,
+            BTreeMap::from([(song('a'), 500), (song('b'), 0)])
+        );
+        assert_eq!(staged.runtime.as_deref(), Some("{}"));
+
+        let root = tempfile::tempdir().unwrap();
+        let database = Database::at(root.path().join("state.sqlite"));
+        let blocked = format!("{LYRIC_OFFSET}{}", song('b'));
+        database
+            .open()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse BEFORE INSERT ON app_state WHEN NEW.key = '{blocked}'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+            ))
+            .unwrap();
+        let store = StateStore::new(database.clone());
+        store.stage_offset(&song('a'), 100);
+        store.stage_offset(&song('b'), 200);
+        assert!(store.write_staged().is_err());
+        assert!(offset_rows(&database).is_empty());
+
+        store.stage_offset(&song('a'), 150);
+        database
+            .open()
+            .unwrap()
+            .execute_batch("DROP TRIGGER refuse;")
+            .unwrap();
+        store.write_staged().unwrap();
+        assert_eq!(
+            StateStore::new(database).load_offsets().unwrap(),
+            HashMap::from([(song('a'), 150), (song('b'), 200)])
+        );
+    }
+
+    #[test]
+    fn unreadable_lyric_offset_rows_are_skipped_and_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let database = Database::at(root.path().join("state.sqlite"));
+        let connection = database.open().unwrap();
+        let rows = [
+            (format!("{LYRIC_OFFSET}{}", song('a')), "-120"),
+            (format!("{LYRIC_OFFSET}{}", song('b')), "0"),
+            (format!("{LYRIC_OFFSET}{}", song('c')), "10001"),
+            (format!("{LYRIC_OFFSET}{}", song('d')), "soon"),
+            (format!("{LYRIC_OFFSET}short"), "100"),
+            (
+                format!("{LYRIC_OFFSET}{}", "a=".repeat(22)[..43].to_owned()),
+                "100",
+            ),
+            (format!("{LYRIC_OFFSET}{}e", song('e')), "100"),
+            ("lyric_offsets".to_owned(), "100"),
+        ];
+        for (key, value) in &rows {
+            connection
+                .execute(
+                    "INSERT INTO app_state (key, value) VALUES (?, ?)",
+                    params![key, value],
+                )
+                .unwrap();
+        }
+
+        let store = StateStore::new(database.clone());
+        assert_eq!(
+            store.load_offsets().unwrap(),
+            HashMap::from([(song('a'), -120)])
+        );
+        assert_eq!(offset_rows(&database).len(), rows.len());
     }
 
     #[test]

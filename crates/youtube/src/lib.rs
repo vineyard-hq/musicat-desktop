@@ -31,6 +31,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
+use base64::Engine as _;
 use music::features::{
     AiMarks, ArtistBios, CollectionRadio, Comments, Downloads, Keeps, ListCards, PlaylistArrival,
     PlaylistCovers, PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio,
@@ -42,6 +43,7 @@ use music::{
     SignInProblem, SignInPrompt, UserProfile, WebSignIn, credentials,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use ytmusic::YtMusic;
 
 pub use client::YouTubeClient;
@@ -70,8 +72,64 @@ enum Saved {
         authuser: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timing_owner: Option<String>,
     },
     Guest,
+}
+
+impl Saved {
+    /// Bind timing to the account picker once. The profile endpoint used on
+    /// restore can return a different byline for the same channel.
+    fn selected(cookies: &str, account: &accounts::Account) -> Self {
+        let identity = &account.identity;
+        let owner = match (&identity.page_id, &identity.profile.email) {
+            (Some(page), _) => owner_key("page", page),
+            (None, Some(handle)) if channel_handle(handle) => owner_key("handle", handle),
+            _ => owner_key("slot", &fastrand::u128(..).to_string()),
+        };
+        Self::Cookies {
+            cookies: cookies.to_owned(),
+            authuser: account.index,
+            page_id: identity.page_id.clone(),
+            timing_owner: Some(owner),
+        }
+    }
+
+    fn timing_owner(self) -> Option<String> {
+        match self {
+            Self::Cookies {
+                page_id,
+                timing_owner,
+                ..
+            } => {
+                // Older sign-ins already retained the channel, when known.
+                timing_owner.or_else(|| page_id.map(|page| owner_key("page", &page)))
+            }
+            Self::Guest => None,
+        }
+    }
+}
+
+/// The picker can supply an ordinary byline or email in the handle field.
+fn channel_handle(value: &str) -> bool {
+    let Some(name) = value.strip_prefix('@') else {
+        return false;
+    };
+    name.chars().any(char::is_alphanumeric)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Domain separation keeps a page id distinct from an identical handle.
+fn owner_key(kind: &str, value: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"musicat-lyrics-owner-v1\0");
+    hash.update(kind);
+    hash.update([0]);
+    hash.update(value);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash.finalize())
 }
 
 /// How long a track waits on a minting page that is already attested. Minting there takes
@@ -309,18 +367,10 @@ impl YouTubeProvider {
         let profile = wire::profile(account.identity.profile.clone());
         credentials::remove(&self.cookies);
         let api = self.cookie_client(&cookies, account.index, page_id.as_deref());
-        self.store_cookies(&cookies, account.index, page_id)?;
+        self.save(&Saved::selected(&cookies, account))
+            .context("cannot store youtube cookies")?;
         log::debug!("youtube: cookie sign-in succeeded");
         Ok(self.authenticated_session(api, profile, &cookies))
-    }
-
-    fn store_cookies(&self, cookies: &str, authuser: usize, page_id: Option<String>) -> Result<()> {
-        self.save(&Saved::Cookies {
-            cookies: cookies.to_owned(),
-            authuser,
-            page_id,
-        })
-        .context("cannot store youtube cookies")
     }
 
     /// The session the stored cookies still hold, or nothing when YouTube refused them. A
@@ -530,6 +580,10 @@ impl MusicProvider for YouTubeProvider {
         matches!(self.saved(), Some(Saved::Guest))
     }
 
+    fn stored_timing_owner(&self) -> Option<String> {
+        self.saved()?.timing_owner()
+    }
+
     fn offline_playback(&self) -> Option<Arc<dyn PlaybackFactory>> {
         self.saved()?;
         Some(playback::offline_factory())
@@ -541,6 +595,7 @@ impl MusicProvider for YouTubeProvider {
                 cookies,
                 authuser,
                 page_id,
+                ..
             }) => {
                 self.restore_cookies(&cookies, authuser, page_id.as_deref())
                     .await
@@ -591,5 +646,52 @@ impl MusicProvider for YouTubeProvider {
             proof: auth::PROOF,
             agent: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_timing_follows_the_selection_across_restarts_and_profile_changes() {
+        let mut account = accounts::Account {
+            index: 0,
+            identity: ytmusic::Identity {
+                profile: ytmusic::Profile {
+                    name: "Same name".into(),
+                    email: Some("same byline".into()),
+                    thumbnails: vec![],
+                },
+                page_id: Some("first".into()),
+            },
+        };
+        let saved = |account: &accounts::Account| Saved::selected("", account);
+        let first = saved(&account).timing_owner().unwrap();
+        account.identity.page_id = Some("second".into());
+        assert_ne!(saved(&account).timing_owner(), Some(first.clone()));
+        account.identity.page_id = Some("first".into());
+        account.identity.profile.email = None;
+        assert_eq!(saved(&account).timing_owner(), Some(first.clone()));
+        let older: Saved = serde_json::from_str(
+            r#"{"kind":"cookies","cookies":"","authuser":0,"page_id":"first"}"#,
+        )
+        .unwrap();
+        assert_eq!(older.timing_owner(), Some(first));
+
+        account.identity.page_id = None;
+        account.identity.profile.email = Some("@channel".into());
+        assert_eq!(
+            saved(&account).timing_owner(),
+            saved(&account).timing_owner()
+        );
+        account.identity.profile.email = Some("same byline".into());
+        let selected = saved(&account);
+        let bytes = serde_json::to_vec(&selected).unwrap();
+        let restored: Saved = serde_json::from_slice(&bytes).unwrap();
+        let owner = selected.timing_owner().unwrap();
+        assert_eq!(restored.timing_owner().as_ref(), Some(&owner));
+        assert_ne!(saved(&account).timing_owner().as_ref(), Some(&owner));
+        assert!(Saved::Guest.timing_owner().is_none());
     }
 }

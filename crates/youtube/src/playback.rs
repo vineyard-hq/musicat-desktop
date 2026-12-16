@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use engine::{self, Fetch, Loudness};
 use music::vault::{Recording, Shelf};
-use music::{Ask, Encoding, Offer, PlaybackFactory, Quality, TrackId};
+use music::{Ask, EncodedAudio, Encoding, Offer, PlaybackFactory, Quality, TrackId};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sound::decode::{self, Decoded, Interrupter, Placed, Placement};
@@ -295,6 +295,19 @@ impl Fetch for YouTube {
 
     fn encoding(&self, loaded: &Loaded) -> Option<Encoding> {
         loaded.encoding
+    }
+
+    /// A seek can read a separate range. Its bytes are not verified against
+    /// the main spool, so withhold evidence for the rest of that load.
+    fn encoded(&self, loaded: &Loaded) -> Option<EncodedAudio> {
+        if loaded
+            .reach
+            .as_ref()
+            .is_some_and(|reach| reach.used_range())
+        {
+            return None;
+        }
+        Some(EncodedAudio::stream(&loaded.stream))
     }
 
     fn gated(&self, error: &anyhow::Error) -> bool {
@@ -946,5 +959,90 @@ mod tests {
             .err()
             .expect("signed out error");
         assert!(err.to_string().contains("signed out"));
+    }
+
+    /// A kept track names its file, which versions the same as the bytes kept, differs from a
+    /// file of the same length with other bytes, and stays unversioned until all of it is in.
+    #[tokio::test]
+    async fn a_track_names_the_encoded_file_it_plays() {
+        let scratch = Scratch::new();
+        let vault = scratch.vault();
+        vault.unlock(&KEY);
+        let shelf = vault.shelf(PROVIDER).within("acct-a");
+        keep(
+            &shelf,
+            "vid1",
+            "best",
+            true,
+            facts_json(None, Some(60_000), "opus", 128, Some("best")),
+            b"encoded-one",
+        )
+        .await;
+        let yt = offline(shelf, true, None);
+        let loaded = yt
+            .load(&TrackId::Provider("vid1".to_owned()), ask(Quality::High))
+            .await
+            .expect("kept track");
+        assert_eq!(read_loaded(&loaded).await, b"encoded-one");
+        let heard = yt
+            .encoded(&loaded)
+            .expect("encoded")
+            .heard_at(Duration::ZERO);
+
+        let same = bare(Stream::pulling(
+            Chunks::new(b"encoded-one"),
+            Some(11),
+            Plain,
+        ));
+        let other = bare(Stream::pulling(
+            Chunks::new(b"encoded-two"),
+            Some(11),
+            Plain,
+        ));
+        same.stream.finished().await;
+        other.stream.finished().await;
+        let version = |loaded: &Loaded| {
+            yt.encoded(loaded)
+                .expect("encoded")
+                .heard_at(Duration::ZERO)
+                .version()
+        };
+        assert!(heard.version().is_some());
+        assert_eq!(heard.version(), version(&same));
+        assert_ne!(version(&same), version(&other));
+
+        // A decoder can splice a range fetched separately. Exercise the choice
+        // of reader synchronously, before the runtime ever polls the download.
+        let mut ranged = same;
+        let reach = Arc::new(
+            Reach::new("test", |_| {
+                (
+                    Address::new("test", reqwest::Client::new(), "http://127.0.0.1:0".into()),
+                    Plain,
+                )
+            })
+            .nearby(0),
+        );
+        ranged.reach = Some(reach.clone());
+        assert!(reach.exact(&ranged.stream, 1, 4, Some).is_some());
+        assert!(yt.encoded(&ranged).is_some());
+        assert!(reach.exact(&ranged.stream, 1, 12, Some).is_some());
+        assert!(yt.encoded(&ranged).is_none());
+        drop(ranged);
+        drop(reach);
+
+        let arriving = Broken {
+            body: Some(Bytes::from_static(b"encoded")),
+            fails: false,
+        };
+        let partial = bare(Stream::pulling(arriving, Some(11), Plain));
+        assert_eq!(version(&partial), None);
+        let failed = Broken {
+            body: Some(Bytes::from_static(b"encoded")),
+            fails: true,
+        };
+        let failed = bare(Stream::pulling(failed, None, Plain));
+        failed.stream.finished().await;
+        assert_eq!(version(&failed), None);
     }
 }

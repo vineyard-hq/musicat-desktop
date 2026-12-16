@@ -122,6 +122,7 @@ impl Maintenance {
         .detach();
         cx.observe(network, |this, network, cx| {
             if network.read(cx).cut_off() {
+                this.close_report(cx);
                 this.preempt(cx);
                 this.retry_missing(false, cx);
             }
@@ -438,7 +439,9 @@ impl Lyrics {
 
 /// Dropping a Tokio handle detaches its request. Abort it as soon as the GPUI task is
 /// cancelled so a foreground lookup never waits for the background deadline.
-async fn wait_for<T>(request: tokio::task::JoinHandle<anyhow::Result<T>>) -> anyhow::Result<T> {
+pub(super) async fn wait_for<T>(
+    request: tokio::task::JoinHandle<anyhow::Result<T>>,
+) -> anyhow::Result<T> {
     let _abort = DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
     join(request).await
 }
