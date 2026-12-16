@@ -18,6 +18,7 @@ mod gate;
 mod genre;
 mod history;
 mod home;
+mod import_said;
 mod imports;
 mod kept_pages;
 mod library;
@@ -76,6 +77,7 @@ pub use folder::FolderShuffle;
 pub use genre::{BrowsePage, GenreDetails, Genres};
 pub use history::{History, HistoryKey, HistoryState};
 pub use home::Home;
+pub use import_said::ImportSaid;
 pub use imports::{
     Arriving as ImportArriving, FileFacts as ImportFile, FileFormat as ImportFileFormat, Found,
     Imports, LIST_EXTENSIONS as IMPORT_LIST_EXTENSIONS, Left as ImportLeft,
