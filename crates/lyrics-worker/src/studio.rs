@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use axum::{Json, extract::State, http::StatusCode};
-use music::lyrics_wire::{Event, Request};
+use music::lyrics_wire::{Event, RESPONSE_LIMIT, Request};
 use music::{Lyrics, LyricsHit, LyricsQuery, LyricsWord};
 use serde_json::{Value, json};
 
@@ -23,18 +23,7 @@ pub async fn check(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        let (request, reply): (Request, Event) =
-            serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let query = request.into_query().map_err(|_| StatusCode::BAD_REQUEST)?;
-        let (_, mut hits) = reply
-            .into_reply()
-            .ok()
-            .flatten()
-            .ok_or(StatusCode::BAD_REQUEST)?;
-        if hits.len() != 1 {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let hit = hits.remove(0);
+        let (query, hit) = decode(&body)?;
         Ok(Json(match validate(&query, &hit) {
             Ok(()) => json!({
                 "grade":format!("{:?}", lyrics::automatic_grade(&query,&hit)),
@@ -45,6 +34,24 @@ pub async fn check(
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+/// Enforce the wire budget even outside the router, then accept exactly one
+/// bounded recording request and one hit from a known online source.
+fn decode(body: &[u8]) -> Result<(LyricsQuery, LyricsHit), StatusCode> {
+    if body.len() > RESPONSE_LIMIT {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let Json((request, reply)) =
+        Json::<(Request, Event)>::from_bytes(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let query = request.into_query().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (_, hits) = reply
+        .into_reply()
+        .ok()
+        .flatten()
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let [hit] = hits.try_into().map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok((query, hit))
 }
 
 /// Return the flattened lane indices where Desktop will hide unreliable word
@@ -152,6 +159,23 @@ fn span(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_bounds_the_body_before_parsing_a_single_candidate() {
+        let query = Request::from(&crate::cache::tests::query());
+        let encode = |n| {
+            let reply = Event::reply("Kugou", vec![LyricsHit::default(); n]);
+            serde_json::to_vec(&(&query, reply)).unwrap()
+        };
+        let mut body = encode(1);
+        body.resize(RESPONSE_LIMIT, b' ');
+        assert!(decode(&body).is_ok());
+        body.push(b' ');
+        assert_eq!(decode(&body).err(), Some(StatusCode::PAYLOAD_TOO_LARGE));
+        for invalid in [encode(0), encode(2), b"[".to_vec()] {
+            assert_eq!(decode(&invalid).err(), Some(StatusCode::BAD_REQUEST));
+        }
+    }
 
     #[test]
     fn one_singers_words_must_fit_their_own_lane() {
