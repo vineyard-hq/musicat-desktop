@@ -5,14 +5,17 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
 
-const LINGER: Duration = Duration::from_secs(4);
-/// How long a toast with Undo stays, long enough to read it and reach the button.
-const UNDO_LINGER: Duration = Duration::from_secs(10);
+/// How long a finished toast stays that has no button and says something went as asked, or only
+/// tells something: long enough to glance at.
+const BRIEF_LINGER: Duration = Duration::from_secs(4);
+/// How long a finished toast stays that has a button, such as Undo, Review or Retry, or says
+/// something went wrong or only partly worked: long enough to read it and reach the button.
+const LONG_LINGER: Duration = Duration::from_secs(10);
 
 type Run = Rc<dyn Fn(&mut App)>;
 
 /// What a toast reports, which picks its icon. `Loading` stays up until it is settled or
-/// dismissed.
+/// dismissed, since the work it reports is still going on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// A plain message with no icon.
@@ -101,14 +104,18 @@ pub struct Toast {
     dismissed: Option<Run>,
     /// Runs when the toast's clock runs out. Closing it from code or by hand runs nothing.
     expired: Option<Run>,
-    /// How long the toast stays while nobody holds it, or `None` to stay until dismissed.
-    linger: Option<Duration>,
+    /// Whether the toast stays until dismissed even once the work it reports is over, which only
+    /// a toast whose button can be reached nowhere else may ask for.
+    lasting: bool,
     /// A separate local cleanup action that stays available across account switches.
     device_retry: bool,
     /// When the clock last started running.
     rest: Instant,
     /// Time the clock already ran before it was last paused.
     spent: Duration,
+    /// Whether the listener holds the toast, by pointing at it or with keyboard focus on one of
+    /// its buttons, which stops its clock alone.
+    held: bool,
     /// Where the toast stands in the stack, the latest shown or settled in front.
     order: usize,
 }
@@ -132,12 +139,10 @@ impl Toast {
             expired: None,
             single_line: false,
             device_retry: false,
-            linger: match outcome {
-                Outcome::Loading => None,
-                _ => Some(LINGER),
-            },
+            lasting: false,
             rest: Instant::now(),
             spent: Duration::ZERO,
+            held: false,
             order: 0,
         }
     }
@@ -260,10 +265,7 @@ impl Toast {
     /// Adds an Undo button. `run` puts back what the toast reports was removed, and has to cope
     /// with everything that may have changed since, since the toast stays up for about ten
     /// seconds, unless it was made to last.
-    pub fn undo(mut self, run: impl Fn(&mut App) + 'static) -> Self {
-        if self.linger.is_some() {
-            self.linger = Some(UNDO_LINGER);
-        }
+    pub fn undo(self, run: impl Fn(&mut App) + 'static) -> Self {
         self.action("common-undo", run)
     }
 
@@ -292,9 +294,11 @@ impl Toast {
         self
     }
 
-    /// Keeps the toast up until the user or the code dismisses it.
+    /// Keeps the toast up until the user or the code dismisses it. Only for a toast whose button
+    /// the listener has to press and can reach nowhere else: a finished result closes by itself,
+    /// buttons or not, and a loading toast stays until it is settled without asking.
     pub fn lasting(mut self) -> Self {
-        self.linger = None;
+        self.lasting = true;
         self
     }
 
@@ -307,18 +311,29 @@ impl Toast {
 
     /// Whether the toast stays until the user or the code dismisses it.
     pub fn is_lasting(&self) -> bool {
-        self.linger.is_none()
+        self.linger().is_none()
     }
 
-    /// How long a running clock still has to go, or `None` for a toast that never expires.
-    fn left(&self) -> Option<Duration> {
-        self.left_at(Instant::now())
+    /// How long the toast stays while nobody holds it, or `None` while it stays until dismissed:
+    /// a loading toast until it settles, and a toast made to last. A finished result stays long
+    /// enough to read when it has a button or reports a failure or a warning, and briefly
+    /// otherwise.
+    fn linger(&self) -> Option<Duration> {
+        if self.lasting || self.outcome == Outcome::Loading {
+            return None;
+        }
+        let button = self.action.is_some() || self.cancel.is_some();
+        let trouble = matches!(self.outcome, Outcome::Failed | Outcome::Warning);
+        match button || trouble {
+            true => Some(LONG_LINGER),
+            false => Some(BRIEF_LINGER),
+        }
     }
 
     /// How long a clock running at `now` still has to go.
     fn left_at(&self, now: Instant) -> Option<Duration> {
         let ran = self.spent + now.saturating_duration_since(self.rest);
-        self.linger.map(|linger| linger.saturating_sub(ran))
+        self.linger().map(|linger| linger.saturating_sub(ran))
     }
 
     /// Whether the toast can act on or lead into the account it was shown for. A loading toast
@@ -346,12 +361,12 @@ impl Toast {
     }
 }
 
-/// The toasts on screen, oldest first. Every toast's clock stops while the stack is paused,
-/// which it is while the pointer is over it.
+/// The toasts on screen, oldest first. A toast's clock stops while the listener holds it, as
+/// the stack says with [`Toasts::hold`], and every other toast's keeps running, so toasts that
+/// arrive meanwhile never pile up. Time is read from gpui's executor, which tests move on.
 pub struct Toasts {
     shown: Vec<Toast>,
     next: usize,
-    paused: bool,
     clocks: HashMap<usize, Task<()>>,
 }
 
@@ -365,7 +380,6 @@ impl Toasts {
             let toasts = cx.new(|_| Self {
                 shown: Vec::new(),
                 next: 0,
-                paused: false,
                 clocks: HashMap::new(),
             });
             cx.set_global(Installed(toasts));
@@ -429,8 +443,14 @@ impl Toasts {
                 return;
             };
             let order = this.take_turn();
-            this.shown[at] = toast.begun(id, order, Instant::now());
-            this.arm(id, cx);
+            let now = cx.background_executor().now();
+            // the listener still holds the toast that changed under them
+            let held = this.shown[at].held;
+            this.shown[at] = Toast {
+                held,
+                ..toast.begun(id, order, now)
+            };
+            this.arm(id, now, cx);
             cx.notify();
         });
     }
@@ -527,27 +547,25 @@ impl Toasts {
         cx.notify();
     }
 
-    /// Stops or restarts every toast's clock. A restarted clock runs only the time it had left.
-    pub fn pause(&mut self, paused: bool, cx: &mut Context<Self>) {
-        if self.paused == paused {
-            return;
-        }
-        self.paused = paused;
-        let now = Instant::now();
+    /// Stops the clocks of the toasts in `held`, the ones the listener points at or has keyboard
+    /// focus in, and runs every other one. A clock run again has only the time it had left.
+    pub fn hold(&mut self, held: &[usize], cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let mut changed = Vec::new();
         for toast in &mut self.shown {
-            match paused {
-                true => toast.spent += now.duration_since(toast.rest),
+            let holds = held.contains(&toast.id);
+            if toast.held == holds {
+                continue;
+            }
+            toast.held = holds;
+            match holds {
+                true => toast.spent += now.saturating_duration_since(toast.rest),
                 false => toast.rest = now,
             }
+            changed.push(toast.id);
         }
-        match paused {
-            true => self.clocks.clear(),
-            false => {
-                let ids: Vec<usize> = self.shown.iter().map(|toast| toast.id).collect();
-                for id in ids {
-                    self.arm(id, cx);
-                }
-            }
+        for id in changed {
+            self.arm(id, now, cx);
         }
     }
 
@@ -559,15 +577,17 @@ impl Toasts {
             .find(|shown| repeats && shown.same(&toast))
         {
             let id = shown.id;
-            shown.rest = Instant::now();
+            let now = cx.background_executor().now();
+            shown.rest = now;
             shown.spent = Duration::ZERO;
-            self.arm(id, cx);
+            self.arm(id, now, cx);
             return id;
         }
 
         let id = self.take_turn();
-        self.shown.push(toast.begun(id, id, Instant::now()));
-        self.arm(id, cx);
+        let now = cx.background_executor().now();
+        self.shown.push(toast.begun(id, id, now));
+        self.arm(id, now, cx);
         cx.notify();
         id
     }
@@ -579,17 +599,18 @@ impl Toasts {
         turn
     }
 
-    /// Starts the clock that dismisses toast `id` once the time it has left runs out. A paused
-    /// stack and a toast that never expires get no clock.
-    fn arm(&mut self, id: usize, cx: &mut Context<Self>) {
+    /// Starts the clock that dismisses toast `id` once the time it has left at `now` runs out. A
+    /// held toast and a toast that never expires get no clock.
+    fn arm(&mut self, id: usize, now: Instant, cx: &mut Context<Self>) {
         self.clocks.remove(&id);
-        if self.paused {
-            return;
-        }
-        let Some(toast) = self.shown.iter().find(|toast| toast.id == id) else {
+        let Some(toast) = self
+            .shown
+            .iter()
+            .find(|toast| toast.id == id && !toast.held)
+        else {
             return;
         };
-        let Some(wait) = toast.left() else {
+        let Some(wait) = toast.left_at(now) else {
             return;
         };
         let clock = cx.spawn(async move |this, cx| {
@@ -631,6 +652,7 @@ mod tests {
                 .device_retry()
                 .lasting()
         };
+        assert!(retry().is_lasting());
         assert!(!retry().same(&retry()));
         assert!(!retry().bound());
         assert!(
@@ -641,12 +663,149 @@ mod tests {
     }
 
     #[test]
-    fn a_toast_with_undo_stays_long_enough_to_reach_the_button() {
+    fn a_finished_toast_stays_long_with_a_button_or_bad_news_and_briefly_otherwise() {
         let skipped = Toast::new(Outcome::Info, "toast-import-review-skipped").undo(|_| {});
-        assert_eq!(skipped.linger, Some(UNDO_LINGER));
-        assert_eq!(Toast::new(Outcome::Info, "plain").linger, Some(LINGER));
+        assert_eq!(skipped.linger(), Some(LONG_LINGER));
+        let target = Target::Playlist("playlist".into());
+        let review = Toast::new(Outcome::Done, "toast-import-done")
+            .open_beside("toast-open-playlist", target.clone())
+            .lead("toast-import-review", target, |_| {});
+        assert_eq!(review.linger(), Some(LONG_LINGER));
+        assert!(!review.is_lasting());
+        // a failure or a warning is read, button or not
+        for outcome in [Outcome::Failed, Outcome::Warning] {
+            assert_eq!(Toast::new(outcome, "bad").linger(), Some(LONG_LINGER));
+        }
+        // what went as asked, or only tells something, is glanced at
+        for outcome in [Outcome::Plain, Outcome::Done, Outcome::Info] {
+            assert_eq!(Toast::new(outcome, "fine").linger(), Some(BRIEF_LINGER));
+        }
+        // a loading toast stays until it settles, whatever buttons it has
+        let loading = Toast::new(Outcome::Loading, "toast-import-started").cancel("stop", |_| {});
+        assert_eq!(loading.linger(), None);
+        // and a toast made to last stays whichever way round it was built
         let kept = Toast::new(Outcome::Info, "kept").lasting().undo(|_| {});
-        assert_eq!(kept.linger, None);
+        assert_eq!(kept.linger(), None);
+        let kept = Toast::new(Outcome::Info, "kept").undo(|_| {}).lasting();
+        assert_eq!(kept.linger(), None);
+    }
+
+    /// Whether toast `id` is still on screen.
+    fn up(id: usize, cx: &mut gpui::TestAppContext) -> bool {
+        cx.update(|cx| {
+            Toasts::entity(cx)
+                .read(cx)
+                .shown()
+                .iter()
+                .any(|toast| toast.id == id)
+        })
+    }
+
+    /// Moves the test clock, which the toasts read their time from, on by `by` and runs whatever
+    /// came due.
+    fn wait(by: Duration, cx: &mut gpui::TestAppContext) {
+        cx.executor().advance_clock(by);
+        cx.run_until_parked();
+    }
+
+    /// Holds exactly the toasts in `held`.
+    fn hold(held: &[usize], cx: &mut gpui::TestAppContext) {
+        let toasts = cx.update(Toasts::entity);
+        toasts.update(cx, |toasts, cx| toasts.hold(held, cx));
+    }
+
+    const TICK: Duration = Duration::from_millis(1);
+
+    #[gpui::test]
+    fn a_result_with_an_action_expires_after_the_longer_time(cx: &mut gpui::TestAppContext) {
+        let expired = Rc::new(std::cell::Cell::new(false));
+        let id = cx.update(|cx| {
+            let expired = expired.clone();
+            let toast = Toast::new(Outcome::Done, "toast-import-done")
+                .open("toast-open-playlist", Target::Playlist("one".into()))
+                .on_expire(move |_| expired.set(true));
+            Toasts::post(toast, cx)
+        });
+        // newer toasts piled in front leave its clock running
+        let plain = cx.update(|cx| Toasts::post(Toast::new(Outcome::Done, "plain"), cx));
+        cx.update(|cx| Toasts::post(Toast::new(Outcome::Info, "newer"), cx));
+        wait(BRIEF_LINGER, cx);
+        assert!(!up(plain, cx));
+        assert!(up(id, cx));
+        wait(LONG_LINGER - BRIEF_LINGER - TICK, cx);
+        assert!(up(id, cx));
+        assert!(!expired.get());
+        wait(TICK, cx);
+        assert!(!up(id, cx));
+        assert!(expired.get());
+    }
+
+    #[gpui::test]
+    fn a_loading_toast_stays_and_its_result_runs_its_clock_from_when_it_settles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let loading = Toast::new(Outcome::Loading, "toast-import-queued");
+        let id = cx.update(|cx| Toasts::post(loading, cx));
+        wait(Duration::from_secs(300), cx);
+        assert!(up(id, cx));
+        // the queued import starts: still loading, still staying
+        cx.update(|cx| {
+            Toasts::settle(id, Toast::new(Outcome::Loading, "toast-import-started"), cx)
+        });
+        wait(Duration::from_secs(300), cx);
+        assert!(up(id, cx));
+        // the result with Review gets its whole time from now
+        let target = Target::Playlist("one".into());
+        let result = Toast::new(Outcome::Done, "toast-import-done")
+            .open_beside("toast-open-playlist", target.clone())
+            .lead("toast-import-review", target, |_| {});
+        cx.update(|cx| Toasts::settle(id, result, cx));
+        wait(LONG_LINGER - TICK, cx);
+        assert!(up(id, cx));
+        wait(TICK, cx);
+        assert!(!up(id, cx));
+    }
+
+    #[gpui::test]
+    fn a_held_toast_closes_after_exactly_the_time_it_had_left(cx: &mut gpui::TestAppContext) {
+        let id = cx.update(|cx| Toasts::post(Toast::new(Outcome::Done, "plain"), cx));
+        let ran = Duration::from_millis(2500);
+        wait(ran, cx);
+        hold(&[id], cx);
+        wait(Duration::from_secs(60), cx);
+        assert!(up(id, cx));
+        hold(&[], cx);
+        wait(BRIEF_LINGER - ran - TICK, cx);
+        assert!(up(id, cx));
+        wait(TICK, cx);
+        assert!(!up(id, cx));
+    }
+
+    #[gpui::test]
+    fn holding_one_toast_leaves_the_others_running(cx: &mut gpui::TestAppContext) {
+        // a lasting toast the listener has focus in, as on the sync offer's buttons
+        let offer = Toast::new(Outcome::Info, "offer")
+            .action("continue", |_| {})
+            .lasting();
+        let offer = cx.update(|cx| Toasts::post(offer, cx));
+        let held = cx.update(|cx| Toasts::post(Toast::new(Outcome::Done, "held"), cx));
+        hold(&[offer, held], cx);
+        // results that arrive meanwhile close on time rather than pile up
+        let later: Vec<usize> = (0..5)
+            .map(|n| cx.update(|cx| Toasts::post(Toast::new(Outcome::Done, format!("{n}")), cx)))
+            .collect();
+        wait(BRIEF_LINGER, cx);
+        assert!(later.iter().all(|&id| !up(id, cx)));
+        assert!(up(offer, cx));
+        assert!(up(held, cx));
+        // a held toast settled into a new result stays held
+        cx.update(|cx| Toasts::settle(held, Toast::new(Outcome::Done, "changed"), cx));
+        wait(Duration::from_secs(60), cx);
+        assert!(up(held, cx));
+        hold(&[offer], cx);
+        wait(BRIEF_LINGER, cx);
+        assert!(!up(held, cx));
+        assert!(up(offer, cx));
     }
 
     #[test]
@@ -660,16 +819,19 @@ mod tests {
         let settled =
             Toast::new(Outcome::Info, "toast-import-stopped").begun(loading.id, 5, changed);
         assert_eq!(settled.id, 3);
-        assert_eq!(settled.left_at(changed), Some(LINGER));
-        let almost = changed + LINGER - Duration::from_millis(1);
-        assert_eq!(settled.left_at(almost), Some(Duration::from_millis(1)));
-        assert_eq!(settled.left_at(changed + LINGER), Some(Duration::ZERO));
+        assert_eq!(settled.left_at(changed), Some(BRIEF_LINGER));
+        let almost = changed + BRIEF_LINGER - TICK;
+        assert_eq!(settled.left_at(almost), Some(TICK));
+        assert_eq!(
+            settled.left_at(changed + BRIEF_LINGER),
+            Some(Duration::ZERO)
+        );
         assert!(settled.order() > newer.order());
         // a toast with Undo settled in place keeps its longer life
         let undo = Toast::new(Outcome::Info, "undo")
             .undo(|_| {})
             .begun(3, 6, changed);
-        assert_eq!(undo.left_at(changed), Some(UNDO_LINGER));
+        assert_eq!(undo.left_at(changed), Some(LONG_LINGER));
     }
 
     #[test]
@@ -677,7 +839,6 @@ mod tests {
         let warning = || {
             Toast::new(Outcome::Failed, "toast-settings-save-failed")
                 .open("settings-local-music-folders", Target::MusicFolders)
-                .lasting()
         };
         assert!(warning().same(&warning()));
     }

@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- See reviewed lyrics for the exact audio version on a later play.
 - Move lyrics earlier or later for one song and reset the timing whenever you like.
 - Report the wrong song, incorrect words or a timing problem from the lyrics panel.
 - Keep lyrics with downloaded songs for offline playback, even after clearing the cache.
@@ -168,6 +169,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Notifications with buttons, such as a finished playlist import's Review, now close by themselves, and those and any saying something went wrong stay long enough to read. A notification stays while you point at it or move to its buttons with Tab.
 - Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
 - Screen readers hear the names of playlists, albums and artists in the library's lists.
 - Screen readers can read the message of a confirmation dialog.

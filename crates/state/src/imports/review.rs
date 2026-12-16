@@ -721,26 +721,18 @@ impl Imports {
 
     /// Adds Review to the toast that says how `job` ended when some of its songs were left for
     /// the listener: it opens the playlist and brings its Not added yet section into view, while
-    /// the quieter button beside it just opens the playlist. The toast then stays until it is
-    /// dismissed.
+    /// the quieter button beside it just opens the playlist. The toast still closes by itself,
+    /// since the section stays on the playlist's page.
     pub(super) fn offer_review(&self, toast: Toast, job: &Job, cx: &mut Context<Self>) -> Toast {
-        let unresolved = left_out(&job.counts);
-        if !job.created || unresolved == 0 || matches!(job.phase, Phase::Failed | Phase::Stopped) {
-            return toast;
-        }
-        let id = ItemId::provider(&job.playlist);
-        let target = Target::Playlist(id.as_str().to_owned().into());
         let this: WeakEntity<Self> = cx.weak_entity();
-        toast
-            .number("review", unresolved as usize)
-            .open_beside("toast-open-playlist", target.clone())
-            .lead("toast-import-review", target, move |cx| {
-                this.update(cx, |this, cx| {
-                    this.review.reveal = Some(id.clone());
-                    cx.notify();
-                })
-                .ok();
+        let id = ItemId::provider(&job.playlist);
+        with_review(toast, job, move |cx| {
+            this.update(cx, |this, cx| {
+                this.review.reveal = Some(id.clone());
+                cx.notify();
             })
+            .ok();
+        })
     }
 
     /// Reads the section again once an import into `playlist` ended, when its page is open by
@@ -1159,6 +1151,25 @@ impl Imports {
         });
         self.review.writes.push((key, task));
     }
+}
+
+/// Adds Review and Open playlist to the toast that says how `job` ended when it made a playlist
+/// and left songs for the listener, with `reveal` bringing the playlist's Not added yet section
+/// into view. Any other ending's toast comes back as it was.
+pub(super) fn with_review(
+    toast: Toast,
+    job: &Job,
+    reveal: impl Fn(&mut gpui::App) + 'static,
+) -> Toast {
+    let unresolved = left_out(&job.counts);
+    if !job.created || unresolved == 0 || matches!(job.phase, Phase::Failed | Phase::Stopped) {
+        return toast;
+    }
+    let target = Target::Playlist(ItemId::provider(&job.playlist).as_str().to_owned().into());
+    toast
+        .number("review", unresolved as usize)
+        .open_beside("toast-open-playlist", target.clone())
+        .lead("toast-import-review", target, reveal)
 }
 
 /// How many songs of a job did not land in its playlist and are the listener's to look at:

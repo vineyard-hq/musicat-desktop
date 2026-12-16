@@ -9,6 +9,7 @@ pub mod lrc;
 mod quality;
 mod recording;
 mod selection;
+pub use quality::line_end;
 pub use selection::Selection;
 pub mod romanize;
 mod shape;
@@ -197,6 +198,12 @@ pub fn eligible(query: &LyricsQuery, hit: &LyricsHit) -> bool {
 /// piled on one stamp or stamped at zero are never excellent.
 pub fn excellent(query: &LyricsQuery, hit: &LyricsHit) -> bool {
     eligible(query, hit) && automatic_grade(query, hit) == Grade::Excellent
+}
+
+/// Clean only the display copy of a frozen approval, using the automatic ranker's
+/// timing rules without replacing the owner's choice or its source identity.
+pub fn prepare_approval(lyrics: &mut Lyrics, duration: Duration) {
+    quality::clean(lyrics, duration);
 }
 
 /// [`best_kind`] for a hit, which can be checked against the recording too: with `worded_first`
