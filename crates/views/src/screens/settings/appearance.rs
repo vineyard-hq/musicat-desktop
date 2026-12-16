@@ -9,6 +9,7 @@ use gpui::{
 use i18n::t;
 use router::{Destination, SettingsPage, navigate};
 use state::{Outcome, SYSTEM_FONT, Toasts};
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Button, Label, Look, MAX_FONT, MAX_TRANSPARENCY, MIN_FONT, MenuItem,
     OptionCard, Pace, Picker, Rounding, RowSize, Scrubber, Stillness, Switch, Theme, ThemeKind,
@@ -358,6 +359,8 @@ impl SettingsView {
         let count = packs.len();
 
         grid(count as u16, window, cx)
+            .id("icon-cards")
+            .choices(t!("settings-icons"), Some(count))
             .children(packs.into_iter().enumerate().map(|(place, pack)| {
                 OptionCard::new(pack.id)
                     .choice(pack.title(), pack.id == current.id, place)
@@ -380,6 +383,8 @@ impl SettingsView {
         let overrides = self.settings.read(cx).theme_overrides();
 
         grid(Rounding::ALL.len() as u16, window, cx)
+            .id("corner-cards")
+            .choices(t!("settings-corners"), Some(Rounding::ALL.len()))
             .children(
                 Rounding::ALL
                     .into_iter()

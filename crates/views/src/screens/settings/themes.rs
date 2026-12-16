@@ -115,7 +115,9 @@ impl SettingsView {
 
         // the ring around the chosen card stands outside it, so the rail leaves it room
         let room = theme.metrics.pad;
+        // the card that opens the folder is not a theme, so the count leaves it out
         Rail::new("theme-cards")
+            .choices(t!("settings-theme"), Some(count))
             .contained()
             .px(OptionCard::ring_reach())
             .py(room)

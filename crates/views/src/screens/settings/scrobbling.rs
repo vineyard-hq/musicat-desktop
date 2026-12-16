@@ -3,6 +3,7 @@ use gpui::{AnyElement, App, Context, SharedString, Window, div, px};
 use i18n::t;
 use scrobble::{Link, Secret};
 use state::ScrobbleState;
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Form, Modal, Room, Switch};
 
 use crate::shared::marks::ScrobblerMark;
@@ -105,6 +106,8 @@ impl SettingsView {
         };
 
         div()
+            .id("scrobble-services")
+            .list(t!("settings-page-scrobbling"), Some(count))
             .grid()
             .grid_cols(columns)
             .gap_2()

@@ -291,7 +291,15 @@ impl ReleasesView {
                                     .into_any_element(),
                             )
                         });
-                        CardGrid::new(grid).children(cards).into_any_element()
+                        // The deck builds a period a grid row at a time, so each row is a
+                        // list of the whole period's count, named as its heading.
+                        let (heading, name) = period_name(groups[group].period);
+                        div()
+                            .id(SharedString::from(format!("{heading}-row-{start}")))
+                            .list(name, Some(total))
+                            .size_full()
+                            .child(CardGrid::new(grid).children(cards))
+                            .into_any_element()
                     }
                 }
             })
@@ -353,7 +361,21 @@ impl Render for ReleasesView {
 /// its year when that is not the current one.
 fn period_heading(period: ReleasePeriod, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let (id, label) = match period {
+    let (id, label) = period_name(period);
+    Label::new(label)
+        .heading(id, 2)
+        .size_full()
+        .flex()
+        .items_end()
+        .text_size(theme.text(Text::Title))
+        .font_weight(FontWeight::BOLD)
+        .into_any_element()
+}
+
+/// The element id of a period's heading and the words it shows, which also name the period's
+/// releases as a list.
+fn period_name(period: ReleasePeriod) -> (SharedString, SharedString) {
+    match period {
         ReleasePeriod::ThisWeek => ("releases-this-week".into(), t!("releases-this-week")),
         ReleasePeriod::LastWeek => ("releases-last-week".into(), t!("releases-last-week")),
         ReleasePeriod::Month { year, month } => {
@@ -369,15 +391,7 @@ fn period_heading(period: ReleasePeriod, cx: &App) -> AnyElement {
             };
             (id, label)
         }
-    };
-    Label::new(label)
-        .heading(id, 2)
-        .size_full()
-        .flex()
-        .items_end()
-        .text_size(theme.text(Text::Title))
-        .font_weight(FontWeight::BOLD)
-        .into_any_element()
+    }
 }
 
 /// The element id of a kind's filter pill.

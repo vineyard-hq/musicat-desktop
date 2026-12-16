@@ -1165,11 +1165,19 @@ impl Render for QueuePanel {
                                         this.fade_edges(over, under)
                                     })
                                     .child(
-                                        self.rows(listing, sections.clone(), cx)
-                                            .px_2()
-                                            .pt(cx.theme().metrics.pad)
-                                            .track_scroll(&self.scroll)
-                                            .size_full(),
+                                        // the headings between the sections are not songs, so
+                                        // the count is of the songs alone
+                                        div()
+                                            .id("queue-list")
+                                            .list(t!("queue-title"), Some(sections.tracks()))
+                                            .size_full()
+                                            .child(
+                                                self.rows(listing, sections.clone(), cx)
+                                                    .px_2()
+                                                    .pt(cx.theme().metrics.pad)
+                                                    .track_scroll(&self.scroll)
+                                                    .size_full(),
+                                            ),
                                     ),
                             ),
                         )

@@ -131,6 +131,8 @@ impl UserView {
                 .collect::<Vec<_>>(),
         };
         let empty = cards.is_empty();
+        // skeletons are not playlists, so a loading grid declares no count
+        let count = (!loading).then_some(listed.len());
 
         div()
             .flex()
@@ -152,6 +154,8 @@ impl UserView {
             .when(!empty, |this| {
                 this.child(
                     div()
+                        .id("user-playlists-list")
+                        .list(t!("user-playlists"), count)
                         .flex()
                         .flex_wrap()
                         .w_full()

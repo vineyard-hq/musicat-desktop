@@ -1919,3 +1919,48 @@ async fn only_a_lists_items_announce_its_count(cx: &mut TestAppContext) {
     assert_eq!(of("More song"), (Some(4), None));
     assert_eq!(of("Songs"), (None, None));
 }
+
+/// A rail of two themes to choose from, with a button after them that is not a theme.
+struct ThemeRail;
+
+impl Render for ThemeRail {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(
+                ui::Rail::new("themes")
+                    .choices("Theme", Some(2))
+                    .children((0..2).map(|index| {
+                        div()
+                            .id(("theme", index))
+                            .role(Role::RadioButton)
+                            .aria_label(format!("Theme {index}"))
+                            .set_index(index)
+                    })),
+            )
+    }
+}
+
+#[gpui::test]
+async fn a_rail_of_choices_is_a_named_radio_group_counting_them(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_view, cx) = cx.add_window_view(|_, _| ThemeRail);
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a frame drawn with a screen reader connected sends its tree");
+    assert!(
+        json.contains("\"RadioGroup\""),
+        "the rail is no radio group: {json}"
+    );
+    let sizes = reported_sizes(cx);
+    let theme = sizes
+        .iter()
+        .find(|(name, _, _)| name == "Theme 1")
+        .unwrap_or_else(|| panic!("no second theme: {sizes:?}"));
+    assert_eq!((theme.1, theme.2), (Some(1), Some(2)), "{sizes:?}");
+}

@@ -69,67 +69,81 @@ impl RenderOnce for AccountPicker {
         };
         let theme = *cx.theme();
         let dismissed = cancel.clone();
+        let count = accounts.len();
 
-        Modal::new("account-picker", title)
+        Modal::new("account-picker", title.clone())
             .w(px(440.))
             .detail(detail)
-            .child(div().flex().flex_col().gap_2().children({
-                accounts
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(place, account)| {
-                        let pick = pick.clone();
-                        let id = SharedString::from(account.id);
-                        div()
-                            .id(SharedString::from(format!("account-{id}")))
-                            .role(Role::Button)
-                            .aria_label(SharedString::from(account.name.clone()))
-                            .when_some(account.detail.clone(), |this, detail| {
-                                this.aria_description(SharedString::from(detail))
-                            })
-                            .set_index(place)
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .w_full()
-                            .p_2()
-                            .rounded(theme.radius)
-                            .border_1()
-                            .border_color(theme.border)
-                            .cursor_pointer()
-                            .focusable()
-                            .tab_index(0)
-                            .focus_visible(|style| style.border_color(theme.primary))
-                            .child(Initials::new(account.name.clone(), AVATAR))
-                            .child(
+            .child(
+                div()
+                    .id("account-picker-list")
+                    .list(title, Some(count))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children({
+                        accounts
+                            .into_iter()
+                            .enumerate()
+                            .map(move |(place, account)| {
+                                let pick = pick.clone();
+                                let id = SharedString::from(account.id);
                                 div()
+                                    .id(SharedString::from(format!("account-{id}")))
+                                    .role(Role::Button)
+                                    .aria_label(SharedString::from(account.name.clone()))
+                                    .when_some(account.detail.clone(), |this, detail| {
+                                        this.aria_description(SharedString::from(detail))
+                                    })
+                                    .set_index(place)
                                     .flex()
-                                    .flex_col()
-                                    .min_w_0()
+                                    .items_center()
+                                    .gap_3()
+                                    .w_full()
+                                    .p_2()
+                                    .rounded(theme.radius)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .tab_index(0)
+                                    .focus_visible(|style| style.border_color(theme.primary))
+                                    .child(Initials::new(account.name.clone(), AVATAR))
                                     .child(
                                         div()
-                                            .truncate()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(ui::ClippedText::new("name", account.name)),
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(ui::ClippedText::new(
+                                                        "name",
+                                                        account.name,
+                                                    )),
+                                            )
+                                            .when_some(account.detail, |this, detail| {
+                                                this.child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(theme.text(Text::Small))
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(ui::ClippedText::new(
+                                                            "detail", detail,
+                                                        )),
+                                                )
+                                            }),
                                     )
-                                    .when_some(account.detail, |this, detail| {
-                                        this.child(
-                                            div()
-                                                .truncate()
-                                                .text_size(theme.text(Text::Small))
-                                                .text_color(theme.muted_foreground)
-                                                .child(ui::ClippedText::new("detail", detail)),
-                                        )
-                                    }),
-                            )
-                            .on_click(move |_, window, cx| {
-                                if let Some(pick) = &pick {
-                                    pick(&id, window, cx);
-                                }
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(pick) = &pick {
+                                            pick(&id, window, cx);
+                                        }
+                                    })
+                                    .glowed(theme.secondary_hover)
                             })
-                            .glowed(theme.secondary_hover)
-                    })
-            }))
+                    }),
+            )
             .action(
                 Button::new("cancel-account")
                     .ghost()

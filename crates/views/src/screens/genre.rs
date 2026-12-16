@@ -220,6 +220,7 @@ impl Render for GenreView {
         let shelves = match category_directory(&sections) {
             Some(categories) => vec![shelves::categories(
                 "genre-directory",
+                title.clone().unwrap_or_else(|| t!("search-browse")),
                 &categories,
                 width.now(),
                 cx,
