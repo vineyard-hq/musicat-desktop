@@ -169,6 +169,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
 - Screen readers hear the names of playlists, albums and artists in the library's lists.
+- Screen readers say how many items a list, grid, rail or set of choices holds, across the sidebar, the queue, Home, artist, folder, profile, release and settings pages.
+- Screen readers no longer give table cells, column headers, buttons on tiles or a menu's search field a count meant for the list around them.
+- After Accept or Skip in an import review, the next song's buttons stay in view above the player bar, also when songs are added to the list above.
+- Screen readers no longer announce an import's progress again when you switch the library between Grid and List or open the playlist.
 - Screen readers can read the message of a confirmation dialog.
 - Tab reaches every button of the New playlist and playlist details dialogs, in the order they stand.
 - Lyrics prepare for the next playable song, including when the queue repeats, and check for improvements after a quick skip.
