@@ -314,6 +314,7 @@ impl RenderOnce for OptionCard {
             })
             .when_some(name, |this, name| this.aria_label(name))
             .when(!about.is_empty(), |this| this.aria_description(about))
+            .aria_disabled(disabled)
             .when(!dashed, |this| {
                 this.aria_toggled(gpui::accesskit::Toggled::from(selected))
             })

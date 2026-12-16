@@ -1018,9 +1018,20 @@ impl RenderOnce for Menu {
                 true => press,
                 false => releasing(press, &row_searches),
             });
+            // A disabled row keeps its "›" and reads as collapsed, but nothing opens its submenu:
+            // not the pointer, not a screen reader, and a panel left open is not drawn.
+            let shows_submenu = submenu.is_some();
+            let submenu = submenu.filter(|_| !disabled);
             let submenu_state = submenu.as_ref().map(|submenu| submenu.state.clone());
             let spoken_submenu = submenu_state.clone();
-            let expanded = submenu.as_ref().map(|submenu| submenu.state.is_open());
+            let expanded = match shows_submenu {
+                true => Some(
+                    submenu
+                        .as_ref()
+                        .is_some_and(|submenu| submenu.state.is_open()),
+                ),
+                false => None,
+            };
             let has_artwork = artwork.is_some();
             let leading = leading.filter(|_| !has_artwork && icon.is_none());
             let detailed = detail.is_some();
@@ -1056,6 +1067,7 @@ impl RenderOnce for Menu {
                 .rounded(tucked)
                 .role(gpui::accesskit::Role::MenuItem)
                 .aria_label(label.clone())
+                .aria_disabled(disabled)
                 .when_some(positions[place], |this, position| {
                     this.set_index(position - 1)
                 })
@@ -1135,7 +1147,7 @@ impl RenderOnce for Menu {
                 .when(selected || checked, |this| {
                     this.child(div().flex_none().child("✓"))
                 })
-                .when(submenu.is_some(), |this| {
+                .when(shows_submenu, |this| {
                     this.child(div().flex_none().child("›"))
                 })
                 .on_hover(move |hovered, window, cx| {
@@ -1686,6 +1698,88 @@ mod tests {
         // the close finds the generation moved on and leaves the submenu open
         assert_ne!(state.generation.get(), leaving);
         assert!(state.is_open());
+    }
+
+    /// Draws a menu whose one row opens a submenu, disabled or not.
+    struct SubmenuHost {
+        disabled: bool,
+        state: SubmenuState,
+    }
+
+    impl Render for SubmenuHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                Menu::new("submenu-host").item(
+                    MenuItem::new("more", "More")
+                        .when(self.disabled, MenuItem::disabled)
+                        .submenu(
+                            Menu::new("inner").item(MenuItem::new("inner-item", "Inner")),
+                            self.state.clone(),
+                        ),
+                ),
+            )
+        }
+    }
+
+    /// Hovers the "More" row with a screen reader active and answers whether its submenu
+    /// opened, whether the row reads as expanded, and whether the inner item was drawn.
+    fn hover_more(disabled: bool, cx: &mut TestAppContext) -> (bool, bool, bool) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let state = SubmenuState::instant();
+        let host_state = state.clone();
+        let (_host, cx) = cx.add_window_view(move |_, _| SubmenuHost {
+            disabled,
+            state: host_state,
+        });
+        let cx: &mut VisualTestContext = cx;
+        let tree = |cx: &mut VisualTestContext| -> serde_json::Value {
+            cx.update(|window, cx| {
+                window.set_a11y_active_for_test(true);
+                window.refresh();
+                window.draw(cx).clear(cx);
+                serde_json::from_str(&window.debug_a11y_tree_json().expect("a tree")).expect("json")
+            })
+        };
+        let nodes = |tree: &serde_json::Value| -> Vec<serde_json::Value> {
+            tree["nodes"]
+                .as_object()
+                .map(|nodes| nodes.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        let labelled = |tree: &serde_json::Value, label: &str| {
+            nodes(tree)
+                .into_iter()
+                .find(|node| node["aria"]["label"] == label)
+        };
+        let row = labelled(&tree(cx), "More").expect("the row is in the tree");
+        let scale = cx.update(|window, _| window.scale_factor());
+        let bounds = row["bounds"].as_array().expect("the row has bounds");
+        let at = |ix: usize| bounds[ix].as_f64().expect("a number") as f32 / scale;
+        cx.simulate_mouse_move(
+            gpui::point(px((at(0) + at(2)) / 2.), px((at(1) + at(3)) / 2.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        let after = tree(cx);
+        let expanded = labelled(&after, "More")
+            .and_then(|row| row["aria"]["expanded"].as_bool())
+            .unwrap_or(false);
+        (
+            state.is_open(),
+            expanded,
+            labelled(&after, "Inner").is_some(),
+        )
+    }
+
+    #[gpui::test]
+    async fn hovering_an_enabled_row_opens_its_submenu(cx: &mut TestAppContext) {
+        assert_eq!(hover_more(false, cx), (true, true, true));
+    }
+
+    #[gpui::test]
+    async fn a_disabled_row_never_opens_its_submenu(cx: &mut TestAppContext) {
+        assert_eq!(hover_more(true, cx), (false, false, false));
     }
 
     /// Draws a shielded menu while `shown`, and nothing once it is not.

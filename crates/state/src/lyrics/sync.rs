@@ -401,15 +401,7 @@ enum Next {
 
 impl Lyrics {
     fn next_visit(&mut self, cx: &App) -> Next {
-        if !self.idle()
-            || !self.unsaved.is_empty()
-            || self.written.as_mut().is_some_and(|done| {
-                matches!(
-                    done.try_recv(),
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                )
-            })
-        {
+        if !self.idle() || !self.unsaved.is_empty() || write_pending(&mut self.written) {
             return Next::Wait(IDLE);
         }
         if let Some(at) = self.sync.next_pass.take()
@@ -445,6 +437,15 @@ pub(super) async fn wait_for<T>(
 ) -> anyhow::Result<T> {
     let _abort = DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
     join(request).await
+}
+
+/// Keep a pending write for the next save to await. A value or a closed channel
+/// consumes the receiver, so neither can be polled again by `schedule_save`.
+fn write_pending(written: &mut Option<tokio::sync::oneshot::Receiver<()>>) -> bool {
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    written.take_if(|done| !matches!(done.try_recv(), Err(TryRecvError::Empty)));
+    written.is_some()
 }
 
 /// A blocked download queue must not stall unrelated checks or permit a late POST.
@@ -645,6 +646,34 @@ pub(super) fn due(found: &Found, query: &LyricsQuery, now: u64, reconnect: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_after_maintenance_never_awaits_a_consumed_receiver() {
+        use futures::executor::block_on;
+        use tokio::sync::oneshot;
+
+        for completed in [true, false] {
+            let (done, first) = oneshot::channel();
+            let mut written = Some(first);
+            assert!(write_pending(&mut written));
+            if completed {
+                done.send(()).unwrap();
+            } else {
+                drop(done);
+            }
+            assert!(!write_pending(&mut written));
+
+            // The next batch waits for its predecessor just as schedule_save does.
+            let (finish, next) = oneshot::channel();
+            if let Some(previous) = written.replace(next) {
+                let _ = block_on(previous);
+            }
+            assert!(write_pending(&mut written));
+            let previous = written.take().unwrap();
+            finish.send(()).unwrap();
+            block_on(previous).unwrap();
+        }
+    }
 
     #[test]
     fn local_promotion_continues_offline_and_a_reset_cannot_skip_missed_changes() {

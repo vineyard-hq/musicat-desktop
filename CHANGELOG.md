@@ -179,8 +179,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Screen readers no longer announce an import's progress again when you switch the library between Grid and List or open the playlist.
 - After you choose a playlist file with the mouse in New playlist, the keyboard stays in the dialog on Choose file.
 - Screen readers can read the message of a confirmation dialog.
+- Screen readers follow keyboard focus as soon as Musicat opens, without switching away and back.
+- Screen readers on Windows and macOS say when a button, checkbox, switch, menu item or option can't be used right now.
 - Tab reaches every button of the New playlist and playlist details dialogs, in the order they stand.
 - Lyrics prepare for the next playable song, including when the queue repeats, and check for improvements after a quick skip.
+- Fixed a crash when saving lyrics after a background check.
 - Local TTML lyrics now show songwriter credits from the selected file or embedded tag.
 - Lyrics favor the right recording over a differently timed version and skip unreliable word highlights.
 - A song removed from the queue, cleared or moved out of the next spot near the end of the song before it no longer starts playing anyway.

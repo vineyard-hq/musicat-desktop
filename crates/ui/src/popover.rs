@@ -128,7 +128,8 @@ impl Popover {
         self
     }
 
-    /// Keeps a long press from opening the menu. A disabled button trigger already ignores clicks.
+    /// Keeps a long press from opening the menu. A disabled button trigger already ignores clicks,
+    /// and a face trigger then ignores them too and reads as disabled.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -206,10 +207,13 @@ impl RenderOnce for Popover {
                         .id(key)
                         .role(gpui::accesskit::Role::Button)
                         .when_some(name, |this, name| this.aria_label(name))
+                        .aria_disabled(disabled)
                         .max_w_full()
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .expands(open, move |event, window, cx| toggle(event, window, cx))
+                        .when(!disabled, |this| {
+                            this.cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .expands(open, move |event, window, cx| toggle(event, window, cx))
+                        })
                         .child(face),
                 ),
             ),

@@ -979,6 +979,7 @@ impl RenderOnce for Button {
                 this.aria_description(description)
             })
             .when(selected || tab, |this| this.aria_selected(selected))
+            .aria_disabled(disabled)
             .when_some(expanded, |this, expanded| this.aria_expanded(expanded))
             .when_some(toggled, |this, toggled| {
                 this.aria_toggled(gpui::accesskit::Toggled::from(toggled))
@@ -1301,6 +1302,7 @@ impl RenderOnce for Button {
                 this.aria_description(description)
             })
             .when(selected || tab, |this| this.aria_selected(selected))
+            .aria_disabled(disabled)
             .when_some(expanded, |this, expanded| this.aria_expanded(expanded))
             .when_some(toggled, |this, toggled| {
                 this.aria_toggled(gpui::accesskit::Toggled::from(toggled))

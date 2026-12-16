@@ -179,6 +179,7 @@ impl RenderOnce for Checkbox {
             .when(announced, |this| {
                 this.role(gpui::accesskit::Role::CheckBox)
                     .aria_toggled(gpui::accesskit::Toggled::from(checked))
+                    .aria_disabled(disabled)
                     .when_some(name.or_else(|| label.clone()), |this, name| {
                         this.aria_label(name)
                     })

@@ -71,7 +71,7 @@ fn snapshot(element_name: &str, element: &impl Element) -> String {
                 _ => node.label(),
             };
             format!(
-                "{element_name}: role={role:?} id={id:?} name={name:?} description={:?} click={} focus={} toggled={:?} value={:?} text={:?} placeholder={:?} selected={:?} expanded={:?} level={:?} step={} expand={} collapse={} live={:?}",
+                "{element_name}: role={role:?} id={id:?} name={name:?} description={:?} click={} focus={} toggled={:?} value={:?} text={:?} placeholder={:?} selected={:?} expanded={:?} level={:?} step={} expand={} collapse={} live={:?} disabled={}",
                 node.description(),
                 node.supports_action(Action::Click),
                 node.supports_action(Action::Focus),
@@ -86,6 +86,7 @@ fn snapshot(element_name: &str, element: &impl Element) -> String {
                 node.supports_action(Action::Expand),
                 node.supports_action(Action::Collapse),
                 node.live(),
+                node.is_disabled(),
             )
         }
     }
@@ -165,6 +166,83 @@ async fn button_advertises_role_and_name(cx: &mut TestAppContext) {
         lines.iter().any(|line| line.contains("Play")),
         "button exposes no accessible name, screen readers announce nothing: {lines:?}"
     );
+}
+
+#[gpui::test]
+async fn disabled_button_reads_disabled_and_offers_no_click(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let button = |what: &str, disabled: bool, window: &mut Window, cx: &mut App| {
+            let element = Button::new(what.to_owned())
+                .label("Import")
+                .disabled(disabled)
+                .on_click(|_, _, _| {})
+                .render(window, cx)
+                .into_element();
+            snapshot(what, &element)
+        };
+        format!(
+            "{}\n{}",
+            button("disabled", true, window, cx),
+            button("enabled", false, window, cx)
+        )
+    });
+    let lines = each_snapshot(&lines, "button disabled state");
+    assert!(
+        lines.iter().any(|line| line.starts_with("disabled:")
+            && line.contains("disabled=true")
+            && line.contains("click=false")),
+        "a disabled button reads as enabled or still offers a click: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("enabled:")
+            && line.contains("disabled=false")
+            && line.contains("click=true")),
+        "an enabled button reads as disabled or offers no click: {lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn disabled_checkbox_and_option_card_read_disabled(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let checkbox = |what: &str, disabled: bool, window: &mut Window, cx: &mut App| {
+            let element = Checkbox::new("shuffle", true)
+                .label("Shuffle")
+                .disabled(disabled)
+                .render(window, cx)
+                .into_element();
+            snapshot(what, &element)
+        };
+        let card = |what: &str, disabled: bool, window: &mut Window, cx: &mut App| {
+            let element = OptionCard::new("theme-dark")
+                .label("Dark")
+                .disabled(disabled)
+                .on_click(|_, _, _| {})
+                .render(window, cx)
+                .into_element();
+            snapshot(what, &element)
+        };
+        [
+            checkbox("checkbox-off", true, window, cx),
+            checkbox("checkbox-on", false, window, cx),
+            card("card-off", true, window, cx),
+            card("card-on", false, window, cx),
+        ]
+        .join("\n")
+    });
+    let lines = each_snapshot(&lines, "checkbox and option card disabled state");
+    for (what, disabled) in [
+        ("checkbox-off:", true),
+        ("checkbox-on:", false),
+        ("card-off:", true),
+        ("card-on:", false),
+    ] {
+        assert!(
+            lines.iter().any(
+                |line| line.starts_with(what) && line.contains(&format!("disabled={disabled}"))
+            ),
+            "{what} does not read disabled={disabled}: {lines:?}"
+        );
+    }
 }
 
 #[gpui::test]
