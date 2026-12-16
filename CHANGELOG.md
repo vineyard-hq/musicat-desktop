@@ -28,6 +28,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
 - Move through the library's albums, playlists and artists with the arrow keys, Home, End and the page keys, and open the marked tile with Enter or Space.
+- Move through any menu with the arrow keys, Home, End and the first letter of a row, open submenus with Right and leave them with Left or Escape.
+- Open the menu of the focused song, tile or playing song with the Menu key or Shift+F10.
 - Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.
 - Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.
@@ -169,6 +171,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A menu opened with the mouse now takes the keyboard, so the arrows no longer move the song table behind it.
+- A submenu opened by pointing stays open when you press an arrow key without moving the mouse.
+- Tab in the Add to playlist search closes the menu and returns to where you were.
+- Right-clicking another song while a menu is open opens that song's menu.
+- Screen readers can collapse a submenu without losing their place, and can close the Lyrics, Queue, Members and Comments panels from their buttons.
 - Notifications with buttons, such as a finished playlist import's Review, now close by themselves, and those and any saying something went wrong stay long enough to read. A notification stays while you point at it or move to its buttons with Tab.
 - Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
 - Screen readers hear the names of playlists, albums and artists in the library's lists.
