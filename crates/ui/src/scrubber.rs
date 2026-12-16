@@ -1,3 +1,5 @@
+use crate::button::{KeyboardStop as _, Stop};
+use crate::input::{End, Home, Left, Right};
 use crate::metrics::Text;
 use crate::theme::ActiveTheme as _;
 use std::cell::Cell;
@@ -18,6 +20,9 @@ const BUBBLE: f32 = 7.;
 const LIFT: Pixels = px(12.);
 /// How far one screen reader step moves the slider, as a share of its length.
 const STEP: f32 = 0.05;
+/// The key context of a slider the keyboard holds, where Home and End take it to either end and,
+/// unless it leaves them to the window, Left and Right step it.
+pub const SLIDER_CONTEXT: &str = "Slider";
 
 type Slide = Box<dyn Fn(&f32, &mut Window, &mut App) + 'static>;
 type Release = Box<dyn Fn(&MouseUpEvent, &mut Window, &mut App) + 'static>;
@@ -117,6 +122,10 @@ pub struct Scrubber {
     above: Option<Pixels>,
     on_move: Option<Slide>,
     on_release: Option<Release>,
+    /// Whether Tab stops on the slider, see [`Scrubber::reachable`].
+    reachable: bool,
+    /// Whether Left and Right step the slider while the keyboard holds it.
+    arrows: bool,
 }
 
 impl Scrubber {
@@ -141,7 +150,24 @@ impl Scrubber {
             above: None,
             on_move: None,
             on_release: None,
+            reachable: false,
+            arrows: true,
         }
+    }
+
+    /// Makes the slider a stop for Tab, ringed while the keyboard holds it. Home and End then
+    /// take it to either end and Left and Right step it, as a screen reader's steps do. Up and
+    /// Down are left to the window. A press of the pointer still leaves the focus where it was.
+    pub fn reachable(mut self) -> Self {
+        self.reachable = true;
+        self
+    }
+
+    /// Leaves Left and Right to the window's own shortcuts while the keyboard holds the slider,
+    /// as the seek bar does, whose shortcuts seek by a set time.
+    pub fn leaves_arrows(mut self) -> Self {
+        self.arrows = false;
+        self
     }
 
     /// Draws the track `scale` times as thick as usual. The hit area stays as tall as it was, so
@@ -280,6 +306,8 @@ impl RenderOnce for Scrubber {
             above,
             on_move,
             on_release,
+            reachable,
+            arrows,
         } = self;
         let line = track(pad) * thickness;
         let dot = pin * thumb_scale;
@@ -524,6 +552,18 @@ impl RenderOnce for Scrubber {
             })
             .when_some(name, |this, name| this.aria_label(name))
             .when_some(value, |this, value| this.aria_value(value))
+            .when(enabled && steps && reachable, |this| {
+                let (first, last) = (stepped.clone(), stepped.clone());
+                let (back, on) = (stepped.clone(), stepped.clone());
+                this.keyboard_stop(Stop::Keys, cx)
+                    .key_context(SLIDER_CONTEXT)
+                    .on_action(move |_: &Home, window, cx| first(-fraction, window, cx))
+                    .on_action(move |_: &End, window, cx| last(1. - fraction, window, cx))
+                    .when(arrows, |this| {
+                        this.on_action(move |_: &Left, window, cx| back(-STEP, window, cx))
+                            .on_action(move |_: &Right, window, cx| on(STEP, window, cx))
+                    })
+            })
             .when(enabled && steps, |this| {
                 let up = stepped.clone();
                 this.aria_numeric_value_step(f64::from(STEP))

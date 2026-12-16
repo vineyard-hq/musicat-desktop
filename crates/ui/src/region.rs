@@ -1,0 +1,635 @@
+//! The window's regions for the keyboard: the title bar, the sidebar, the page, the panel beside
+//! it, the player bar and the toasts. Tab walks their stops in that order whatever order they are
+//! drawn in, and F6 jumps to the first stop of the next region.
+
+use gpui::prelude::*;
+use gpui::{App, Div, FocusHandle, KeyContext, Window, actions};
+
+actions!(region, [NextRegion, PreviousRegion]);
+
+/// The key context every region sets, with the region's id under [`REGION_KEY`].
+pub const REGION_CONTEXT: &str = "Region";
+/// The key under which a region's context names it.
+const REGION_KEY: &str = "region";
+
+/// One part of the window the keyboard moves between as a whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    TitleBar,
+    Sidebar,
+    Page,
+    /// The panel beside the page, with the lyrics, the queue and the rest.
+    Panel,
+    PlayerBar,
+    Toasts,
+}
+
+impl Region {
+    /// Every region, in the order Tab walks them.
+    pub const ORDER: [Self; 6] = [
+        Self::TitleBar,
+        Self::Sidebar,
+        Self::Page,
+        Self::Panel,
+        Self::PlayerBar,
+        Self::Toasts,
+    ];
+
+    /// The id the region's key context carries.
+    fn id(self) -> &'static str {
+        match self {
+            Self::TitleBar => "title-bar",
+            Self::Sidebar => "sidebar",
+            Self::Page => "page",
+            Self::Panel => "panel",
+            Self::PlayerBar => "player-bar",
+            Self::Toasts => "toasts",
+        }
+    }
+
+    /// The Fluent key of the name a screen reader gives the region's landmark.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::TitleBar => "region-title-bar",
+            Self::Sidebar => "region-sidebar",
+            Self::Page => "region-page",
+            Self::Panel => "region-panel",
+            Self::PlayerBar => "region-player-bar",
+            Self::Toasts => "region-toasts",
+        }
+    }
+
+    /// The region's place in the window's tab order. Stops outside every region sort before
+    /// them all, at 0.
+    fn tab_index(self) -> isize {
+        Self::ORDER
+            .iter()
+            .position(|region| *region == self)
+            .map_or(0, |at| at as isize + 1)
+    }
+
+    /// The key context the region sets on what it holds.
+    fn context(self) -> KeyContext {
+        let mut context = KeyContext::default();
+        context.add(REGION_CONTEXT);
+        context.set(REGION_KEY, self.id());
+        context
+    }
+
+    /// The region `contexts`, a focused element's key contexts from the window inward, lies in.
+    pub fn of(contexts: &[KeyContext]) -> Option<Self> {
+        contexts.iter().rev().find_map(|context| {
+            let id = context.get(REGION_KEY)?;
+            Self::ORDER
+                .into_iter()
+                .find(|region| region.id() == id.as_ref())
+        })
+    }
+
+    /// The region holding the window's focus, if any.
+    pub fn focused(window: &Window) -> Option<Self> {
+        Self::of(&window.context_stack())
+    }
+}
+
+/// Lays out an element as one region of the window: its stops take the region's place in the
+/// tab order wherever it is drawn, and keys pressed in it know the region they are in.
+///
+/// Only a plain `Div` can be a region. One with an id would become focusable itself and take
+/// the focus from a click anywhere on it, so the landmark a screen reader hears goes on an
+/// element with an id around or inside it.
+pub trait Regioned {
+    fn region(self, region: Region) -> Self;
+}
+
+impl Regioned for Div {
+    fn region(self, region: Region) -> Self {
+        self.tab_index(region.tab_index())
+            .tab_stop(false)
+            .tab_group()
+            .key_context(region.context())
+    }
+}
+
+/// Lets F6 and Shift-F6 move the focus to the first stop of the next or the previous region
+/// from anywhere inside the element. While a dialog, a menu or a popover is open they wait, as
+/// Tab does.
+pub trait JumpsRegions: InteractiveElement + Sized {
+    fn jumps_regions(self) -> Self {
+        self.on_action(|_: &NextRegion, window, cx| jump(true, window, cx))
+            .on_action(|_: &PreviousRegion, window, cx| jump(false, window, cx))
+    }
+}
+
+impl<E: InteractiveElement> JumpsRegions for E {}
+
+/// Moves the focus to the first stop of the region after or before the focused one. The stops
+/// come from the drawn tab order, walked once from its start, so an empty region is skipped and
+/// the regions keep the order Tab gives them.
+fn jump(forward: bool, window: &mut Window, cx: &mut App) {
+    if crate::Modal::any_open(window, cx) || crate::menu::menu_open(cx) {
+        return;
+    }
+    let from = Region::focused(window);
+    let held = window.focused(cx);
+    let stops = stops(window, cx);
+    let order: Vec<Option<Region>> = stops.iter().map(|(_, region)| *region).collect();
+    match target(&order, from, forward) {
+        Some(at) => window.focus(&stops[at].0, cx),
+        None => match held {
+            Some(held) => window.focus(&held, cx),
+            None => window.blur(cx),
+        },
+    }
+}
+
+/// Every tab stop of the drawn window in tab order, each with the region it lies in. The walk
+/// starts with nothing focused, which is where the order starts, and stops once it comes round.
+/// The focus moves along the way and the caller puts it where it belongs.
+fn stops(window: &mut Window, cx: &mut App) -> Vec<(FocusHandle, Option<Region>)> {
+    window.blur(cx);
+    let mut stops: Vec<(FocusHandle, Option<Region>)> = Vec::new();
+    loop {
+        window.focus_next(cx);
+        let Some(focused) = window.focused(cx) else {
+            break;
+        };
+        if stops.iter().any(|(stop, _)| *stop == focused) {
+            break;
+        }
+        stops.push((focused, Region::focused(window)));
+    }
+    stops
+}
+
+/// Which of `order`, the regions of the window's stops in tab order, F6 goes to from `from`:
+/// the first stop of the next region holding any, or of the previous one going backwards, round
+/// at either end. From outside every region it goes to the first region, or the last going
+/// backwards. With only the focused region holding stops it goes to that region's first stop.
+/// Stops outside every region are passed over, and `None` means there is nowhere to go.
+pub fn target(order: &[Option<Region>], from: Option<Region>, forward: bool) -> Option<usize> {
+    let present: Vec<Region> = Region::ORDER
+        .into_iter()
+        .filter(|region| order.contains(&Some(*region)))
+        .collect();
+    let count = present.len();
+    let region = match from.and_then(|from| present.iter().position(|region| *region == from)) {
+        Some(at) => match forward {
+            true => present[(at + 1) % count],
+            false => present[(at + count - 1) % count],
+        },
+        None => match (from, forward) {
+            // a region with no stops of its own is passed over from its place in the order
+            (Some(from), _) => {
+                let rank = |region: &Region| Region::ORDER.iter().position(|r| r == region);
+                let place = rank(&from);
+                match forward {
+                    true => present
+                        .iter()
+                        .find(|region| rank(region) > place)
+                        .or_else(|| present.first()),
+                    false => present
+                        .iter()
+                        .rev()
+                        .find(|region| rank(region) < place)
+                        .or_else(|| present.last()),
+                }
+                .copied()?
+            }
+            (None, true) => *present.first()?,
+            (None, false) => *present.last()?,
+        },
+    };
+    order.iter().position(|stop| *stop == Some(region))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{KeyBinding, TestAppContext, VisualTestContext, div};
+
+    use super::*;
+    use crate::{NextField, PreviousField, TabThroughWindow as _};
+
+    const T: Option<Region> = Some(Region::TitleBar);
+    const S: Option<Region> = Some(Region::Sidebar);
+    const P: Option<Region> = Some(Region::Page);
+    const B: Option<Region> = Some(Region::PlayerBar);
+    const O: Option<Region> = Some(Region::Toasts);
+
+    #[test]
+    fn f6_goes_to_the_first_stop_of_the_next_region_and_comes_round() {
+        let order = [T, T, S, P, P, P, B, B];
+        assert_eq!(target(&order, T, true), Some(2));
+        assert_eq!(target(&order, S, true), Some(3));
+        assert_eq!(target(&order, P, true), Some(6));
+        // from the last region it comes round to the first
+        assert_eq!(target(&order, B, true), Some(0));
+    }
+
+    #[test]
+    fn shift_f6_goes_to_the_first_stop_of_the_previous_region() {
+        let order = [T, T, S, P, P, P, B, B];
+        assert_eq!(target(&order, B, false), Some(3));
+        assert_eq!(target(&order, P, false), Some(2));
+        assert_eq!(target(&order, S, false), Some(0));
+        assert_eq!(target(&order, T, false), Some(6));
+    }
+
+    #[test]
+    fn a_region_without_stops_is_passed_over() {
+        // no panel and no toasts: the player bar comes after the page
+        let order = [T, S, P, B];
+        assert_eq!(target(&order, P, true), Some(3));
+        // a focused region that holds no stop of its own, such as a page whose only control
+        // just went away, still goes on from its place
+        let order = [T, S, B];
+        assert_eq!(target(&order, P, true), Some(2));
+        assert_eq!(target(&order, P, false), Some(1));
+    }
+
+    #[test]
+    fn toasts_come_last_and_f6_reaches_them_while_one_shows() {
+        let order = [T, S, P, B, O, O];
+        assert_eq!(target(&order, B, true), Some(4));
+        assert_eq!(target(&order, O, true), Some(0));
+        assert_eq!(target(&order, T, false), Some(4));
+    }
+
+    #[test]
+    fn from_outside_every_region_f6_starts_at_either_end() {
+        let order = [None, T, S, P];
+        assert_eq!(target(&order, None, true), Some(1));
+        assert_eq!(target(&order, None, false), Some(3));
+        assert_eq!(target(&[None, None], None, true), None);
+        assert_eq!(target(&[], Some(Region::Page), true), None);
+    }
+
+    #[test]
+    fn a_lone_region_goes_to_its_own_first_stop() {
+        let order = [P, P, P];
+        assert_eq!(target(&order, P, true), Some(0));
+        assert_eq!(target(&order, P, false), Some(0));
+    }
+
+    /// A window drawn out of order: the toasts first, the player bar before the page and the
+    /// page's toolbar inside the title bar, as the real shell draws them.
+    struct Shell {
+        main: FocusHandle,
+        back: FocusHandle,
+        toolbar: FocusHandle,
+        account: FocusHandle,
+        nav: FocusHandle,
+        grid: FocusHandle,
+        play: FocusHandle,
+        toast: FocusHandle,
+        /// Whether a toast shows.
+        toasting: bool,
+    }
+
+    impl Render for Shell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let stop = |handle: &FocusHandle| div().track_focus(handle);
+            div()
+                .key_context("Shell")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .jumps_regions()
+                .when(self.toasting, |this| {
+                    this.child(div().region(Region::Toasts).child(stop(&self.toast)))
+                })
+                .child(
+                    div()
+                        .child(div().region(Region::TitleBar).child(stop(&self.back)))
+                        .child(div().region(Region::Page).child(stop(&self.toolbar)))
+                        .child(div().region(Region::TitleBar).child(stop(&self.account))),
+                )
+                .child(div().region(Region::PlayerBar).child(stop(&self.play)))
+                .child(div().region(Region::Sidebar).child(stop(&self.nav)))
+                .child(div().region(Region::Page).child(stop(&self.grid)))
+        }
+    }
+
+    fn shell(cx: &mut TestAppContext) -> (gpui::Entity<Shell>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::Theme::dark());
+            cx.bind_keys([
+                KeyBinding::new("tab", NextField, Some("Shell")),
+                KeyBinding::new("shift-tab", PreviousField, Some("Shell")),
+                KeyBinding::new("f6", NextRegion, Some("Shell")),
+                KeyBinding::new("shift-f6", PreviousRegion, Some("Shell")),
+            ])
+        });
+        let (shell, cx) = cx.add_window_view(|_, cx| Shell {
+            main: cx.focus_handle(),
+            back: cx.focus_handle().tab_stop(true),
+            toolbar: cx.focus_handle().tab_stop(true),
+            account: cx.focus_handle().tab_stop(true),
+            nav: cx.focus_handle().tab_stop(true),
+            grid: cx.focus_handle().tab_stop(true),
+            play: cx.focus_handle().tab_stop(true),
+            toast: cx.focus_handle().tab_stop(true),
+            toasting: false,
+        });
+        let main = shell.read_with(cx, |shell, _| shell.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        (shell, cx)
+    }
+
+    fn focused(
+        shell: &gpui::Entity<Shell>,
+        cx: &mut VisualTestContext,
+        pick: fn(&Shell) -> &FocusHandle,
+    ) -> bool {
+        let handle = shell.read_with(cx, |shell, _| pick(shell).clone());
+        cx.update(|window, _| handle.is_focused(window))
+    }
+
+    #[gpui::test]
+    fn tab_walks_the_regions_in_order_whatever_order_they_are_drawn_in(cx: &mut TestAppContext) {
+        let (shell, cx) = shell(cx);
+        let walk: [fn(&Shell) -> &FocusHandle; 7] = [
+            |shell| &shell.back,
+            |shell| &shell.account,
+            |shell| &shell.nav,
+            |shell| &shell.toolbar,
+            |shell| &shell.grid,
+            |shell| &shell.play,
+            |shell| &shell.back,
+        ];
+        for pick in walk {
+            cx.simulate_keystrokes("tab");
+            assert!(focused(&shell, cx, pick));
+        }
+        // and back the other way, round the end
+        cx.simulate_keystrokes("shift-tab");
+        assert!(focused(&shell, cx, |shell| &shell.play));
+        cx.simulate_keystrokes("shift-tab");
+        assert!(focused(&shell, cx, |shell| &shell.grid));
+    }
+
+    #[gpui::test]
+    fn f6_cycles_through_the_first_stop_of_each_region(cx: &mut TestAppContext) {
+        let (shell, cx) = shell(cx);
+        let cycle: [fn(&Shell) -> &FocusHandle; 5] = [
+            |shell| &shell.back,
+            |shell| &shell.nav,
+            |shell| &shell.toolbar,
+            |shell| &shell.play,
+            |shell| &shell.back,
+        ];
+        for pick in cycle {
+            cx.simulate_keystrokes("f6");
+            assert!(focused(&shell, cx, pick));
+        }
+        cx.simulate_keystrokes("shift-f6");
+        assert!(focused(&shell, cx, |shell| &shell.play));
+        // from inside a region Shift-F6 goes to the first stop of the one before it
+        cx.simulate_keystrokes("shift-tab");
+        assert!(focused(&shell, cx, |shell| &shell.grid));
+        cx.simulate_keystrokes("shift-f6");
+        assert!(focused(&shell, cx, |shell| &shell.nav));
+
+        // a toast that shows is a region of its own, after the player bar
+        shell.update(cx, |shell, cx| {
+            shell.toasting = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let play = shell.read_with(cx, |shell, _| shell.play.clone());
+        cx.update(|window, cx| window.focus(&play, cx));
+        cx.simulate_keystrokes("f6");
+        assert!(focused(&shell, cx, |shell| &shell.toast));
+        cx.simulate_keystrokes("f6");
+        assert!(focused(&shell, cx, |shell| &shell.back));
+    }
+
+    actions!(region_tests, [Toggle]);
+
+    /// A title bar with a text field and a button after it, a player bar with a play button that
+    /// Space presses, and a toast with two buttons over a page button that held the focus.
+    struct Window2 {
+        main: FocusHandle,
+        field: gpui::Entity<crate::Input>,
+        after: FocusHandle,
+        page: FocusHandle,
+        play: FocusHandle,
+        toast: ToastFocus,
+        before: FocusReturn,
+        /// Whether the toast still shows.
+        toasting: bool,
+        plays: usize,
+        toggles: usize,
+        opened: usize,
+    }
+
+    use crate::{Button, FocusReturn, Toast, ToastFocus};
+
+    impl Render for Window2 {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let held = self.toast.holds(window);
+            self.before.note(held, window, cx);
+            let before = self.before.clone();
+            let toast = self.toast.clone();
+            let back = move |window: &mut Window, cx: &mut App| {
+                if toast.holds(window) {
+                    before.give_back(window, cx);
+                }
+            };
+            let (on_open, on_dismiss) = (back.clone(), back);
+            div()
+                .key_context("Workspace")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .jumps_regions()
+                .on_action(cx.listener(|this, _: &Toggle, _, _| this.toggles += 1))
+                .child(
+                    div()
+                        .region(Region::TitleBar)
+                        .child(self.field.clone())
+                        .child(div().track_focus(&self.after)),
+                )
+                .child(
+                    div()
+                        .region(Region::Page)
+                        .child(div().track_focus(&self.page)),
+                )
+                .child(
+                    div().region(Region::PlayerBar).child(
+                        Button::new("play")
+                            .label("Play")
+                            .reachable()
+                            .focus(&self.play)
+                            .on_click(cx.listener(|this, _, _, _| this.plays += 1)),
+                    ),
+                )
+                .when(self.toasting, |this| {
+                    this.child(
+                        div().region(Region::Toasts).child(
+                            div()
+                                .id("toasts")
+                                .key_context("Toasts")
+                                .on_action(cx.listener(|this, _: &crate::Dismiss, window, cx| {
+                                    this.before.give_back(window, cx)
+                                }))
+                                .child(
+                                    Toast::new("toast", "Saved to Road trip")
+                                        .focus(&self.toast)
+                                        .action(
+                                            "Open playlist",
+                                            cx.listener(move |this, _, window, cx| {
+                                                on_open(window, cx);
+                                                this.opened += 1;
+                                                this.toasting = false;
+                                            }),
+                                        )
+                                        .on_dismiss(cx.listener(move |this, _, window, cx| {
+                                            on_dismiss(window, cx);
+                                            this.toasting = false;
+                                        })),
+                                ),
+                        ),
+                    )
+                })
+        }
+    }
+
+    fn window2(cx: &mut TestAppContext) -> (gpui::Entity<Window2>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::Theme::dark());
+            cx.bind_keys([
+                // as the app binds them: Tab in every region, F6 anywhere, Space to play and pause
+                // away from a field, and left unbound on a button so gpui presses it
+                KeyBinding::new("tab", NextField, Some(REGION_CONTEXT)),
+                KeyBinding::new("shift-tab", PreviousField, Some(REGION_CONTEXT)),
+                KeyBinding::new("f6", NextRegion, None),
+                KeyBinding::new("space", Toggle, Some("Workspace && !Input")),
+                KeyBinding::new("space", gpui::NoAction, Some(crate::PRESSABLE_CONTEXT)),
+                KeyBinding::new("enter", gpui::NoAction, Some(crate::PRESSABLE_CONTEXT)),
+                KeyBinding::new("space", crate::Space, Some(crate::INPUT_CONTEXT)),
+                KeyBinding::new("escape", crate::Dismiss, Some("Toasts")),
+            ])
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Window2 {
+            main: cx.focus_handle(),
+            field: cx.new(|cx| crate::Input::new("Search", cx)),
+            after: cx.focus_handle().tab_stop(true),
+            page: cx.focus_handle().tab_stop(true),
+            play: cx.focus_handle().tab_stop(true),
+            toast: ToastFocus::new(cx),
+            before: FocusReturn::default(),
+            toasting: false,
+            plays: 0,
+            toggles: 0,
+            opened: 0,
+        });
+        let main = view.read_with(cx, |view, _| view.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn tab_leaves_a_text_field_for_the_next_stop_and_types_nothing(cx: &mut TestAppContext) {
+        let (view, cx) = window2(cx);
+        let field = view.read_with(cx, |view, _| view.field.clone());
+        cx.update(|window, cx| field.update(cx, |field, cx| field.focus(window, cx)));
+        cx.run_until_parked();
+        cx.simulate_input("ab");
+        cx.simulate_keystrokes("tab");
+        assert!(focused2(&view, cx, |view| &view.after));
+        assert_eq!(
+            field.read_with(cx, |field, _| field.text().to_owned()),
+            "ab"
+        );
+        // and Space in the field still types a space rather than playing
+        cx.update(|window, cx| field.update(cx, |field, cx| field.focus(window, cx)));
+        cx.simulate_keystrokes("space");
+        assert_eq!(view.read_with(cx, |view, _| view.toggles), 0);
+    }
+
+    #[gpui::test]
+    fn space_on_a_focused_transport_button_presses_it_once(cx: &mut TestAppContext) {
+        let (view, cx) = window2(cx);
+        let play = view.read_with(cx, |view, _| view.play.clone());
+        // away from any control Space plays and pauses
+        cx.simulate_keystrokes("space");
+        assert_eq!(
+            view.read_with(cx, |view, _| (view.plays, view.toggles)),
+            (0, 1)
+        );
+        cx.update(|window, cx| window.focus(&play, cx));
+        cx.run_until_parked();
+        press(cx, "space");
+        // the button is pressed and play and pause does not run on top of it
+        assert_eq!(
+            view.read_with(cx, |view, _| (view.plays, view.toggles)),
+            (1, 1)
+        );
+        press(cx, "enter");
+        assert_eq!(
+            view.read_with(cx, |view, _| (view.plays, view.toggles)),
+            (2, 1)
+        );
+    }
+
+    /// Presses and lets go of `key`, as gpui presses a focused button on the key's release.
+    fn press(cx: &mut VisualTestContext, key: &'static str) {
+        cx.simulate_keystrokes(key);
+        let keystroke = gpui::Keystroke::parse(key).expect("a valid keystroke");
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    }
+
+    fn focused2(
+        view: &gpui::Entity<Window2>,
+        cx: &mut VisualTestContext,
+        pick: fn(&Window2) -> &FocusHandle,
+    ) -> bool {
+        let handle = view.read_with(cx, |view, _| pick(view).clone());
+        cx.update(|window, _| handle.is_focused(window))
+    }
+
+    /// Whether one of the toast's buttons holds the focus.
+    fn on_toast(view: &gpui::Entity<Window2>, cx: &mut VisualTestContext) -> bool {
+        let toast = view.read_with(cx, |view, _| view.toast.clone());
+        cx.update(|window, _| toast.holds(window))
+    }
+
+    #[gpui::test]
+    fn a_toasts_buttons_are_reached_last_and_hand_the_focus_back(cx: &mut TestAppContext) {
+        let (view, cx) = window2(cx);
+        let page = view.read_with(cx, |view, _| view.page.clone());
+        view.update(cx, |view, cx| {
+            view.toasting = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.focus(&page, cx));
+        cx.run_until_parked();
+
+        // after the player bar Tab comes onto the toast, the region after it
+        cx.simulate_keystrokes("tab");
+        assert!(focused2(&view, cx, |view| &view.play));
+        cx.simulate_keystrokes("tab");
+        assert!(on_toast(&view, cx));
+        // Escape hands the focus back to the play button, which held it before
+        cx.simulate_keystrokes("escape");
+        assert!(focused2(&view, cx, |view| &view.play));
+
+        // F6 from the page reaches the toast too, past the player bar
+        cx.update(|window, cx| window.focus(&page, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f6");
+        assert!(focused2(&view, cx, |view| &view.play));
+        cx.simulate_keystrokes("f6");
+        assert!(on_toast(&view, cx));
+        // pressing its action with the keys hands the focus back as the toast goes
+        press(cx, "enter");
+        assert_eq!(view.read_with(cx, |view, _| view.opened), 1);
+        assert!(!view.read_with(cx, |view, _| view.toasting));
+        assert!(focused2(&view, cx, |view| &view.play));
+        // and with the toast gone, F6 from the player bar comes round to the title bar
+        cx.simulate_keystrokes("f6");
+        assert!(focused2(&view, cx, |view| &view.after));
+    }
+}

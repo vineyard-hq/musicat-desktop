@@ -1232,22 +1232,15 @@ impl RenderOnce for Button {
                 )
             })
             .when(interactive && reachable, |this| {
-                let ring = |color, spread| BoxShadow {
-                    color,
-                    offset: point(Pixels::ZERO, Pixels::ZERO),
-                    blur_radius: Pixels::ZERO,
-                    spread_radius: spread,
-                    inset: false,
-                };
                 // A button filled with the ring's colour gets a band of the page's colour
                 // between its edge and the ring, the later shadow drawn over the earlier, so the
                 // ring reads as a ring rather than as the button grown wider.
                 let rings = match ring_gap {
                     true => vec![
-                        ring(theme.primary, FOCUS_RING * 2.),
-                        ring(theme.background, FOCUS_RING),
+                        ring(theme.primary, FOCUS_RING * 2., false),
+                        ring(theme.background, FOCUS_RING, false),
                     ],
-                    false => vec![ring(theme.primary, FOCUS_RING)],
+                    false => vec![ring(theme.primary, FOCUS_RING, false)],
                 };
                 match focus {
                     Some(handle) => this.track_focus(&handle),
@@ -1363,6 +1356,64 @@ pub trait Expands: StatefulInteractiveElement + Sized {
 }
 
 impl<E: StatefulInteractiveElement> Expands for E {}
+
+/// The key context of a link the keyboard holds. Enter follows it, as a click does, and Space
+/// goes on to play and pause, as it does on any link.
+pub const LINK_CONTEXT: &str = "Link";
+
+/// What a control drawn by hand does with the keys once the keyboard holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Enter and Space press it, as they press a reachable [`Button`].
+    Press,
+    /// Enter follows it and Space is left to the window, as on a link.
+    Link,
+    /// Neither: its owner binds the keys it answers in a context of its own.
+    Keys,
+}
+
+/// Makes a control drawn by hand a stop for Tab, ringed as a reachable [`Button`] is while the
+/// keyboard holds it. Only the keyboard gives it the focus: a press of the pointer leaves the
+/// focus where it was, so Space still plays and pauses after a click, and nothing above the
+/// control takes the focus or a pressed look from that press either. The control needs an id,
+/// a role and a name of its own, and a click handler for Enter or Space to press.
+pub trait KeyboardStop: StatefulInteractiveElement + Sized {
+    fn keyboard_stop(self, stop: Stop, cx: &App) -> Self {
+        self.keyboard_stop_ringed(stop, cx.theme().primary)
+    }
+
+    /// [`KeyboardStop::keyboard_stop`] with the ring drawn in `color`, for an element that
+    /// reads the theme before it is drawn.
+    fn keyboard_stop_ringed(self, stop: Stop, color: Hsla) -> Self {
+        // A link runs on in a line that clips at its edges, so its ring stays inside it.
+        let inset = stop == Stop::Link;
+        let rings = vec![ring(color, FOCUS_RING, inset)];
+        let this = self
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |style| style.shadow(rings))
+            .on_any_mouse_down(|_, window, _| window.prevent_default());
+        match stop {
+            Stop::Press => this.key_context(PRESSABLE_CONTEXT),
+            Stop::Link => this.key_context(LINK_CONTEXT),
+            Stop::Keys => this,
+        }
+    }
+}
+
+impl<E: StatefulInteractiveElement> KeyboardStop for E {}
+
+/// The accent ring a control the keyboard holds draws, `spread` wide, outside its edge or, when
+/// `inset`, just inside it.
+pub(crate) fn ring(color: Hsla, spread: Pixels, inset: bool) -> BoxShadow {
+    BoxShadow {
+        color,
+        offset: point(Pixels::ZERO, Pixels::ZERO),
+        blur_radius: Pixels::ZERO,
+        spread_radius: spread,
+        inset,
+    }
+}
 
 /// The button's icon in `color`, turned by `turn` of a full turn, drawn at `scale` of its size
 /// and moved `shift` sideways from its place.

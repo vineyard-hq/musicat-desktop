@@ -7,7 +7,9 @@ use gpui::{
     Stateful, Style, StyleRefinement, Window, div, px,
 };
 
+use crate::button::{KeyboardStop as _, Stop};
 use crate::pin::{Pin, Pinnable};
+use crate::theme::ActiveTheme as _;
 use crate::tooltip::{ClippedText, Perch, Tipped as _};
 
 /// What a truncated line puts between its links.
@@ -53,6 +55,9 @@ struct Handlers {
     /// Whether a cut-short link or the closing "…" keeps its full text to itself, for a line
     /// under an element whose own tooltip says more.
     quiet: bool,
+    /// The colour of the ring a link the keyboard holds draws, while the links are stops for
+    /// Tab, see [`InlineLinks::reachable`].
+    ring: Option<Hsla>,
 }
 
 /// A comma-separated line of links, such as a track's artists. A truncated line shows the leading
@@ -112,6 +117,13 @@ impl InlineLinks {
     /// element whose own tooltip says more.
     pub fn quiet(mut self, quiet: bool) -> Self {
         self.handlers.quiet = quiet;
+        self
+    }
+
+    /// Makes each link a stop for Tab that Enter follows, ringed while the keyboard holds it.
+    /// Space is left to the window and the pointer never moves the focus onto a link.
+    pub fn reachable(mut self, cx: &App) -> Self {
+        self.handlers.ring = Some(cx.theme().primary);
         self
     }
 
@@ -514,6 +526,9 @@ fn link(
             .when_some(handlers.rest, |this, handler| {
                 let value = value.clone();
                 this.on_hover(move |resting, _, cx| handler(value.clone(), *resting, cx))
+            })
+            .when_some(handlers.ring.filter(|_| linking), |this, ring| {
+                this.keyboard_stop_ringed(Stop::Link, ring)
             })
             .when_some(handlers.click, |this, handler| {
                 this.on_click(move |_, _, cx| {

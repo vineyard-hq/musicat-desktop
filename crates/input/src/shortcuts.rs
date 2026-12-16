@@ -1027,4 +1027,117 @@ mod tests {
             }
         }
     }
+
+    /// The first action `key` runs with `contexts` focused in the whole keymap, or `None` when it
+    /// runs nothing and goes on to gpui, which presses a focused control with Enter and Space.
+    fn first(keymap: &gpui::Keymap, key: &'static str, contexts: &[&str]) -> Option<String> {
+        let keystroke = gpui::Keystroke::parse(key).expect("a valid keystroke");
+        keymap
+            .bindings_for_input(&[keystroke], &stack(contexts))
+            .0
+            .first()
+            .map(|binding| binding.action().name().to_owned())
+    }
+
+    /// Whether `action` is among the actions `key` falls through to with `contexts` focused.
+    fn follows(
+        keymap: &gpui::Keymap,
+        key: &'static str,
+        contexts: &[&str],
+        action: &dyn gpui::Action,
+    ) -> bool {
+        let keystroke = gpui::Keystroke::parse(key).expect("a valid keystroke");
+        keymap
+            .bindings_for_input(&[keystroke], &stack(contexts))
+            .0
+            .iter()
+            .any(|binding| binding.action().name() == action.name())
+    }
+
+    #[gpui::test]
+    fn the_shells_stops_keep_their_keys_and_leave_the_rest_to_the_shortcuts(
+        cx: &mut TestAppContext,
+    ) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let name = |action: &dyn Action| Some(action.name().to_owned());
+        let region = ui::REGION_CONTEXT;
+        // the title bar lies outside the workspace: Tab still walks on from its buttons and its
+        // fields, and F6 jumps from anywhere
+        for contexts in [
+            &[region, ui::PRESSABLE_CONTEXT][..],
+            &[region, INPUT_CONTEXT],
+            &[WORKSPACE_CONTEXT, region, ui::PRESSABLE_CONTEXT],
+        ] {
+            assert_eq!(first(&keymap, "tab", contexts), name(&ui::NextField));
+            assert_eq!(
+                first(&keymap, "shift-tab", contexts),
+                name(&ui::PreviousField)
+            );
+            assert_eq!(first(&keymap, "f6", contexts), name(&ui::NextRegion));
+            assert_eq!(
+                first(&keymap, "shift-f6", contexts),
+                name(&ui::PreviousRegion)
+            );
+        }
+        // a menu in a region keeps Tab for its items
+        assert_eq!(
+            first(&keymap, "tab", &[WORKSPACE_CONTEXT, region, MENU_CONTEXT]),
+            name(&ui::SelectNext)
+        );
+        // a transport button takes Space and Enter for itself, while the arrows still seek and
+        // change the volume
+        let button = [WORKSPACE_CONTEXT, region, ui::PRESSABLE_CONTEXT];
+        assert_eq!(first(&keymap, "space", &button), None);
+        assert_eq!(first(&keymap, "enter", &button), None);
+        assert_eq!(first(&keymap, "left", &button), name(&SeekBack));
+        // Up selects in the page first, as it did, and changes the volume when nothing selects
+        assert!(follows(&keymap, "up", &button, &VolumeUp));
+        // a slider takes Left, Right, Home and End and leaves Up, Down and Space to the window
+        let slider = [WORKSPACE_CONTEXT, region, ui::SLIDER_CONTEXT];
+        assert_eq!(first(&keymap, "left", &slider), name(&ui::Left));
+        assert_eq!(first(&keymap, "right", &slider), name(&ui::Right));
+        assert_eq!(first(&keymap, "home", &slider), name(&ui::Home));
+        assert_eq!(first(&keymap, "end", &slider), name(&ui::End));
+        assert!(follows(&keymap, "up", &slider, &VolumeUp));
+        assert_eq!(first(&keymap, "space", &slider), name(&TogglePlayback));
+        // a link takes Enter to follow it, and Space still plays and pauses
+        let link = [WORKSPACE_CONTEXT, region, ui::LINK_CONTEXT];
+        assert_eq!(first(&keymap, "enter", &link), None);
+        assert_eq!(first(&keymap, "space", &link), name(&TogglePlayback));
+        // a row of the sidebar's list walks the list with the arrows and is pressed by Enter and
+        // Space
+        let row = [
+            WORKSPACE_CONTEXT,
+            region,
+            crate::NAV_LIST_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(first(&keymap, "down", &row), name(&ui::SelectNext));
+        assert_eq!(first(&keymap, "up", &row), name(&ui::SelectPrevious));
+        assert_eq!(first(&keymap, "home", &row), name(&ui::SelectFirst));
+        assert_eq!(first(&keymap, "end", &row), name(&ui::SelectLast));
+        assert_eq!(first(&keymap, "space", &row), None);
+        assert_eq!(first(&keymap, "enter", &row), None);
+        // a region leaves Escape as it was, and on a toast's button Escape hands the focus back
+        assert_eq!(
+            first(&keymap, "escape", &[WORKSPACE_CONTEXT, region]),
+            first(&keymap, "escape", &[WORKSPACE_CONTEXT])
+        );
+        assert_eq!(
+            first(
+                &keymap,
+                "escape",
+                &[region, crate::TOASTS_CONTEXT, ui::PRESSABLE_CONTEXT]
+            ),
+            name(&ui::Dismiss)
+        );
+        // letters never fire from a field, wherever it is
+        for contexts in [
+            &[region, INPUT_CONTEXT][..],
+            &[WORKSPACE_CONTEXT, region, INPUT_CONTEXT],
+        ] {
+            assert_eq!(first(&keymap, "q", contexts), None, "{contexts:?}");
+            assert_eq!(first(&keymap, "f", contexts), None, "{contexts:?}");
+        }
+    }
 }

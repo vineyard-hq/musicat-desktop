@@ -44,8 +44,10 @@ mod popup;
 mod qr;
 mod radio;
 mod rail;
+mod region;
 mod response_graph;
 mod response_sketch;
+mod roving;
 mod scrollbar;
 mod scroller;
 mod scrubber;
@@ -82,7 +84,9 @@ pub use artwork::{
     marked, prefetch, prefetching, set_artwork_variants,
 };
 pub use badge::Badge;
-pub use button::{Button, Expands, PRESSABLE_CONTEXT, SMALL_INSET};
+pub use button::{
+    Button, Expands, KeyboardStop, LINK_CONTEXT, PRESSABLE_CONTEXT, SMALL_INSET, Stop,
+};
 pub use card::CARD_GROUP;
 pub use card::Card;
 pub use checkbox::Checkbox;
@@ -141,13 +145,15 @@ pub use popup::Popup;
 pub use qr::Qr;
 pub use radio::Radio;
 pub use rail::{Rail, RailScroll};
+pub use region::{JumpsRegions, NextRegion, PreviousRegion, REGION_CONTEXT, Region, Regioned};
 pub use response_graph::{
     GraphEdit, ResponseAxes, ResponseGraph, ResponseGraphState, ResponseNode, ResponsePoint,
 };
 pub use response_sketch::ResponseSketch;
+pub use roving::{Roving, Step};
 pub use scrollbar::{MiddleScroll, RowMarker, Scrollbar, scrolled};
 pub use scroller::{MiddleScrolling, Scroller, perch_room, perched, return_to, return_top};
-pub use scrubber::{Scrubber, ScrubberState};
+pub use scrubber::{SLIDER_CONTEXT, Scrubber, ScrubberState};
 pub use separator::Separator;
 pub use shield::Shield;
 pub use skeleton::{Initials, Skeleton};
@@ -171,7 +177,7 @@ pub use theme::{
 };
 pub use themed::Themed;
 pub use time::{clock, runtime, tabular};
-pub use toast::{Toast, ToastFocus};
+pub use toast::{FocusReturn, Toast, ToastFocus};
 pub use tooltip::{ClippedText, Perch, Tipped, Tooltip};
 pub use traffic_light_controls::TrafficLightControls;
 pub use unfold::{Cascade, Unfold};

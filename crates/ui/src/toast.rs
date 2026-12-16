@@ -74,6 +74,31 @@ impl ToastFocus {
     }
 }
 
+/// Where the focus was before the keyboard came onto a toast's buttons, kept by the stack of
+/// toasts so Escape, a press of one of the buttons or the toast going away can hand it back
+/// there rather than to the window as a whole.
+#[derive(Clone, Default)]
+pub struct FocusReturn(Option<FocusHandle>);
+
+impl FocusReturn {
+    /// Notes what holds the focus, unless `held`, which says a toast's button holds it. Called
+    /// every frame, since moving the focus redraws the window.
+    pub fn note(&mut self, held: bool, window: &Window, cx: &App) {
+        if !held {
+            self.0 = window.focused(cx);
+        }
+    }
+
+    /// Hands the focus back to what held it before a toast took it, or to the window's
+    /// fallback when nothing did.
+    pub fn give_back(&self, window: &mut Window, cx: &mut App) {
+        match &self.0 {
+            Some(before) => window.focus(before, cx),
+            None => crate::FocusFallback::release(window, cx),
+        }
+    }
+}
+
 /// One toast card: an optional icon, a message with an optional muted line under it, up to two
 /// buttons and a close button. The card fills the width it is given, and a caller that sets its
 /// height clips the contents, which is how the toast stack piles cards behind the front one. The
@@ -226,8 +251,8 @@ impl Toast {
         self
     }
 
-    /// Gives the buttons the handles in `focus`, so the caller can tell when keyboard focus is
-    /// on one of them.
+    /// Gives the buttons the handles in `focus`, which makes them stops for Tab while the toast
+    /// is not inert, so the caller can tell when keyboard focus is on one of them.
     pub fn focus(mut self, focus: &ToastFocus) -> Self {
         self.focus = Some(focus.clone());
         self
@@ -410,6 +435,9 @@ impl RenderOnce for Toast {
                 )
             });
 
+        // A toast in front is a stop for Tab on each of its buttons, once its owner keeps their
+        // focus handles. A covered or leaving one is not.
+        let reachable = focus.is_some() && !inert;
         let actions = buttons.then(|| {
             div()
                 .flex()
@@ -419,6 +447,7 @@ impl RenderOnce for Toast {
                 .children(cancel.map(|(label, press)| {
                     Button::new((id.clone(), "cancel"))
                         .when_some(focus.as_ref(), |button, focus| button.focus(&focus.cancel))
+                        .when(reachable, Button::reachable)
                         .map(|button| match cancel_outlined {
                             true => button.outline(),
                             false => button.ghost(),
@@ -431,6 +460,7 @@ impl RenderOnce for Toast {
                 .children(action.map(|(label, press)| {
                     Button::new((id.clone(), "action"))
                         .when_some(focus.as_ref(), |button, focus| button.focus(&focus.action))
+                        .when(reachable, Button::reachable)
                         .outline()
                         .small()
                         .label(label)
@@ -482,6 +512,7 @@ impl RenderOnce for Toast {
             .children(dismiss.map(|dismiss| {
                 Button::new((id.clone(), "dismiss"))
                     .when_some(focus.as_ref(), |button, focus| button.focus(&focus.dismiss))
+                    .when(reachable, Button::reachable)
                     .ghost()
                     .small()
                     .icon("icons/x.svg")

@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use gpui::{App, KeyBinding, NoAction, actions};
 use ui::{
     Activate, Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd,
-    DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, Left, MENU_CONTEXT,
-    MoveRowDown, MoveRowUp, NextField, PRESSABLE_CONTEXT, PageDown, PageUp, Paste, PreviousField,
-    RedoEdit, Remove, Right, SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome,
-    SelectLast, SelectLeft, SelectNext, SelectPrevious, SelectRight, SelectWordLeft,
-    SelectWordRight, ShowCharacterPalette, Space, Submit, TABLE_CONTEXT, UndoEdit, WordLeft,
-    WordRight,
+    DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, LINK_CONTEXT, Left,
+    MENU_CONTEXT, MoveRowDown, MoveRowUp, NextField, NextRegion, PRESSABLE_CONTEXT, PageDown,
+    PageUp, Paste, PreviousField, PreviousRegion, REGION_CONTEXT, RedoEdit, Remove, Right,
+    SLIDER_CONTEXT, SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast,
+    SelectLeft, SelectNext, SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight,
+    ShowCharacterPalette, Space, Submit, TABLE_CONTEXT, UndoEdit, WordLeft, WordRight,
 };
 
 mod shortcuts;
@@ -109,6 +109,15 @@ pub const REVIEW_ROW_CONTEXT: &str = "ImportReviewRow";
 /// focused can hand it on to play and pause.
 pub const GRID_CONTEXT: &str = "CardGrid";
 
+/// The context of a list of navigation rows that is one stop for Tab, such as the sidebar's.
+/// Up and Down walk its rows, Home and End go to either end, and Enter and Space press the row
+/// the keys reached, as they press any button.
+pub const NAV_LIST_CONTEXT: &str = "NavList";
+
+/// The context of the toasts, where Escape hands the focus back from a toast's button to where
+/// it was before the keyboard came onto it.
+pub const TOASTS_CONTEXT: &str = "Toasts";
+
 /// The floating player owns its close and restore shortcuts only while focused.
 pub const MINI_PLAYER_CONTEXT: &str = "MiniPlayer";
 
@@ -122,6 +131,7 @@ pub const MINI_PLAYER_CONTEXT: &str = "MiniPlayer";
 pub fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyBinding> {
     let mut bindings = shortcuts::bindings(overrides, cx);
     bindings.extend(shared());
+    bindings.extend(regions());
     if cfg!(target_os = "macos") {
         bindings.extend(macos());
     }
@@ -313,6 +323,36 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("=", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
         KeyBinding::new("-", ZoomOut, Some(COVER_VIEWER_CONTEXT)),
         KeyBinding::new("0", ZoomReset, Some(COVER_VIEWER_CONTEXT)),
+    ]
+}
+
+/// How the keyboard moves round the window's regions and the controls in them: Tab and Shift-Tab
+/// walk every stop in the title bar and the toasts as they do on the page, F6 and Shift-F6 jump
+/// to the next or the previous region, a slider takes Home, End, Left and Right, a link takes
+/// Enter, and a list of navigation rows walks its rows with the arrows. A form, a menu or a
+/// review nearer the focus still answers Tab first, and a slider that leaves Left and Right to
+/// the window lets them go on to seeking.
+fn regions() -> Vec<KeyBinding> {
+    let region = Some(REGION_CONTEXT);
+    let slider = Some(SLIDER_CONTEXT);
+    let nav = Some(NAV_LIST_CONTEXT);
+
+    vec![
+        KeyBinding::new("tab", NextField, region),
+        KeyBinding::new("shift-tab", PreviousField, region),
+        // Escape on a toast's button hands the focus back to where it was
+        KeyBinding::new("escape", Dismiss, Some(TOASTS_CONTEXT)),
+        KeyBinding::new("f6", NextRegion, None),
+        KeyBinding::new("shift-f6", PreviousRegion, None),
+        KeyBinding::new("left", Left, slider),
+        KeyBinding::new("right", Right, slider),
+        KeyBinding::new("home", Home, slider),
+        KeyBinding::new("end", End, slider),
+        KeyBinding::new("enter", NoAction, Some(LINK_CONTEXT)),
+        KeyBinding::new("down", SelectNext, nav),
+        KeyBinding::new("up", SelectPrevious, nav),
+        KeyBinding::new("home", SelectFirst, nav),
+        KeyBinding::new("end", SelectLast, nav),
     ]
 }
 
