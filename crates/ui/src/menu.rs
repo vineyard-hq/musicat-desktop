@@ -1052,6 +1052,7 @@ impl RenderOnce for Menu {
                 .rounded(tucked)
                 .role(gpui::accesskit::Role::MenuItem)
                 .aria_label(label.clone())
+                .aria_disabled(disabled)
                 .when_some(positions[place], |this, position| {
                     this.set_index(position - 1)
                 })
