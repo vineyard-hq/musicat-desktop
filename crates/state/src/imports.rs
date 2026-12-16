@@ -2676,14 +2676,19 @@ fn settle(
 
 /// Every job under way in the order they run, with its index and whether another goes before it:
 /// the jobs taken on, oldest first, then those of an import still being saved, which join the
-/// queue after them. The first of an import saved while nothing else is under way goes next, so
-/// it is about to start rather than waiting.
+/// queue after them in the order they were accepted. The first of an import saved while nothing
+/// else is under way goes next, so it is about to start rather than waiting. A job taken on
+/// already, as a read of the saved jobs may take one whose save has not answered yet, counts
+/// once, where it was taken on.
 fn in_line<'a>(
     jobs: &'a [Job],
     starting: &'a [Job],
 ) -> impl Iterator<Item = (usize, &'a Job, bool)> {
+    let saving = starting
+        .iter()
+        .filter(|job| jobs.iter().all(|held| held.id != job.id));
     jobs.iter()
-        .chain(starting)
+        .chain(saving)
         .enumerate()
         .map(|(index, job)| (index, job, index > 0))
 }
@@ -3743,6 +3748,29 @@ mod tests {
         assert_eq!(
             behind(&running, &fresh),
             [("running".to_owned(), false), ("fresh".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn a_job_read_back_before_its_save_answered_counts_once_and_never_waits_for_itself() {
+        let fresh = job(1, "fresh");
+        // the read of the saved jobs took it on while its save had not answered yet
+        let line: Vec<(String, bool)> = in_line(std::slice::from_ref(&fresh), &[fresh.clone()])
+            .map(|(_, job, behind)| (job.playlist.clone(), behind))
+            .collect();
+        assert_eq!(line, [("fresh".to_owned(), false)]);
+        // a later part still being saved waits behind it once
+        let later = job(2, "later");
+        let line: Vec<(usize, String, bool)> =
+            in_line(std::slice::from_ref(&fresh), &[fresh.clone(), later])
+                .map(|(index, job, behind)| (index, job.playlist.clone(), behind))
+                .collect();
+        assert_eq!(
+            line,
+            [
+                (0, "fresh".to_owned(), false),
+                (1, "later".to_owned(), true)
+            ]
         );
     }
 
