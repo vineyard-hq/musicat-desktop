@@ -174,7 +174,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A menu opened with the mouse now takes the keyboard, so the arrows no longer move the song table behind it.
 - A submenu opened by pointing stays open when you press an arrow key without moving the mouse.
 - Tab in the Add to playlist search closes the menu and returns to where you were.
-- Right-clicking another song while a menu is open opens that song's menu.
 - Screen readers can collapse a submenu without losing their place, and can close the Lyrics, Queue, Members and Comments panels from their buttons.
 - Notifications with buttons, such as a finished playlist import's Review, now close by themselves, and those and any saying something went wrong stay long enough to read. A notification stays while you point at it or move to its buttons with Tab.
 - Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
