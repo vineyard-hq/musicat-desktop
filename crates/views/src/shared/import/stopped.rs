@@ -12,6 +12,15 @@ use ui::{ActiveTheme as _, Button, Label, Text};
 
 /// What Continue import and the dismiss button call.
 type Press = Rc<dyn Fn(&mut Window, &mut App)>;
+/// What either button calls first, with which of them was pressed.
+type Pressed = Rc<dyn Fn(NoticePress, &mut Window, &mut App)>;
+
+/// Which button of the notice was pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoticePress {
+    Continue,
+    Dismiss,
+}
 
 /// How far a stopped import got: the songs of its list that went in, and those still to go in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,7 +41,7 @@ pub struct StoppedNotice {
     continuing: bool,
     on_continue: Option<Press>,
     on_dismiss: Option<Press>,
-    on_press: Option<Press>,
+    on_press: Option<Pressed>,
 }
 
 impl StoppedNotice {
@@ -48,9 +57,12 @@ impl StoppedNotice {
         }
     }
 
-    /// Called before Continue import's or the dismiss button's own handler, for the section
-    /// placing the notice to know the keyboard was on it as it goes.
-    pub(super) fn on_press(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+    /// Called before Continue import's or the dismiss button's own handler, while the button
+    /// still holds the focus, for the section placing the notice to move the focus on.
+    pub(super) fn on_press(
+        mut self,
+        handler: impl Fn(NoticePress, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.on_press = Some(Rc::new(handler));
         self
     }
@@ -146,7 +158,7 @@ impl RenderOnce for StoppedNotice {
                             let on_press = on_press.clone();
                             move |_, window, cx| {
                                 if let Some(pressed) = &on_press {
-                                    pressed(window, cx);
+                                    pressed(NoticePress::Continue, window, cx);
                                 }
                                 resume(window, cx)
                             }
@@ -166,7 +178,7 @@ impl RenderOnce for StoppedNotice {
                         .disabled(continuing)
                         .on_click(move |_, window, cx| {
                             if let Some(pressed) = &on_press {
-                                pressed(window, cx);
+                                pressed(NoticePress::Dismiss, window, cx);
                             }
                             dismiss(window, cx)
                         }),

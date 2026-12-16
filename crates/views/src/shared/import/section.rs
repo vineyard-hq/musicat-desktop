@@ -15,7 +15,7 @@ use ui::{
 use super::entry::{EntryId, ReviewEntry, ReviewHandlers};
 use super::reveal::KeepsInView as _;
 use super::row::{ORIGINAL, ReviewRow, RowFocus, first_enabled, from};
-use super::stopped::StoppedNotice;
+use super::stopped::{NoticePress, StoppedNotice};
 use crate::chrome::Chrome;
 
 /// The recordings of an import that were not added, under a heading with their count and one
@@ -267,11 +267,10 @@ impl RenderOnce for ImportReview {
             window,
             cx,
         );
-        // the notice's buttons, and whether the keyboard is theirs, so a notice that goes leaves
-        // the focus on the section, or on the page's exit once the section goes with it, rather
-        // than nowhere. A press of Continue or Dismiss makes it theirs until the focus reaches
-        // the section's heading or rows or the exit, since a button pressed turns disabled and
-        // lets go of the focus while it waits, to no control or to one no longer drawn.
+        // the notice's buttons move the focus on as they are pressed, before Continue turns
+        // disabled and lets go of it, so it never rests on the page while the notice goes:
+        // Continue to the page's exit, since the section goes once the import runs, and Dismiss
+        // to the heading when the section has more to say, else to the exit
         let notice_focus = window
             .use_keyed_state(named("notice-focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
@@ -280,28 +279,20 @@ impl RenderOnce for ImportReview {
             .use_keyed_state(named("heading-focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let owner = window.use_keyed_state(named("notice-owner"), cx, |_, _| false);
-        let elsewhere = heading_focus.contains_focused(window, cx)
-            || rows_held.iter().any(|row| row.contains_focused(window, cx))
-            || exit.as_ref().is_some_and(|exit| exit.is_focused(window));
-        let owned = *owner.read(cx) && !elsewhere;
-        let notice_left = owned && stopped.is_none();
-        let holds = stopped.is_some() && (owned || notice_focus.contains_focused(window, cx));
-        owner.update(cx, |owned, _| *owned = holds);
+        let rest = !entries.is_empty() || unavailable > 0 || repeats > 0;
         let stopped = stopped.map(|notice| {
-            let owner = owner.clone();
-            notice.on_press(move |_, cx| owner.update(cx, |owned, _| *owned = true))
+            let (heading, exit) = (heading_focus.clone(), exit.clone());
+            notice.on_press(move |press, window, cx| {
+                let next = match (press, rest, &exit) {
+                    (NoticePress::Dismiss, true, _) | (_, _, None) => &heading,
+                    (_, _, Some(exit)) => exit,
+                };
+                window.focus(next, cx);
+            })
         });
         // with nothing to say the section draws nothing, once it has handed the focus on
-        if entries.is_empty() && unavailable == 0 && repeats == 0 && stopped.is_none() {
-            if let Some(exit) = exit.filter(|_| notice_left) {
-                window.on_next_frame(move |window, cx| window.focus(&exit, cx));
-            }
+        if !rest && stopped.is_none() {
             return div().into_any_element();
-        }
-        if notice_left {
-            let heading_focus = heading_focus.clone();
-            window.on_next_frame(move |window, cx| window.focus(&heading_focus, cx));
         }
         let notice = stopped.map(|notice| div().track_focus(&notice_focus).child(notice));
 
