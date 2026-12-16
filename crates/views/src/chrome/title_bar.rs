@@ -12,7 +12,7 @@ use ui::WindowDrag as _;
 use ui::{
     ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Popup, RailScroll, Spin,
 };
-use ui::{Region, Regioned as _};
+use ui::{Landmark as _, Region, Regioned as _};
 
 use crate::chrome::SidebarRight;
 use crate::chrome::downloads::DownloadsButton;
@@ -395,8 +395,7 @@ impl Render for TitleBar {
 
         div()
             .id("title-bar")
-            .role(Role::Banner)
-            .aria_label(t!("region-title-bar"))
+            .landmark(Region::TitleBar)
             // The bar's controls answer the window's shortcuts as the page's do, so Space still
             // plays and pauses with the keyboard on one of them.
             .when(navigation, |this| this.key_context(WORKSPACE_CONTEXT))

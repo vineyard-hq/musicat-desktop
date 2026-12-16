@@ -1,10 +1,9 @@
-use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Pixels, Render, StyleRefinement, Subscription, Window, div, px};
-use i18n::t;
 use state::{AppSettings, Musicat, Playback, Queue, SideTab};
 use ui::{
-    ActiveTheme as _, Entrance, MIN_CONTENT, Panel, Region, Regioned as _, Room, Side, Veiled as _,
+    ActiveTheme as _, Entrance, Landmark as _, MIN_CONTENT, Panel, Region, Regioned as _, Room,
+    Side, Veiled as _,
 };
 
 use crate::chrome::{Aside, Comments, Members};
@@ -350,8 +349,7 @@ impl Render for SidebarRight {
                     .child(
                         div()
                             .id("side-panel")
-                            .role(Role::Complementary)
-                            .aria_label(t!("region-panel"))
+                            .landmark(Region::Panel)
                             .size_full()
                             // At rest the tab is drawn bare, outside any layer, so whatever
                             // frosts in it keeps its backdrop.

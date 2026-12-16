@@ -3,20 +3,18 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     App, Context, DispatchPhase, Entity, EntityId, Global, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, SpringConfig, Window, canvas, div, point,
     px,
 };
-use i18n::t;
 use input::TOASTS_CONTEXT;
 use router::{Destination, SettingsPage, navigate};
 use state::{Outcome, Target, ToastAction, Toasts};
 use ui::{
-    ActiveTheme as _, Dismiss, FocusReturn, Region, Regioned as _, Springs, Sprung, Toast,
-    ToastFocus,
+    ActiveTheme as _, Dismiss, FocusReturn, Landmark as _, Region, Regioned as _, Springs, Sprung,
+    Toast, ToastFocus,
 };
 
 /// The toast width in multiples of the font size.
@@ -821,8 +819,7 @@ impl Render for ToastStack {
             .child(
                 div()
                     .id("toast-stack")
-                    .role(Role::Log)
-                    .aria_label(t!("region-toasts"))
+                    .landmark(Region::Toasts)
                     .key_context(TOASTS_CONTEXT)
                     // Escape on a toast's button hands the focus back to where it was.
                     .on_action(cx.listener(|this, _: &Dismiss, window, cx| {

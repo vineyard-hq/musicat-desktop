@@ -1,5 +1,6 @@
 use router::Destination;
 use ui::ActiveTheme as _;
+use ui::{Landmark as _, Region};
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
@@ -1085,10 +1086,7 @@ impl Render for PlayerBar {
         let seek = self.timeline.clone();
 
         let base = Self::surface(
-            div()
-                .id("player-bar")
-                .role(Role::Toolbar)
-                .aria_label(t!("settings-page-player-bar")),
+            div().id("player-bar").landmark(Region::PlayerBar),
             window,
             cx,
         )

@@ -2,8 +2,9 @@
 //! it, the player bar and the toasts. Tab walks their stops in that order whatever order they are
 //! drawn in, and F6 jumps to the first stop of the next region.
 
+use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{App, Div, FocusHandle, KeyContext, Window, actions};
+use gpui::{App, Div, FocusHandle, KeyContext, SharedString, Window, actions};
 
 actions!(region, [NextRegion, PreviousRegion]);
 
@@ -48,7 +49,7 @@ impl Region {
     }
 
     /// The Fluent key of the name a screen reader gives the region's landmark.
-    pub fn key(self) -> &'static str {
+    fn key(self) -> &'static str {
         match self {
             Self::TitleBar => "region-title-bar",
             Self::Sidebar => "region-sidebar",
@@ -56,6 +57,24 @@ impl Region {
             Self::Panel => "region-panel",
             Self::PlayerBar => "region-player-bar",
             Self::Toasts => "region-toasts",
+        }
+    }
+
+    /// The name a screen reader gives the region, resolved now, so call it while rendering.
+    pub fn name(self) -> SharedString {
+        i18n::lookup(self.key(), None)
+    }
+
+    /// The landmark role a screen reader hears the region as. The toasts are a log, which
+    /// reads out what is added to it.
+    pub fn role(self) -> Role {
+        match self {
+            Self::TitleBar => Role::Banner,
+            Self::Sidebar => Role::Navigation,
+            Self::Page => Role::Region,
+            Self::Panel => Role::Complementary,
+            Self::PlayerBar => Role::Toolbar,
+            Self::Toasts => Role::Log,
         }
     }
 
@@ -97,7 +116,7 @@ impl Region {
 ///
 /// Only a plain `Div` can be a region. One with an id would become focusable itself and take
 /// the focus from a click anywhere on it, so the landmark a screen reader hears goes on an
-/// element with an id around or inside it.
+/// element with an id around or inside it, through [`Landmark::landmark`].
 pub trait Regioned {
     fn region(self, region: Region) -> Self;
 }
@@ -110,6 +129,17 @@ impl Regioned for Div {
             .key_context(region.context())
     }
 }
+
+/// Names an element with an id as the landmark of a region: the region's role and its name from
+/// Fluent. It goes on one element per region, inside or around the plain `Div` made a region with
+/// [`Regioned::region`], and adds no tab stop. Call it while rendering, as it resolves the name.
+pub trait Landmark: StatefulInteractiveElement {
+    fn landmark(self, region: Region) -> Self {
+        self.role(region.role()).aria_label(region.name())
+    }
+}
+
+impl<E: StatefulInteractiveElement> Landmark for E {}
 
 /// Lets F6 and Shift-F6 move the focus to the first stop of the next or the previous region
 /// from anywhere inside the element. While a dialog, a menu or a popover is open they wait, as

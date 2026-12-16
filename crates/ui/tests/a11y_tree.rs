@@ -2198,3 +2198,50 @@ async fn a_keyboard_stop_keeps_its_role_and_name(cx: &mut TestAppContext) {
         "{lines:?}"
     );
 }
+
+#[gpui::test]
+async fn each_region_is_a_named_landmark_and_its_frame_stays_out_of_the_tree(
+    cx: &mut TestAppContext,
+) {
+    use ui::{Landmark as _, Region, Regioned as _};
+    let lines = open_probe(cx, |_, _| {
+        let mut lines: Vec<String> = Region::ORDER
+            .into_iter()
+            .map(|region| {
+                let landmark = div().id(format!("{region:?}")).landmark(region);
+                snapshot(&format!("{region:?}"), &landmark.into_element())
+            })
+            .collect();
+        // the frame that places the region's stops in the tab order holds no node of its own
+        lines.push(snapshot(
+            "frame",
+            &div().region(Region::Page).into_element(),
+        ));
+        lines.join("\n")
+    });
+    let lines = each_snapshot(&lines, "region landmarks");
+    for (region, role, name) in [
+        ("TitleBar", "Banner", "Title bar"),
+        ("Sidebar", "Navigation", "Sidebar"),
+        ("Page", "Region", "Page"),
+        ("Panel", "Complementary", "Side panel"),
+        ("PlayerBar", "Toolbar", "Player bar"),
+        ("Toasts", "Log", "Notifications"),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("{region}:"))
+                    && line.contains(&format!("role={role} "))
+                    && line.contains(&format!("name=Some(\"{name}\")"))
+                    && line.contains("focus=false")),
+            "{region}: {lines:?}"
+        );
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("frame:") && line.contains("NO NODE")),
+        "{lines:?}"
+    );
+}

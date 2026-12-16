@@ -5,9 +5,9 @@ use std::rc::Rc;
 use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Card, Deck, DraggedPin, Edge, Expands as _, KeyboardStop as _, Label,
-    MenuItem, Panel, Picker, Pin, PinKind, Pinnable as _, Popup, Region, Regioned as _, Roving,
-    SNUG, Scroller, SelectFirst, SelectLast, SelectNext, SelectPrevious, Shield, Side, Spot, Step,
-    Stop, Text, Vacancy, drop_gap, drop_into, drop_marker,
+    Landmark as _, MenuItem, Panel, Picker, Pin, PinKind, Pinnable as _, Popup, Region,
+    Regioned as _, Roving, SNUG, Scroller, SelectFirst, SelectLast, SelectNext, SelectPrevious,
+    Shield, Side, Spot, Step, Stop, Text, Vacancy, drop_gap, drop_into, drop_marker,
 };
 
 use gpui::accesskit::Role;
@@ -1073,8 +1073,7 @@ impl Render for SidebarLeft {
                             .child(
                                 div()
                                     .id("sidebar-navigation")
-                                    .role(Role::Navigation)
-                                    .aria_label(i18n::lookup("region-sidebar", None))
+                                    .landmark(Region::Sidebar)
                                     .key_context(NAV_LIST_CONTEXT)
                                     .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
                                         this.step(Step::Next, window, cx)

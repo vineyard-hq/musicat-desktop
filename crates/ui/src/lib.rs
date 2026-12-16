@@ -145,7 +145,9 @@ pub use popup::Popup;
 pub use qr::Qr;
 pub use radio::Radio;
 pub use rail::{Rail, RailScroll};
-pub use region::{JumpsRegions, NextRegion, PreviousRegion, REGION_CONTEXT, Region, Regioned};
+pub use region::{
+    JumpsRegions, Landmark, NextRegion, PreviousRegion, REGION_CONTEXT, Region, Regioned,
+};
 pub use response_graph::{
     GraphEdit, ResponseAxes, ResponseGraph, ResponseGraphState, ResponseNode, ResponsePoint,
 };
