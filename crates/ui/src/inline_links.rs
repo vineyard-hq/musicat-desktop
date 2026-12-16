@@ -201,7 +201,7 @@ impl RenderOnce for InlineLinks {
                 }
             }
             (1, _) => links.children(items.into_iter().map(|item| {
-                link(&id, 0, 1, item, handlers.clone(), clip, None)
+                link(&id, 0, item, handlers.clone(), clip, None)
                     .flex_shrink(1.)
                     .into_any_element()
             })),
@@ -213,17 +213,14 @@ impl RenderOnce for InlineLinks {
                         .flex_none()
                         .max_w_full()
                         .min_w_0()
-                        .child(link(&id, index, count, item, handlers.clone(), false, None))
+                        .child(link(&id, index, item, handlers.clone(), false, None))
                         .when(index + 1 < count, |this| {
                             this.child(div().flex_none().child(SEPARATOR))
                         })
                 }))
             }
             (_, false) => links.children(items.into_iter().enumerate().map(|(index, item)| {
-                joined(
-                    index,
-                    link(&id, index, count, item, handlers.clone(), false, None),
-                )
+                joined(index, link(&id, index, item, handlers.clone(), false, None))
             })),
         };
         links.style().refine(&overrides);
@@ -303,7 +300,6 @@ impl Fitted {
                 let link = link(
                     &self.id,
                     index,
-                    count,
                     item.clone(),
                     self.handlers.clone(),
                     true,
@@ -473,7 +469,6 @@ impl Element for Fitted {
 fn link(
     id: &SharedString,
     index: usize,
-    count: usize,
     item: InlineLink,
     handlers: Handlers,
     clip: bool,
@@ -490,9 +485,9 @@ fn link(
         false => label.into_any_element(),
     };
     let item = div()
+        // no place in a set: the line has no list node of its own, so a place here would take
+        // the count of a table or grid the line sits in
         .id(ElementId::NamedInteger(id.clone(), index as u64))
-        .aria_position_in_set(index + 1)
-        .aria_size_of_set(count)
         .min_w_0()
         .when(clip, |this| this.text_ellipsis());
     match value {

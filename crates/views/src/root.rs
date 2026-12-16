@@ -390,8 +390,12 @@ impl Root {
         update_focus_for_wake(window, cx);
 
         // A focused element that leaves the page takes the focus with it, and the shell takes it
-        // up again.
+        // up again. One that leaves an open dialog hands it to another control of the dialog,
+        // since the page behind never hears a key while the dialog is up.
         cx.on_focus_lost(window, |_, window, cx| {
+            if ui::Modal::recover_focus(window, cx) {
+                return;
+            }
             if let Some(fallback) = ui::FocusFallback::get(cx) {
                 window.focus(&fallback, cx);
             }

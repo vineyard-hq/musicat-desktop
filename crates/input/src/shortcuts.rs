@@ -751,6 +751,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_focused_grid_takes_the_arrows_enter_and_space_from_shortcuts(cx: &mut TestAppContext) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let grid = stack(&[WORKSPACE_CONTEXT, crate::GRID_CONTEXT]);
+        let first = |key: &'static str| {
+            let keystroke = gpui::Keystroke::parse(key).expect("a valid keystroke");
+            keymap
+                .bindings_for_input(&[keystroke], &grid)
+                .0
+                .first()
+                .map(|binding| binding.action().name().to_owned())
+        };
+        // the grid walks its tiles and opens the one reached, rather than seeking, changing the
+        // volume or playing and pausing
+        let expected = [
+            ("down", ui::SelectNext.name()),
+            ("up", ui::SelectPrevious.name()),
+            ("left", ui::SelectLeft.name()),
+            ("right", ui::SelectRight.name()),
+            ("home", ui::SelectFirst.name()),
+            ("end", ui::SelectLast.name()),
+            ("pagedown", ui::PageDown.name()),
+            ("pageup", ui::PageUp.name()),
+            ("enter", ui::Activate.name()),
+            ("space", ui::Space.name()),
+        ];
+        for (key, action) in expected {
+            assert_eq!(first(key).as_deref(), Some(action), "{key}");
+        }
+    }
+
+    #[gpui::test]
+    fn space_a_clicked_grid_passes_on_does_what_the_listener_bound_it_to(cx: &mut TestAppContext) {
+        let grid = stack(&[WORKSPACE_CONTEXT, crate::GRID_CONTEXT]);
+        let space = |overrides: &BTreeMap<String, Vec<String>>, cx: &mut TestAppContext| {
+            let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(overrides, cx)));
+            let keystroke = gpui::Keystroke::parse("space").expect("a valid keystroke");
+            keymap
+                .bindings_for_input(&[keystroke], &grid)
+                .0
+                .into_iter()
+                .map(|binding| binding.action().name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        // the grid's Space comes first, and play and pause after it for a grid that passes it on
+        assert_eq!(
+            space(&BTreeMap::new(), cx),
+            [ui::Space.name(), TogglePlayback.name()]
+        );
+        // with play and pause taken off Space, nothing follows
+        let unbound = BTreeMap::from([("toggle-playback".to_owned(), Vec::new())]);
+        assert_eq!(space(&unbound, cx), [ui::Space.name()]);
+    }
+
+    #[gpui::test]
     fn a_focused_button_takes_enter_and_space_from_shortcuts_and_forms(cx: &mut TestAppContext) {
         let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
         let bound = |key: &'static str, contexts: &[&str]| {
@@ -782,6 +836,46 @@ mod tests {
             assert!(bound("space", contexts).is_empty(), "{contexts:?}");
             assert!(bound("enter", contexts).is_empty(), "{contexts:?}");
         }
+        // a row of the review holding the focus itself takes Space from play and pause too, and
+        // Down from the song list above it
+        let row = [
+            WORKSPACE_CONTEXT,
+            crate::REVIEW_PAGE_CONTEXT,
+            crate::REVIEW_CONTEXT,
+            crate::REVIEW_ROW_CONTEXT,
+        ];
+        assert!(bound("space", &row).is_empty());
+        assert_eq!(
+            bound("down", &row).first().map(String::as_str),
+            Some(ui::SelectNext.name())
+        );
+        // in the Find another field of a row the arrows, Enter and Space stay with the field
+        let field = [
+            WORKSPACE_CONTEXT,
+            crate::REVIEW_PAGE_CONTEXT,
+            crate::REVIEW_CONTEXT,
+            crate::REVIEW_ROW_CONTEXT,
+            ui::FORM_CONTEXT,
+            INPUT_CONTEXT,
+        ];
+        assert!(bound("up", &field).is_empty(), "{:?}", bound("up", &field));
+        assert!(
+            bound("down", &field).is_empty(),
+            "{:?}",
+            bound("down", &field)
+        );
+        assert_eq!(bound("enter", &field), [ui::Submit.name()]);
+        assert_eq!(bound("space", &field), [ui::Space.name()]);
+        // and a button in the row is pressed by Enter and Space, not stepped past
+        let button = [
+            WORKSPACE_CONTEXT,
+            crate::REVIEW_PAGE_CONTEXT,
+            crate::REVIEW_CONTEXT,
+            crate::REVIEW_ROW_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert!(bound("enter", &button).is_empty());
+        assert!(bound("space", &button).is_empty());
         // a text field in a dialog still submits it with Enter, and Escape on a button still
         // dismisses the dialog
         let field = [WORKSPACE_CONTEXT, ui::FORM_CONTEXT, INPUT_CONTEXT];

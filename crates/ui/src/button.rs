@@ -45,7 +45,7 @@ const LARGE_GAP: f32 = 1.25;
 const ICON: Pixels = px(16.);
 const BORDER: Pixels = px(1.);
 /// How far the accent ring of a button the keyboard holds reaches past its edge.
-const FOCUS_RING: Pixels = px(2.);
+pub(crate) const FOCUS_RING: Pixels = px(2.);
 /// How small a swapped icon starts as it pops in.
 const POP_FROM: f32 = 0.6;
 /// How far an icon on a belt travels between its place and where it has faded out.
@@ -127,6 +127,8 @@ pub struct Button {
     /// Whether the menu or panel the button opens is showing, `None` for a button that opens
     /// nothing.
     expanded: Option<bool>,
+    /// Whether the tooltip stays while `expanded` is on, for a panel shown beside the button.
+    tip_while_open: bool,
     /// Whether a button that flips a setting is on, `None` for one that does not.
     toggled: Option<bool>,
     /// Whether the button stands for one tab of a tab list.
@@ -194,6 +196,7 @@ impl Button {
             disabled: false,
             selected: false,
             expanded: None,
+            tip_while_open: false,
             toggled: None,
             tab: false,
             indicator: false,
@@ -391,6 +394,16 @@ impl Button {
     /// shows, the button drops its tooltip, which would otherwise sit over what it opened.
     pub fn expanded(mut self, expanded: bool) -> Self {
         self.expanded = Some(expanded);
+        self
+    }
+
+    /// Tells screen readers whether the panel this button shows or hides beside it is showing,
+    /// and lets them show or hide it with their expand and collapse as a click would. Unlike
+    /// [`Button::expanded`] the button keeps its tooltip while the panel shows, since a sidebar
+    /// or a field beside the button never sits over it.
+    pub fn reveals(mut self, shown: bool) -> Self {
+        self.expanded = Some(shown);
+        self.tip_while_open = true;
         self
     }
 
@@ -603,6 +616,7 @@ impl RenderOnce for Button {
             disabled,
             selected,
             expanded,
+            tip_while_open,
             toggled,
             tab,
             indicator,
@@ -996,7 +1010,7 @@ impl RenderOnce for Button {
             })
             .when(interactive, |this| this.cursor_pointer())
             .when_some(
-                tooltip.filter(|_| interactive && expanded != Some(true)),
+                tooltip.filter(|_| interactive && (tip_while_open || expanded != Some(true))),
                 // A button that can also show a reason hands its tooltip over as text too, so a
                 // tooltip already up reads right when the button turns on or off under it.
                 |this, (key, perch)| match reason.is_some() {
@@ -1321,6 +1335,32 @@ fn spoken_press<E: StatefulInteractiveElement>(
         None => node,
     }
 }
+
+/// Lets a control drawn by hand that opens and closes something, a menu, a list or a panel,
+/// answer a screen reader the way it answers a click. On Windows such a control is offered only
+/// through its expand and collapse, so one that listens for a click alone cannot be opened from
+/// a screen reader. A [`Button`] says [`Button::expanded`] or [`Button::reveals`] instead.
+pub trait Expands: StatefulInteractiveElement + Sized {
+    /// Announces whether what the control opens is showing, and runs `toggle` on a click, a
+    /// screen reader's click and the expand or collapse that fits `expanded`. The control still
+    /// needs an id, a role and a name of its own.
+    fn expands(
+        self,
+        expanded: bool,
+        toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let toggle: SharedClick = Rc::new(toggle);
+        let clicked = toggle.clone();
+        spoken_press(
+            self.aria_expanded(expanded)
+                .on_click(move |event, window, cx| clicked(event, window, cx)),
+            toggle,
+            Some(expanded),
+        )
+    }
+}
+
+impl<E: StatefulInteractiveElement> Expands for E {}
 
 /// The button's icon in `color`, turned by `turn` of a full turn, drawn at `scale` of its size
 /// and moved `shift` sideways from its place.

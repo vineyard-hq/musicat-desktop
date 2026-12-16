@@ -24,6 +24,7 @@ use gpui::{
 use i18n::t;
 use router::Destination;
 use state::{Item, Musicat, Slot, Variant};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Flight, Springs, Sprung, Text};
 
 use self::tools::tool;
@@ -1177,7 +1178,8 @@ pub(crate) fn lay_out(
 pub(crate) fn frame(slot: Slot, base: Stateful<Div>, window: &Window, cx: &App) -> Stateful<Div> {
     let theme = *cx.theme();
     let open = Arranging::held(cx).is_none_or(|(item, _)| item.fits(slot));
-    let end = spots(slot, cx)
+    let spots = spots(slot, cx);
+    let end = spots
         .iter()
         .filter(|spot| matches!(spot, Spot::Item { .. }))
         .count();
@@ -1243,6 +1245,14 @@ pub(crate) fn frame(slot: Slot, base: Stateful<Div>, window: &Window, cx: &App) 
 
     base.role(Role::List)
         .aria_label(i18n::lookup(slot.key(), None))
+        .set_size(
+            places(
+                drawn(slot, window, cx)
+                    .iter()
+                    .map(|spot| matches!(spot, Spot::Item { .. })),
+            )
+            .1,
+        )
         .relative()
         .flex()
         .map(|this| match slot.stacks() {
@@ -1319,6 +1329,36 @@ fn spots(slot: Slot, cx: &App) -> Vec<Spot> {
     spots
 }
 
+/// What `slot` draws while the bars are arranged: its tiles and the hole the held item would
+/// fill. As the bars ease out of arranging, the items with nothing to show leave first, so the
+/// bars end as they will draw.
+fn drawn(slot: Slot, window: &Window, cx: &App) -> Vec<Spot> {
+    let leaving = !arranging(cx);
+    spots(slot, cx)
+        .into_iter()
+        .filter(|spot| match spot {
+            Spot::Item { item, .. } => !leaving || present(*item, window, cx),
+            Spot::Gap(_) => true,
+        })
+        .collect()
+}
+
+/// The place of each drawn spot that is an item, counted from 0 among the items alone, and how
+/// many items there are, so the tiles' places and the slot's count come from one list.
+fn places(items: impl IntoIterator<Item = bool>) -> (Vec<Option<usize>>, usize) {
+    let mut count = 0;
+    let places = items
+        .into_iter()
+        .map(|item| {
+            item.then(|| {
+                count += 1;
+                count - 1
+            })
+        })
+        .collect();
+    (places, count)
+}
+
 /// How many tiles and holes `slot` draws while the bars are arranged.
 pub(crate) fn shown(slot: Slot, cx: &App) -> usize {
     spots(slot, cx).len()
@@ -1328,15 +1368,9 @@ pub(crate) fn shown(slot: Slot, cx: &App) -> usize {
 pub(crate) fn tiles(slot: Slot, variant: Variant, window: &Window, cx: &App) -> Vec<AnyElement> {
     // As the bars ease out of arranging, the items with nothing to show leave first, so the
     // bars end as they will draw.
-    let leaving = !arranging(cx);
-    let spots: Vec<Spot> = spots(slot, cx)
-        .into_iter()
-        .filter(|spot| match spot {
-            Spot::Item { item, .. } => !leaving || present(*item, window, cx),
-            Spot::Gap(_) => true,
-        })
-        .collect();
+    let spots = drawn(slot, window, cx);
     let count = spots.len();
+    let (ranks, _) = places(spots.iter().map(|spot| matches!(spot, Spot::Item { .. })));
     if let Some(this) = Arranging::read(cx) {
         // Treat a tile still landing in place like the gap it replaced so release never trips a
         // one-pixel flight on neighbouring items riding an opening slot.
@@ -1442,7 +1476,7 @@ pub(crate) fn tiles(slot: Slot, variant: Variant, window: &Window, cx: &App) -> 
                     item,
                     (slot, variant),
                     (index, rest),
-                    (place, count),
+                    ranks[place].unwrap_or_default(),
                     window,
                     cx,
                 );
@@ -1488,13 +1522,13 @@ pub(crate) fn tiles(slot: Slot, variant: Variant, window: &Window, cx: &App) -> 
 
 /// One item drawn as a tile: draggable, sliding to its new place as the items around it move,
 /// and with the badge that takes it out of its slot under the pointer. `at` is its index in the
-/// slot and among the items left once the held one is out, `place` its place among what the
-/// slot draws and how many that is.
+/// slot and among the items left once the held one is out, `place` its place among the tiles the
+/// slot draws, holes left out.
 fn tile(
     item: Item,
     (slot, variant): (Slot, Variant),
     (index, rest): (usize, usize),
-    (place, count): (usize, usize),
+    place: usize,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
@@ -1643,8 +1677,7 @@ fn tile(
         .group(TILE_GROUP)
         .role(Role::ListItem)
         .aria_label(name)
-        .aria_position_in_set(place + 1)
-        .aria_size_of_set(count)
+        .set_index(place)
         .relative()
         .flex()
         .items_center()
@@ -2627,4 +2660,17 @@ fn edit(cx: &mut App, change: impl FnOnce(&mut state::Panels) -> bool) {
             settings.set_panels(panels, cx);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hole_takes_no_place_and_the_count_is_of_the_tiles_drawn() {
+        // three tiles with the middle one gone, its hole still closing
+        let (places, count) = places([true, false, true]);
+        assert_eq!(places, [Some(0), None, Some(1)]);
+        assert_eq!(count, 2);
+    }
 }

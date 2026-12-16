@@ -9,6 +9,7 @@ use gpui::{
     linear_gradient, px,
 };
 
+use crate::InSet as _;
 use crate::button::Button;
 use crate::glass::{Glass as _, blurring};
 use crate::glide::Glide;
@@ -293,6 +294,7 @@ impl RenderOnce for TabBar {
         let row = div()
             .id(id)
             .role(gpui::accesskit::Role::TabList)
+            .set_size(items.len())
             .when_some(name, |row, name| row.aria_label(name))
             .flex()
             .items_center()
@@ -318,13 +320,8 @@ impl RenderOnce for TabBar {
                     })
             })
             .children({
-                let count = items.len();
                 items.into_iter().enumerate().map(move |(index, item)| {
-                    item.tab()
-                        .aria_position_in_set(index + 1)
-                        .aria_size_of_set(count)
-                        .flex_shrink_0()
-                        .rounded(radius)
+                    item.tab().set_index(index).flex_shrink_0().rounded(radius)
                 })
             });
         // A glass bar has no flat fill to paint a fade with: a wash of its own thin fill hides

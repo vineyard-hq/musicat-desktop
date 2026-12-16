@@ -265,6 +265,19 @@ impl TableSource for AlbumSource {
         self.albums(cx).len()
     }
 
+    /// The album's title and artists, which is what a screen reader announces for its row.
+    fn name(&self, row: usize, cx: &App) -> Option<SharedString> {
+        let album = self.albums(cx).get(row)?;
+        Some(match album.artists.is_empty() {
+            true => SharedString::from(album.name.clone()),
+            false => t!(
+                "album-row-name",
+                title = album.name.as_str(),
+                artists = album.artists.as_str()
+            ),
+        })
+    }
+
     fn matches(&self, row: usize, query: &str, cx: &App) -> bool {
         self.albums(cx).get(row).is_some_and(|album| {
             if self.starred && !self.library.read(cx).saved_album(&album.id) {

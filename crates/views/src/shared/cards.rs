@@ -114,10 +114,8 @@ pub(crate) fn arriving_playlist_card(
 ) -> Card {
     let spoken = ImportLine::spoken(&arriving.playlist, Some(arriving.progress), cx);
     Card::new(id, SharedString::from(arriving.name.clone()))
-        .aria_description(spoken_caption([
-            t!("kind-playlist"),
-            spoken.unwrap_or_default(),
-        ]))
+        .aria_description(t!("kind-playlist"))
+        .when_some(spoken, Card::said)
         // the same stand-in as any other playlist without a cover, so the tile keeps it on
         .cover(arriving.artwork.clone())
         .weight(FontWeight::SEMIBOLD)
@@ -130,16 +128,13 @@ pub(crate) fn arriving_playlist_card(
 }
 
 /// `card` of `playlist` saying how far the import filling it has got, on the tile where its
-/// owner stands and to a screen reader after the owner, while an import does.
+/// owner stands and to a screen reader as part of the tile's name, while an import does.
 pub(crate) fn importing_playlist(card: Card, playlist: &Playlist, cx: &App) -> Card {
     let Some(spoken) = ImportLine::spoken(&playlist.id, None, cx) else {
         return card;
     };
-    card.aria_description(spoken_caption([
-        SharedString::from(playlist.owner.clone()),
-        spoken,
-    ]))
-    .bare_meta(ImportLine::new(playlist.id.clone()).compact())
+    card.said(spoken)
+        .bare_meta(ImportLine::new(playlist.id.clone()).compact())
 }
 
 /// A folder among the playlists it sits with. It wears the cover of a playlist inside it under

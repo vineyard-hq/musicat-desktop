@@ -74,6 +74,24 @@ impl ImportLine {
         let progress = given.or_else(|| imports.progress(playlist))?;
         Some(Stage::of(progress, imports.queued(playlist)).text(false))
     }
+
+    /// What a screen reader calls a row or tile of `playlist` named `name`: the name, followed
+    /// by how far an import filling it has got while one does.
+    pub fn named(
+        name: &str,
+        playlist: &ItemId,
+        given: Option<ImportProgress>,
+        cx: &App,
+    ) -> SharedString {
+        match Self::spoken(playlist, given, cx) {
+            Some(spoken) => t!(
+                "common-name-with-fact",
+                title = name,
+                fact = spoken.as_ref()
+            ),
+            None => SharedString::from(name.to_owned()),
+        }
+    }
 }
 
 impl Styled for ImportLine {

@@ -16,6 +16,7 @@ use gpui::{
 
 use i18n::t;
 
+use crate::InSet as _;
 use crate::artwork::{PREFETCH_REACH, Prefetch, artwork_epoch};
 use crate::drag::{Edge, drop_gap, drop_marker, picked_gap_sits};
 use crate::filters::FilterChange;
@@ -1323,7 +1324,6 @@ struct RowLook {
     row: usize,
     head: Pixels,
     row_height: Pixels,
-    count: usize,
     selected: bool,
     caret: bool,
     playing: bool,
@@ -2496,7 +2496,6 @@ impl<S: TableSource> TableState<S> {
                 row,
                 head,
                 row_height,
-                count,
                 selected,
                 caret: caret == Some(row),
                 playing: playing.has(row, &self.delegate.source, cx),
@@ -2643,7 +2642,6 @@ impl<S: TableSource> TableState<S> {
             display,
             row,
             row_height,
-            count,
             selected,
             caret,
             ruled,
@@ -2695,8 +2693,7 @@ impl<S: TableSource> TableState<S> {
             .when(caret, |this| this.aria_active_descendant())
             .aria_selected(selected)
             .aria_row_index(display)
-            .aria_position_in_set(display + 1)
-            .aria_size_of_set(count)
+            .set_index(display)
             .group(ROW_GROUP)
             .size_full()
             .flex()
@@ -3165,6 +3162,7 @@ impl<S: TableSource> Render for TableState<S> {
             .id("table")
             .role(gpui::accesskit::Role::Table)
             .aria_row_count(self.delegate.row_count())
+            .set_size(self.delegate.row_count())
             .aria_column_count(self.delegate.columns.len())
             .key_context(TABLE_CONTEXT)
             .track_focus(&self.focus)

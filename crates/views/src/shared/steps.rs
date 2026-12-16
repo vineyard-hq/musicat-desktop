@@ -1,6 +1,7 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{App, Div, FontWeight, IntoElement, Pixels, RenderOnce, SharedString, Window, div, px};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Text, Theme};
 
 const BADGE: Pixels = px(28.);
@@ -25,6 +26,7 @@ impl RenderOnce for Steps {
         div()
             .id("steps")
             .role(Role::List)
+            .set_size(total)
             .flex()
             .flex_col()
             .w_full()
@@ -34,8 +36,7 @@ impl RenderOnce for Steps {
                     .id(("step", i))
                     .role(Role::ListItem)
                     .aria_label(text.clone())
-                    .aria_position_in_set(i + 1)
-                    .aria_size_of_set(total)
+                    .set_index(i)
                     .flex()
                     .items_center()
                     .gap_3()

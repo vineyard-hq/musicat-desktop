@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use ui::{ActiveTheme as _, Filter, FilterChange, FlagAxis, RangeAxis, Unit};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Entity, TextAlign};
+use gpui::{AnyElement, App, Entity, SharedString, TextAlign};
 use i18n::t;
 use music::ItemId;
 use music::Playlist;
@@ -333,6 +333,24 @@ impl TableSource for PlaylistSource {
 
     fn rows(&self, cx: &App) -> usize {
         self.tops(cx).len() + self.playlists(cx).len() + self.arrivals(cx).len()
+    }
+
+    /// The playlist's or folder's name, with how far an import filling the playlist has got.
+    fn name(&self, row: usize, cx: &App) -> Option<SharedString> {
+        if let Some(folder) = self.folder(row, cx) {
+            return Some(SharedString::from(folder.name.clone()));
+        }
+        if let Some(arriving) = self.arriving_at(row, cx) {
+            let given = Some(arriving.progress);
+            return Some(ImportLine::named(
+                &arriving.name,
+                &arriving.playlist,
+                given,
+                cx,
+            ));
+        }
+        let playlist = self.playlist(row, cx)?;
+        Some(ImportLine::named(&playlist.name, &playlist.id, None, cx))
     }
 
     /// A playlist inside a folder is listed on that folder's page instead.

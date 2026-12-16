@@ -26,13 +26,16 @@
 //! The same goes for the nodes nested below a primitive's own: the named
 //! trigger of a `Popover` face, the Tab buttons of a `TabBar`, the positions of
 //! menu items, the Link and Label items of `InlineLinks`, the two Slider
-//! handles of a `RangeScrubber`, the window control and rail arrow buttons, and
+//! handles of a `RangeScrubber`, the message Label of a `Modal`, the window control and rail
+//! arrow buttons, and
 //! the sort state and focused row of a `Table`. `InfoCard`, `Fact`, `Notice`,
 //! `Vacancy` and `Kbd` return an `AnyElement` once `spoken` gives them an id,
 //! so they are manual passes too. The `Announcement` a `Toast` holds is covered both on its
 //! own and in a drawn toast.
 //! The Expand and Collapse a `Popover` face answers sit on that nested trigger too, so they are
-//! a manual pass, while a `Button` that opens something is covered below.
+//! a manual pass, while a `Button` that opens something is covered below, and so is `Expands`,
+//! the helper the face and every hand-made expandable control are built with. A menu item with a
+//! submenu answers them from inside `Menu`, so it is a manual pass as well.
 //! `Scrollbar` draws as an entity of its own and returns an `AnyElement` as well, so its
 //! ScrollBar role, the name `labelled` gives it and the Increment and Decrement actions that
 //! page it are a manual pass too.
@@ -48,9 +51,9 @@ use gpui::{
     prelude::FluentBuilder as _,
 };
 use ui::{
-    AnnouncedArea, Announcement, Button, Card, Checkbox, DraggedPin, Field, Form, Glowing as _,
-    Hint, Input, Label, OptionCard, OtpInput, Pin, PinKind, Pinnable as _, Radio, RangeScrubber,
-    RangeState, Scrubber, ScrubberState, Spot, Theme, Toast,
+    AnnouncedArea, Announcement, Button, Card, Checkbox, DraggedPin, Expands as _, Field, Form,
+    Glowing as _, Hint, InSet as _, Input, Label, OptionCard, OtpInput, Pin, PinKind,
+    Pinnable as _, Radio, RangeScrubber, RangeState, Scrubber, ScrubberState, Spot, Theme, Toast,
 };
 
 /// Formats what the frame builder would put in the tree for `element`.
@@ -854,6 +857,73 @@ async fn screen_reader_expands_and_collapses_a_button_that_opens_a_panel(cx: &mu
 }
 
 #[gpui::test]
+async fn screen_reader_expands_and_collapses_a_hand_made_control(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |_, _| {
+        let control = |label: &str, open: bool| {
+            let element = div()
+                .id("pins-toggle")
+                .role(Role::Button)
+                .aria_label("Pinned")
+                .expands(open, |_, _, _| {})
+                .into_element();
+            snapshot(label, &element)
+        };
+        [control("closed", false), control("open", true)].join("\n")
+    });
+    let lines = rendered(&lines, "hand-made-expand");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [closed, open] = lines[..] else {
+        panic!("expected one line per control: {lines:?}");
+    };
+    // a div that only listens for a click loses its invoke on Windows once it says it is
+    // expanded or collapsed, so the helper answers the expand or collapse that fits its state
+    assert!(
+        closed.contains("expanded=Some(false)")
+            && closed.contains("click=true")
+            && closed.contains("expand=true")
+            && closed.contains("collapse=false"),
+        "a closed hand-made control cannot be expanded by a screen reader: {closed}"
+    );
+    assert!(
+        open.contains("expanded=Some(true)")
+            && open.contains("click=true")
+            && open.contains("expand=false")
+            && open.contains("collapse=true"),
+        "an open hand-made control cannot be collapsed by a screen reader: {open}"
+    );
+}
+
+#[gpui::test]
+async fn screen_reader_shows_and_hides_a_panel_beside_a_button(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let mut button = |label: &str, shown: bool| {
+            let element = Button::new("sidebar-toggle")
+                .icon("icons/panel-left-close.svg")
+                .tooltip("play")
+                .reveals(shown)
+                .on_click(|_, _, _| {})
+                .render(window, cx)
+                .into_element();
+            snapshot(label, &element)
+        };
+        [button("hidden", false), button("shown", true)].join("\n")
+    });
+    let lines = rendered(&lines, "reveals");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [hidden, shown] = lines[..] else {
+        panic!("expected one line per button: {lines:?}");
+    };
+    assert!(
+        hidden.contains("name=Some(") && hidden.contains("expand=true"),
+        "a sidebar toggle cannot show its sidebar from a screen reader: {hidden}"
+    );
+    assert!(
+        shown.contains("name=Some(") && shown.contains("collapse=true"),
+        "a sidebar toggle cannot hide its sidebar from a screen reader: {shown}"
+    );
+}
+
+#[gpui::test]
 async fn hover_hidden_button_stays_announced_and_clickable(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let mut heart = |label: &str, hidden: bool, disabled: bool| {
@@ -960,6 +1030,46 @@ async fn page_width_card_keeps_its_id_role_and_name(cx: &mut TestAppContext) {
             .any(|line| line.contains("name=Some(\"Wide\")")),
         "page width card exposes no accessible name for its label: {lines:?}"
     );
+}
+
+#[gpui::test]
+async fn grid_tile_under_the_keyboard_keeps_its_name_and_place(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Card::new(("library-playlist", 3usize), "Road trip")
+            .said("Importing, 25 of 150 songs added")
+            .tile(gpui::px(160.))
+            .caret(true)
+            .set_index(3)
+            .press(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let mut node = Node::new(element.a11y_role().unwrap_or(Role::Unknown));
+        element.write_a11y_info(&mut node);
+        format!(
+            "{}\nposition={:?} size={:?}",
+            snapshot("caret-card", &element),
+            node.position_in_set(),
+            node.size_of_set()
+        )
+    });
+    let lines = rendered(&lines, "caret-card");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [card, place] = lines[..] else {
+        panic!("expected the card and its place: {lines:?}");
+    };
+    // the tile the arrow keys reach is what a screen reader reports, so it has to stay a named
+    // button that opens on a click, with the import's progress in the name it reads first
+    assert!(
+        card.contains("role=Button") && card.contains("click=true"),
+        "a grid tile under the keyboard is no button a screen reader can press: {card}"
+    );
+    assert!(
+        card.contains("name=Some(\"Road trip, Importing, 25 of 150 songs added\")"),
+        "a grid tile does not read what is said after its title: {card}"
+    );
+    // AccessKit counts from 0 and reads the size off the grid around the tile, so the fourth
+    // tile carries 3 and no size of its own
+    assert_eq!(place, "position=Some(3) size=None");
 }
 
 #[gpui::test]
@@ -1357,8 +1467,7 @@ async fn movable_row_keeps_its_role_name_and_place(cx: &mut TestAppContext) {
             .id(("row", 2_usize))
             .role(Role::Row)
             .aria_label("Ada")
-            .aria_position_in_set(3)
-            .aria_size_of_set(5)
+            .set_index(2)
             .pin_from(Pin::new(PinKind::Song, "ada", "Ada"), Spot::new("rows", 2))
             .on_drag_move(|_: &gpui::DragMoveEvent<DraggedPin>, _, _| {})
             .on_drop(|_: &DraggedPin, _, _| {});
@@ -1383,7 +1492,7 @@ async fn movable_row_keeps_its_role_name_and_place(cx: &mut TestAppContext) {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("place=Some(3) of=Some(5)")),
+            .any(|line| line.contains("place=Some(2) of=None")),
         "a row that can be dragged into a new order loses its place in the list: {lines:?}"
     );
 }
@@ -1656,4 +1765,40 @@ async fn announcement_over_a_card_stands_where_its_words_are(cx: &mut TestAppCon
         "the announcement {said:?} covers the button {button:?}"
     );
     assert!(said[2] > said[0] && said[3] > said[1], "{said:?}");
+}
+#[gpui::test]
+async fn a_list_carries_its_count_and_each_item_its_index_from_zero(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |_, _| {
+        // AccessKit numbers an item from 0, and Windows and Linux add one and read the count off
+        // the nearest node above the item, so twelve tiles read 1 to 12 of 12 only this way
+        let list = div()
+            .id("tiles")
+            .role(Role::List)
+            .aria_label("Playlists")
+            .set_size(12);
+        let place = |index: usize| {
+            let item = div()
+                .id(("tile", index))
+                .role(Role::ListItem)
+                .aria_label("Road trip")
+                .set_index(index);
+            let mut node = Node::new(Role::ListItem);
+            item.write_a11y_info(&mut node);
+            format!("{:?}/{:?}", node.position_in_set(), node.size_of_set())
+        };
+        let mut node = Node::new(Role::List);
+        list.write_a11y_info(&mut node);
+        format!(
+            "list={:?} first={} last={}",
+            node.size_of_set(),
+            place(0),
+            place(11)
+        )
+    });
+    let lines = rendered(&lines, "set");
+    assert_eq!(
+        lines,
+        ["list=Some(12) first=Some(0)/None last=Some(11)/None"],
+        "a list and its items no longer place the items the way AccessKit counts them"
+    );
 }

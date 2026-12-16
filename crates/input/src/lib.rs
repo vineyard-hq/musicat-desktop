@@ -98,6 +98,16 @@ pub const REVIEW_CONTEXT: &str = "ImportReview";
 /// The context of a page that shows such a review, where Tab in its song list hands the focus
 /// on to the review. Tab anywhere else on the page does what it does on any page.
 pub const REVIEW_PAGE_CONTEXT: &str = "ImportReviewPage";
+/// The context of one row of that review. While the row itself holds the focus, Enter steps into
+/// its first control, Up and Down walk the rows and Space does nothing, rather than
+/// playing and pausing or walking the song list above.
+pub const REVIEW_ROW_CONTEXT: &str = "ImportReviewRow";
+
+/// The context of a grid of tiles that holds the focus, such as the library's albums. The arrow
+/// keys walk its tiles, Home and End go to either end, the page keys a screenful, and Enter and
+/// Space open the tile the keys reached. Space arrives as its own action, so a grid the pointer
+/// focused can hand it on to play and pause.
+pub const GRID_CONTEXT: &str = "CardGrid";
 
 /// The floating player owns its close and restore shortcuts only while focused.
 pub const MINI_PLAYER_CONTEXT: &str = "MiniPlayer";
@@ -126,6 +136,12 @@ fn browsing() -> String {
     )
 }
 
+/// Where a review row's own keys apply: in the row, but not in a text field or on a button
+/// inside it, which keep the arrows, Enter and Space for themselves.
+fn review_row() -> String {
+    format!("{REVIEW_ROW_CONTEXT} && !{INPUT_CONTEXT} && !{PRESSABLE_CONTEXT}")
+}
+
 /// Where Tab and Shift-Tab hand the focus on from a page's song list to the import review under
 /// it: in the list's table, on a page that shows a review.
 fn review_hand_off() -> String {
@@ -145,6 +161,7 @@ fn shared() -> Vec<KeyBinding> {
     let browsing = browsing();
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
     let settings = format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT}");
+    let review_row = review_row();
 
     vec![
         KeyBinding::new("down", SelectNext, table),
@@ -183,6 +200,17 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("enter", Activate, Some(&browsing)),
         KeyBinding::new("delete", Remove, Some(&browsing)),
         KeyBinding::new("escape", Deselect, Some(&browsing)),
+        KeyBinding::new("down", SelectNext, Some(GRID_CONTEXT)),
+        KeyBinding::new("up", SelectPrevious, Some(GRID_CONTEXT)),
+        KeyBinding::new("left", SelectLeft, Some(GRID_CONTEXT)),
+        KeyBinding::new("right", SelectRight, Some(GRID_CONTEXT)),
+        KeyBinding::new("home", SelectFirst, Some(GRID_CONTEXT)),
+        KeyBinding::new("end", SelectLast, Some(GRID_CONTEXT)),
+        KeyBinding::new("pagedown", PageDown, Some(GRID_CONTEXT)),
+        KeyBinding::new("pageup", PageUp, Some(GRID_CONTEXT)),
+        KeyBinding::new("enter", Activate, Some(GRID_CONTEXT)),
+        // Space opens the tile the keys reached, and plays and pauses in a grid a click focused
+        KeyBinding::new("space", Space, Some(GRID_CONTEXT)),
         KeyBinding::new("down", SelectNext, filter),
         KeyBinding::new("up", SelectPrevious, filter),
         KeyBinding::new("shift-down", SelectNext, filter),
@@ -222,6 +250,10 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("shift-ctrl-z", Redo, Some(&away_from_text)),
         KeyBinding::new("ctrl-y", Redo, Some(&away_from_text)),
         KeyBinding::new("escape", Dismiss, Some(WORKSPACE_CONTEXT)),
+        // Tab walks the window's tab stops from anywhere on the page; a form, a menu or a review
+        // nearer the focus answers it first
+        KeyBinding::new("tab", NextField, Some(WORKSPACE_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousField, Some(WORKSPACE_CONTEXT)),
         KeyBinding::new("backspace", Backspace, editing),
         KeyBinding::new("ctrl-backspace", BackspaceWord, editing),
         KeyBinding::new("delete", Delete, editing),
@@ -271,6 +303,10 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("shift-tab", PreviousField, Some(REVIEW_CONTEXT)),
         KeyBinding::new("tab", NextField, Some(&review_hand_off())),
         KeyBinding::new("shift-tab", PreviousField, Some(&review_hand_off())),
+        KeyBinding::new("enter", Activate, Some(&review_row)),
+        KeyBinding::new("space", NoAction, Some(&review_row)),
+        KeyBinding::new("down", SelectNext, Some(&review_row)),
+        KeyBinding::new("up", SelectPrevious, Some(&review_row)),
         KeyBinding::new("space", Activate, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("enter", Submit, Some(CHECKLIST_CONTEXT)),
         KeyBinding::new("+", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
@@ -370,5 +406,82 @@ mod tests {
             .collect();
         keys.sort();
         assert_eq!(keys, [(false, "tab"), (true, "tab")]);
+    }
+
+    /// The action `typed` runs with `contexts` focused, or None when nothing or `NoAction` takes it.
+    fn runs(typed: &'static str, contexts: &[&str]) -> Option<&'static str> {
+        let keymap = gpui::Keymap::new(shared());
+        let (bindings, _) =
+            keymap.bindings_for_input(&[gpui::Keystroke::parse(typed).unwrap()], &stack(contexts));
+        bindings.first().map(|binding| binding.action().name())
+    }
+
+    #[test]
+    fn a_review_row_takes_enter_space_and_the_arrows_from_the_page() {
+        let row = [
+            WORKSPACE_CONTEXT,
+            REVIEW_PAGE_CONTEXT,
+            REVIEW_CONTEXT,
+            REVIEW_ROW_CONTEXT,
+        ];
+        assert_eq!(runs("enter", &row), Some(gpui::Action::name(&Activate)));
+        assert_eq!(runs("down", &row), Some(gpui::Action::name(&SelectNext)));
+        assert_eq!(runs("up", &row), Some(gpui::Action::name(&SelectPrevious)));
+        // Space no longer plays and pauses from a row
+        assert_eq!(runs("space", &row), None);
+        // a button in the row still takes Enter and Space for itself
+        let button = [
+            WORKSPACE_CONTEXT,
+            REVIEW_PAGE_CONTEXT,
+            REVIEW_CONTEXT,
+            REVIEW_ROW_CONTEXT,
+            PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(runs("enter", &button), None);
+        assert_eq!(runs("space", &button), None);
+        // a text field in the row keeps the arrows, Enter and Space from the row
+        let field = [
+            WORKSPACE_CONTEXT,
+            REVIEW_PAGE_CONTEXT,
+            REVIEW_CONTEXT,
+            REVIEW_ROW_CONTEXT,
+            FORM_CONTEXT,
+            INPUT_CONTEXT,
+        ];
+        assert_eq!(runs("up", &field), None);
+        assert_eq!(runs("down", &field), None);
+        assert_eq!(runs("enter", &field), Some(gpui::Action::name(&Submit)));
+        assert_eq!(runs("space", &field), Some(gpui::Action::name(&Space)));
+    }
+
+    /// The action Tab or Shift-Tab runs with `contexts` focused, as the keymap resolves it.
+    fn tab_in(shift: bool, contexts: &[&str]) -> Option<&'static str> {
+        match shift {
+            true => runs("shift-tab", contexts),
+            false => runs("tab", contexts),
+        }
+    }
+
+    #[test]
+    fn tab_walks_the_page_from_the_workspace_and_leaves_forms_and_menus_their_own() {
+        assert_eq!(tab_in(false, &[WORKSPACE_CONTEXT]), Some("form::NextField"));
+        assert_eq!(
+            tab_in(true, &[WORKSPACE_CONTEXT]),
+            Some("form::PreviousField")
+        );
+        // a grid or a list on the page hands Tab on to the page
+        assert_eq!(
+            tab_in(false, &[WORKSPACE_CONTEXT, GRID_CONTEXT]),
+            Some("form::NextField")
+        );
+        // a menu walks its own items
+        assert_eq!(
+            tab_in(false, &[WORKSPACE_CONTEXT, MENU_CONTEXT]),
+            Some(gpui::Action::name(&SelectNext))
+        );
+        assert_eq!(
+            tab_in(false, &[WORKSPACE_CONTEXT, FORM_CONTEXT]),
+            Some("form::NextField")
+        );
     }
 }

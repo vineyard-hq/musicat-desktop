@@ -10,6 +10,7 @@ use gpui::{AnyElement, App, Context, Entity, Render, ScrollHandle, SharedString,
 use i18n::t;
 use router::{Destination, navigate};
 use state::{AppSettings, Item, Musicat};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Flight, Springs};
 
 use crate::chrome::Chrome;
@@ -51,7 +52,7 @@ impl CustomizeView {
     /// One item waiting on the page, captioned with its name, which a drag takes into the slot
     /// and the place the listener picks. It hides while it is held, unless it is the separator,
     /// which the page always offers.
-    fn tile(&self, item: Item, index: usize, count: usize, cx: &App) -> AnyElement {
+    fn tile(&self, item: Item, index: usize, cx: &App) -> AnyElement {
         let theme = *cx.theme();
         let name = i18n::lookup(panels::label(item), None);
         let size = tile_size(cx);
@@ -62,8 +63,7 @@ impl CustomizeView {
             .id(SharedString::from(format!("customize-{}", item.id())))
             .role(Role::ListItem)
             .aria_label(name)
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(count)
+            .set_index(index)
             .hover(|style| style.bg(theme.secondary_hover))
             .cursor_grab()
             .when(held, |this| this.invisible());
@@ -103,7 +103,7 @@ impl Render for CustomizeView {
         let mut tiles = offers
             .into_iter()
             .enumerate()
-            .map(|(index, item)| self.tile(item, index, count, cx))
+            .map(|(index, item)| self.tile(item, index, cx))
             .peekable();
         let mut rows = Vec::new();
         while tiles.peek().is_some() {
@@ -163,6 +163,7 @@ impl Render for CustomizeView {
                             .id("customize-offers")
                             .role(Role::List)
                             .aria_label(t!("panels-offers"))
+                            .set_size(count)
                             .flex()
                             .flex_col()
                             .gap(gap)

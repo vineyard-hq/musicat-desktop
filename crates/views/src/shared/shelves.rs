@@ -10,6 +10,7 @@ use i18n::t;
 use music::{GenreItem, GenreSection, SectionLink};
 use router::{Destination, Link as _};
 use state::Playback;
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Button, Card, Deck, Hold, Label, Mode, RailScroll, Skeleton, Text, snapped,
 };
@@ -202,8 +203,7 @@ impl Shelves {
             .map(|(index, item)| {
                 self.card(place * 100 + index, item, cx)
                     .bg(cx.theme().secondary)
-                    .aria_position_in_set(index + 1)
-                    .aria_size_of_set(total)
+                    .set_index(index)
                     .into_any_element()
             })
             .collect();
@@ -233,7 +233,6 @@ impl Shelves {
         cx: &App,
     ) -> AnyElement {
         let layout = CardGrid::layout(width, window);
-        let total = section.items.len();
         let rows = section
             .items
             .chunks(layout.columns)
@@ -244,8 +243,7 @@ impl Shelves {
                     self.card(place * 100 + index, item, cx)
                         .tile(layout.card)
                         .flat()
-                        .aria_position_in_set(index + 1)
-                        .aria_size_of_set(total)
+                        .set_index(index)
                         .into_any_element()
                 }))
             });
@@ -321,11 +319,8 @@ pub(crate) fn grid(
         .gap(LANE_GAP)
         .draw(move |place, _, cx| {
             let first = place * lanes;
-            let cells = (first..(first + lanes).min(genres.len())).map(|index| {
-                plate((id, index), &genres[index], None, cx)
-                    .aria_position_in_set(index + 1)
-                    .aria_size_of_set(genres.len())
-            });
+            let cells = (first..(first + lanes).min(genres.len()))
+                .map(|index| plate((id, index), &genres[index], None, cx).set_index(index));
 
             div()
                 .flex()
@@ -380,8 +375,7 @@ pub(crate) fn categories(id: &str, genres: &[music::Genre], width: Pixels, cx: &
                             .cover(cover)
                             .accent()
                             .hint()
-                            .aria_position_in_set(index + 1)
-                            .aria_size_of_set(genres.len())
+                            .set_index(index)
                             .art(theme.metrics.row)
                             .art_radius(theme.radius.min(gap))
                             .size(Text::Heading)
@@ -652,12 +646,9 @@ impl RenderOnce for CardRail {
                             .rows(std::iter::repeat_n(card, count))
                             .gap(gap)
                             .draw(move |index, window, cx| match draw(index, window, cx) {
-                                Some(drawn) => drawn
-                                    .tile(card)
-                                    .flat()
-                                    .aria_position_in_set(index + 1)
-                                    .aria_size_of_set(count)
-                                    .into_any_element(),
+                                Some(drawn) => {
+                                    drawn.tile(card).flat().set_index(index).into_any_element()
+                                }
                                 None => div().into_any_element(),
                             }),
                     ),

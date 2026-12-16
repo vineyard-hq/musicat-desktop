@@ -302,6 +302,7 @@ artist-link-soundcloud = SoundCloud
 artist-link-youtube = YouTube
 song-copyright = © { $notice }
 track-row-name = { $title } by { $artists }
+album-row-name = { $title } by { $artists }
 
 # tags
 tags-edit-title = Edit tags

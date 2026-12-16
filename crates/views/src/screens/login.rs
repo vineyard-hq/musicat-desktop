@@ -16,6 +16,7 @@ use crate::shared::row_button::RowButton as _;
 use crate::shared::sign_in::SignInChoice as _;
 use state::{ProviderInfo, Session, SessionState};
 use ui::ActiveTheme as _;
+use ui::InSet as _;
 use ui::Label;
 use ui::{Button, Input, LEADING, Lattice, Modal, Scrollbar, Scroller, Separator, Text, mix};
 
@@ -277,8 +278,7 @@ impl LoginView {
                 .mx_neg_3()
                 .px_3()
                 .disabled(pending && !busy)
-                .aria_position_in_set(index + 1)
-                .aria_size_of_set(count)
+                .set_index(index)
                 .on_hover(cx.listener(move |this, inside: &bool, window, cx| {
                     this.hover(slug, *inside, window, cx)
                 }))
@@ -294,6 +294,7 @@ impl LoginView {
         div()
             .id("login-providers")
             .role(Role::List)
+            .set_size(count)
             .aria_label(t!("login-providers"))
             .flex()
             .flex_col()

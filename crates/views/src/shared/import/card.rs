@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{App, Div, FontWeight, SharedString, StyleRefinement, Window, div};
+use gpui::{App, Div, FocusHandle, FontWeight, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use music::import::{ListKind, SourceKind};
 use state::{Found, ImportFileFormat, ImportProblem, Musicat};
@@ -27,7 +27,8 @@ type Clear = Rc<dyn Fn(&mut Window, &mut App)>;
 pub(crate) struct ImportCard {
     base: Div,
     found: Found,
-    clear: Option<Clear>,
+    /// What the clear button calls, and the focus it holds as a stop for Tab.
+    clear: Option<(Clear, FocusHandle)>,
     looks_up: bool,
     words: Option<AnnouncedArea>,
 }
@@ -58,9 +59,14 @@ impl ImportCard {
     }
 
     /// Draws a button at the card's end that puts the chosen file away and calls `handler`, for
-    /// a card that shows a file rather than a link.
-    pub fn on_clear(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.clear = Some(Rc::new(handler));
+    /// a card that shows a file rather than a link. The button holds `focus`, which the dialog
+    /// puts in its Tab order.
+    pub fn on_clear(
+        mut self,
+        focus: &FocusHandle,
+        handler: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.clear = Some((Rc::new(handler), focus.clone()));
         self
     }
 
@@ -302,12 +308,13 @@ impl RenderOnce for ImportCard {
                     .child(detail(line))
                     .when_some(from, |column, from| column.child(detail(from))),
             )
-            .when_some(clear, |row, clear| {
+            .when_some(clear, |row, (clear, focus)| {
                 row.child(
                     Button::new("import-clear-file")
                         .ghost()
                         .small()
                         .reachable()
+                        .focus(&focus)
                         .icon("icons/x.svg")
                         .tooltip("playlist-import-clear-file")
                         .flex_none()
@@ -440,7 +447,8 @@ impl RenderOnce for ImportCardLoading {
 #[derive(IntoElement)]
 pub(crate) struct ImportTrouble {
     problem: ImportProblem,
-    clear: Option<Clear>,
+    /// What the clear button calls, and the focus it holds as a stop for Tab.
+    clear: Option<(Clear, FocusHandle)>,
     words: Option<AnnouncedArea>,
 }
 
@@ -461,9 +469,14 @@ impl ImportTrouble {
     }
 
     /// Draws a button at the notice's end that puts the file that could not be read away and
-    /// calls `handler`, for a notice about a chosen file rather than a link.
-    pub fn on_clear(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.clear = Some(Rc::new(handler));
+    /// calls `handler`, for a notice about a chosen file rather than a link. The button holds
+    /// `focus`, which the dialog puts in its Tab order.
+    pub fn on_clear(
+        mut self,
+        focus: &FocusHandle,
+        handler: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.clear = Some((Rc::new(handler), focus.clone()));
         self
     }
 
@@ -537,8 +550,11 @@ fn problem_text(problem: ImportProblem) -> (SharedString, SharedString) {
 impl RenderOnce for ImportTrouble {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let (title, message) = problem_text(self.problem);
-        // drawn only: the dialog announces it, title and hint together
-        let notice = Notice::new(title, message);
+        // Read as a group of its own, unless an announcement lies over its words and speaks for
+        // it, title and hint together, so a screen reader never finds the notice twice.
+        let notice = Notice::new(title, message).when(self.words.is_none(), |notice| {
+            notice.spoken("import-trouble")
+        });
         let notice = match self.words {
             Some(words) => div()
                 .relative()
@@ -547,7 +563,7 @@ impl RenderOnce for ImportTrouble {
                 .into_any_element(),
             None => notice.into_any_element(),
         };
-        let Some(clear) = self.clear else {
+        let Some((clear, focus)) = self.clear else {
             return notice;
         };
         div()
@@ -560,6 +576,7 @@ impl RenderOnce for ImportTrouble {
                     .ghost()
                     .small()
                     .reachable()
+                    .focus(&focus)
                     .icon("icons/x.svg")
                     .tooltip("playlist-import-clear-file")
                     .flex_none()
@@ -619,6 +636,8 @@ mod tests {
     /// note under it.
     struct Section {
         shown: Shown,
+        /// The focus the Clear button holds, as the dialog keeps it.
+        clear: FocusHandle,
     }
 
     impl Render for Section {
@@ -635,14 +654,14 @@ mod tests {
                     let card = ImportCard::new(found())
                         .words(words.clone())
                         .looks_up()
-                        .on_clear(|_, _| {});
+                        .on_clear(&self.clear, |_, _| {});
                     let said = card.said();
                     (card.into_any_element(), said)
                 }
                 Shown::Problem => {
                     let trouble = ImportTrouble::new(ImportProblem::FileKind)
                         .words(words.clone())
-                        .on_clear(|_, _| {});
+                        .on_clear(&self.clear, |_, _| {});
                     let said = trouble.said();
                     (trouble.into_any_element(), said)
                 }
@@ -721,8 +740,9 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| cx.set_global(ui::Theme::dark()));
-        let (view, cx) = cx.add_window_view(|_, _| Section {
+        let (view, cx) = cx.add_window_view(|_, cx| Section {
             shown: Shown::Reading,
+            clear: cx.focus_handle(),
         });
         cx.update(|window, _| {
             window.set_a11y_active_for_test(true);

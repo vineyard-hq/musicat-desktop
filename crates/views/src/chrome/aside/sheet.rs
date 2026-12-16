@@ -20,6 +20,7 @@ use state::{
     AppSettings, Lyrics, LyricsState, Musicat, Network, Playback, PlaybackState, Queue,
     RomanizationScripts,
 };
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Button, Label, Motion, Scrollbar, Scroller, Springs, Text, ease_out_cubic,
     mix, snapped,
@@ -1542,8 +1543,7 @@ impl LyricsSheet {
                 this.aria_description(SharedString::from(lanes_spoken))
             })
             .when(active, |this| this.aria_selected(true))
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(lines.len())
+            .set_index(index)
             .when(hugs_end(line.voice, sung.mirrored), |this| {
                 this.justify_end()
             })

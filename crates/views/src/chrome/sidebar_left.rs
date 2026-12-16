@@ -2,10 +2,11 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use ui::InSet as _;
 use ui::{
-    ActiveTheme as _, Card, Deck, DraggedPin, Edge, Label, MenuItem, Panel, Picker, Pin, PinKind,
-    Pinnable as _, Popup, SNUG, Scroller, Shield, Side, Spot, Text, Vacancy, drop_gap, drop_into,
-    drop_marker,
+    ActiveTheme as _, Card, Deck, DraggedPin, Edge, Expands as _, Label, MenuItem, Panel, Picker,
+    Pin, PinKind, Pinnable as _, Popup, SNUG, Scroller, Shield, Side, Spot, Text, Vacancy,
+    drop_gap, drop_into, drop_marker,
 };
 
 use gpui::accesskit::Role;
@@ -433,7 +434,7 @@ impl SidebarLeft {
                         false => rest.get(index - held),
                     };
                     match pin {
-                        Some(pin) => this.pin_row(index, pin.clone(), held, count, cx),
+                        Some(pin) => this.pin_row(index, pin.clone(), held, cx),
                         None => div().into_any_element(),
                     }
                 }))
@@ -465,7 +466,7 @@ impl SidebarLeft {
                 },
                 theme.sidebar_accent,
             )
-            .aria_expanded(open)
+            .reveals(open)
             .on_click(cx.listener(|this, _, _, cx| this.flip_pins(cx)))
             .into_any_element(),
             false => self.pins_toggle(cx),
@@ -526,7 +527,7 @@ impl SidebarLeft {
             .id("sidebar-pins-toggle")
             .role(Role::Button)
             .aria_label(i18n::lookup("nav-pinned", None))
-            .aria_expanded(open)
+            .expands(open, cx.listener(|this, _, _, cx| this.flip_pins(cx)))
             .flex()
             .flex_1()
             .min_w_0()
@@ -546,7 +547,6 @@ impl SidebarLeft {
                     .min_w_0()
                     .truncate(),
             )
-            .on_click(cx.listener(|this, _, _, cx| this.flip_pins(cx)))
             .into_any_element()
     }
 
@@ -603,14 +603,7 @@ impl SidebarLeft {
 
     /// One entry. The first `count` of them are the pins, which carry the drop slots. The rest
     /// is the library underneath, which can be dragged up into the pins but holds no slot.
-    fn pin_row(
-        &self,
-        index: usize,
-        pin: Pin,
-        count: usize,
-        total: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn pin_row(&self, index: usize, pin: Pin, count: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let accent = theme.sidebar_accent;
         let legacy_station = pin.kind == PinKind::Station;
@@ -742,8 +735,7 @@ impl SidebarLeft {
             })
             .id(SharedString::from(format!("pinned-slot-{key}")))
             .role(Role::ListItem)
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(total)
+            .set_index(index)
             .relative()
             .flex_none()
             .w_full()

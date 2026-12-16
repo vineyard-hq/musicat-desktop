@@ -8,6 +8,7 @@ use i18n::t;
 use music::ItemId;
 use router::{Destination, navigate};
 use state::{Filed, Folder, FolderShuffle, Library, Playback, Shelf};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Card, Deck, PinKind, Scrollbar, Steady, Vacancy, snapped};
 
 use crate::chrome::Chrome;
@@ -221,8 +222,7 @@ impl FolderView {
                     Some(
                         card.tile(grid.card)
                             .flat()
-                            .aria_position_in_set(seat + 1)
-                            .aria_size_of_set(total)
+                            .set_index(seat)
                             .into_any_element(),
                     )
                 });

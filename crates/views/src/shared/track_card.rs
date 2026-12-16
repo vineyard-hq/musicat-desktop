@@ -4,6 +4,7 @@ use gpui::prelude::*;
 use gpui::{App, Entity, MouseDownEvent, SharedString, Window, div};
 use music::Track;
 use state::Playback;
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Card, Text, clock, tabular};
 
 use crate::shared::cards;
@@ -108,11 +109,8 @@ impl TrackCard {
                 })
         });
 
-        let total = self.tracks.len();
-
         cards::track_card((self.id, place), track, &self.playback, cx)
-            .aria_position_in_set(place + 1)
-            .aria_size_of_set(total)
+            .set_index(place)
             .when_some(artists, Card::bare_meta)
             .when_some(length, Card::trailing)
             .when_some(remove, Card::action)
