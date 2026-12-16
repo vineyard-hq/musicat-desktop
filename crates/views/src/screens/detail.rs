@@ -1196,8 +1196,14 @@ impl Render for DetailView {
                                 let Some(section) = bounds.first() else {
                                     return;
                                 };
-                                let held = review_focus.contains_focused(window, cx);
-                                hold_place(&held_bar, &review_top, section.top(), held, window, cx);
+                                hold_place(
+                                    &held_bar,
+                                    &review_top,
+                                    &review_focus,
+                                    section.top(),
+                                    window,
+                                    cx,
+                                );
                             })
                             .px(inset)
                             .pt_10()
@@ -1397,15 +1403,17 @@ fn leave_playlist(id: &ItemId, cx: &mut App) {
 /// when what stands above it changed height while the focus is in it. Accepting a song adds it to
 /// the list above after the next row's control took the focus and was scrolled into view, and
 /// would otherwise push that control down under the player bar. The review's place on the page
-/// is measured apart from the scroll, so the reader's own scrolling never moves it.
+/// is measured apart from the scroll, so the reader's own scrolling never moves it. The move
+/// lands a frame later, and only if the focus is still in the same review by then.
 fn hold_place(
     bar: &Entity<Scrollbar>,
     last: &Rc<Cell<Option<Pixels>>>,
+    review: &FocusHandle,
     top: Pixels,
-    held: bool,
     window: &mut Window,
     cx: &App,
 ) {
+    let held = review.contains_focused(window, cx);
     let scroll = bar.read(cx).scroll().clone();
     // how far down the page's content the review starts, whatever the page is scrolled to
     let at = top - scroll.bounds().top() - scroll.offset().y;
@@ -1413,8 +1421,13 @@ fn hold_place(
         return;
     };
     // the page measures its new reach once this frame is laid out, so the move waits for it
-    let bar = bar.clone();
+    let (bar, last, review) = (bar.clone(), last.clone(), review.clone());
     window.on_next_frame(move |window, cx| {
+        // A tab out of the review, or a review closed or replaced since, cancels the move: the
+        // place it was measured from is reset or moved by then.
+        if !review.contains_focused(window, cx) || last.get() != Some(at) {
+            return;
+        }
         bar.update(cx, |bar, _| {
             let scroll = bar.scroll().clone();
             let reach = scroll.max_offset().y;
