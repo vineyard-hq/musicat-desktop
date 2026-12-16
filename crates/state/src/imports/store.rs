@@ -90,16 +90,28 @@ pub(super) struct Purge {
 /// The jobs of `scope` still under way, oldest first, once a removal of them asked for has run.
 pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
     settled(scope);
-    let connection = database.open()?;
+    read_jobs(
+        &database.open()?,
+        &format!("scope = ?1 AND phase IN {UNDER_WAY} ORDER BY started_at, rowid"),
+        [scope],
+    )
+}
+
+/// The jobs `filter`, the rest of a `WHERE` clause over `import_jobs` that `params` fill, picks
+/// out. A job whose source cannot be read is left out.
+fn read_jobs(
+    connection: &rusqlite::Connection,
+    filter: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Job>> {
     let mut statement = connection.prepare(&format!(
         "SELECT id, source, name, artwork, expected, completeness, part, playlist_id, created,
                 phase, halt, started_at, COALESCE(batch, id), refresh, revisit, stop_asked,
                 create_sent
-         FROM import_jobs WHERE scope = ?1 AND phase IN {UNDER_WAY}
-         ORDER BY started_at, rowid"
+         FROM import_jobs WHERE {filter}"
     ))?;
     let rows = statement
-        .query_map([scope], |row| {
+        .query_map(params, |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -683,13 +695,14 @@ pub(super) fn latest(database: &Database, scope: &str, playlist: &str) -> Result
 /// one into it, as [`latest`] finds it: the job goes back to matching from where it stopped,
 /// with its Stop cleared and its notice no longer dismissed, so a later Stop shows it again. Its
 /// entries are left as they are: what went in stays written, what was decided keeps its
-/// decision, and the rows never reached stay pending for the run. Answers the ids of the jobs
-/// carried on, at most one.
-pub(super) fn resume(database: &Database, scope: &Admitted, playlist: &str) -> Result<Vec<String>> {
+/// decision, and the rows never reached stay pending for the run. Answers the job carried on,
+/// read back in the same transaction, so it is carried on only when it can also be run: a job
+/// that cannot be read back stays stopped.
+pub(super) fn resume(database: &Database, scope: &Admitted, playlist: &str) -> Result<Option<Job>> {
     guarded(scope, || resume_in(database, scope, playlist))
 }
 
-fn resume_in(database: &Database, scope: &str, playlist: &str) -> Result<Vec<String>> {
+fn resume_in(database: &Database, scope: &str, playlist: &str) -> Result<Option<Job>> {
     let mut connection = database.open()?;
     let transaction = connection.transaction()?;
     let latest: Option<(String, String)> = transaction
@@ -703,7 +716,7 @@ fn resume_in(database: &Database, scope: &str, playlist: &str) -> Result<Vec<Str
         )
         .optional()?;
     let Some((job, _)) = latest.filter(|(_, phase)| phase == Phase::Stopped.key()) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     transaction.execute(
         "UPDATE import_jobs SET phase = 'matching', halt = NULL, revisit = 0, stop_asked = 0,
@@ -711,8 +724,12 @@ fn resume_in(database: &Database, scope: &str, playlist: &str) -> Result<Vec<Str
          WHERE id = ?1",
         params![job, super::now()],
     )?;
+    // dropping the transaction unread rolls the job back to stopped
+    let Some(carried) = read_jobs(&transaction, "id = ?1", [&job])?.pop() else {
+        bail!("cannot read back the import being carried on");
+    };
     transaction.commit()?;
-    Ok(vec![job])
+    Ok(Some(carried))
 }
 
 /// Keeps that the listener dismissed the notice of `scope`'s stopped import `job`, so the
@@ -1471,11 +1488,12 @@ mod tests {
         assert!(
             resume(&database, &admit("musicat:someone-else"), "playlist-of-s")
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
 
         // Continue import sends it back under way from where it stopped
-        assert_eq!(resume(&database, &scope, "playlist-of-s").unwrap(), ["s"]);
+        let resumed = resume(&database, &scope, "playlist-of-s").unwrap().unwrap();
+        assert_eq!(resumed.id, "s");
         let carried = jobs(&database, SCOPE).unwrap();
         assert_eq!(carried.len(), 1);
         assert_eq!(carried[0].phase, Phase::Matching);
@@ -1505,7 +1523,7 @@ mod tests {
         assert!(
             resume(&database, &scope, "playlist-of-s")
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
 
         // Stop during the carried on run ends it as stopped again, with what it added since
@@ -1545,7 +1563,7 @@ mod tests {
         assert!(
             resume(&database, &scope, "playlist-of-a")
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
         // a stopped update that saved nothing of its own leaves the import before it in place
         let mut empty = job("c", Phase::Stopped, true);
@@ -1555,9 +1573,49 @@ mod tests {
         assert!(
             resume(&database, &scope, "playlist-of-a")
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
         assert!(jobs(&database, SCOPE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_import_that_cannot_be_read_back_is_not_carried_on_and_stays_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        let scope = admit(SCOPE);
+        save_job(&database, &scope, &job("s", Phase::Stopped, true)).unwrap();
+        save_entries(&database, &scope, "s", &[entry(0, "one", true)]).unwrap();
+        save_entries(
+            &database,
+            &scope,
+            "s",
+            &[{
+                let mut pending = entry(1, "two", false);
+                pending.outcome = EntryOutcome::Pending;
+                pending
+            }],
+        )
+        .unwrap();
+        // its source no longer reads, so the run could not be started from it
+        database
+            .open()
+            .unwrap()
+            .execute(
+                "UPDATE import_jobs SET source = 'unreadable' WHERE id = 's'",
+                [],
+            )
+            .unwrap();
+        assert!(resume(&database, &scope, "playlist-of-s").is_err());
+        // nothing was committed: it is still stopped, not under way with no run to show for it
+        assert!(jobs(&database, SCOPE).unwrap().is_empty());
+        let phase: String = database
+            .open()
+            .unwrap()
+            .query_row("SELECT phase FROM import_jobs WHERE id = 's'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(phase, "stopped");
     }
 
     #[test]
@@ -1580,7 +1638,11 @@ mod tests {
         save_job(&database, &scope, &stopped).unwrap();
         assert_eq!(dismissed(&Database::at(path.clone())), Some(true));
         // continuing brings the notice back for the next Stop
-        assert_eq!(resume(&database, &scope, "playlist-of-s").unwrap(), ["s"]);
+        assert!(
+            resume(&database, &scope, "playlist-of-s")
+                .unwrap()
+                .is_some()
+        );
         // a dismiss that lands once the import is under way again changes nothing
         dismiss_stop(&database, &scope, "s").unwrap();
         save_job(&database, &scope, &stopped).unwrap();

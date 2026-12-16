@@ -1452,6 +1452,20 @@ impl Imports {
         self.run(cx);
     }
 
+    /// Puts the job Continue import carried on into the queue the way an accepted import joins
+    /// it, behind every import accepted before it and still being saved, unless it is in line
+    /// already.
+    fn carry_on(&mut self, job: Job, cx: &mut Context<Self>) {
+        if in_line(&self.jobs, &self.starting).any(|(_, held, _)| held.id == job.id) {
+            return;
+        }
+        self.saved.insert(job.batch.clone(), vec![job.clone()]);
+        self.starting.push(job);
+        admit(&mut self.starting, &mut self.saved, &mut self.jobs);
+        self.run(cx);
+        cx.notify();
+    }
+
     /// Keeps the card's cover of a new playlist `job` made for [`Imports::cover`] once the job
     /// is over.
     fn lend(&mut self, job: &Job) {
@@ -3455,38 +3469,11 @@ fn reopen_jobs(
     playlist: &str,
     unkept: &Mutex<UnkeptStops>,
 ) -> Result<(Vec<String>, Vec<Job>)> {
-    new_runs(database, scope, unkept, || {
-        store::reopen(database, scope, matcher, playlist)
-    })
-}
-
-/// Carries on the import into `playlist` the listener stopped, as Continue import asks, ending
-/// the run it was stopped in in `unkept`, and answers the id of the job carried on with the job
-/// read back, as [`reopen_jobs`] does.
-fn resume_jobs(
-    database: &storage::Database,
-    scope: &store::Admitted,
-    playlist: &str,
-    unkept: &Mutex<UnkeptStops>,
-) -> Result<(Vec<String>, Vec<Job>)> {
-    new_runs(database, scope, unkept, || {
-        store::resume(database, scope, playlist)
-    })
-}
-
-/// Starts a new run of the jobs `reopen` sends back under way, ending their runs before in
-/// `unkept` as it commits, and answers their ids with the jobs read back.
-fn new_runs(
-    database: &storage::Database,
-    scope: &store::Admitted,
-    unkept: &Mutex<UnkeptStops>,
-    reopen: impl FnOnce() -> Result<Vec<String>>,
-) -> Result<(Vec<String>, Vec<Job>)> {
     // the runs before end as the reopening commits, under the lock the save at quit holds, so
     // that save never writes a Stop of them over the run the reopening began
     let reopened = {
         let mut unkept = lock(unkept);
-        let reopened = reopen()?;
+        let reopened = store::reopen(database, scope, matcher, playlist)?;
         unkept.reopened(reopened.iter().map(String::as_str));
         reopened
     };
@@ -3504,6 +3491,23 @@ fn new_runs(
         }
     };
     Ok((reopened, jobs))
+}
+
+/// Carries on the import into `playlist` the listener stopped, as Continue import asks, ending
+/// the run it was stopped in in `unkept` as the carrying on commits, and answers the job carried
+/// on, read back in the same transaction, or `None` when the latest import into `playlist` is
+/// not a stopped one.
+fn resume_jobs(
+    database: &storage::Database,
+    scope: &store::Admitted,
+    playlist: &str,
+    unkept: &Mutex<UnkeptStops>,
+) -> Result<Option<Job>> {
+    // as in [`reopen_jobs`], under the lock the save at quit holds
+    let mut unkept = lock(unkept);
+    let resumed = store::resume(database, scope, playlist)?;
+    unkept.reopened(resumed.iter().map(|job| job.id.as_str()));
+    Ok(resumed)
 }
 
 #[cfg(test)]
@@ -3862,6 +3866,40 @@ mod tests {
     }
 
     #[test]
+    fn continue_never_overtakes_an_import_accepted_into_the_same_playlist_or_before_it() {
+        let page = ItemId::provider("stopped");
+        // an update into the playlist accepted and still being saved hides Continue, as one
+        // queued or running does; imports into other playlists do not
+        let mut update = job(1, "stopped");
+        update.id = "update-1".to_owned();
+        update.batch = "update".to_owned();
+        assert!(!review::importing(
+            &[job(1, "other")],
+            &[job(2, "elsewhere")],
+            &page
+        ));
+        assert!(review::importing(&[], std::slice::from_ref(&update), &page));
+        assert!(review::importing(std::slice::from_ref(&update), &[], &page));
+        // a carried on import joins through the same admission, behind an import accepted
+        // before it whose save has not ended
+        let mut other = job(1, "other");
+        other.id = "other-1".to_owned();
+        other.batch = "other".to_owned();
+        let mut carried = job(1, "stopped");
+        carried.id = "carried-1".to_owned();
+        carried.batch = "carried".to_owned();
+        let mut starting = vec![other.clone(), carried.clone()];
+        let mut saved = HashMap::from([("carried".to_owned(), vec![carried])]);
+        let mut jobs = Vec::new();
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert!(jobs.is_empty());
+        saved.insert("other".to_owned(), vec![other]);
+        admit(&mut starting, &mut saved, &mut jobs);
+        let ids: Vec<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(ids, ["other-1", "carried-1"]);
+    }
+
+    #[test]
     fn a_job_read_back_before_its_save_answered_counts_once_and_never_waits_for_itself() {
         let fresh = job(1, "fresh");
         // the read of the saved jobs took it on while its save had not answered yet
@@ -4048,15 +4086,19 @@ mod tests {
         // the Stop's own save failed, so it waits for the save at quit
         lock(&unkept).hold(scope.clone(), "s".to_owned());
         // a playlist with nothing stopped carries nothing on and retires no Stop
-        let (ids, jobs) = resume_jobs(&database, &scope, "elsewhere", &unkept).unwrap();
-        assert!(ids.is_empty() && jobs.is_empty());
+        assert!(
+            resume_jobs(&database, &scope, "elsewhere", &unkept)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(lock(&unkept).stops.len(), 1);
         // Continue import starts a new run, which ends the Stop of the run before
-        let (ids, jobs) = resume_jobs(&database, &scope, "playlist", &unkept).unwrap();
-        assert_eq!(ids, ["s"]);
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].phase, Phase::Matching);
-        assert!(!jobs[0].stop_asked && !jobs[0].revisit);
+        let resumed = resume_jobs(&database, &scope, "playlist", &unkept)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.id, "s");
+        assert_eq!(resumed.phase, Phase::Matching);
+        assert!(!resumed.stop_asked && !resumed.revisit);
         assert!(
             lock(&unkept).stops.is_empty(),
             "quit must not stop the new run"

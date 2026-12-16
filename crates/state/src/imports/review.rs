@@ -158,6 +158,10 @@ pub(super) struct Review {
     /// Continue import carrying on the stopped import of the page's playlist, until its job
     /// joins the queue.
     resume_task: Option<Task<()>>,
+    /// The stopped imports whose notice the listener dismissed in this run of the app, so a read
+    /// of the section that lands before the dismissal is on disk never shows it again. One goes
+    /// when its dismissal fails to save or the import is carried on.
+    dismissed: HashSet<Arc<str>>,
     /// The playlist whose page should bring its section into view, as Review on a toast asks.
     reveal: Option<ItemId>,
 }
@@ -595,13 +599,10 @@ impl Imports {
     }
 
     /// How far the stopped import of `playlist` got, for the notice on its page that offers to
-    /// carry it on. `None` while an import into it runs, for any playlist but the page's, and
-    /// once the listener dismissed the notice.
+    /// carry it on. `None` while an import into it is accepted, waits its turn or runs, for any
+    /// playlist but the page's, and once the listener dismissed the notice.
     pub fn stopped(&self, playlist: &ItemId) -> Option<Stopped> {
-        let running = self
-            .jobs
-            .iter()
-            .any(|job| ItemId::provider(&job.playlist) == *playlist);
+        let running = importing(&self.jobs, &self.starting, playlist);
         match running || self.review.playlist.as_ref() != Some(playlist) {
             true => None,
             false => self.review.stopped,
@@ -616,8 +617,10 @@ impl Imports {
     /// Continue import: carries on the import into `playlist` the listener stopped, from where
     /// it stopped, as a new run of the same job that waits its turn behind any import under way.
     /// What went in stays, and the run reads the playlist back before it writes, so no song goes
-    /// in twice; the rows never reached are matched as any import matches them. Refused while a
-    /// choice is being applied, which the run would otherwise decide over.
+    /// in twice; the rows never reached are matched as any import matches them. It joins the
+    /// queue as an accepted import does, behind those accepted before it. Refused while a choice
+    /// is being applied, which the run would otherwise decide over. A carrying on that fails
+    /// keeps the notice and says so.
     pub fn resume(&mut self, playlist: &ItemId, cx: &mut Context<Self>) {
         let Some(scope) = self.scope.clone() else {
             return;
@@ -635,21 +638,39 @@ impl Imports {
         let io = self.io.clone();
         let unkept = self.unkept_stops.clone();
         let read = move || super::resume_jobs(&database, &scope, &id, &unkept);
+        // what the page showed as Continue was pressed, which only that page's notice answers to
+        let (asked, shown) = (playlist.clone(), self.review.job.clone());
         let scope = self.scope.clone();
         self.review.resume_task = Some(cx.spawn(async move |this, cx| {
             saved.await.ok();
             let resumed = join(io.spawn_blocking(read)).await;
             this.update(cx, |this, cx| {
                 this.review.resume_task = None;
-                let carried = matches!(&resumed, Ok((ids, _)) if !ids.is_empty());
-                match carried {
-                    // its notice goes, and the read once the run ends says how it ended
-                    true => this.review.stopped = None,
+                let showing =
+                    this.review.playlist.as_ref() == Some(&asked) && this.review.job == shown;
+                match resumed {
+                    Ok(Some(job)) if this.scope.as_deref() == scope.as_deref() => {
+                        this.review.dismissed.remove(job.id.as_str());
+                        // its notice goes, and the read once the run ends says how it ended
+                        if showing {
+                            this.review.stopped = None;
+                        }
+                        this.carry_on(job, cx);
+                    }
+                    // the account changed meanwhile, and its next sign-in reads the job back
+                    Ok(Some(_)) => {}
                     // nothing was carried on, as for an import carried on already: the section
                     // is read again rather than offering it once more
-                    false => this.read_review(cx),
+                    Ok(None) => {
+                        if showing {
+                            this.read_review(cx);
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("imports: cannot carry on a stopped import: {error:#}");
+                        Toasts::show(Outcome::Failed, "toast-import-continue-failed", cx);
+                    }
                 }
-                this.taken_in(resumed, scope.as_deref(), false, cx);
                 cx.notify();
             })
             .ok();
@@ -667,16 +688,27 @@ impl Imports {
             return;
         }
         self.review.stopped = None;
+        self.review.dismissed.insert(job.clone());
         let (database, io) = (self.database.clone(), self.io.clone());
         let before = self.keep_task.take();
-        self.keep_task = Some(cx.spawn(async move |_, _| {
+        self.keep_task = Some(cx.spawn(async move |this, cx| {
             if let Some(before) = before {
                 before.await;
             }
-            let saved = io.spawn_blocking(move || store::dismiss_stop(&database, &scope, &job));
-            if let Err(error) = join(saved).await {
-                log::warn!("imports: cannot keep that a stopped import was dismissed: {error:#}");
-            }
+            let id = job.to_string();
+            let saved = io.spawn_blocking(move || store::dismiss_stop(&database, &scope, &id));
+            let Err(error) = join(saved).await else {
+                return;
+            };
+            log::warn!("imports: cannot keep that a stopped import was dismissed: {error:#}");
+            // the notice comes back, as the disk still holds it, on the page showing it
+            this.update(cx, |this, cx| {
+                this.review.dismissed.remove(&job);
+                if this.review.job.as_ref() == Some(&job) {
+                    this.read_review(cx);
+                }
+            })
+            .ok();
         }));
         cx.notify();
     }
@@ -795,10 +827,14 @@ impl Imports {
                         nameless,
                         repeats,
                     }) => {
+                        // a dismissal on its way to the disk holds over what the read found
+                        let dismissed = job
+                            .as_ref()
+                            .is_some_and(|job| this.review.dismissed.contains(job));
                         this.review.failed = false;
                         this.review.job = job;
                         this.review.retryable = retryable;
-                        this.review.stopped = stopped;
+                        this.review.stopped = stopped.filter(|_| !dismissed);
                         this.review.nameless = nameless;
                         this.review.repeats = repeats;
                         // a search the listener ran, and a choice on its way, stay with
@@ -1220,6 +1256,14 @@ fn song_key(identity: Option<&Arc<dyn SongIdentity>>, id: &TrackId) -> TrackId {
         None => id.clone(),
     };
     id.membership_key().into_owned()
+}
+
+/// Whether an import into `playlist` is under way among `jobs`, or accepted and still being
+/// saved among `starting`, so a stopped import of it offers no Continue that could overtake it.
+pub(super) fn importing(jobs: &[Job], starting: &[Job], playlist: &ItemId) -> bool {
+    jobs.iter()
+        .chain(starting)
+        .any(|job| ItemId::provider(&job.playlist) == *playlist)
 }
 
 #[cfg(test)]
