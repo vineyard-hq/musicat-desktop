@@ -26,7 +26,7 @@ use ui::{
 };
 
 use crate::shared::artist_links::ArtistLinks as _;
-use crate::shared::import::{ImportLine, ImportReview, PlaylistReview};
+use crate::shared::import::{self, ImportLine, ImportReview, PlaylistReview};
 use crate::shared::menus::Item;
 use crate::shared::trouble;
 
@@ -1416,12 +1416,14 @@ fn leave_playlist(id: &ItemId, cx: &mut App) {
     }
 }
 
-/// Moves the page with the import review, whose top is `top` in window coordinates this frame,
-/// when what stands above it changed height while the focus is in it. Accepting a song adds it to
-/// the list above after the next row's control took the focus and was scrolled into view, and
-/// would otherwise push that control down under the player bar. The review's place on the page
-/// is measured apart from the scroll, so the reader's own scrolling never moves it. The move
-/// lands a frame later, and only if the focus is still in the same review by then.
+/// Shows the focused part of the import review again, whose top is `top` in window
+/// coordinates this frame, when what stands above it changed height while the focus is in it.
+/// Accepting a song adds it to the list above after the next row's control took the focus, and
+/// could push that control down under the player bar. The part is shown as any reveal shows it,
+/// from where it is laid out next: not at all while it is still in view, and by the least
+/// scroll that brings it back otherwise. The page never follows the review's move by itself, so
+/// a list that grows for a moment as it reloads cannot carry the page away. The review's place
+/// is measured apart from the scroll, so the reader's own scrolling never counts as a move.
 fn hold_place(
     bar: &Entity<Scrollbar>,
     last: &Rc<Cell<Option<Pixels>>>,
@@ -1434,29 +1436,12 @@ fn hold_place(
     let scroll = bar.read(cx).scroll().clone();
     // how far down the page's content the review starts, whatever the page is scrolled to
     let at = top - scroll.bounds().top() - scroll.offset().y;
-    let Some(shift) = pushed(last.replace(Some(at)), at, held) else {
+    if pushed(last.replace(Some(at)), at, held).is_none() {
         return;
-    };
-    // the page measures its new reach once this frame is laid out, so the move waits for it
-    let (bar, last, review) = (bar.clone(), last.clone(), review.clone());
-    window.on_next_frame(move |window, cx| {
-        // A tab out of the review, or a review closed or replaced since, cancels the move: the
-        // place it was measured from is reset or moved by then.
-        if !review.contains_focused(window, cx) || last.get() != Some(at) {
-            return;
-        }
-        bar.update(cx, |bar, _| {
-            let scroll = bar.scroll().clone();
-            let reach = scroll.max_offset().y;
-            let clamp = |goal: Pixels| goal.min(reach).max(Pixels::ZERO);
-            match bar.gliding() {
-                true => {
-                    let goal = clamp(-bar.goal() + shift);
-                    bar.aim(-goal, window);
-                }
-                false => bar.place(-clamp(-scroll.offset().y + shift)),
-            }
-        });
+    }
+    window.on_next_frame(|window, cx| {
+        import::reveal_again(cx);
+        window.refresh();
     });
 }
 
@@ -1536,7 +1521,7 @@ mod tests {
     }
 
     #[test]
-    fn a_song_added_above_the_review_moves_the_page_once() {
+    fn a_song_added_above_the_review_asks_for_one_reveal() {
         // the review measured frame after frame: the song lands, then nothing moves again
         let mut last = None;
         let shifts: Vec<_> = [900., 940., 940., 940.]
@@ -1544,6 +1529,28 @@ mod tests {
             .map(|at| pushed(last.replace(px(at)), px(at), true))
             .collect();
         assert_eq!(shifts, [None, Some(px(40.)), None, None]);
+    }
+
+    #[test]
+    fn a_control_in_view_on_a_page_at_its_top_scrolls_nothing() {
+        // the page at its top, the review pushed down 325 by a list that grew as it reloaded:
+        // Find a match stands at 451 to 477 in a room from 133 to 680, so showing it again
+        // leaves the page where it is rather than following the review
+        let find = Bounds::new(point(px(0.), px(451.)), size(px(120.), px(26.)));
+        assert_eq!(
+            into_view(since(find, Pixels::ZERO, Pixels::ZERO), px(133.), px(680.)),
+            Pixels::ZERO
+        );
+        // only a control pushed under the player bar scrolls, and by no more than clears it
+        let pushed_down = Bounds::new(point(px(0.), px(670.)), size(px(120.), px(26.)));
+        assert_eq!(
+            into_view(
+                since(pushed_down, Pixels::ZERO, Pixels::ZERO),
+                px(133.),
+                px(680.)
+            ),
+            px(16.)
+        );
     }
 
     #[test]
