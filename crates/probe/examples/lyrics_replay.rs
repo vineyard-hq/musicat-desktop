@@ -33,6 +33,9 @@
 //! player's deadline, or when the stream ends before it, or the first usable one after it. That
 //! shown sheet is locked, and compared with the best of the whole stream. A finished stream
 //! that shows nothing but confirms an instrumental counts as instrumental.
+//! Native availability is the first eligible, structurally word-timed arrival before deduplication,
+//! even if another sheet wins or playback has already locked. Only a word-timed lock counts
+//! as native display. Neither the timing checks nor performance labels verify the audio.
 //!
 //! Both replays exclude only missing and interrupted recordings. Failed and timed out streams
 //! keep their earlier arrivals but have no known finish time.
@@ -145,6 +148,7 @@ struct Pick {
     source: &'static str,
     tier: Tier,
     grade: Grade,
+    same_performance: bool,
     counter: bool,
     background: bool,
     writers: bool,
@@ -160,6 +164,7 @@ impl Pick {
             source: hit.source,
             tier: Tier::of(query, Some(hit)),
             grade: lyrics::automatic_grade(query, hit),
+            same_performance: lyrics::same_performance(query, hit),
             counter: lines.iter().any(|line| !line.voice.lead()),
             background: lines.iter().any(|line| !line.secondary.is_empty()),
             writers: !hit.writers.is_empty(),
@@ -172,6 +177,8 @@ struct Forecast {
     key: String,
     title: String,
     first_ms: Option<u64>,
+    /// First structural word timing and whether its performance labels agree.
+    first_native: Option<(u64, bool)>,
     done_ms: Option<u64>,
     lock: Option<Lock>,
     /// The stream finished with nothing to show and a matching source calls it instrumental.
@@ -295,10 +302,10 @@ impl Status {
 
 impl Tier {
     fn of(query: &LyricsQuery, hit: Option<&LyricsHit>) -> Self {
-        match hit.map(|hit| &hit.lyrics) {
+        match hit {
             None => Self::None,
-            Some(lyrics) if lyrics::best_kind(query, lyrics, true) => Self::Worded,
-            Some(Lyrics::Synced { .. }) => Self::Synced,
+            Some(hit) if lyrics::native_timing(query, hit) => Self::Worded,
+            Some(hit) if hit.lyrics.synced() => Self::Synced,
             Some(_) => Self::Plain,
         }
     }
@@ -744,9 +751,17 @@ fn forecast(entry: &Entry, recorded: Recorded, deadline: u64) -> Forecast {
     let mut hits: Vec<LyricsHit> = Vec::new();
     let mut points = Vec::new();
     let mut shown: Vec<Option<LyricsHit>> = Vec::new();
+    let mut first_native = None;
     let mut sources = BTreeSet::new();
     for (ms, source, arrived) in recorded.events {
         sources.insert(source);
+        if first_native.is_none()
+            && let Some(hit) = arrived
+                .iter()
+                .find(|hit| lyrics::eligible(query, hit) && lyrics::native_timing(query, hit))
+        {
+            first_native = Some((ms, lyrics::same_performance(query, hit)));
+        }
         hits.extend(arrived);
         let ranked = lyrics::rank_with_priority(query, hits.clone(), &[], true);
         let excellent = ranked
@@ -795,6 +810,7 @@ fn forecast(entry: &Entry, recorded: Recorded, deadline: u64) -> Forecast {
         key: entry.key.clone(),
         title: format!("{} — {}", query.title, query.artist),
         first_ms: points.first().map(|point| point.ms),
+        first_native,
         done_ms: recorded.done_ms,
         lock,
         instrumental,
@@ -917,6 +933,18 @@ fn report(
             "first displayed",
             times(&|f: &Forecast| f.lock.map(|lock| lock.ms)),
         ),
+        (
+            "native available",
+            times(&|f| f.first_native.map(|(ms, _)| ms)),
+        ),
+        (
+            "native displayed",
+            times(&|f| (f.locked?.tier == Tier::Worded).then_some(f.lock?.ms)),
+        ),
+        (
+            "fallback display",
+            times(&|f| (f.locked?.grade != Grade::Excellent).then_some(f.lock?.ms)),
+        ),
         ("done", times(&|f: &Forecast| f.done_ms)),
     ] {
         println!(
@@ -972,9 +1000,16 @@ fn report(
         println!("  {label:<16} {locked:>7} {best:>7}");
     };
     detail("excellent", |p| p.grade == Grade::Excellent);
+    detail("performance", |p| p.same_performance);
     detail("counter voice", |p| p.counter);
     detail("background", |p| p.background);
     detail("writers", |p| p.writers);
+    let native = forecasts.iter().filter_map(|f| f.first_native);
+    println!(
+        "matching performance labels on first native sheet: {} of {}",
+        native.clone().filter(|(_, matched)| *matched).count(),
+        native.count(),
+    );
     let same = forecasts.iter().filter(|f| f.same).count();
     let displayed = forecasts.iter().filter(|f| f.locked.is_some()).count();
     let worse = forecasts
@@ -1324,6 +1359,90 @@ mod tests {
         let broken = reply("Kugou", true).replace("\"one\"", "17");
         event(&db, "bad-sheet", 0, 200, "Kugou", &broken);
         assert!(load(&db, "bad-sheet", false).is_err());
+    }
+
+    /// A query with an eight-second word-timed sheet, clipped on longer tracks.
+    fn native_example(seconds: u64) -> (Entry, LyricsHit) {
+        let entry = Entry {
+            key: "trial".into(),
+            query: LyricsQuery {
+                title: "Song".into(),
+                artist: "Band".into(),
+                duration: Duration::from_secs(seconds),
+                ..Default::default()
+            },
+        };
+        let lines = lyrics::lrc::parse(
+            "[00:01]<00:01>one <00:01.30>two<00:02>\n\
+             [00:03]<00:03>three <00:03.20>four<00:04>\n\
+             [00:05]<00:05>five <00:05.60>six<00:06>\n\
+             [00:07]<00:07>seven <00:07.45>eight<00:08>",
+        );
+        let native = LyricsHit {
+            source: "Kugou",
+            title: entry.query.title.clone(),
+            artist: entry.query.artist.clone(),
+            duration: Some(entry.query.duration),
+            lyrics: Lyrics::Synced {
+                lines: lines.into(),
+            },
+            ..Default::default()
+        };
+        (entry, native)
+    }
+
+    #[test]
+    fn late_native_timing_does_not_rewrite_the_displayed_fallback() {
+        let (entry, native) = native_example(10);
+        let plain = LyricsHit {
+            source: "LrcLib",
+            lyrics: lyrics::plain("sample"),
+            ..native.clone()
+        };
+        let recorded = Recorded {
+            status: Status::Done,
+            done_ms: Some(2000),
+            events: vec![
+                (100, plain.source, vec![plain]),
+                (1500, native.source, vec![native]),
+            ],
+        };
+        let result = forecast(&entry, recorded, 1300);
+        assert_eq!(result.lock.unwrap().ms, 1300);
+        assert_eq!(result.locked.unwrap().tier, Tier::Plain);
+        assert_eq!(result.first_native, Some((1500, true)));
+        assert_eq!(result.best.unwrap().tier, Tier::Worded);
+    }
+
+    #[test]
+    fn a_clipped_native_arrival_counts_even_when_a_longer_duplicate_wins() {
+        let (entry, clip) = native_example(30);
+        let full = LyricsHit {
+            lyrics: Lyrics::Synced { lines: lyrics::lrc::parse(
+                "[00:01]<00:01>one <00:01.30>two<00:02>\n[00:09]three four\n[00:16]five six\n[00:25]seven eight",
+            ).into() },
+            ..clip.clone()
+        };
+        assert_eq!(
+            lyrics::rank_with_priority(&entry.query, vec![full.clone(), clip.clone()], &[], true)
+                .len(),
+            1
+        );
+        let result = forecast(
+            &entry,
+            Recorded {
+                status: Status::Done,
+                done_ms: Some(300),
+                events: vec![
+                    (100, full.source, vec![full]),
+                    (200, clip.source, vec![clip]),
+                ],
+            },
+            1300,
+        );
+        assert_eq!(result.first_native, Some((200, true)));
+        assert_eq!(result.locked.unwrap().tier, Tier::Synced);
+        assert_eq!(result.best.unwrap().tier, Tier::Synced);
     }
 
     #[test]

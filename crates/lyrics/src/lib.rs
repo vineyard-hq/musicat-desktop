@@ -124,11 +124,11 @@ pub fn rank_with_priority(
         .filter(|hit| eligible(query, hit))
         .map(|mut hit| {
             let native = match worded_first {
-                true => quality::prepare(&mut hit.lyrics, query.duration),
+                true => quality::prepare(hit.source, &mut hit.lyrics, query.duration),
                 false => quality::native(&hit.lyrics, query.duration),
             };
             (
-                grade(query, &hit, worded_first, native),
+                grade(query, &hit, &hit.lyrics, worded_first, native),
                 position(hit.source),
                 scored(query, &hit, native),
                 hit,
@@ -188,6 +188,12 @@ fn layered(lyrics: &Lyrics) -> bool {
 
 pub fn eligible(query: &LyricsQuery, hit: &LyricsHit) -> bool {
     matched(query, hit) && !hit.lyrics.is_empty() && !low_quality(&hit.lyrics)
+}
+
+/// Whether automatic display would retain credible word timing, independent
+/// of recording eligibility, track coverage and competing copies of the text.
+pub fn native_timing(query: &LyricsQuery, hit: &LyricsHit) -> bool {
+    quality::prepare(hit.source, &mut hit.lyrics.clone(), query.duration)
 }
 
 /// Whether a hit is the best a source can hand over for the queried track: eligible, timed word
@@ -362,18 +368,26 @@ pub fn best_kind(query: &LyricsQuery, lyrics: &Lyrics, worded_first: bool) -> bo
 }
 
 /// Apply the same timing checks to a source's early-stop decision and the ranked copy.
-/// Cleanup only drops word spans, so the recording and line-based duration stay the same.
 pub fn automatic_grade(query: &LyricsQuery, hit: &LyricsHit) -> Grade {
-    let native = hit.lyrics.synced() && quality::prepare(&mut hit.lyrics.clone(), query.duration);
-    grade(query, hit, true, native)
+    if !hit.lyrics.synced() {
+        return Grade::Plain;
+    }
+    let mut lyrics = hit.lyrics.clone();
+    let native = quality::prepare(hit.source, &mut lyrics, query.duration);
+    grade(query, hit, &lyrics, true, native)
 }
 
 /// What kind of lyrics a hit is, for ranking: plain below synced, and with `worded_first`
 /// synced below credible word timing, below [`excellent`]. A sheet that ends well before the
 /// track does counts as the lowest kind whatever its timing. `native` is whether the sheet's
 /// word timing is credible as its source's own.
-fn grade(query: &LyricsQuery, hit: &LyricsHit, worded_first: bool, native: bool) -> Grade {
-    let lyrics = &hit.lyrics;
+fn grade(
+    query: &LyricsQuery,
+    hit: &LyricsHit,
+    lyrics: &Lyrics,
+    worded_first: bool,
+    native: bool,
+) -> Grade {
     if truncated(lyrics, query.duration) {
         return Grade::Truncated;
     }
@@ -387,10 +401,12 @@ fn grade(query: &LyricsQuery, hit: &LyricsHit, worded_first: bool, native: bool)
     if !fits_recording(query, hit) {
         return Grade::Uncertain;
     }
-    match (native, trusted_length(query, hit)) {
-        (false, _) => Grade::Synced,
-        (true, false) => Grade::Worded,
-        (true, true) => Grade::Excellent,
+    if !native {
+        return Grade::Synced;
+    }
+    match trusted_length(query, hit) && !quality::starts_only(hit.source, lyrics) {
+        true => Grade::Excellent,
+        false => Grade::Worded,
     }
 }
 
@@ -773,6 +789,150 @@ mod tests {
             };
             assert!(excellent(&query(), &found), "{name}");
         }
+    }
+
+    #[test]
+    fn lrclib_word_starts_survive_without_turning_even_splits_into_native_timing() {
+        let mut hit = measured("Jaded", 263);
+        hit.source = "LrcLib";
+        hit.lyrics = sung(&[
+            (0, 0, "alpha "),
+            (370, 370, "bravo "),
+            (910, 910, "charlie "),
+            (1520, 2300, "delta"),
+        ]);
+        let query = query();
+        assert_eq!(automatic_grade(&query, &hit), Grade::Worded);
+        let ranked = rank_with_priority(&query, vec![hit.clone()], &[], true);
+        assert_eq!(automatic_grade(&query, &ranked[0]), Grade::Worded);
+        let complete = measured("Jaded", 263);
+        let both = rank_with_priority(&query, vec![hit.clone(), complete.clone()], &[], true);
+        assert_eq!(both[0], complete);
+        let expected = sung(&[
+            (0, 370, "alpha "),
+            (370, 910, "bravo "),
+            (910, 1520, "charlie "),
+            (1520, 2300, "delta"),
+        ]);
+        assert_eq!(ranked[0].lyrics, expected);
+        assert_ne!(hit.lyrics, expected);
+
+        hit.lyrics = sung(&[
+            (0, 0, "alpha "),
+            (500, 500, "bravo "),
+            (1000, 1000, "charlie "),
+            (1500, 2000, "delta"),
+        ]);
+        assert!(!excellent(&query, &hit));
+        let ranked = rank_with_priority(&query, vec![hit], &[], true);
+        assert!(!ranked[0].lyrics.worded());
+    }
+
+    #[test]
+    fn lrclib_starts_survive_a_trailing_backing_phrase() {
+        let mut hit = measured("Jaded", 263);
+        hit.source = "LrcLib";
+        let mut lines = (0..12)
+            .map(|i| {
+                timed(
+                    5 + i * 20,
+                    &[
+                        (0, 0, "alpha "),
+                        (370, 370, "bravo "),
+                        (910, 910, "(charlie "),
+                        (1520, 2300, "delta)"),
+                    ],
+                )
+            })
+            .collect();
+        lrc::normalize(&mut lines);
+        hit.lyrics = sheet(lines);
+        let query = query();
+        let ranked = rank_with_priority(&query, vec![hit], &[], true);
+        assert_eq!(automatic_grade(&query, &ranked[0]), Grade::Worded);
+        let Lyrics::Synced { lines } = &ranked[0].lyrics else {
+            panic!()
+        };
+        let lead = lines[0].words.as_ref().unwrap();
+        let backing = lines[0].secondary[0].words.as_ref().unwrap();
+        assert_eq!(lead[0].end, lead[1].start);
+        assert_eq!(lead[1].end, backing[0].start);
+        assert_eq!(backing[0].end, backing[1].start);
+        assert_eq!(Some(backing[1].end), lines[0].end);
+    }
+
+    #[test]
+    fn lrclib_preserves_a_measured_lead_end_before_a_backing_phrase() {
+        let mut lines = vec![timed(
+            1,
+            &[
+                (0, 0, "alpha "),
+                (400, 800, "bravo "),
+                (1100, 1100, "(charlie "),
+                (1700, 2300, "delta)"),
+            ],
+        )];
+        let mut next = timed(2, &PHRASE);
+        next.start = Duration::from_millis(1800);
+        lines.push(next);
+        lrc::normalize(&mut lines);
+        let mut hit = measured("Jaded", 263);
+        hit.source = "LrcLib";
+        hit.lyrics = sheet(lines);
+        let ranked = rank_with_priority(&query(), vec![hit], &[], true);
+        let Lyrics::Synced { lines } = &ranked[0].lyrics else {
+            panic!()
+        };
+        let lead = lines[0].words.as_ref().unwrap();
+        assert_eq!(active_word(lead, Duration::from_millis(1100)), Some(0));
+        assert_eq!(lead[1].end, Duration::from_millis(1800));
+        assert_eq!(active_word(lead, Duration::from_millis(1900)), None);
+    }
+
+    #[test]
+    fn lrclib_does_not_hold_the_last_word_until_the_next_line() {
+        for (third, fourth) in [("charlie ", "delta"), ("(charlie ", "delta)")] {
+            let mut lines = (0..12)
+                .map(|i| {
+                    let mut line = timed(
+                        5 + i * 20,
+                        &[
+                            (0, 0, "alpha "),
+                            (370, 370, "bravo "),
+                            (910, 910, third),
+                            (1520, 1520, fourth),
+                        ],
+                    );
+                    line.end = None;
+                    line
+                })
+                .collect();
+            lrc::normalize(&mut lines);
+            let mut hit = measured("Jaded", 263);
+            hit.source = "LrcLib";
+            hit.lyrics = sheet(lines);
+            let ranked = rank_with_priority(&query(), vec![hit], &[], true);
+            assert!(!ranked[0].lyrics.worded());
+        }
+    }
+
+    #[test]
+    fn a_separate_backing_line_cannot_supply_the_leads_end() {
+        let mut lead = timed(1, &[(0, 0, "alpha "), (500, 500, "bravo")]);
+        lead.end = None;
+        let backing = timed(12, &[(0, 310, "(charlie "), (420, 920, "delta)")]);
+        let mut lines = vec![lead, backing, timed(20, &PHRASE)];
+        lrc::normalize(&mut lines);
+        assert_eq!(lines[0].end, Some(lines[0].secondary[0].start));
+        let mut hit = measured("Jaded", 263);
+        hit.source = "LrcLib";
+        hit.lyrics = sheet(lines);
+        let ranked = rank_with_priority(&query(), vec![hit], &[], true);
+        let Lyrics::Synced { lines } = &ranked[0].lyrics else {
+            panic!()
+        };
+        assert!(lines[0].words.is_none());
+        assert!(lines[0].secondary[0].worded());
     }
 
     #[test]
