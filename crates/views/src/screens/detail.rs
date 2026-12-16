@@ -1368,7 +1368,8 @@ fn leave_playlist(id: &ItemId, cx: &mut App) {
 
 /// Scrolls the page so `area`, in window coordinates, stands between the song list's sticky
 /// header and the player bar, its top first when it is taller than the room. A page that got
-/// shorter, as when a review's Find another closes, is settled back within its reach.
+/// shorter, as when a review's Find another closes, is settled back within its reach. A glide an
+/// earlier key set off stops when the part needs no scroll.
 fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let (head, foot) = (cx.theme().metrics.header, Chrome::bottom(cx));
     bar.update(cx, |bar, _| {
@@ -1384,8 +1385,12 @@ fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Wind
         let goal = (scrolled + shift)
             .min(scroll.max_offset().y)
             .max(Pixels::ZERO);
-        if goal != scrolled {
-            bar.aim(-goal, window);
+        match goal == scrolled {
+            // a glide an earlier key set off stops once the part needs no scroll, so it cannot
+            // carry the part away
+            true if bar.gliding() => bar.place(-scrolled),
+            true => {}
+            false => bar.aim(-goal, window),
         }
     });
 }
