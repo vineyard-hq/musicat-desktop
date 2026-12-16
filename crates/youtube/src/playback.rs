@@ -1017,7 +1017,7 @@ mod tests {
         let reach = Arc::new(
             Reach::new("test", |_| {
                 (
-                    Address::new("test", reqwest::Client::new(), "http://127.0.0.1:0".into()),
+                    Address::new("test", music::tls::client(), "http://127.0.0.1:0".into()),
                     Plain,
                 )
             })
