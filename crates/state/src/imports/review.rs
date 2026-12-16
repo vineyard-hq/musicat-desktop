@@ -81,6 +81,15 @@ pub enum Left {
     Full,
 }
 
+/// How far an import the listener stopped got, which the playlist's page says in a notice that
+/// offers to carry it on: the songs of its list that went in, and those it never reached or
+/// decided on and did not put in yet, which Continue import picks up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stopped {
+    pub added: u32,
+    pub left: u32,
+}
+
 /// How a song left out of a playlist reaches the review: as a row of its own, as one of the
 /// songs no longer available that the source named in no way a search could use, which the
 /// section only counts, or not at all.
@@ -130,6 +139,9 @@ pub(super) struct Review {
     /// Whether Try again can reopen the import the section was read from, which it cannot for
     /// one the listener stopped.
     retryable: bool,
+    /// How far the import the section was read from got, when the listener stopped it and did
+    /// not dismiss its notice.
+    stopped: Option<Stopped>,
     load_task: Option<Task<()>>,
     /// Whether the last read of the section failed, so the listener coming back to the page
     /// reads it again rather than finding it empty.
@@ -143,8 +155,26 @@ pub(super) struct Review {
     /// Manual searches under way, by entry.
     searches: Vec<(ReviewKey, Task<()>)>,
     retry_task: Option<Task<()>>,
+    /// Continue import carrying on the stopped import of the page's playlist, until its job
+    /// joins the queue.
+    resume_task: Option<Task<()>>,
+    /// The stopped imports whose notice the listener dismissed in this run of the app, so a read
+    /// of the section that lands before the dismissal is on disk never shows it again. One goes
+    /// when its dismissal fails to save or the import is carried on.
+    dismissed: HashSet<Arc<str>>,
     /// The playlist whose page should bring its section into view, as Review on a toast asks.
     reveal: Option<ItemId>,
+}
+
+/// What one read of a playlist's section found in the latest import into it.
+#[derive(Default)]
+struct Section {
+    job: Option<Arc<str>>,
+    retryable: bool,
+    stopped: Option<Stopped>,
+    rows: Vec<Unresolved>,
+    nameless: usize,
+    repeats: usize,
 }
 
 impl ReviewKey {
@@ -154,6 +184,30 @@ impl ReviewKey {
         let mut hasher = DefaultHasher::new();
         self.hash(&mut hasher);
         hasher.finish()
+    }
+}
+
+impl Stopped {
+    /// The notice of an import that ended as `phase` with `entries`, unless the listener
+    /// `dismissed` it: one only for an import the listener stopped, and only while some song of
+    /// its list is still to go in, since one stopped after its last write left nothing to carry
+    /// on.
+    fn of(phase: Phase, dismissed: bool, entries: &[Entry]) -> Option<Self> {
+        if !phase.continues() || dismissed {
+            return None;
+        }
+        let added = entries.iter().filter(|entry| entry.written).count() as u32;
+        let left = entries
+            .iter()
+            .filter(|entry| !entry.written)
+            .filter(|entry| {
+                matches!(
+                    entry.outcome,
+                    EntryOutcome::Pending | EntryOutcome::Confident
+                )
+            })
+            .count() as u32;
+        (left > 0).then_some(Self { added, left })
     }
 }
 
@@ -292,6 +346,7 @@ impl Imports {
         self.review.playlist = Some(playlist.clone());
         self.review.job = None;
         self.review.retryable = false;
+        self.review.stopped = None;
         self.review.failed = false;
         self.review.entries.clear();
         self.review.nameless = 0;
@@ -512,7 +567,7 @@ impl Imports {
             let reopened = join(io.spawn_blocking(read)).await;
             this.update(cx, |this, cx| {
                 this.review.retry_task = None;
-                this.taken_in(reopened, scope.as_deref(), cx);
+                this.taken_in(reopened, scope.as_deref(), true, cx);
                 // a Try again that could not reopen the import offers itself again
                 cx.notify();
             })
@@ -522,11 +577,12 @@ impl Imports {
     }
 
     /// Whether a choice, a skip or an undo for the entry `key` may begin: not while Try again
-    /// reopens the import, which the matcher would then decide over, nor while another write for
-    /// the same entry is on its way, even one begun before the listener left the page and came
-    /// back, nor while an import into its playlist runs.
+    /// reopens the import or Continue import carries it on, which the matcher would then decide
+    /// over, nor while another write for the same entry is on its way, even one begun before the
+    /// listener left the page and came back, nor while an import into its playlist runs.
     fn may_write(&self, key: &ReviewKey, playlist: &str) -> bool {
         self.review.retry_task.is_none()
+            && self.review.resume_task.is_none()
             && !self.review.writes.iter().any(|(held, _)| held == key)
             && !self.jobs.iter().any(|job| job.playlist == playlist)
     }
@@ -540,6 +596,121 @@ impl Imports {
     /// Whether Try again is on its way for the page's playlist.
     pub fn retrying(&self) -> bool {
         self.review.retry_task.is_some()
+    }
+
+    /// How far the stopped import of `playlist` got, for the notice on its page that offers to
+    /// carry it on. `None` while an import into it is accepted, waits its turn or runs, for any
+    /// playlist but the page's, and once the listener dismissed the notice.
+    pub fn stopped(&self, playlist: &ItemId) -> Option<Stopped> {
+        let running = importing(&self.jobs, &self.starting, playlist);
+        match running || self.review.playlist.as_ref() != Some(playlist) {
+            true => None,
+            false => self.review.stopped,
+        }
+    }
+
+    /// Whether Continue import is on its way for the page's playlist.
+    pub fn continuing(&self) -> bool {
+        self.review.resume_task.is_some()
+    }
+
+    /// Continue import: carries on the import into `playlist` the listener stopped, from where
+    /// it stopped, as a new run of the same job that waits its turn behind any import under way.
+    /// What went in stays, and the run reads the playlist back before it writes, so no song goes
+    /// in twice; the rows never reached are matched as any import matches them. It joins the
+    /// queue as an accepted import does, behind those accepted before it. Refused while a choice
+    /// is being applied, which the run would otherwise decide over. A carrying on that fails
+    /// keeps the notice and says so.
+    pub fn resume(&mut self, playlist: &ItemId, cx: &mut Context<Self>) {
+        let Some(scope) = self.scope.clone() else {
+            return;
+        };
+        if self.review.resume_task.is_some()
+            || self.review.retry_task.is_some()
+            || self.choosing()
+            || self.stopped(playlist).is_none()
+        {
+            return;
+        }
+        let (database, id) = (self.database.clone(), playlist.as_str().to_owned());
+        // a Stop on its way is let reach the disk first, so carrying on clears it
+        let saved = self.after_saves(cx);
+        let io = self.io.clone();
+        let unkept = self.unkept_stops.clone();
+        let read = move || super::resume_jobs(&database, &scope, &id, &unkept);
+        // what the page showed as Continue was pressed, which only that page's notice answers to
+        let (asked, shown) = (playlist.clone(), self.review.job.clone());
+        let scope = self.scope.clone();
+        self.review.resume_task = Some(cx.spawn(async move |this, cx| {
+            saved.await.ok();
+            let resumed = join(io.spawn_blocking(read)).await;
+            this.update(cx, |this, cx| {
+                this.review.resume_task = None;
+                let showing =
+                    this.review.playlist.as_ref() == Some(&asked) && this.review.job == shown;
+                match resumed {
+                    Ok(Some(job)) if this.scope.as_deref() == scope.as_deref() => {
+                        this.review.dismissed.remove(job.id.as_str());
+                        // its notice goes, and the read once the run ends says how it ended
+                        if showing {
+                            this.review.stopped = None;
+                        }
+                        this.carry_on(job, cx);
+                    }
+                    // the account changed meanwhile, and its next sign-in reads the job back
+                    Ok(Some(_)) => {}
+                    // nothing was carried on, as for an import carried on already: the section
+                    // is read again rather than offering it once more
+                    Ok(None) => {
+                        if showing {
+                            this.read_review(cx);
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("imports: cannot carry on a stopped import: {error:#}");
+                        Toasts::show(Outcome::Failed, "toast-import-continue-failed", cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Dismisses the notice that the import into `playlist` was stopped. It stays away, also
+    /// after a restart, until the import is carried on and stopped again. No request is made.
+    pub fn dismiss_stopped(&mut self, playlist: &ItemId, cx: &mut Context<Self>) {
+        let (Some(scope), Some(job)) = (self.scope.clone(), self.review.job.clone()) else {
+            return;
+        };
+        if self.review.resume_task.is_some() || self.stopped(playlist).is_none() {
+            return;
+        }
+        self.review.stopped = None;
+        self.review.dismissed.insert(job.clone());
+        let (database, io) = (self.database.clone(), self.io.clone());
+        let before = self.keep_task.take();
+        self.keep_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(before) = before {
+                before.await;
+            }
+            let id = job.to_string();
+            let saved = io.spawn_blocking(move || store::dismiss_stop(&database, &scope, &id));
+            let Err(error) = join(saved).await else {
+                return;
+            };
+            log::warn!("imports: cannot keep that a stopped import was dismissed: {error:#}");
+            // the notice comes back, as the disk still holds it, on the page showing it
+            this.update(cx, |this, cx| {
+                this.review.dismissed.remove(&job);
+                if this.review.job.as_ref() == Some(&job) {
+                    this.read_review(cx);
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     /// Whether an Accept, a choice, a skip or an undo is being applied, while which Try again
@@ -594,11 +765,12 @@ impl Imports {
         let database = self.database.clone();
         let id = playlist.as_str().to_owned();
         let read = self.io.spawn_blocking(move || {
-            let Some((job, source, phase)) = store::latest(&database, &scope, &id)? else {
-                return Ok((None, false, Vec::new(), 0, 0));
+            let Some(latest) = store::latest(&database, &scope, &id)? else {
+                return Ok(Section::default());
             };
-            let entries = store::entries(&database, &job)?;
-            let job: Arc<str> = job.into();
+            let entries = store::entries(&database, &latest.id)?;
+            let job: Arc<str> = latest.id.into();
+            let stopped = Stopped::of(latest.phase, latest.dismissed, &entries);
             let nameless = entries
                 .iter()
                 .filter(|entry| Unresolved::shown(entry) == Shown::Counted)
@@ -616,26 +788,45 @@ impl Imports {
                         position: entry.position,
                     },
                     playlist: id.clone(),
-                    source: source.kind,
+                    source: latest.source.kind,
                     entry,
                     search: Searched::Idle,
                     busy: false,
                 })
                 .collect::<Vec<_>>();
-            Ok((Some(job), phase.reopens(), rows, nameless, repeats))
+            Ok(Section {
+                job: Some(job),
+                retryable: latest.phase.reopens(),
+                stopped,
+                rows,
+                nameless,
+                repeats,
+            })
         });
         self.review.load_task = Some(cx.spawn(async move |this, cx| {
-            let read = join(read).await;
+            let read: Result<Section> = join(read).await;
             this.update(cx, |this, cx| {
                 this.review.load_task = None;
                 if this.review.playlist.as_ref() != Some(&playlist) {
                     return;
                 }
                 match read {
-                    Ok((job, retryable, mut entries, nameless, repeats)) => {
+                    Ok(Section {
+                        job,
+                        retryable,
+                        stopped,
+                        rows: mut entries,
+                        nameless,
+                        repeats,
+                    }) => {
+                        // a dismissal on its way to the disk holds over what the read found
+                        let dismissed = job
+                            .as_ref()
+                            .is_some_and(|job| this.review.dismissed.contains(job));
                         this.review.failed = false;
                         this.review.job = job;
                         this.review.retryable = retryable;
+                        this.review.stopped = stopped.filter(|_| !dismissed);
                         this.review.nameless = nameless;
                         this.review.repeats = repeats;
                         // a search the listener ran, and a choice on its way, stay with
@@ -1078,6 +1269,14 @@ fn song_key(identity: Option<&Arc<dyn SongIdentity>>, id: &TrackId) -> TrackId {
     id.membership_key().into_owned()
 }
 
+/// Whether an import into `playlist` is under way among `jobs`, or accepted and still being
+/// saved among `starting`, so a stopped import of it offers no Continue that could overtake it.
+pub(super) fn importing(jobs: &[Job], starting: &[Job], playlist: &ItemId) -> bool {
+    jobs.iter()
+        .chain(starting)
+        .any(|job| ItemId::provider(&job.playlist) == *playlist)
+}
+
 #[cfg(test)]
 mod tests {
     use logic::matching::Upload;
@@ -1317,5 +1516,44 @@ mod tests {
         assert_eq!(entries[1].outcome, EntryOutcome::Skipped);
         // a song already decided is left as it is
         assert_eq!(entries[2].outcome, EntryOutcome::Confident);
+    }
+
+    #[test]
+    fn a_stopped_import_says_what_went_in_and_what_is_left_until_dismissed() {
+        let mut added = entry(0, EntryOutcome::Confident, "s0");
+        added.written = true;
+        let mut carried = entry(1, EntryOutcome::Earlier, "s1");
+        carried.written = true;
+        let entries = [
+            added,
+            carried,
+            // decided but not written when Stop came: still to go in
+            entry(2, EntryOutcome::Confident, "s2"),
+            // left for review, which the section lists, not the notice
+            entry(3, EntryOutcome::Ambiguous, "s3"),
+            entry(4, EntryOutcome::Unavailable, "s4"),
+            // never reached
+            entry(5, EntryOutcome::Pending, "s5"),
+            entry(6, EntryOutcome::Pending, "s6"),
+        ];
+        assert_eq!(
+            Stopped::of(Phase::Stopped, false, &entries),
+            Some(Stopped { added: 2, left: 3 })
+        );
+        // a dismissed notice stays away
+        assert_eq!(Stopped::of(Phase::Stopped, true, &entries), None);
+        // an import that ended any other way has no notice
+        for phase in [
+            Phase::Retrieving,
+            Phase::Matching,
+            Phase::Saving,
+            Phase::Done,
+            Phase::NeedsAttention,
+            Phase::Failed,
+        ] {
+            assert_eq!(Stopped::of(phase, false, &entries), None, "{phase:?}");
+        }
+        // one stopped after its last write has nothing to carry on
+        assert_eq!(Stopped::of(Phase::Stopped, false, &entries[..2]), None);
     }
 }

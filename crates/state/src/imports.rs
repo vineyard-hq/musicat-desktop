@@ -45,7 +45,7 @@ use crate::{
 pub use file::{FileFacts, FileFormat, LIST_EXTENSIONS, M3U_EXTENSIONS};
 pub use read::Problem;
 use read::Reach;
-pub use review::{Left, ReviewKey, Searched, Unresolved};
+pub use review::{Left, ReviewKey, Searched, Stopped, Unresolved};
 
 /// How many times in a row a job may fail for a reason other than a lost connection before it
 /// gives up.
@@ -483,8 +483,13 @@ pub struct Imports {
     /// The cards' covers of the playlists imports made this session, kept once their import
     /// ended, by playlist, for [`Imports::cover`].
     lent: HashMap<ItemId, String>,
-    /// The jobs of an import being saved, shown to the library before they are taken on.
+    /// The jobs of an import being saved, shown to the library before they are taken on, in the
+    /// order the imports were accepted.
     starting: Vec<Job>,
+    /// The jobs of imports saved, by batch, as the save gave them back, until every import
+    /// accepted before them is taken on too, so imports join the queue in the order they were
+    /// accepted whichever save finishes first.
+    saved: HashMap<String, Vec<Job>>,
 }
 
 impl Imports {
@@ -563,6 +568,7 @@ impl Imports {
             queued_toasts: HashSet::new(),
             lent: HashMap::new(),
             starting: Vec::new(),
+            saved: HashMap::new(),
         };
         imports.load(cx);
         imports
@@ -964,19 +970,19 @@ impl Imports {
                 let written = join(write).await;
                 this.update(cx, |this, cx| {
                     this.start_tasks.retain(|(held, _)| *held != batch);
-                    this.starting.retain(|job| job.batch != batch);
                     match written {
+                        // it joins the queue once every import accepted before it has
                         Ok(jobs) => {
-                            // a read of the saved jobs that finished first may hold them already
-                            for job in jobs {
-                                if !this.jobs.iter().any(|held| held.id == job.id) {
-                                    this.jobs.push(job);
-                                }
-                            }
+                            this.saved.insert(batch.clone(), jobs);
+                            admit(&mut this.starting, &mut this.saved, &mut this.jobs);
                             this.run(cx);
                         }
                         Err(error) => {
                             log::warn!("imports: cannot keep a new import: {error:#}");
+                            // the imports accepted after it no longer wait for it
+                            this.starting.retain(|job| job.batch != batch);
+                            admit(&mut this.starting, &mut this.saved, &mut this.jobs);
+                            this.run(cx);
                             this.queued_toasts.remove(&batch);
                             let failed = Toast::new(Outcome::Failed, "toast-import-not-started");
                             match this.toasts.remove(&batch) {
@@ -1122,25 +1128,28 @@ impl Imports {
             let reopened = join(io.spawn_blocking(read)).await;
             this.update(cx, |this, cx| {
                 this.revisit_task = None;
-                this.taken_in(reopened, scope.as_deref(), cx)
+                this.taken_in(reopened, scope.as_deref(), true, cx)
             })
             .ok();
         }));
     }
 
-    /// Adds the jobs a second look reopened, unless the account changed meanwhile. `reopened`
-    /// holds the ids of every job the reopening committed and those of them read back.
+    /// Adds the jobs a second look reopened, or Continue import carried on, unless the account
+    /// changed meanwhile. `reopened` holds the ids of every job the reopening committed and
+    /// those of them read back. A `second_look` ends without a toast of its own; a carried on
+    /// import ends as any import does.
     fn taken_in(
         &mut self,
         reopened: Result<(Vec<String>, Vec<Job>)>,
         scope: Option<&str>,
+        second_look: bool,
         cx: &mut Context<Self>,
     ) {
         match reopened.map(|(_, jobs)| jobs) {
             Ok(jobs) if self.scope.as_deref() == scope => {
                 for mut job in jobs {
                     if self.jobs.iter().all(|held| held.id != job.id) {
-                        job.revisit = true;
+                        job.revisit |= second_look;
                         self.jobs.push(job);
                     }
                 }
@@ -1238,7 +1247,8 @@ impl Imports {
                         if !jobs.is_empty() {
                             log::info!("imports: an earlier run left {} to finish", jobs.len());
                         }
-                        merge_loaded(&mut jobs, std::mem::take(&mut this.jobs));
+                        let held = std::mem::take(&mut this.jobs);
+                        merge_loaded(&mut jobs, held, &this.starting);
                         this.jobs = jobs;
                         this.run(cx);
                     }
@@ -1277,6 +1287,7 @@ impl Imports {
         self.queued_toasts.clear();
         self.lent.clear();
         self.starting.clear();
+        self.saved.clear();
         cx.notify();
     }
 
@@ -1439,6 +1450,20 @@ impl Imports {
             }
         }
         self.run(cx);
+    }
+
+    /// Puts the job Continue import carried on into the queue the way an accepted import joins
+    /// it, behind every import accepted before it and still being saved, unless it is in line
+    /// already.
+    fn carry_on(&mut self, job: Job, cx: &mut Context<Self>) {
+        if in_line(&self.jobs, &self.starting).any(|(_, held, _)| held.id == job.id) {
+            return;
+        }
+        self.saved.insert(job.batch.clone(), vec![job.clone()]);
+        self.starting.push(job);
+        admit(&mut self.starting, &mut self.saved, &mut self.jobs);
+        self.run(cx);
+        cx.notify();
     }
 
     /// Keeps the card's cover of a new playlist `job` made for [`Imports::cover`] once the job
@@ -1614,6 +1639,13 @@ impl Phase {
     /// or one under way or failed.
     fn reopens(self) -> bool {
         matches!(self, Self::Done | Self::NeedsAttention)
+    }
+
+    /// Whether an import that ended so can be carried on with Continue import, as
+    /// `store::resume` reads it: only one the listener stopped. Neither Try again, a second look
+    /// nor a restart carries one on.
+    fn continues(self) -> bool {
+        self == Self::Stopped
     }
 
     fn key(self) -> &'static str {
@@ -2175,10 +2207,10 @@ impl Writer {
     /// is read back, so the songs it put in count as written even when Stop ends the job now.
     /// When that read fails too and Stop ends the job, the batch stays confident and unwritten,
     /// which is safe: no review offers a confident entry ([`review`]'s `Unresolved::shown`), a
-    /// stopped job is never reopened for a second look (`store::reopen_in`) nor resumed, and an
-    /// update carries the pick over and reads the playlist back before writing
-    /// (`update::Before::carry`, then [`Writer::reconcile`]). Only the stopped toast's count may
-    /// fall short.
+    /// stopped job is never reopened for a second look (`store::reopen_in`) nor carried on at
+    /// a restart, Continue import and an update both read the playlist back before writing
+    /// ([`Writer::reconcile`]), and an update carries the pick over (`update::Before::carry`).
+    /// Only the stopped toast's count and the stopped notice's may fall short.
     async fn write(
         &mut self,
         job: &Job,
@@ -2659,16 +2691,40 @@ fn settle(
 
 /// Every job under way in the order they run, with its index and whether another goes before it:
 /// the jobs taken on, oldest first, then those of an import still being saved, which join the
-/// queue after them. The first of an import saved while nothing else is under way goes next, so
-/// it is about to start rather than waiting.
+/// queue after them in the order they were accepted. The first of an import saved while nothing
+/// else is under way goes next, so it is about to start rather than waiting. A job taken on
+/// already, as a read of the saved jobs may take one whose save has not answered yet, counts
+/// once, where it was taken on.
 fn in_line<'a>(
     jobs: &'a [Job],
     starting: &'a [Job],
 ) -> impl Iterator<Item = (usize, &'a Job, bool)> {
+    let saving = starting
+        .iter()
+        .filter(|job| jobs.iter().all(|held| held.id != job.id));
     jobs.iter()
-        .chain(starting)
+        .chain(saving)
         .enumerate()
         .map(|(index, job)| (index, job, index > 0))
+}
+
+/// Takes the saved imports at the front of `starting` off it and on to the back of `jobs`, in
+/// the order they were accepted, each with its jobs as its save in `saved` gave them back. One
+/// still being saved holds every import accepted after it, so imports run in the order the
+/// listener accepted them whichever save finishes first. A job a read of the saved jobs took on
+/// already keeps its place.
+fn admit(starting: &mut Vec<Job>, saved: &mut HashMap<String, Vec<Job>>, jobs: &mut Vec<Job>) {
+    while let Some(batch) = starting.first().map(|job| job.batch.clone()) {
+        let Some(admitted) = saved.remove(&batch) else {
+            return;
+        };
+        starting.retain(|job| job.batch != batch);
+        for job in admitted {
+            if jobs.iter().all(|held| held.id != job.id) {
+                jobs.push(job);
+            }
+        }
+    }
 }
 
 /// Leaves `entry` for the listener with `pick`, a song that looks like one an earlier import put
@@ -2968,8 +3024,11 @@ fn further_parts(
 
 /// Takes the jobs accepted while the saved ones were read into `loaded`: each may be in the read
 /// or not yet, and one the listener stopped meanwhile stays stopped, even when the read holds it
-/// as it was before.
-fn merge_loaded(loaded: &mut Vec<Job>, held: Vec<Job>) {
+/// as it was before. A job of an import still in `starting`, saved before the read or not, is
+/// left out of it: it joins the queue through [`admit`] alone, once and in the order it was
+/// accepted.
+fn merge_loaded(loaded: &mut Vec<Job>, held: Vec<Job>, starting: &[Job]) {
+    loaded.retain(|job| starting.iter().all(|saving| saving.batch != job.batch));
     for job in held {
         match loaded.iter_mut().find(|kept| kept.id == job.id) {
             Some(kept) => kept.stop_asked |= job.stop_asked,
@@ -3398,6 +3457,23 @@ fn reopen_jobs(
     Ok((reopened, jobs))
 }
 
+/// Carries on the import into `playlist` the listener stopped, as Continue import asks, ending
+/// the run it was stopped in in `unkept` as the carrying on commits, and answers the job carried
+/// on, read back in the same transaction, or `None` when the latest import into `playlist` is
+/// not a stopped one.
+fn resume_jobs(
+    database: &storage::Database,
+    scope: &store::Admitted,
+    playlist: &str,
+    unkept: &Mutex<UnkeptStops>,
+) -> Result<Option<Job>> {
+    // as in [`reopen_jobs`], under the lock the save at quit holds
+    let mut unkept = lock(unkept);
+    let resumed = store::resume(database, scope, playlist)?;
+    unkept.reopened(resumed.iter().map(|job| job.id.as_str()));
+    Ok(resumed)
+}
+
 #[cfg(test)]
 mod tests {
     use music::import::SourceRecording;
@@ -3666,10 +3742,148 @@ mod tests {
             [("one".to_owned(), false), ("two".to_owned(), true)]
         );
         // accepted while another runs, it waits for that one, saved or not
-        let running = [job(1, "running")];
+        let mut running = job(1, "running");
+        running.id = "running".to_owned();
+        let running = [running];
         assert_eq!(
             behind(&running, &fresh),
             [("running".to_owned(), false), ("fresh".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn imports_join_the_queue_in_the_order_they_were_accepted_whichever_save_ends_first() {
+        let accepted = |batch: &str, playlist: &str| {
+            let mut job = job(1, playlist);
+            job.id = format!("{batch}-1");
+            job.batch = batch.to_owned();
+            job
+        };
+        let (first, second) = (accepted("a", "first"), accepted("b", "second"));
+        let mut starting = vec![first.clone(), second.clone()];
+        let mut saved = HashMap::new();
+        let mut jobs = Vec::new();
+        let ids = |jobs: &[Job]| -> Vec<String> { jobs.iter().map(|job| job.id.clone()).collect() };
+        // the later import's save ends first: it still waits, as its line said
+        saved.insert("b".to_owned(), vec![second.clone()]);
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert!(jobs.is_empty());
+        assert_eq!(ids(&starting), ["a-1", "b-1"]);
+        // the earlier one's save ends: both join, the earlier one first
+        saved.insert("a".to_owned(), vec![first.clone()]);
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert_eq!(ids(&jobs), ["a-1", "b-1"]);
+        assert!(starting.is_empty() && saved.is_empty());
+
+        // an earlier import whose save failed no longer holds the one after it
+        let mut starting = vec![first.clone(), second.clone()];
+        let mut saved = HashMap::from([("b".to_owned(), vec![second])]);
+        let mut jobs = Vec::new();
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert!(jobs.is_empty());
+        starting.retain(|job| job.batch != "a");
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert_eq!(ids(&jobs), ["b-1"]);
+
+        // a job a read of the saved jobs took on already keeps its place and is not added twice
+        let mut starting = vec![first.clone()];
+        let mut saved = HashMap::from([("a".to_owned(), vec![first.clone()])]);
+        let mut jobs = vec![first];
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert_eq!(ids(&jobs), ["a-1"]);
+    }
+
+    #[test]
+    fn an_import_a_sign_in_reads_back_while_it_waits_its_turn_runs_once_after_the_one_before() {
+        let accepted = |batch: &str| {
+            let mut job = job(1, batch);
+            job.id = format!("{batch}-1");
+            job.batch = batch.to_owned();
+            job
+        };
+        let (first, second) = (accepted("a"), accepted("b"));
+        let ids = |jobs: &[Job]| -> Vec<String> { jobs.iter().map(|job| job.id.clone()).collect() };
+        // A then B are accepted while the sign-in's read of the saved jobs is pending, and B's
+        // save ends first: it waits behind A
+        let mut starting = vec![first.clone(), second.clone()];
+        let mut saved = HashMap::from([("b".to_owned(), vec![second.clone()])]);
+        let mut jobs = Vec::new();
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert!(jobs.is_empty());
+        // the read finds B on disk, but leaves it to its admission rather than running it now
+        let mut loaded = vec![second.clone()];
+        merge_loaded(&mut loaded, std::mem::take(&mut jobs), &starting);
+        jobs = loaded;
+        assert!(jobs.is_empty(), "B must not run before A");
+        // A's save ends: A, then B, each once
+        saved.insert("a".to_owned(), vec![first]);
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert_eq!(ids(&jobs), ["a-1", "b-1"]);
+        // B finishing later is never brought back by an admission still waiting
+        jobs.retain(|job| job.id != "b-1");
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert_eq!(ids(&jobs), ["a-1"]);
+        // a job of an import no longer being saved is taken from the read as before
+        let mut loaded = vec![second];
+        merge_loaded(&mut loaded, Vec::new(), &starting);
+        assert_eq!(ids(&loaded), ["b-1"]);
+    }
+
+    #[test]
+    fn continue_never_overtakes_an_import_accepted_into_the_same_playlist_or_before_it() {
+        let page = ItemId::provider("stopped");
+        // an update into the playlist accepted and still being saved hides Continue, as one
+        // queued or running does; imports into other playlists do not
+        let mut update = job(1, "stopped");
+        update.id = "update-1".to_owned();
+        update.batch = "update".to_owned();
+        assert!(!review::importing(
+            &[job(1, "other")],
+            &[job(2, "elsewhere")],
+            &page
+        ));
+        assert!(review::importing(&[], std::slice::from_ref(&update), &page));
+        assert!(review::importing(std::slice::from_ref(&update), &[], &page));
+        // a carried on import joins through the same admission, behind an import accepted
+        // before it whose save has not ended
+        let mut other = job(1, "other");
+        other.id = "other-1".to_owned();
+        other.batch = "other".to_owned();
+        let mut carried = job(1, "stopped");
+        carried.id = "carried-1".to_owned();
+        carried.batch = "carried".to_owned();
+        let mut starting = vec![other.clone(), carried.clone()];
+        let mut saved = HashMap::from([("carried".to_owned(), vec![carried])]);
+        let mut jobs = Vec::new();
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert!(jobs.is_empty());
+        saved.insert("other".to_owned(), vec![other]);
+        admit(&mut starting, &mut saved, &mut jobs);
+        let ids: Vec<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(ids, ["other-1", "carried-1"]);
+    }
+
+    #[test]
+    fn a_job_read_back_before_its_save_answered_counts_once_and_never_waits_for_itself() {
+        let fresh = job(1, "fresh");
+        // the read of the saved jobs took it on while its save had not answered yet
+        let line: Vec<(String, bool)> =
+            in_line(std::slice::from_ref(&fresh), std::slice::from_ref(&fresh))
+                .map(|(_, job, behind)| (job.playlist.clone(), behind))
+                .collect();
+        assert_eq!(line, [("fresh".to_owned(), false)]);
+        // a later part still being saved waits behind it once
+        let later = job(2, "later");
+        let line: Vec<(usize, String, bool)> =
+            in_line(std::slice::from_ref(&fresh), &[fresh.clone(), later])
+                .map(|(index, job, behind)| (index, job.playlist.clone(), behind))
+                .collect();
+        assert_eq!(
+            line,
+            [
+                (0, "fresh".to_owned(), false),
+                (1, "later".to_owned(), true)
+            ]
         );
     }
 
@@ -3678,7 +3892,7 @@ mod tests {
         let mut loaded = vec![job(1, "one"), job(2, "two")];
         let mut stopped = job(2, "two");
         stopped.stop_asked = true;
-        merge_loaded(&mut loaded, vec![stopped, job(3, "three")]);
+        merge_loaded(&mut loaded, vec![stopped, job(3, "three")], &[]);
         let asked: Vec<(u32, bool)> = loaded
             .iter()
             .map(|job| (job.part, job.stop_asked))
@@ -3813,6 +4027,67 @@ mod tests {
         unkept.hold(scope, "a".to_owned());
         unkept.reopened(["a"]);
         assert!(unkept.stops.is_empty());
+    }
+
+    #[test]
+    fn continuing_a_stopped_import_is_a_new_run_that_an_older_stop_is_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = storage::Database::at(dir.path().join("state.sqlite"));
+        let scope = store::admit("musicat:continue");
+        let mut stopped = job(1, "playlist");
+        stopped.id = "s".to_owned();
+        stopped.created = true;
+        stopped.phase = Phase::Stopped;
+        store::save_job(&database, &scope, &stopped).unwrap();
+        store::save_entries(
+            &database,
+            &scope,
+            "s",
+            &[entry(0, EntryOutcome::Pending, false)],
+        )
+        .unwrap();
+        let unkept = Mutex::new(UnkeptStops::default());
+        // the Stop's own save failed, so it waits for the save at quit
+        lock(&unkept).hold(scope.clone(), "s".to_owned());
+        // a playlist with nothing stopped carries nothing on and retires no Stop
+        assert!(
+            resume_jobs(&database, &scope, "elsewhere", &unkept)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(lock(&unkept).stops.len(), 1);
+        // Continue import starts a new run, which ends the Stop of the run before
+        let resumed = resume_jobs(&database, &scope, "playlist", &unkept)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.id, "s");
+        assert_eq!(resumed.phase, Phase::Matching);
+        assert!(!resumed.stop_asked && !resumed.revisit);
+        assert!(
+            lock(&unkept).stops.is_empty(),
+            "quit must not stop the new run"
+        );
+        // a Stop pressed in the carried on run is kept for the save at quit
+        let held = lock(&unkept).hold(scope, "s".to_owned());
+        assert_eq!(held.run, 1);
+        assert_eq!(lock(&unkept).stops, [held]);
+    }
+
+    #[test]
+    fn only_a_stopped_import_offers_continue() {
+        assert!(Phase::Stopped.continues());
+        for phase in [
+            Phase::Retrieving,
+            Phase::Matching,
+            Phase::Saving,
+            Phase::Done,
+            Phase::NeedsAttention,
+            Phase::Failed,
+        ] {
+            assert!(!phase.continues(), "{phase:?}");
+        }
+        // and never both: Try again is for an import that ended unstopped
+        assert!(!Phase::Stopped.reopens());
     }
 
     #[test]

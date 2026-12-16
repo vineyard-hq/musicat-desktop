@@ -170,7 +170,8 @@ const SCHEMA: &str = "
         refresh INTEGER NOT NULL DEFAULT 0,
         revisit INTEGER NOT NULL DEFAULT 0,
         stop_asked INTEGER NOT NULL DEFAULT 0,
-        create_sent INTEGER NOT NULL DEFAULT 1
+        create_sent INTEGER NOT NULL DEFAULT 1,
+        stop_dismissed INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS import_jobs_scope
         ON import_jobs (scope, started_at);
@@ -418,6 +419,8 @@ fn migrate(connection: &Connection) -> Result<()> {
         ("stop_asked", "INTEGER NOT NULL DEFAULT 0"),
         // a job kept before this was known may have sent its create
         ("create_sent", "INTEGER NOT NULL DEFAULT 1"),
+        // a stopped import kept before its notice could be dismissed still shows it
+        ("stop_dismissed", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let has: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('import_jobs') WHERE name = ?1)",
@@ -516,14 +519,18 @@ mod tests {
             .query_row("SELECT looked FROM import_entries", [], |row| row.get(0))
             .unwrap();
         assert_eq!(looked, None);
-        let (batch, refresh, revisit): (Option<String>, bool, bool) = db
+        let (batch, refresh, revisit, dismissed): (Option<String>, bool, bool, bool) = db
             .query_row(
-                "SELECT batch, refresh, revisit FROM import_jobs WHERE id = 'kept'",
+                "SELECT batch, refresh, revisit, stop_dismissed FROM import_jobs
+                 WHERE id = 'kept'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
-        assert_eq!((batch, refresh, revisit), (None, false, false));
+        assert_eq!(
+            (batch, refresh, revisit, dismissed),
+            (None, false, false, false)
+        );
     }
 
     #[test]
