@@ -217,7 +217,7 @@ impl Cache {
 /// The request is evidence, not a recording id. Keep every validated field exactly, even
 /// alongside a YouTube id, and isolate changes to the catalogues and ranking policy.
 fn key(query: &LyricsQuery, sources: &[&str]) -> Key {
-    let bytes = serde_json::to_vec(&("lyrics-v1", sources, Request::from(query)))
+    let bytes = serde_json::to_vec(&("lyrics-v2", sources, Request::from(query)))
         .expect("lyrics requests contain only JSON metadata");
     Sha256::digest(bytes).into()
 }
@@ -269,6 +269,9 @@ pub(crate) mod tests {
     fn the_key_keeps_takes_and_catalogues_separate() {
         let original = query();
         let id = key(&original, SOURCES);
+        let previous =
+            serde_json::to_vec(&("lyrics-v1", SOURCES, Request::from(&original))).unwrap();
+        assert_ne!(id, Key::from(Sha256::digest(previous)));
         let mut other = original.clone();
         other.track.as_mut().unwrap().id = "two".into();
         for distinct in [
