@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
@@ -183,6 +186,9 @@ pub(crate) struct DetailView {
     /// Whether the page drew the import review last, so the preview it started ends as the
     /// review goes away.
     review_open: bool,
+    /// How far down the page the import review stood when it was last laid out, so a song
+    /// added to the list above it while the focus is in it moves the page with it.
+    review_top: Rc<Cell<Option<Pixels>>>,
 }
 
 impl DetailView {
@@ -443,6 +449,7 @@ impl DetailView {
             review_end: cx.focus_handle().tab_stop(true),
             review_held: false,
             review_open: false,
+            review_top: Rc::default(),
         };
         view.restore_filters(cx);
         view
@@ -1152,6 +1159,11 @@ impl Render for DetailView {
         let end = self.review_end.clone();
         let (back_list, back_end) = (list.clone(), end.clone());
         let bar = self.scrollbar.clone();
+        let (held_bar, review_top) = (self.scrollbar.clone(), self.review_top.clone());
+        let review_focus = self.review_focus.clone();
+        if review.is_none() {
+            self.review_top.set(None);
+        }
 
         div()
             .relative()
@@ -1172,6 +1184,13 @@ impl Render for DetailView {
                     .child(div().when_some(review, |this, id| {
                         this.key_context(input::REVIEW_CONTEXT)
                             .track_focus(&self.review_focus)
+                            .on_children_prepainted(move |bounds, window, cx| {
+                                let Some(section) = bounds.first() else {
+                                    return;
+                                };
+                                let held = review_focus.contains_focused(window, cx);
+                                hold_place(&held_bar, &review_top, section.top(), held, window, cx);
+                            })
                             .px(inset)
                             .pt_10()
                             .child(
@@ -1366,21 +1385,55 @@ fn leave_playlist(id: &ItemId, cx: &mut App) {
     }
 }
 
+/// Moves the page with the import review, whose top is `top` in window coordinates this frame,
+/// when what stands above it changed height while the focus is in it. Accepting a song adds it to
+/// the list above after the next row's control took the focus and was scrolled into view, and
+/// would otherwise push that control down under the player bar. The review's place on the page
+/// is measured apart from the scroll, so the reader's own scrolling never moves it.
+fn hold_place(
+    bar: &Entity<Scrollbar>,
+    last: &Rc<Cell<Option<Pixels>>>,
+    top: Pixels,
+    held: bool,
+    window: &mut Window,
+    cx: &App,
+) {
+    let scroll = bar.read(cx).scroll().clone();
+    // how far down the page's content the review starts, whatever the page is scrolled to
+    let at = top - scroll.bounds().top() - scroll.offset().y;
+    let Some(shift) = pushed(last.replace(Some(at)), at, held) else {
+        return;
+    };
+    // the page measures its new reach once this frame is laid out, so the move waits for it
+    let bar = bar.clone();
+    window.on_next_frame(move |window, cx| {
+        bar.update(cx, |bar, _| {
+            let scroll = bar.scroll().clone();
+            let reach = scroll.max_offset().y;
+            let clamp = |goal: Pixels| goal.min(reach).max(Pixels::ZERO);
+            match bar.gliding() {
+                true => {
+                    let goal = clamp(-bar.goal() + shift);
+                    bar.aim(-goal, window);
+                }
+                false => bar.place(-clamp(-scroll.offset().y + shift)),
+            }
+        });
+    });
+}
+
 /// Scrolls the page so `area`, in window coordinates, stands between the song list's sticky
-/// header and the player bar, its top first when it is taller than the room. A page that got
-/// shorter, as when a review's Find another closes, is settled back within its reach. A glide an
-/// earlier key set off stops when the part needs no scroll.
+/// header and the player bar, its top first when it is taller than the room, and clear of the
+/// bar by the page's inset, as a grid tile the keys reach is. A page that got shorter, as when a
+/// review's Find another closes, is settled back within its reach. A glide an earlier key set
+/// off stops when the part needs no scroll.
 fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    let (head, foot) = (cx.theme().metrics.header, Chrome::bottom(cx));
+    let metrics = cx.theme().metrics;
+    let (head, foot) = (metrics.header, Chrome::bottom(cx) + metrics.inset);
     bar.update(cx, |bar, _| {
         let scroll = bar.scroll().clone();
         let view = scroll.bounds();
-        let (top, bottom) = (view.top() + head, view.bottom() - foot);
-        let shift = match (area.top() < top, area.bottom() > bottom) {
-            (true, _) => area.top() - top,
-            (false, true) => (area.bottom() - bottom).min(area.top() - top),
-            (false, false) => Pixels::ZERO,
-        };
+        let shift = into_view(area, view.top() + head, view.bottom() - foot);
         let scrolled = -scroll.offset().y;
         let goal = (scrolled + shift)
             .min(scroll.max_offset().y)
@@ -1395,9 +1448,50 @@ fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Wind
     });
 }
 
+/// How far the review was pushed down the page since it stood `was` from the top of the page's
+/// content, now that it stands `at`, when the focus is in it (`held`) and it moved at all.
+fn pushed(was: Option<Pixels>, at: Pixels, held: bool) -> Option<Pixels> {
+    was.map(|was| at - was)
+        .filter(|shift| held && *shift != Pixels::ZERO)
+}
+
+/// How far to scroll down so `area` stands between `top` and `bottom`, all in window
+/// coordinates: its top first when it is taller than the room, nothing when it already fits.
+fn into_view(area: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Pixels {
+    match (area.top() < top, area.bottom() > bottom) {
+        (true, _) => area.top() - top,
+        (false, true) => (area.bottom() - bottom).min(area.top() - top),
+        (false, false) => Pixels::ZERO,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{point, px, size};
+
+    #[test]
+    fn a_song_added_above_the_focused_review_moves_the_page_by_its_height() {
+        // the review stood 900 down the page, and a row of 40 came in above it
+        assert_eq!(pushed(Some(px(900.)), px(940.), true), Some(px(40.)));
+        // without the focus in it, or unmoved, or measured for the first time, it is left be
+        assert_eq!(pushed(Some(px(900.)), px(940.), false), None);
+        assert_eq!(pushed(Some(px(900.)), px(900.), true), None);
+        assert_eq!(pushed(None, px(940.), true), None);
+    }
+
+    #[test]
+    fn a_control_under_the_player_bar_scrolls_up_to_clear_it() {
+        // the control seen at 614 to 640, the room ending where the bar and its margin begin
+        let control = Bounds::new(point(px(0.), px(614.)), size(px(80.), px(26.)));
+        assert_eq!(into_view(control, px(100.), px(596.)), px(44.));
+        // one already in the room needs no scroll
+        let shown = Bounds::new(point(px(0.), px(300.)), size(px(80.), px(26.)));
+        assert_eq!(into_view(shown, px(100.), px(596.)), Pixels::ZERO);
+        // a part taller than the room shows its top first
+        let tall = Bounds::new(point(px(0.), px(500.)), size(px(80.), px(900.)));
+        assert_eq!(into_view(tall, px(100.), px(596.)), px(400.));
+    }
 
     #[test]
     fn a_review_emptied_under_the_focus_hands_it_to_the_song_list() {
