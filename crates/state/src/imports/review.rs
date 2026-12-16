@@ -573,9 +573,9 @@ impl Imports {
     }
 
     /// Whether a choice, a skip or an undo for the entry `key` may begin: not while Try again
-    /// reopens the import or Continue import carries it on, which the matcher would then decide over, nor while another write for
-    /// the same entry is on its way, even one begun before the listener left the page and came
-    /// back, nor while an import into its playlist runs.
+    /// reopens the import or Continue import carries it on, which the matcher would then decide
+    /// over, nor while another write for the same entry is on its way, even one begun before the
+    /// listener left the page and came back, nor while an import into its playlist runs.
     fn may_write(&self, key: &ReviewKey, playlist: &str) -> bool {
         self.review.retry_task.is_none()
             && self.review.resume_task.is_none()

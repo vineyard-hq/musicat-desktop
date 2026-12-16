@@ -22,8 +22,8 @@ use crate::chrome::Chrome;
 /// quiet line saying why, each as a [`ReviewRow`] with a rule between them, one plain line
 /// counting the songs no longer available that cannot be looked for and one counting the songs
 /// the list repeats, which went in once. A notice that the import was stopped, when it was, goes
-/// under the heading. With no rows the heading reads as a note about the
-/// import rather than a list to work through, and with nothing to say it draws nothing at all. Tab and Shift-Tab walk its controls in reading order and, past its last
+/// under the heading. With no rows the heading reads as a note about the import rather than a
+/// list to work through, and with nothing to say it draws nothing at all. Tab and Shift-Tab walk its controls in reading order and, past its last
 /// control or before its first, hand the focus to the `exit` the page gives, such as its song
 /// list. From `Room::Wide` up the two sides are named once, over the rows. With a retry handler
 /// the heading offers Try again for the whole section.
