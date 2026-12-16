@@ -475,6 +475,7 @@ impl ArtistView {
         let saved = library.read(cx).saved_artist(&target.id);
 
         let heart = Button::new("artist-toggle-library")
+            .reachable()
             .outline()
             .icon(match saved {
                 true => "icons/heart-filled.svg",
@@ -993,6 +994,7 @@ impl ArtistView {
                 .pb_3()
                 .child(
                     Button::new("artist-favorites")
+                        .reachable()
                         .icon("icons/heart.svg")
                         .label(t!("artist-favorite-songs-count", count = count))
                         .trailing("icons/chevron-right.svg")
@@ -1230,6 +1232,7 @@ impl ArtistView {
             .when(detail.can_link(cx) && !detail.is_linking(), |modal| {
                 modal.action(
                     Button::new("artist-about-link")
+                        .reachable()
                         .label(t!("artist-link-open"))
                         .outline()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1241,6 +1244,7 @@ impl ArtistView {
             })
             .action(
                 Button::new("artist-about-close")
+                    .reachable()
                     .label(t!("common-dismiss"))
                     .primary()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1594,6 +1598,7 @@ fn profile_details(
                             .set_index(at)
                             .child(
                                 Button::new(SharedString::from(format!("artist-about-link-{url}")))
+                                    .reachable()
                                     .label(link_label(&link.kind, &link.url))
                                     .ghost()
                                     .small()
@@ -1648,6 +1653,7 @@ fn credits(
             .child(
                 div().child(
                     Button::new("artist-about-credits")
+                        .reachable()
                         .label(t!("artist-about-credits"))
                         .trailing(chevron(open))
                         .small()
@@ -1684,6 +1690,7 @@ fn credits(
                                         Button::new(SharedString::from(format!(
                                             "artist-about-{kind}-page"
                                         )))
+                                        .reachable()
                                         .label(t!("artist-about-credit-page"))
                                         .ghost()
                                         .small()
@@ -1695,6 +1702,7 @@ fn credits(
                                         Button::new(SharedString::from(format!(
                                             "artist-about-{kind}-license"
                                         )))
+                                        .reachable()
                                         .label(t!("artist-about-credit-license-link"))
                                         .ghost()
                                         .small()

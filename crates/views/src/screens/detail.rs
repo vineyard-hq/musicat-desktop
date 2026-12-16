@@ -4,8 +4,8 @@ use std::rc::Rc;
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable as _, Hsla,
-    Pixels, Point, Render, ScrollHandle, SharedString, Task, WeakEntity, Window, div,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable as _, Hsla, Pixels, Point,
+    Render, ScrollHandle, SharedString, Task, WeakEntity, Window, div,
 };
 
 use i18n::t;
@@ -39,7 +39,7 @@ use crate::shared::cover_viewer::CoverViewer;
 use crate::shared::hero::{
     ACTION_GAP, HeroMetaStrip, HeroPlayButton, PageHero, copyright_notices, release_date_label,
 };
-use crate::shared::page::{Page, Span};
+use crate::shared::page::{Page, Span, keep_in_view};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 use crate::shared::shelved::Shelved;
 use crate::shared::shelves::CardRail;
@@ -806,6 +806,7 @@ impl DetailView {
             let empty = detail.read(cx).tracks().is_empty();
             return Some(
                 Button::new("import-soundcloud")
+                    .reachable()
                     .outline()
                     .icon("icons/square-plus.svg")
                     .tooltip("playlist-create-title")
@@ -834,6 +835,7 @@ impl DetailView {
         };
 
         let heart = Button::new("detail-toggle-library")
+            .reachable()
             .outline()
             .icon(match saved {
                 true => "icons/heart-filled.svg",
@@ -907,7 +909,7 @@ impl DetailView {
         let ring = |done: f32, color: Hsla| {
             ArrowRing::new("detail-download-ring", Some(done)).color(color)
         };
-        let button = Button::new("detail-download").outline();
+        let button = Button::new("detail-download").reachable().outline();
         Some(
             match progress {
                 None => button.icon("icons/download.svg").tooltip("menu-download"),
@@ -1213,7 +1215,13 @@ impl Render for DetailView {
                                     .exit(exit)
                                     .end(self.review_end.clone())
                                     .on_reveal(move |area, window, cx| {
-                                        keep_in_view(&bar, area, window, cx)
+                                        keep_in_view(
+                                            &bar,
+                                            area,
+                                            cx.theme().metrics.header,
+                                            window,
+                                            cx,
+                                        )
                                     }),
                             )
                     }))
@@ -1444,32 +1452,6 @@ fn hold_place(
     });
 }
 
-/// Scrolls the page so `area`, in window coordinates, stands between the song list's sticky
-/// header and the player bar, its top first when it is taller than the room, and clear of the
-/// bar by the page's inset, as a grid tile the keys reach is. A page that got shorter, as when a
-/// review's Find another closes, is settled back within its reach. A glide an earlier key set
-/// off stops when the part needs no scroll.
-fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    let metrics = cx.theme().metrics;
-    let (head, foot) = (metrics.header, Chrome::bottom(cx) + metrics.inset);
-    bar.update(cx, |bar, _| {
-        let scroll = bar.scroll().clone();
-        let view = scroll.bounds();
-        let shift = into_view(area, view.top() + head, view.bottom() - foot);
-        let scrolled = -scroll.offset().y;
-        let goal = (scrolled + shift)
-            .min(scroll.max_offset().y)
-            .max(Pixels::ZERO);
-        match goal == scrolled {
-            // a glide an earlier key set off stops once the part needs no scroll, so it cannot
-            // carry the part away
-            true if bar.gliding() => bar.place(-scrolled),
-            true => {}
-            false => bar.aim(-goal, window),
-        }
-    });
-}
-
 /// How far the review was pushed down the page since it stood `was` from the top of the page's
 /// content, now that it stands `at`, when the focus is in it (`held`) and it moved at all.
 fn pushed(was: Option<Pixels>, at: Pixels, held: bool) -> Option<Pixels> {
@@ -1477,20 +1459,11 @@ fn pushed(was: Option<Pixels>, at: Pixels, held: bool) -> Option<Pixels> {
         .filter(|shift| held && *shift != Pixels::ZERO)
 }
 
-/// How far to scroll down so `area` stands between `top` and `bottom`, all in window
-/// coordinates: its top first when it is taller than the room, nothing when it already fits.
-fn into_view(area: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Pixels {
-    match (area.top() < top, area.bottom() > bottom) {
-        (true, _) => area.top() - top,
-        (false, true) => (area.bottom() - bottom).min(area.top() - top),
-        (false, false) => Pixels::ZERO,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, px, size};
+    use crate::shared::page::into_view;
+    use gpui::{Bounds, point, px, size};
 
     #[test]
     fn a_song_added_above_the_focused_review_moves_the_page_by_its_height() {

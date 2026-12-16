@@ -1,0 +1,286 @@
+//! A rail, a shelf or a deck of cards as one stop for Tab, walked with the arrow keys by the
+//! rules of the library's grid, see `grid_walk::Keys`: the marked card wears the card ring on
+//! its cover and is the active descendant a screen reader hears, only while it is in view, and
+//! Enter or Space press it as a click does.
+
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{App, Bounds, Div, ElementId, Entity, FocusHandle, Pixels, Stateful, Window, canvas};
+use ui::{Activate, SelectFirst, SelectLast, SelectLeft, SelectNext, SelectPrevious, SelectRight};
+
+use crate::shared::grid_walk::{DeckRow, Keys, Press, Reach, Walk, tiles};
+use crate::shared::page::Page;
+
+/// Whether the card at a place stands in view.
+type Shown = Box<dyn Fn(usize, &Window, &App) -> bool>;
+/// Brings the card at a place into view.
+type Reveal = Box<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// The focus and the keyboard's mark of one set of cards, kept between frames in keyed window
+/// state, so a set drawn by an element without a view of its own still keeps them.
+pub(crate) struct CardKeys {
+    focus: FocusHandle,
+    keys: Keys<usize>,
+    /// Where the set stood when it was last drawn, in window coordinates.
+    bounds: Option<Bounds<Pixels>>,
+    /// Whether the set held the focus when it was last drawn, to tell when the keyboard comes
+    /// onto it.
+    held: bool,
+}
+
+/// How the cards of a set stand, asked as it is drawn and as the keys move: the rows they make,
+/// which of them are in view, and how to bring one into view.
+pub(crate) struct Lay {
+    rows: Vec<DeckRow>,
+    shown: Shown,
+    reveal: Reveal,
+}
+
+impl Lay {
+    /// The cards of `rows`, `shown` telling which are in view and `reveal` bringing one into
+    /// view. A card the set brings into view is also scrolled into the page.
+    pub(crate) fn new(
+        rows: Vec<DeckRow>,
+        shown: impl Fn(usize, &Window, &App) -> bool + 'static,
+        reveal: impl Fn(usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            rows,
+            shown: Box::new(shown),
+            reveal: Box::new(reveal),
+        }
+    }
+
+    /// A set whose cards are all in view, such as one page of a deck, that needs no scroll of
+    /// its own. A card the rows no longer hold, as on another page, is out of view.
+    pub(crate) fn still(rows: Vec<DeckRow>) -> Self {
+        let held: Vec<usize> = tiles(&rows).collect();
+        Self::new(rows, move |place, _, _| held.contains(&place), |_, _, _| {})
+    }
+
+    /// The card the keyboard starts from as it comes into the set: the first in view in reading
+    /// order, or else the first.
+    fn entry(&self, window: &Window, cx: &App) -> Option<usize> {
+        tiles(&self.rows)
+            .find(|place| (self.shown)(*place, window, cx))
+            .or_else(|| tiles(&self.rows).next())
+    }
+}
+
+/// The keyboard's hold on one set of cards. Open it each frame the set is drawn, ask it which
+/// card is marked before drawing the cards, and hand the set's element to [`CardWalk::walked`].
+#[derive(Clone)]
+pub(crate) struct CardWalk {
+    state: Entity<CardKeys>,
+}
+
+impl CardWalk {
+    /// The hold kept under `key`, which names the set and starts it over when it changes.
+    pub(crate) fn open(key: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> Self {
+        let state = window.use_keyed_state(key, cx, |_, cx| CardKeys {
+            focus: cx.focus_handle().tab_stop(true),
+            keys: Keys::default(),
+            bounds: None,
+            held: false,
+        });
+        Self { state }
+    }
+
+    /// The place of the card the keyboard marks this frame, which wears the ring through
+    /// [`ui::Card::caret`]: none unless the set holds the focus and the card is in view.
+    pub(crate) fn caret(&self, lay: &Lay, window: &Window, cx: &mut App) -> Option<usize> {
+        let focused = self.state.read(cx).focus.is_focused(window);
+        let mut keys = self
+            .state
+            .update(cx, |state, _| std::mem::take(&mut state.keys));
+        let entry = lay.entry(window, cx);
+        let caret = keys.draw(
+            focused,
+            0,
+            || entry.map(|place| (place, place)),
+            |place| (lay.shown)(place, window, cx),
+        );
+        self.state.update(cx, |state, _| state.keys = keys);
+        caret
+    }
+
+    /// Makes `set` the one stop for Tab its cards share, as a grid of cards does: the arrows,
+    /// Home and End walk them, each bringing the card it reaches into view, and Enter and Space
+    /// press the marked one. A press of the pointer never gives it the focus, and one on a set
+    /// the keyboard holds leaves the arrows and Space to the window until another key.
+    pub(crate) fn walked(
+        &self,
+        set: Stateful<Div>,
+        lay: Lay,
+        window: &Window,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let lay = Rc::new(lay);
+        let view = window.current_view();
+        let focus = self.state.read(cx).focus.clone();
+        let step = |walk: Walk| {
+            let (state, lay) = (self.state.clone(), lay.clone());
+            move |window: &mut Window, cx: &mut App| {
+                if !step(&state, &lay, walk, window, cx) {
+                    cx.propagate();
+                }
+                cx.notify(view);
+            }
+        };
+        let (down, up, left, right, first, last) = (
+            step(Walk::Down),
+            step(Walk::Up),
+            step(Walk::Left),
+            step(Walk::Right),
+            step(Walk::First),
+            step(Walk::Last),
+        );
+        let (clicked, held) = (self.state.clone(), focus.clone());
+        let pressed = |state: Entity<CardKeys>| {
+            move |window: &mut Window, cx: &mut App| {
+                let open = match state.read(cx).keys.press() {
+                    Press::Pass => false,
+                    Press::Hold => true,
+                    Press::Open(..) => {
+                        ui::press_marked(window, cx);
+                        true
+                    }
+                };
+                if !open {
+                    cx.propagate();
+                }
+            }
+        };
+        let (enter, space) = (pressed(self.state.clone()), pressed(self.state.clone()));
+        let measured = self.state.clone();
+
+        set.key_context(input::GRID_CONTEXT)
+            .track_focus(&focus)
+            .on_any_mouse_down(move |_, window, cx| {
+                window.prevent_default();
+                if held.is_focused(window) {
+                    clicked.update(cx, |state, _| state.keys.click());
+                    cx.notify(view);
+                }
+            })
+            .on_action(move |_: &SelectNext, window, cx| down(window, cx))
+            .on_action(move |_: &SelectPrevious, window, cx| up(window, cx))
+            .on_action(move |_: &SelectLeft, window, cx| left(window, cx))
+            .on_action(move |_: &SelectRight, window, cx| right(window, cx))
+            .on_action(move |_: &SelectFirst, window, cx| first(window, cx))
+            .on_action(move |_: &SelectLast, window, cx| last(window, cx))
+            .on_action(move |_: &Activate, window, cx| enter(window, cx))
+            .on_action(move |_: &ui::Space, window, cx| space(window, cx))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let focused = focus.is_focused(window);
+                        let came = measured.update(cx, |state, _| {
+                            let came = focused && !state.held;
+                            state.held = focused;
+                            state.bounds = Some(bounds);
+                            came
+                        });
+                        // the keyboard came onto the set, which scrolls into the page
+                        if came && window.last_input_was_keyboard() {
+                            window
+                                .on_next_frame(move |window, cx| Page::reveal(bounds, window, cx));
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+    }
+}
+
+/// Takes the keyboard one `walk` through the set and brings the card it reaches into view,
+/// answering false when the key is not the set's, in a set the pointer pressed.
+fn step(
+    state: &Entity<CardKeys>,
+    lay: &Lay,
+    walk: Walk,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let entry = lay.entry(window, cx);
+    let reach = state.update(cx, |state, _| state.keys.reach(&lay.rows, walk, entry));
+    let place = match reach {
+        Reach::Pass => return false,
+        Reach::Nowhere => return true,
+        Reach::To(place) => place,
+    };
+    state.update(cx, |state, _| state.keys.mark(place, place, 0));
+    (lay.reveal)(place, window, cx);
+    if let Some(bounds) = state.read(cx).bounds {
+        Page::reveal(bounds, window, cx);
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui::{KeyBinding, TestAppContext, div};
+    use ui::Card;
+
+    use super::*;
+
+    /// A rail of three cards that records which of them a press reached.
+    struct Shelf {
+        pressed: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl Render for Shelf {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let walk = CardWalk::open("shelf-keys", window, cx);
+            let lay = Lay::still(DeckRow::rail(3));
+            let caret = walk.caret(&lay, window, cx);
+            let cards = (0..3).map(|place| {
+                let pressed = self.pressed.clone();
+                Card::new(("card", place), format!("Card {place}"))
+                    .press(move |_, _, _| pressed.borrow_mut().push(place))
+                    .caret(caret == Some(place))
+            });
+            let set = div().id("shelf").children(cards);
+            div().child(walk.walked(set, lay, window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn the_keys_walk_a_rail_and_press_the_card_they_marked(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ui::Theme::dark());
+            let grid = Some(input::GRID_CONTEXT);
+            cx.bind_keys([
+                KeyBinding::new("right", SelectRight, grid),
+                KeyBinding::new("left", SelectLeft, grid),
+                KeyBinding::new("end", SelectLast, grid),
+                KeyBinding::new("home", SelectFirst, grid),
+                KeyBinding::new("enter", Activate, grid),
+            ]);
+        });
+        let pressed = Rc::new(RefCell::new(Vec::new()));
+        let shown = pressed.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Shelf { pressed: shown });
+        // the rail is the window's one stop
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        // coming in marks the first card, and Enter presses it as a click would
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*pressed.borrow(), [0]);
+        cx.simulate_keystrokes("right enter");
+        assert_eq!(*pressed.borrow(), [0, 1]);
+        cx.simulate_keystrokes("end enter right enter");
+        assert_eq!(*pressed.borrow(), [0, 1, 2, 2]);
+        cx.simulate_keystrokes("home left enter");
+        assert_eq!(*pressed.borrow(), [0, 1, 2, 2, 0]);
+    }
+}

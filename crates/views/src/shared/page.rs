@@ -1,6 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ElementId, Entity, Pixels, SharedString, StyleRefinement, Window, div, px,
+    AnyElement, App, Bounds, ElementId, Entity, Global, Pixels, SharedString, StyleRefinement,
+    WeakEntity, Window, div, px,
 };
 
 use ui::ActiveTheme as _;
@@ -48,6 +49,13 @@ pub(crate) struct Page {
     table: Option<(usize, Box<dyn Listing>)>,
 }
 
+/// The scrollbar of the page drawn last, which a part of it the keyboard comes onto scrolls
+/// into view, see [`Page::reveal`].
+#[derive(Default)]
+struct ShownPage(Option<WeakEntity<Scrollbar>>);
+
+impl Global for ShownPage {}
+
 /// One child of a page, in order.
 enum Part {
     Element(AnyElement),
@@ -66,6 +74,20 @@ pub(crate) struct Seat {
 }
 
 impl Page {
+    /// Scrolls the page on show so `area`, in window coordinates, stands clear of the player
+    /// bar and of the page's top by the page's inset, as a grid tile the keys reach does. For a
+    /// part the keyboard came onto, which a mouse user never needs moved.
+    pub(crate) fn reveal(area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let Some(bar) = cx
+            .try_global::<ShownPage>()
+            .and_then(|page| page.0.as_ref()?.upgrade())
+        else {
+            return;
+        };
+        let inset = cx.theme().metrics.inset;
+        keep_in_view(&bar, area, inset, window, cx);
+    }
+
     #[track_caller]
     pub(crate) fn new(id: impl Into<ElementId>, bar: &Entity<Scrollbar>) -> Self {
         let id = id.into();
@@ -265,6 +287,7 @@ impl ParentElement for Page {
 
 impl RenderOnce for Page {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        cx.set_global(ShownPage(Some(self.bar.downgrade())));
         // a page drawing anew lays its tint again from its stage, if it still has one
         SheetTint::clear(cx);
         let framed = Self::framed(window, cx);
@@ -336,6 +359,45 @@ fn framing(cx: &App) -> Pixels {
 /// the table's head that sticks to the top as the page scrolls.
 fn below_head(window: &Window, cx: &App) -> Pixels {
     ui::snapped(cx.theme().metrics.header, window).max(Chrome::sheet_corners(cx).top_right)
+}
+
+/// Scrolls the page `bar` scrolls so `area`, in window coordinates, stands `head` below the
+/// page's top and clear of the player bar by the page's inset, its top first when it is taller
+/// than the room. A page that got shorter is settled back within its reach. A glide an earlier
+/// key set off stops when the part needs no scroll, so it cannot carry the part away.
+pub(crate) fn keep_in_view(
+    bar: &Entity<Scrollbar>,
+    area: Bounds<Pixels>,
+    head: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let metrics = cx.theme().metrics;
+    let foot = Chrome::bottom(cx) + metrics.inset;
+    bar.update(cx, |bar, _| {
+        let scroll = bar.scroll().clone();
+        let view = scroll.bounds();
+        let shift = into_view(area, view.top() + head, view.bottom() - foot);
+        let scrolled = -scroll.offset().y;
+        let goal = (scrolled + shift)
+            .min(scroll.max_offset().y)
+            .max(Pixels::ZERO);
+        match goal == scrolled {
+            true if bar.gliding() => bar.place(-scrolled),
+            true => {}
+            false => bar.aim(-goal, window),
+        }
+    });
+}
+
+/// How far to scroll down so `area` stands between `top` and `bottom`, all in window
+/// coordinates: its top first when it is taller than the room, nothing when it already fits.
+pub(crate) fn into_view(area: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Pixels {
+    match (area.top() < top, area.bottom() > bottom) {
+        (true, _) => area.top() - top,
+        (false, true) => (area.bottom() - bottom).min(area.top() - top),
+        (false, false) => Pixels::ZERO,
+    }
 }
 
 #[cfg(test)]

@@ -174,6 +174,7 @@ impl FolderView {
             .flex()
             .child(
                 Button::new("folder-shuffle")
+                    .reachable()
                     .label(t!("player-shuffle"))
                     .icon("icons/shuffle.svg")
                     .primary()

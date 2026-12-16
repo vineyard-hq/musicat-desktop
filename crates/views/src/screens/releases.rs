@@ -131,6 +131,7 @@ impl ReleasesView {
             .children(ReleaseKind::ALL.into_iter().map(|kind| {
                 let on = self.kinds.contains(&kind);
                 Button::new(filter_id(kind))
+                    .reachable()
                     .label(filter_label(kind))
                     .small()
                     .outline()
@@ -152,6 +153,7 @@ impl ReleasesView {
                     .icon("icons/circle-alert.svg")
                     .action(
                         Button::new("releases-retry")
+                            .reachable()
                             .label(t!("trouble-retry"))
                             .outline()
                             .on_click(move |_, _, cx| feed.update(cx, |feed, cx| feed.retry(cx))),
@@ -327,6 +329,7 @@ impl Render for ReleasesView {
                         content.child(
                             div().flex().justify_center().child(
                                 Button::new("releases-load-more")
+                                    .reachable()
                                     .outline()
                                     .label(t!("releases-load-more"))
                                     .on_click(cx.listener(|this, _, _, cx| {

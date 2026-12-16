@@ -400,6 +400,7 @@ impl SongView {
         let detail = self.detail.clone();
         let loading = detail.read(cx).lyrics_loading();
         Button::new("copy-song-lyrics")
+            .reachable()
             .icon(COPY_ICON)
             .label(match loading {
                 true => t!("lyrics-loading"),
@@ -435,6 +436,7 @@ impl SongView {
         let path = local_reveal_path(track)?.to_owned();
         Some(
             Button::new("song-reveal")
+                .reachable()
                 .outline()
                 .icon(REVEAL_ICON)
                 .label(t!("song-show-in-folder"))
@@ -455,6 +457,7 @@ impl SongView {
         let seed = track.clone();
         Some(
             Button::new("song-radio")
+                .reachable()
                 .outline()
                 .icon("icons/radio.svg")
                 .tooltip("menu-start-radio")
@@ -745,6 +748,7 @@ impl SongView {
             )
             .action(
                 Button::new("song-about-close")
+                    .reachable()
                     .label(t!("common-dismiss"))
                     .primary()
                     .on_click(cx.listener(|this, _, _, cx| {

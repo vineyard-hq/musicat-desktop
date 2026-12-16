@@ -31,6 +31,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Move through the title bar, sidebar, page, side panel, player bar and notifications with Tab and Shift+Tab, or jump between them with F6 and Shift+F6.
 - Walk the sidebar's pages with the arrow keys, Home and End, and seek or change the volume from the keyboard on the player bar's sliders.
 - Reach a notification's buttons from the keyboard and press Escape to go back to where you were.
+- Tab onto Home's Quick picks and each shelf, an artist's or album's rails and other rows of cards, then walk them with the arrow keys and open one with Enter or Space.
+- Tab onto the song list of any page, starting from the selected song or the first one in view.
+- Reach the play, shuffle, save and download buttons at the top of album, playlist, artist, song and folder pages with Tab.
+- Tab through search's back button, its filters, walked with the arrow keys, and its results.
 - Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.
 - Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.

@@ -14,9 +14,12 @@ use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Button, Card, Deck, Hold, Label, Mode, RailScroll, Skeleton, Text, snapped,
 };
+use ui::{KeyboardStop as _, Stop};
 
 use crate::shared::album_grid::CardGrid;
+use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::cards;
+use crate::shared::grid_walk::DeckRow;
 use crate::shared::page::Span;
 
 const PLATE: Pixels = px(260.);
@@ -436,6 +439,37 @@ pub(crate) fn lanes(width: Pixels) -> usize {
     ((width / PLATE).floor().max(1.) as usize).min(LANES)
 }
 
+/// How the `count` cards of a rail stand, `card` wide and `gap` apart past a lead of `inset`:
+/// a card is in view while any of it shows, and one the keys reach glides in clear of the
+/// rail's fades.
+fn rail_lay(scroll: &RailScroll, count: usize, card: Pixels, gap: Pixels, inset: Pixels) -> Lay {
+    let (seen, aimed) = (scroll.clone(), scroll.clone());
+    let left = move |place: usize| inset + (card + gap) * place as f32;
+    Lay::new(
+        DeckRow::rail(count),
+        move |place, _, _| {
+            let handle = seen.handle();
+            let depth = -handle.offset().x;
+            let view = handle.bounds().size.width;
+            let left = left(place);
+            view > Pixels::ZERO && left < depth + view && left + card > depth
+        },
+        move |place, window, _| {
+            let handle = aimed.handle();
+            let view = handle.bounds().size.width;
+            let reach = handle.max_offset().x;
+            let depth = -aimed.goal();
+            let (start, end) = (left(place) - inset, left(place) + card + inset);
+            let goal = match (start < depth, end > depth + view) {
+                (true, _) => start,
+                (false, true) => end - view,
+                (false, false) => return,
+            };
+            aimed.glide_to(goal.min(reach).max(Pixels::ZERO), window);
+        },
+    )
+}
+
 fn spread(cards: Vec<AnyElement>, lanes: usize) -> Div {
     let mut columns: Vec<Vec<AnyElement>> = (0..lanes).map(|_| Vec::new()).collect();
     for (place, card) in cards.into_iter().enumerate() {
@@ -542,6 +576,8 @@ pub(crate) struct PagedHead {
     /// The page the section is the first row of. With one, the title and a chevron after it
     /// are the link that opens it.
     more: Option<Destination>,
+    /// Whether Tab stops on the paging arrows, for a deck whose keys walk only the page on show.
+    reachable: bool,
 }
 
 impl CardRail {
@@ -638,7 +674,7 @@ impl RenderOnce for CardRail {
 
         let page = window.current_view();
         let key = ElementId::NamedInteger(RAIL_STATE, keyed(tag, place, subject));
-        let scroll = RailScroll::open(key, window, cx);
+        let scroll = RailScroll::open(key.clone(), window, cx);
         // The gap spreads the room the cards leave exactly, unlike the grid's whole-pixel gap,
         // so a full row ends on the content's right edge and an arrow press moves one row.
         let gap = row_gap(width, card, columns);
@@ -662,30 +698,38 @@ impl RenderOnce for CardRail {
             )
         });
 
+        let walk = CardWalk::open((key, "keys"), window, cx);
+        let lay = rail_lay(&scroll, count, card, gap, inset);
+        let caret = walk.caret(&lay, window, cx);
+        let surface = scroll
+            .surface(div(), (tag, place), inset)
+            .list(title, Some(count))
+            .w_full()
+            .px(inset)
+            .h(tall)
+            .child(
+                Deck::new(part(tag, "rail", Some(place)))
+                    .across()
+                    .hold()
+                    .rows(std::iter::repeat_n(card, count))
+                    .gap(gap)
+                    .draw(move |index, window, cx| match draw(index, window, cx) {
+                        Some(drawn) => drawn
+                            .tile(card)
+                            .flat()
+                            .set_index(index)
+                            .caret(caret == Some(index))
+                            .into_any_element(),
+                        None => div().into_any_element(),
+                    }),
+            );
+
         rail.child(head)
             .child(Hold::new(
                 (tag, place),
                 Axis::Horizontal,
                 scroll.handle(),
-                scroll
-                    .surface(div(), (tag, place), inset)
-                    .list(title, Some(count))
-                    .w_full()
-                    .px(inset)
-                    .h(tall)
-                    .child(
-                        Deck::new(part(tag, "rail", Some(place)))
-                            .across()
-                            .hold()
-                            .rows(std::iter::repeat_n(card, count))
-                            .gap(gap)
-                            .draw(move |index, window, cx| match draw(index, window, cx) {
-                                Some(drawn) => {
-                                    drawn.tile(card).flat().set_index(index).into_any_element()
-                                }
-                                None => div().into_any_element(),
-                            }),
-                    ),
+                walk.walked(surface, lay, window, cx),
             ))
             .into_any_element()
     }
@@ -700,7 +744,15 @@ impl PagedHead {
             base: div(),
             arrows: None,
             more: None,
+            reachable: false,
         }
+    }
+
+    /// Makes the paging arrows stops for Tab, for a deck whose arrow keys walk only the page on
+    /// show. A rail's arrow keys walk all of it, so its arrows stay out of the order.
+    pub(crate) fn reachable(mut self) -> Self {
+        self.reachable = true;
+        self
     }
 
     /// Suffixes the heading and arrow element ids with `place` so stacked shelves stay distinct.
@@ -741,6 +793,7 @@ impl RenderOnce for PagedHead {
             mut base,
             arrows,
             more,
+            reachable,
         } = self;
         let overrides = std::mem::take(base.style());
         let theme = *cx.theme();
@@ -757,6 +810,7 @@ impl RenderOnce for PagedHead {
                 .gap_1()
                 .min_w_0()
                 .link(more)
+                .keyboard_stop(Stop::Link, cx)
                 .aria_label(t!("common-open-named", name = title.as_ref()))
                 .child(heading)
                 .child(
@@ -785,8 +839,14 @@ impl RenderOnce for PagedHead {
                         .items_center()
                         .gap_1()
                         .h(heading_line(window, cx))
-                        .child(arrow(part(tag, "previous", place), false, back))
-                        .child(arrow(part(tag, "next", place), true, forward)),
+                        .child(
+                            arrow(part(tag, "previous", place), false, back)
+                                .when(reachable, Button::reachable),
+                        )
+                        .child(
+                            arrow(part(tag, "next", place), true, forward)
+                                .when(reachable, Button::reachable),
+                        ),
                 )
             });
         head.style().refine(&overrides);

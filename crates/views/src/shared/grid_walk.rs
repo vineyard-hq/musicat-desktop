@@ -1,12 +1,29 @@
-//! Where the keys take the keyboard in the library's grid of tiles.
+//! Where the keys take the keyboard in a grid of cards: the library's grid of tiles, and the
+//! rails, shelves and decks of the other pages, a rail being a grid one row deep.
 
 use gpui::Pixels;
 
-use super::DeckRow;
+/// One row of a grid of cards as it is laid out: a heading over a group, at the place of the
+/// group's first card, or a row of cards, each by its place in the listing and its row in the
+/// source.
+#[derive(Clone, Debug)]
+pub(crate) enum DeckRow {
+    Heading(usize),
+    Cards(Vec<(usize, usize)>),
+}
+
+impl DeckRow {
+    /// One row holding the cards at places `0..count`, as a rail lays them out.
+    pub(crate) fn rail(count: usize) -> Vec<Self> {
+        vec![Self::Cards(
+            (0..count).map(|place| (place, place)).collect(),
+        )]
+    }
+}
 
 /// One step the keys take through the grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Walk {
+pub(crate) enum Walk {
     Up,
     Down,
     Left,
@@ -28,7 +45,7 @@ impl Walk {
 
 /// What a key does in the grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reach {
+pub(crate) enum Reach {
     /// The key means something else here, so it goes on to the page.
     Pass,
     /// The key takes the keyboard to the tile at this place.
@@ -39,7 +56,7 @@ pub(super) enum Reach {
 
 /// What Enter or Space does in the grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Press<'a, K> {
+pub(crate) enum Press<'a, K> {
     /// Opens the tile standing for this item at this place.
     Open(&'a K, usize),
     /// The keyboard holds the grid but no tile in view is marked, so the key does nothing.
@@ -54,7 +71,7 @@ pub(super) enum Press<'a, K> {
 /// from the first tile in view. `K` is what a tile stands for, which finds it again however the
 /// listing changes.
 #[derive(Clone, Debug)]
-pub(super) struct Keys<K> {
+pub(crate) struct Keys<K> {
     mark: Option<Mark<K>>,
     /// Whether the pointer focused the grid, whose arrows and Space then keep the meaning they
     /// have on the page until a key that only the grid has a use for takes it over.
@@ -92,20 +109,20 @@ impl<K> Default for Keys<K> {
 impl<K: PartialEq> Keys<K> {
     /// Lets the mark go, for a grid shown afresh: another section, a new search, or a return to
     /// the page that starts it at its top.
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.mark = None;
         self.parked = false;
     }
 
     /// The pointer pressed the grid, which waits for a key before it marks a tile.
-    pub(super) fn click(&mut self) {
+    pub(crate) fn click(&mut self) {
         self.clicked = true;
         self.mark = None;
     }
 
     /// Finds the mark again in a deck laid out anew. `find` answers where the tile standing for
     /// the item at the place given now stands, and what the tile there stands for.
-    pub(super) fn relocate(&mut self, find: impl FnOnce(&K, usize) -> Option<(K, usize)>) {
+    pub(crate) fn relocate(&mut self, find: impl FnOnce(&K, usize) -> Option<(K, usize)>) {
         let Some(mark) = self.mark.take() else {
             return;
         };
@@ -123,7 +140,7 @@ impl<K: PartialEq> Keys<K> {
     /// marked tile that was in view and is no longer is let go, and so is one still on its way
     /// into view once the reader scrolled the grid themselves, `nudges` counting their scrolls.
     /// `shown` tells whether the tile at a place is in view.
-    pub(super) fn draw(
+    pub(crate) fn draw(
         &mut self,
         focused: bool,
         nudges: u64,
@@ -155,7 +172,7 @@ impl<K: PartialEq> Keys<K> {
     /// `entry` rather than moving on from it, while Home, End and the page keys move from there.
     /// A grid the pointer focused passes the arrows on, which seek and set the volume there, and
     /// Home, End or a page key hands it to the keyboard.
-    pub(super) fn reach(&mut self, rows: &[DeckRow], step: Walk, entry: Option<usize>) -> Reach {
+    pub(crate) fn reach(&mut self, rows: &[DeckRow], step: Walk, entry: Option<usize>) -> Reach {
         if self.clicked && step.arrow() {
             return Reach::Pass;
         }
@@ -180,7 +197,7 @@ impl<K: PartialEq> Keys<K> {
     /// Marks the tile at `display`, standing for `item`, that a key reached once the reader had
     /// scrolled `nudges` times. A key that leaves the mark where it was, at an end of the grid,
     /// keeps what it knew of it.
-    pub(super) fn mark(&mut self, item: K, display: usize, nudges: u64) {
+    pub(crate) fn mark(&mut self, item: K, display: usize, nudges: u64) {
         let kept = self
             .mark
             .as_ref()
@@ -193,7 +210,7 @@ impl<K: PartialEq> Keys<K> {
     /// What Enter or Space does: opens the marked tile while it is in view, does nothing while
     /// the keyboard holds the grid with no tile in view marked, such as one a key is still
     /// gliding toward, and passes on in a grid the pointer focused.
-    pub(super) fn press(&self) -> Press<'_, K> {
+    pub(crate) fn press(&self) -> Press<'_, K> {
         if self.clicked {
             return Press::Pass;
         }
@@ -220,7 +237,7 @@ impl<K> Mark<K> {
 /// Where each row of the deck stands, worked out once whenever the deck is laid out anew or its
 /// rows change height, so a frame asks it what is in view without walking the whole library.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Layout {
+pub(crate) struct Layout {
     tops: Vec<Pixels>,
     heights: Vec<Pixels>,
     /// The first and last tile of each row of tiles, by place, with the row's index in the deck.
@@ -233,7 +250,7 @@ pub(super) struct Layout {
 impl Layout {
     /// The layout of `rows`, `heights` tall and `gap` apart, for tiles `tile` and headings
     /// `heading` tall.
-    pub(super) fn new(
+    pub(crate) fn new(
         rows: &[DeckRow],
         heights: Vec<Pixels>,
         gap: Pixels,
@@ -264,21 +281,21 @@ impl Layout {
 
     /// Whether this layout was worked out for tiles `tile` and headings `heading` tall, `gap`
     /// apart.
-    pub(super) fn fits(&self, tile: Pixels, heading: Pixels, gap: Pixels) -> bool {
+    pub(crate) fn fits(&self, tile: Pixels, heading: Pixels, gap: Pixels) -> bool {
         self.measure == (tile, heading, gap)
     }
 
-    pub(super) fn heights(&self) -> &[Pixels] {
+    pub(crate) fn heights(&self) -> &[Pixels] {
         &self.heights
     }
 
     /// Where the row at `index` stands and how tall it is.
-    pub(super) fn row(&self, index: usize) -> Option<(Pixels, Pixels)> {
+    pub(crate) fn row(&self, index: usize) -> Option<(Pixels, Pixels)> {
         Some((*self.tops.get(index)?, *self.heights.get(index)?))
     }
 
     /// The index in the deck of the row holding the tile at `display`.
-    pub(super) fn row_of(&self, display: usize) -> Option<usize> {
+    pub(crate) fn row_of(&self, display: usize) -> Option<usize> {
         let after = self
             .spans
             .partition_point(|(first, _, _)| *first <= display);
@@ -288,7 +305,7 @@ impl Layout {
 
     /// Whether any of the row holding the tile at `display` shows in a view `view` tall that has
     /// scrolled `depth` into the deck. A tile taller than the view is in view while it shows.
-    pub(super) fn shows(&self, display: usize, depth: Pixels, view: Pixels) -> bool {
+    pub(crate) fn shows(&self, display: usize, depth: Pixels, view: Pixels) -> bool {
         self.row_of(display)
             .and_then(|index| self.row(index))
             .is_some_and(|(top, height)| top < depth + view && top + height > depth)
@@ -298,7 +315,7 @@ impl Layout {
     /// of the first row of tiles wholly in a view `view` tall scrolled `depth` into the deck, or,
     /// when none fits, of the row that shows the most of itself. With no row in view, the first
     /// tile of the grid.
-    pub(super) fn entry(&self, depth: Pixels, view: Pixels) -> Option<usize> {
+    pub(crate) fn entry(&self, depth: Pixels, view: Pixels) -> Option<usize> {
         let bottom = depth + view;
         // the rows of tiles from the first whose foot is below the top of the view
         let start = self.spans.partition_point(|(_, _, index)| {
@@ -328,7 +345,7 @@ impl Layout {
 
 /// How many rows of tiles a page key walks: those `view` shows whole, tiles `tile` tall with
 /// `gap` between rows, and at least one.
-pub(super) fn page_rows(view: Pixels, tile: Pixels, gap: Pixels) -> usize {
+pub(crate) fn page_rows(view: Pixels, tile: Pixels, gap: Pixels) -> usize {
     let stride = tile + gap;
     match stride > Pixels::ZERO {
         // the last row whole in view needs no gap after it
@@ -342,7 +359,7 @@ pub(super) fn page_rows(view: Pixels, tile: Pixels, gap: Pixels) -> usize {
 /// headings between groups. Left and Right go through the tiles in reading order, so they run on
 /// from the end of one row to the start of the next. At either end of the grid the keyboard stays
 /// where it is. A `from` the grid does not hold, or a grid without tiles, answers `None`.
-pub(super) fn walk(rows: &[DeckRow], from: usize, walk: Walk) -> Option<usize> {
+pub(crate) fn walk(rows: &[DeckRow], from: usize, walk: Walk) -> Option<usize> {
     let lines: Vec<&[(usize, usize)]> = rows
         .iter()
         .filter_map(|row| match row {
@@ -383,7 +400,7 @@ pub(super) fn walk(rows: &[DeckRow], from: usize, walk: Walk) -> Option<usize> {
 /// `item` still finds it, and otherwise the tile nearest the place `was` it stood, which is the
 /// one that moved up into it or, past the end, the last. `item` tells what the tile at a place
 /// stands for. A grid left without tiles answers `None`.
-pub(super) fn settle<K: PartialEq>(
+pub(crate) fn settle<K: PartialEq>(
     rows: &[DeckRow],
     key: &K,
     was: usize,
@@ -404,7 +421,7 @@ pub(super) fn settle<K: PartialEq>(
 }
 
 /// The places of the tiles of `rows` in reading order, skipping headings.
-fn tiles(rows: &[DeckRow]) -> impl Iterator<Item = usize> + '_ {
+pub(crate) fn tiles(rows: &[DeckRow]) -> impl Iterator<Item = usize> + '_ {
     rows.iter()
         .flat_map(|row| match row {
             DeckRow::Cards(cards) => cards.as_slice(),

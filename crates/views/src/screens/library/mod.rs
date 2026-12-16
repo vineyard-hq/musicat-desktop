@@ -1,6 +1,5 @@
 mod albums;
 mod artists;
-mod grid_walk;
 mod playlists;
 
 use std::cell::{Cell, RefCell};
@@ -38,6 +37,7 @@ use ui::{
 
 use crate::shared::album_grid::{AlbumTiles, CardGrid, TileLook};
 use crate::shared::blend::{self, Joined};
+use crate::shared::grid_walk::{self, DeckRow, Press, Reach, Walk};
 use crate::shared::hero::{HeroMetaStrip, HeroPlayButton, PageHero};
 use crate::shared::page::Page;
 use crate::shared::pins::Pinned as _;
@@ -50,7 +50,6 @@ use crate::shared::tracks::{
 use crate::shared::{cards, local, text, trouble};
 use albums::{AlbumField, AlbumSource};
 use artists::{ArtistField, ArtistSource};
-use grid_walk::{Press, Reach, Walk};
 use playlists::{Awaited, PlaylistField, PlaylistSource};
 
 impl From<LibraryTab> for Section {
@@ -84,12 +83,6 @@ enum LibraryMenu {
     /// The hero of the songs page while it lists only the liked songs.
     Liked,
     Track(Box<Track>),
-}
-
-#[derive(Clone)]
-enum DeckRow {
-    Heading(usize),
-    Cards(Vec<(usize, usize)>),
 }
 
 /// A playlist pressed while it was still arriving from an import, opened once the library

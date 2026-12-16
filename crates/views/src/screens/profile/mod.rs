@@ -339,6 +339,7 @@ impl ProfileView {
             .gap(ACTION_GAP)
             .child(
                 Button::new("profile-edit")
+                    .reachable()
                     .secondary()
                     .icon("icons/pencil.svg")
                     .label(t!("profile-edit"))
@@ -346,6 +347,7 @@ impl ProfileView {
             )
             .child(
                 Button::new("profile-customize")
+                    .reachable()
                     .ghost()
                     .icon("icons/sliders-horizontal.svg")
                     .label(t!("profile-customize"))
@@ -407,6 +409,7 @@ impl ProfileView {
             )
             .child(
                 Button::new("profile-customize-done")
+                    .reachable()
                     .primary()
                     .small()
                     .icon("icons/check.svg")
