@@ -92,9 +92,9 @@ pub struct ToastStack {
     slots: Vec<Slot>,
     measured: Rc<RefCell<HashMap<usize, Pixels>>>,
     hovered: bool,
-    /// Whether keyboard focus is on a button of a toast still shown, which stops the clocks as
-    /// the pointer over the stack does.
-    focused: bool,
+    /// The toasts whose clocks the stack last stopped: the ones in sight while the pointer is
+    /// over the stack or swiping, and any with keyboard focus on one of its buttons.
+    held: Vec<usize>,
     swipe: Option<Swipe>,
 }
 
@@ -240,7 +240,7 @@ impl ToastStack {
             slots: Vec::new(),
             measured: Rc::new(RefCell::new(HashMap::new())),
             hovered: false,
-            focused: false,
+            held: Vec::new(),
             swipe: None,
         }
     }
@@ -272,28 +272,27 @@ impl ToastStack {
             return;
         }
         self.hovered = hovered;
-        self.hold(cx);
+        cx.notify();
     }
 
-    /// Follows keyboard focus onto and off the buttons of the toasts still shown, read every
-    /// frame since moving focus redraws the window.
-    fn follow_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let focused = self
+    /// Stops the clocks of the toasts the listener holds and runs every other one, read every
+    /// frame once the slots are arranged, since moving focus redraws the window. While the
+    /// pointer is over the stack or swiping, the toasts in sight are held, and those waiting out
+    /// of sight keep running so they never pile up; a toast with keyboard focus on one of its
+    /// buttons is held on its own.
+    fn hold(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let expanded = self.expanded();
+        let held: Vec<usize> = self
             .slots
             .iter()
-            .any(|slot| !slot.leaving && slot.focus.holds(window));
-        if self.focused != focused {
-            self.focused = focused;
-            self.hold(cx);
+            .filter(|slot| !slot.leaving)
+            .filter(|slot| (expanded && slot.index < VISIBLE) || slot.focus.holds(window))
+            .map(|slot| slot.toast.id)
+            .collect();
+        if self.held != held {
+            self.toasts.update(cx, |toasts, cx| toasts.hold(&held, cx));
+            self.held = held;
         }
-    }
-
-    /// Stops the clocks while the stack is spread out or keyboard focus is on one of its
-    /// buttons, and starts them again once neither is so.
-    fn hold(&mut self, cx: &mut Context<Self>) {
-        let held = self.expanded() || self.focused;
-        self.toasts.update(cx, |toasts, cx| toasts.pause(held, cx));
-        cx.notify();
     }
 
     fn grab(&mut self, id: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -306,7 +305,7 @@ impl ToastStack {
             offset: Point::default(),
             trail: vec![(now, Point::default())],
         });
-        self.hold(cx);
+        cx.notify();
     }
 
     /// Follows the pointer. Right is the way out, so a drag right moves the toast one to one while
@@ -372,7 +371,7 @@ impl ToastStack {
         if flung {
             Toasts::discard(swipe.id, cx);
         }
-        self.hold(cx);
+        cx.notify();
     }
 
     /// Brings the slots in line with the toasts that are up: new ones get a slot, and the
@@ -713,16 +712,12 @@ impl Render for ToastStack {
         let theme = *cx.theme();
         self.sync(cx);
         if self.slots.is_empty() {
-            if self.hovered || self.focused || self.swipe.is_some() {
-                self.hovered = false;
-                self.focused = false;
-                self.swipe = None;
-                self.hold(cx);
-            }
+            self.hovered = false;
+            self.swipe = None;
+            self.held.clear();
             self.stand = None;
             return div();
         }
-        self.follow_focus(window, cx);
         let footing = self.footing(cx);
         let viewport = window.viewport_size().width;
         let (left, width) = footing.span.unwrap_or((Pixels::ZERO, viewport));
@@ -752,6 +747,7 @@ impl Render for ToastStack {
             px(stand.width.now()),
         );
         let height = self.arrange(cx);
+        self.hold(window, cx);
         // every spring asks for the next frame while it moves; a toast waiting to be measured or
         // to be dropped once it has faded asks here, since under reduced motion nothing moves,
         // and so does a stand just put in place, which the next frame settles
