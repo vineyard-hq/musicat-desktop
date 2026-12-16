@@ -299,9 +299,14 @@ impl Spotify {
             Some(Ok((head, mut rows, cut))) => {
                 refine(&mut rows, &embedded);
                 let stopped = cut.then_some(Shortfall::SourceLimit);
-                // a loop that ended on the list's own end read all of it, so without a stated
-                // length the rows are it
-                let total = head.total.or_else(|| match stopped {
+                // a loop that ended on the list's own end read all of it, so without a length the
+                // query or the public page states the rows are it
+                let stated = page
+                    .as_ref()
+                    .ok()
+                    .and_then(|page| parse::page(page, &uri(source)).ok())
+                    .and_then(|listing| listing.total);
+                let total = head.total.or(stated).or_else(|| match stopped {
                     Some(_) => None,
                     None => u32::try_from(rows.len()).ok(),
                 });
@@ -772,6 +777,19 @@ mod tests {
             .unwrap();
         assert!(partial(&read), "{:?}", read.completeness);
         assert_eq!(read.expected, Some(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_stating_no_count_is_held_to_the_count_the_page_states() {
+        let spotify = reading_page(3, Some(page_counting(Some(5))), |_| {
+            query_counting(None, true, None)
+        });
+        let read = spotify
+            .retrieve(&playlist(), &AtomicBool::new(false))
+            .await
+            .unwrap();
+        assert!(partial(&read), "{:?}", read.completeness);
+        assert_eq!(read.expected, Some(5));
     }
 
     #[tokio::test(start_paused = true)]

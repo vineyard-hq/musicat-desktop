@@ -194,7 +194,9 @@ fn elsewhere(host: &str) -> Option<SourceKind> {
             Some(SourceKind::Spotify)
         }
         "music.apple.com" | "itunes.apple.com" | "apple.co" => Some(SourceKind::AppleMusic),
-        "deezer.com" | "link.deezer.com" | "deezer.page.link" => Some(SourceKind::Deezer),
+        "deezer.com" | "link.deezer.com" | "deezer.page.link" | "dzr.page.link" => {
+            Some(SourceKind::Deezer)
+        }
         "tidal.com" | "listen.tidal.com" | "tidal.link" => Some(SourceKind::Tidal),
         _ => None,
     }

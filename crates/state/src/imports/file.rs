@@ -7,6 +7,7 @@
 //! their repeats, and the completion toast counts the songs added out of every row the file
 //! has, unreadable ones and ones on the computer included, less the repeats.
 
+use std::io::Read as _;
 use std::path::Path;
 
 use logic::import::csv::{self, CsvError, Format};
@@ -84,9 +85,15 @@ pub(super) fn read(path: &Path) -> Result<Chosen, Problem> {
     if size > MOST_BYTES {
         return Err(Problem::FileTooLarge);
     }
-    let bytes = std::fs::read(path)
+    // a file still growing after the look at its size is read no further than the limit
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MOST_BYTES + 1).read_to_end(&mut bytes))
         .inspect_err(|error| log::warn!("imports: cannot read a chosen file: {error}"))
         .map_err(|_| Problem::FileUnreadable)?;
+    if bytes.len() as u64 > MOST_BYTES {
+        return Err(Problem::FileTooLarge);
+    }
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

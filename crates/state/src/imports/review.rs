@@ -127,6 +127,9 @@ pub(super) struct Review {
     repeats: usize,
     /// The import the section was read from, so an undone skip of another one stays out of it.
     job: Option<Arc<str>>,
+    /// Whether Try again can reopen the import the section was read from, which it cannot for
+    /// one the listener stopped.
+    retryable: bool,
     load_task: Option<Task<()>>,
     /// Whether the last read of the section failed, so the listener coming back to the page
     /// reads it again rather than finding it empty.
@@ -288,6 +291,7 @@ impl Imports {
         // playlist's write and the database's
         self.review.playlist = Some(playlist.clone());
         self.review.job = None;
+        self.review.retryable = false;
         self.review.failed = false;
         self.review.entries.clear();
         self.review.nameless = 0;
@@ -496,20 +500,21 @@ impl Imports {
             return;
         }
         let (database, id) = (self.database.clone(), playlist.as_str().to_owned());
-        let read = self.io.spawn_blocking(move || {
-            // every entry counts as decided by an older matcher, so all of them go again
-            let reopened = store::reopen(&database, &scope, u32::MAX, &id)?;
-            Ok(store::jobs(&database, &scope)?
-                .into_iter()
-                .filter(|job| reopened.contains(&job.id))
-                .collect())
-        });
+        // a Stop on its way is let reach the disk first, so the reopening clears it
+        let saved = self.after_saves(cx);
+        let io = self.io.clone();
+        // every entry counts as decided by an older matcher, so all of them go again
+        let unkept = self.unkept_stops.clone();
+        let read = move || super::reopen_jobs(&database, &scope, u32::MAX, &id, &unkept);
         let scope = self.scope.clone();
         self.review.retry_task = Some(cx.spawn(async move |this, cx| {
-            let reopened = join(read).await;
+            saved.await.ok();
+            let reopened = join(io.spawn_blocking(read)).await;
             this.update(cx, |this, cx| {
                 this.review.retry_task = None;
                 this.taken_in(reopened, scope.as_deref(), cx);
+                // a Try again that could not reopen the import offers itself again
+                cx.notify();
             })
             .ok();
         }));
@@ -524,6 +529,12 @@ impl Imports {
         self.review.retry_task.is_none()
             && !self.review.writes.iter().any(|(held, _)| held == key)
             && !self.jobs.iter().any(|job| job.playlist == playlist)
+    }
+
+    /// Whether the section of the page's playlist offers Try again: the import it was read from
+    /// ended with songs left and was not stopped, since a stopped import is never reopened.
+    pub fn retryable(&self) -> bool {
+        self.review.retryable
     }
 
     /// Whether Try again is on its way for the page's playlist.
@@ -561,11 +572,26 @@ impl Imports {
             })
     }
 
-    /// Reads the section again once an import into `playlist` ended, when its page is open.
+    /// Reads the section again once an import into `playlist` ended, when its page is open by
+    /// the time every save asked for before is done, so the job's end is on disk and the section
+    /// never reads the import as still under way, also for a page opened while the end was
+    /// being saved. A save that failed leaves the import under way on disk and the section
+    /// empty, until the next sign-in or start reads the job back, settles it by its Stop kept on
+    /// disk and reads the section again.
     pub(super) fn review_again(&mut self, playlist: &str, cx: &mut Context<Self>) {
-        if self.review.playlist.as_ref() == Some(&ItemId::provider(playlist)) {
-            self.read_review(cx);
-        }
+        let playlist = ItemId::provider(playlist);
+        let before = self.keep_task.take();
+        self.keep_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(before) = before {
+                before.await;
+            }
+            this.update(cx, |this, cx| {
+                if this.review.playlist.as_ref() == Some(&playlist) {
+                    this.read_review(cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     fn read_review(&mut self, cx: &mut Context<Self>) {
@@ -576,8 +602,8 @@ impl Imports {
         let database = self.database.clone();
         let id = playlist.as_str().to_owned();
         let read = self.io.spawn_blocking(move || {
-            let Some((job, source)) = store::latest(&database, &scope, &id)? else {
-                return Ok((None, Vec::new(), 0, 0));
+            let Some((job, source, phase)) = store::latest(&database, &scope, &id)? else {
+                return Ok((None, false, Vec::new(), 0, 0));
             };
             let entries = store::entries(&database, &job)?;
             let job: Arc<str> = job.into();
@@ -604,7 +630,7 @@ impl Imports {
                     busy: false,
                 })
                 .collect::<Vec<_>>();
-            Ok((Some(job), rows, nameless, repeats))
+            Ok((Some(job), phase.reopens(), rows, nameless, repeats))
         });
         self.review.load_task = Some(cx.spawn(async move |this, cx| {
             let read = join(read).await;
@@ -614,9 +640,10 @@ impl Imports {
                     return;
                 }
                 match read {
-                    Ok((job, mut entries, nameless, repeats)) => {
+                    Ok((job, retryable, mut entries, nameless, repeats)) => {
                         this.review.failed = false;
                         this.review.job = job;
+                        this.review.retryable = retryable;
                         this.review.nameless = nameless;
                         this.review.repeats = repeats;
                         // a search the listener ran, and a choice on its way, stay with
@@ -1209,6 +1236,7 @@ mod tests {
             part: 1,
             playlist: "playlist".to_owned(),
             created: true,
+            create_sent: true,
             phase: Phase::NeedsAttention,
             failure: None,
             started_at: 1,

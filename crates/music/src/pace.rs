@@ -174,11 +174,27 @@ impl Pace {
             .acquire()
             .await
             .expect("a pace never closes its slots");
+        self.spaced().await;
+        Turn {
+            pace: self,
+            _slot: slot,
+        }
+    }
+
+    /// Waits for the spacing alone and books the start, for a request sent inside a turn already
+    /// held, such as a lookup one request of that turn needs: it takes no slot, which the turn
+    /// may hold already, but still starts no closer than the spacing to any other.
+    pub async fn space(&self) {
+        self.spaced().await;
+    }
+
+    /// Books a start and waits for it. A refusal heard while the start waited holds it back
+    /// too, not only later bookings, so it goes after the host's wait under the widened spacing.
+    async fn spaced(&self) {
         let (mut start, mut refusals) = {
             let mut spacing = self.spacing();
             (spacing.book(Instant::now()), spacing.refusals())
         };
-        // a refusal heard while this start waited holds it back too, not only later bookings
         loop {
             tokio::time::sleep_until(tokio::time::Instant::from_std(start)).await;
             let mut spacing = self.spacing();
@@ -186,10 +202,6 @@ impl Pace {
                 break;
             };
             (start, refusals) = (later, spacing.refusals());
-        }
-        Turn {
-            pace: self,
-            _slot: slot,
         }
     }
 
@@ -241,6 +253,61 @@ mod tests {
 
     fn ms(millis: u64) -> Duration {
         Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_request_inside_a_turn_is_spaced_without_a_slot_of_its_own() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let pace = Pace::new(Limits {
+                in_flight: 1,
+                per_second: 20.0,
+            });
+            // the turn books the first start, and each spacing one gap after the one before
+            let start = Instant::now();
+            let _turn = pace.turn().await;
+            // the only slot is held, so waiting for one would never end
+            tokio::time::timeout(Duration::from_secs(5), async {
+                pace.space().await;
+                pace.space().await;
+            })
+            .await
+            .expect("spacing alone never waits for a slot");
+            assert!(start.elapsed() >= ms(2 * 50 - 1));
+        });
+    }
+
+    /// A lookup inside a turn, such as SoundCloud's hydration probe, booked before another
+    /// request was refused, still waits out the hold the refusal asked for.
+    #[test]
+    fn a_request_spaced_inside_a_turn_waits_out_a_refusal_heard_meanwhile() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let pace = Arc::new(Pace::new(Limits {
+                in_flight: 1,
+                per_second: 20.0,
+            }));
+            let start = Instant::now();
+            pace.spacing().book(start);
+            let spaced = tokio::spawn({
+                let pace = pace.clone();
+                async move { pace.space().await }
+            });
+            // the lookup is booked one gap on, and waits, as another request is refused
+            tokio::time::sleep(ms(10)).await;
+            pace.spacing().throttled(Instant::now(), Some(ms(400)));
+            tokio::time::timeout(Duration::from_secs(5), spaced)
+                .await
+                .expect("spacing alone never waits for a slot")
+                .unwrap();
+            assert!(start.elapsed() >= ms(400));
+        });
     }
 
     #[test]
