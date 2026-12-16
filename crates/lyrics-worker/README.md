@@ -4,6 +4,15 @@ Desktop looks up and rechecks lyrics at `https://api.musicat.studio/lyrics`. The
 Musicat API validates the lookup and relays the response from this private worker.
 Keep the worker on an internal network. It has no user authentication.
 
+The API can send a proposed correction to the private `POST /studio/check` route.
+It takes a JSON pair containing the recording request and one single-hit reply.
+It checks the recording, timing and coverage with the player’s parser and returns
+a validation problem or a grade with the zero-based indices of lanes where Desktop
+will hide unreliable word timings. Count each main cue followed by its backing
+lanes in source order. The check has no access to case history or audio, asks
+no upstream service and writes nothing to the automatic cache. Never expose this
+route to a browser or a public proxy.
+
 ## Local trial
 
 Run `cargo run --locked -p lyrics-worker`. The default listener is
@@ -11,7 +20,7 @@ Run `cargo run --locked -p lyrics-worker`. The default listener is
 lyrics sources. `MUSICAT_LYRICS_BIND` changes the listener.
 
 Start the local Musicat API with `MUSICAT_LYRICS_URL=http://127.0.0.1:8789`.
-Set `MUSICAT_API_URL` for the development player or probe to the **API** base URL.
+Use a loopback harness to test a local API. Desktop disables online lyrics with a custom sign-in API.
 Keep response buffering off on the route so early replies reach the player.
 
 Each `POST /lyrics` carries recording metadata only. The [wire types](../music/src/lyrics_wire.rs)

@@ -77,9 +77,22 @@ Disabling lyrics stops lookups and hides the lyrics without removing downloads.
 
 Desktop prepares lyrics for the next playable song. On a cold lookup the player
 gives word timing up to 1.3 seconds, including time already spent looking ahead,
-before showing an available fallback. An excellent match appears immediately. Once lyrics
+before showing an available fallback. An excellent automatic match can appear immediately. Once lyrics
 appear, they stay in place for that play. Later results can improve the cached
 lyrics for the next play.
+
+For eligible public YouTube playback, Desktop checks a common list of corrections
+at `GET /lyrics/approved` while online. Only a listed song prompts a guest
+`POST /lyrics/approved` with the public song fingerprint. Desktop checks the complete
+encoded audio locally. Neither request sends audio, its fingerprint, personal timing
+or account information. These checks skip local files, uploads and remote playback.
+
+A matching correction keeps the original source and credits, even if another source
+offers finer timing. A correction learned after lyrics appear can take effect on a
+later play. For a known correction Desktop allows up to three seconds for the audio
+check. Every play needs a fresh reply. If that check fails, automatic selection
+continues. A different encoding, an incomplete download or a seek that fetched a separate
+range can prevent a match. Offline playback still uses the saved lyrics.
 
 The timing control moves synchronized lyrics earlier or later in 100 ms steps,
 up to ten seconds either way. A positive adjustment delays the lyrics. Desktop

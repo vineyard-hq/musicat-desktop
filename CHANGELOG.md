@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- See reviewed lyrics for the exact audio version on a later play.
 - Move lyrics earlier or later for one song and reset the timing whenever you like.
 - Report the wrong song, incorrect words or a timing problem from the lyrics panel.
 - Keep lyrics with downloaded songs for offline playback, even after clearing the cache.

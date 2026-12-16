@@ -210,7 +210,7 @@ fn issue_name<S: Serializer>(issue: &Issue, serializer: S) -> Result<S::Ok, S::E
     serializer.serialize_str(issue.wire())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -221,7 +221,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The 32 bytes of exactly 64 lowercase hex digits.
-fn unhex(text: &str) -> Option<[u8; 32]> {
+pub(super) fn unhex(text: &str) -> Option<[u8; 32]> {
     let digit = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
