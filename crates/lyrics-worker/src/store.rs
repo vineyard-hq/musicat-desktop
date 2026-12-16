@@ -273,6 +273,14 @@ fn digest(key: &Key, body: &[u8], fresh_for: Option<u32>) -> [u8; 32] {
 }
 
 #[cfg(test)]
+impl Store {
+    /// Holds the connection, as a long write would, until the guard is dropped.
+    pub(crate) async fn hold(&self) -> tokio::sync::OwnedMutexGuard<Connection> {
+        self.connection.clone().lock_owned().await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

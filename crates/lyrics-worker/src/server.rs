@@ -20,7 +20,7 @@ use futures::{Stream, StreamExt as _};
 pub use music::lyrics_wire::RESPONSE_LIMIT;
 use music::lyrics_wire::{Event, HANDLE, OPTIONAL_SOURCES, Request, Revision, valid_handle};
 
-use crate::cache::Cache;
+use crate::cache::{Cache, Unavailable};
 use crate::lookup::{Answer, Sources};
 use crate::slots::{Class, Slot, Slots};
 use crate::store::Store;
@@ -115,7 +115,9 @@ async fn lyrics(
 
 /// Serves the kept answer the request's single `Lyrics-Handle` names, without asking any
 /// source. Every reason there is none answers the same `404`, so the client posts the lookup
-/// again and learns nothing about why.
+/// again and learns nothing about why. A cache that cannot be read right now is a `404` for a
+/// listener, who looks the song up anyway, but a `503` for background maintenance, so it
+/// backs off instead of taking that as a reason to post a new lookup.
 async fn kept(State(worker): State<Worker>, headers: HeaderMap) -> Response {
     let (Some(class), Some(handle)) = (class_of(&headers), handle_of(&headers)) else {
         return bare(StatusCode::BAD_REQUEST);
@@ -123,9 +125,10 @@ async fn kept(State(worker): State<Worker>, headers: HeaderMap) -> Response {
     let Some(slot) = worker.admit(class) else {
         return bare(StatusCode::SERVICE_UNAVAILABLE);
     };
-    match worker.cache.revalidate(handle, slot).await {
-        Some((revision, slot)) => representation(revision, &headers, slot),
-        None => bare(StatusCode::NOT_FOUND),
+    match (worker.cache.revalidate(handle, slot).await, class) {
+        (Ok(Some((revision, slot))), _) => representation(revision, &headers, slot),
+        (Ok(None), _) | (Err(Unavailable), Class::Foreground) => bare(StatusCode::NOT_FOUND),
+        (Err(Unavailable), Class::Background) => bare(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
 
@@ -601,8 +604,50 @@ mod tests {
                 let response = get(&worker, handle, &["*"]).await;
                 assert_absent(&response);
                 assert!(body(response).await.is_empty());
+                let response = get_marked(&worker, handle, &["*"], &["1"]).await;
+                assert_absent(&response);
+                assert!(body(response).await.is_empty());
             }
             assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        /// A cache that is slow or failing may still hold the answer. Background maintenance
+        /// hears `503` and backs off rather than posting a lookup, while a listener still
+        /// hears the same `404` as for any other missing answer.
+        #[tokio::test]
+        async fn an_unreadable_cache_turns_background_away_but_not_a_listener() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("cache.sqlite");
+            let store = Store::open(&path).unwrap();
+            let (worker, handle, calls) = kept_answer(&store).await;
+            let looked_up = calls.load(Ordering::SeqCst);
+            let unreadable = async |worker: &Worker| {
+                let marked = get_marked(worker, &handle, &["*"], &["1"]).await;
+                assert_eq!(marked.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(marked.headers().get(ETAG).is_none());
+                assert_eq!(marked.headers()[header::CACHE_CONTROL], "no-store");
+                assert!(body(marked).await.is_empty());
+                let listener = get(worker, &handle, &["*"]).await;
+                assert_absent(&listener);
+                assert!(body(listener).await.is_empty());
+            };
+
+            // A long write holds the connection past the read limit.
+            let busy = store.hold().await;
+            unreadable(&worker).await;
+            drop(busy);
+            assert_eq!(
+                get_marked(&worker, &handle, &["*"], &["1"]).await.status(),
+                StatusCode::NOT_MODIFIED
+            );
+
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch("DROP TABLE answers")
+                .unwrap();
+            unreadable(&worker).await;
+            assert_eq!(worker.lookups.occupied(), 0);
+            assert_eq!(calls.load(Ordering::SeqCst), looked_up);
         }
 
         #[tokio::test]

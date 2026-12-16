@@ -171,7 +171,16 @@ impl Pace {
         self.resume = Some(now + SPACING + Duration::from_millis(fastrand::u64(0..10_000)));
     }
 
-    fn requested(&mut self, now: Instant, success: bool) {
+    fn requested(&mut self, now: Instant, answer: Option<&Background>) {
+        // A retired handle affects one recording. Other checks keep their usual spacing.
+        let success = matches!(
+            answer,
+            Some(
+                Background::Fresh(_)
+                    | Background::Gone
+                    | Background::Discovery { stale: false, .. }
+            )
+        );
         self.failures = match success {
             true => 0,
             false => (self.failures + 1).min(7),
@@ -331,7 +340,11 @@ impl Visit {
                 .ok()??;
             // Never send metadata until its retry clock is durable. While we waited,
             // the download, permissions or session may have changed.
-            committed.await.ok()?;
+            let deadline = cx.background_executor().timer(IDLE);
+            if !committed_in_time(committed, deadline).await {
+                // The write may commit later. Move on without authorizing a late upload.
+                return None;
+            }
         }
         let request = this
             .update(cx, |lyrics, cx| {
@@ -428,6 +441,17 @@ impl Lyrics {
 async fn wait_for<T>(request: tokio::task::JoinHandle<anyhow::Result<T>>) -> anyhow::Result<T> {
     let _abort = DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
     join(request).await
+}
+
+/// A blocked download queue must not stall unrelated checks or permit a late POST.
+async fn committed_in_time(
+    committed: tokio::sync::oneshot::Receiver<()>,
+    deadline: impl Future<Output = ()> + Unpin,
+) -> bool {
+    matches!(
+        futures::future::select(committed, deadline).await,
+        futures::future::Either::Left((Ok(()), _))
+    )
 }
 
 /// Walk one local row. Returning None stops the loop when the entity is gone.
@@ -530,13 +554,12 @@ async fn step(this: &WeakEntity<Lyrics>, cx: &mut AsyncApp) -> Option<Duration> 
     let Some(result) = visit.ask(request, &mut found, this, cx).await else {
         return Some(STEP);
     };
-    let success = matches!(
-        &result,
-        Ok(Background::Fresh(_) | Background::Discovery { stale: false, .. })
-    );
     this.update(cx, |lyrics, _| {
         lyrics.sync.active = None;
-        lyrics.sync.pace.requested(Instant::now(), success)
+        lyrics
+            .sync
+            .pace
+            .requested(Instant::now(), result.as_ref().ok())
     })
     .ok()?;
     let Ok(answer) = result else {
@@ -647,6 +670,23 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_or_failed_commit_never_authorizes_discovery() {
+        use futures::executor::block_on;
+        use std::future::{pending, ready};
+        use tokio::sync::oneshot;
+
+        let (send, receive) = oneshot::channel();
+        assert!(!block_on(committed_in_time(receive, ready(()))));
+        assert!(send.send(()).is_err());
+        let (send, receive) = oneshot::channel();
+        drop(send);
+        assert!(!block_on(committed_in_time(receive, pending())));
+        let (send, receive) = oneshot::channel();
+        send.send(()).unwrap();
+        assert!(block_on(committed_in_time(receive, pending())));
+    }
+
+    #[test]
     fn reconnects_and_cancellation_never_bypass_the_global_backoff() {
         let mut pace = Pace::default();
         let mut now = Instant::now();
@@ -656,12 +696,12 @@ mod tests {
         for seconds in [30, 60, 120, 240, 480, 900, 900] {
             now += pace.delay(now);
             pace.start(now);
-            pace.requested(now, false);
+            pace.requested(now, None);
             assert_eq!(pace.delay(now).as_secs(), seconds);
         }
         now += pace.delay(now);
         pace.start(now);
-        pace.requested(now, true);
+        pace.requested(now, Some(&Background::Gone));
         assert!((SPACING..SPACING + Duration::from_secs(10)).contains(&pace.delay(now)));
         assert_eq!(pace.failures, 0);
     }

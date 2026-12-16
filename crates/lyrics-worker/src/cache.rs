@@ -29,6 +29,11 @@ const RECENT_ATTEMPTS: usize = 256;
 /// Bound the CPU and memory kept after a cold stream is closed.
 const PUBLICATIONS: usize = 8;
 
+/// The cache could not be read in time or its check failed, so whether an answer is kept is
+/// unknown. Carries no reason, since a client must not learn one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unavailable;
+
 /// Concurrent readers share a lookup even when persistence is disabled.
 #[derive(Clone)]
 pub struct Cache {
@@ -65,21 +70,27 @@ impl Cache {
     }
 
     /// The current kept answer `handle` names, as a revision, if it is complete and still
-    /// fresh. Never asks a source. An unknown, forgotten or malformed handle, a missing, stale,
-    /// damaged or unreadable entry and a worker without a cache all give `None` alike.
+    /// fresh. Never asks a source. An unknown, forgotten or malformed handle, a missing, stale
+    /// or damaged entry and a worker without a cache all give `Ok(None)` alike. A cache read
+    /// that times out or fails, or validation that dies, gives `Unavailable`, since the answer
+    /// may well still be there.
     pub async fn revalidate(
         &self,
         handle: &str,
         slot: crate::slots::Slot,
-    ) -> Option<(Revision, crate::slots::Slot)> {
-        let store = self.store.as_ref()?;
-        let target = self.handles.resolve(handle)?;
-        let entry = tokio::time::timeout(READ_LIMIT, store.get(target.key))
-            .await
-            .ok()?
-            .ok()??;
+    ) -> Result<Option<(Revision, crate::slots::Slot)>, Unavailable> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        let Some(target) = self.handles.resolve(handle) else {
+            return Ok(None);
+        };
+        let read = tokio::time::timeout(READ_LIMIT, store.get(target.key)).await;
+        let Some(entry) = read.ok().and_then(Result::ok).ok_or(Unavailable)? else {
+            return Ok(None);
+        };
         if !fresh(&entry) {
-            return None;
+            return Ok(None);
         }
         let handle = handle.to_owned();
         // Dropping the HTTP handler cannot cancel blocking work. Hand its slot to the
@@ -89,7 +100,7 @@ impl Cache {
             Some((revision, slot))
         })
         .await
-        .ok()?
+        .map_err(|_| Unavailable)
     }
 
     pub fn stream(&self, query: LyricsQuery) -> impl Stream<Item = Bytes> + Send + 'static + use<> {
@@ -590,6 +601,7 @@ pub(crate) mod tests {
                 .unwrap();
             self.revalidate(handle, slot)
                 .await
+                .unwrap()
                 .map(|(revision, _)| revision)
         }
     }

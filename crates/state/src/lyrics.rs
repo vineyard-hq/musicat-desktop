@@ -384,7 +384,7 @@ impl Lyrics {
         let copying = self.sync.copying();
         let epoch = self.session.read(cx).streaming_epoch();
         // The download that owns a permanent copy now, before anything is read or asked.
-        let owner = self.owner(id, cx);
+        let owner = self.lookup_owner(id, track, cx);
 
         let scripts = scripts_of(self.settings.read(cx));
         let cached = match self.recent.iter().find(|(held, _)| held == id) {
@@ -1410,7 +1410,7 @@ impl Lyrics {
     fn fetch(&mut self, id: TrackId, track: Track, cx: &mut Context<Self>) -> Task<()> {
         self.preempt(cx);
         // The download that owns a permanent copy now, so no later write reaches a new one.
-        let owner = self.owner(&id, cx);
+        let owner = self.lookup_owner(&id, &track, cx);
         let key = self.key(&id, &track, cx);
         let remembered = self.recall(&id);
         let stored = remembered
@@ -1759,6 +1759,18 @@ impl Lyrics {
         self.schedule_save(cx);
     }
 
+    /// A foreground listing can enroll an older download even when the lookup
+    /// itself is offline or fails. Never infer a recording from the id alone.
+    fn lookup_owner(&self, id: &TrackId, track: &Track, cx: &mut App) -> Option<LyricsOwner> {
+        let owner = self.owner(id, cx)?;
+        if self.enabled && sole(&self.providers, self.track_key(id, cx).as_ref()).is_none() {
+            self.downloads.update(cx, |downloads, cx| {
+                downloads.learn_lyrics_track(&owner, track, cx)
+            });
+        }
+        Some(owner)
+    }
+
     /// What background upkeep may revalidate `id` with: never a local file or a station, nor
     /// a track only its sole source answers for, and only under the signed-in scope.
     fn target(&self, id: &TrackId, query: &LyricsQuery, cx: &App) -> Option<Target> {
@@ -1804,7 +1816,7 @@ impl Lyrics {
                 return None;
             }
             if let Some(previous) = previous {
-                match Sheets::offline(&previous, &recording, &known).map(Found::from) {
+                match Found::downloaded(&previous, &query, &known) {
                     Some(held) if !can_store(&query, &candidate, &held) => return None,
                     Some(held) => {
                         // A foreground answer can arrive after an interrupted background
@@ -1947,6 +1959,19 @@ impl From<sheets::Stored> for Found {
 }
 
 impl Found {
+    /// Apply the same recording check on reopen and before a queued write.
+    /// An older copy may hold a playback fallback even under the right validator.
+    fn downloaded(value: &str, query: &LyricsQuery, known: &[&'static str]) -> Option<Self> {
+        let recording = Request::from(query);
+        let stored = Sheets::offline(value, &recording, known)?;
+        let mut download = Self {
+            recording: Some(recording.fingerprint()),
+            ..Self::from(stored)
+        };
+        download.restrict(query);
+        Some(download)
+    }
+
     /// This answer on its way to the cache under `key`, with its clocks and revision.
     fn unsaved(&self, key: String) -> Unsaved {
         Sheets::unsaved(
@@ -1986,6 +2011,25 @@ impl Found {
     /// unproven coverage, clocks and ranking before comparing or saving copies.
     fn restrict(&mut self, query: &LyricsQuery) {
         if !self.needs_match(query) {
+            // Even a revision for the exact request can contain a studio playback
+            // fallback for a live track. Only its confirmed hits belong on a download.
+            let loose: Vec<_> = self
+                .hits
+                .extract_if(.., |hit| {
+                    music::lyrics_wire::source(hit.source).is_some()
+                        && !lyrics::same_performance(query, hit)
+                })
+                .collect();
+            if !loose.is_empty() {
+                self.shown = None;
+                merge(query, &mut self.fallback, loose);
+                if !usable_online(query, &self.hits) {
+                    // Retain the request evidence after dropping the validator so
+                    // the queued write still recognizes this attempt's cooldown.
+                    self.recording = Some(Request::from(query).fingerprint());
+                    self.revision = None;
+                }
+            }
             return;
         }
         let (hits, uncertain) = std::mem::take(&mut self.hits)
@@ -2057,13 +2101,21 @@ impl Found {
         let protected = gathered.revision.is_some()
             || ((self.revision.is_some() || gathered.stale || !answered.contains(&ONLINE))
                 && usable_online(query, &self.hits));
-        let merge_source = |hit: &LyricsHit| {
-            answered.contains(&hit.source)
-                && (!protected || music::lyrics_wire::source(hit.source).is_none())
-        };
-        self.hits.retain(|hit| !merge_source(hit));
+        // A source may include a plausible studio sheet for a live request. It can
+        // still play, but must not displace that source's verified take on disk.
+        let (loose, confirmed): (Vec<_>, Vec<_>) = hits
+            .iter()
+            .filter(|hit| answered.contains(&hit.source))
+            .cloned()
+            .partition(|hit| {
+                music::lyrics_wire::source(hit.source).is_some()
+                    && !lyrics::same_performance(query, hit)
+            });
+        merge(query, &mut self.fallback, loose);
+        let keep = |hit: &LyricsHit| !protected || music::lyrics_wire::source(hit.source).is_none();
         self.hits
-            .extend(hits.iter().filter(|hit| merge_source(hit)).cloned());
+            .retain(|hit| !keep(hit) || !confirmed.iter().any(|new| new.source == hit.source));
+        self.hits.extend(confirmed.into_iter().filter(keep));
         if !protected && !gathered.stale && answered.contains(&ONLINE) {
             self.retire_fallback(query);
         }
@@ -2315,13 +2367,7 @@ fn read_answer(
     };
     match owner.read() {
         Ok(value) => {
-            let recording = Request::from(query);
-            let durable = value
-                .and_then(|value| Sheets::offline(&value, &recording, known))
-                .map(|stored| Found {
-                    recording: Some(recording.fingerprint()),
-                    ..Found::from(stored)
-                });
+            let durable = value.and_then(|value| Found::downloaded(&value, query, known));
             let (found, durable) = reading.select(query, durable, cached);
             Answer {
                 found,
@@ -2491,7 +2537,12 @@ fn weigh(
     held: &[LyricsHit],
     published: Revision,
 ) -> Adoption {
-    if prior.is_some_and(|prior| prior.same_content(&published)) && usable_online(query, held) {
+    if prior.is_some_and(|prior| prior.same_content(&published))
+        && usable_online(query, held)
+        && held.iter().all(|hit| {
+            music::lyrics_wire::source(hit.source).is_none() || lyrics::same_performance(query, hit)
+        })
+    {
         return Adoption::Same(published);
     }
     let Some(mut unit) = published.hits() else {
@@ -2499,7 +2550,7 @@ fn weigh(
         return Adoption::Reject;
     };
     unit.retain(|hit| {
-        music::lyrics_wire::source(hit.source).is_some() && lyrics::matched(query, hit)
+        music::lyrics_wire::source(hit.source).is_some() && lyrics::same_performance(query, hit)
     });
     let fresh = Selection::of(query, unit.clone());
     if fresh == Selection::Missing {
@@ -3973,6 +4024,52 @@ mod tests {
             title: "title (Live)".into(),
             ..timed_query()
         };
+        // A fresh lookup can itself include an unlabelled fallback, even with
+        // the exact request fingerprint. Keep it for playback alone.
+        let mut exact = Found::default();
+        let delivery = logic::lyrics::Gathered {
+            answered: vec![ONLINE, held.hits[0].source],
+            ..Default::default()
+        };
+        assert!(exact.collect(&live, &held.hits, delivery, true));
+        assert!(exact.hits.is_empty() && exact.fallback == held.hits);
+        let mut old = held.clone();
+        old.revision = Some(publication(&live, HANDLE, &held.hits));
+        assert_eq!(
+            weigh(
+                &live,
+                old.revision.as_ref(),
+                &old.hits,
+                old.revision.clone().unwrap()
+            ),
+            Adoption::Missing
+        );
+        // A cache entry has no in-memory recording key. Both the maintenance
+        // read and the queued write restrict it before discovery can start.
+        sheets.save(vec![old.unsaved("old".into())]);
+        let row = Found::from(sheets.get("old", &old.answered, None).unwrap());
+        assert!(row.recording.is_none() && row.revision.is_some());
+        let mut attempt = choose(&live, None, Some(row)).0.unwrap();
+        assert!(attempt.revision.is_none() && attempt.hits.is_empty());
+        attempt.backfill.attempted = NOW + 1;
+        attempt.restrict(&live);
+        assert_eq!(attempt.backfill.attempted, NOW + 1);
+        assert_eq!(attempt.checked, old.checked);
+        assert_eq!(attempt.answered, old.answered);
+
+        let encoded = old
+            .unsaved(String::new())
+            .offline(Request::from(&live))
+            .unwrap();
+        let old = Found::downloaded(&encoded, &live, &enabled()).unwrap();
+        assert!(old.hits.is_empty() && old.fallback == held.hits && old.revision.is_none());
+        assert!(matches!(
+            super::sync::request_for(&old, &live, true),
+            Some(music::lyrics_wire::BackgroundRequest::Backfill)
+        ));
+        let mut verified = kept(lined(), NOW);
+        verified.hits[0].title.clone_from(&live.title);
+        assert!(super::can_store(&live, &verified, &old));
         let mut stale = held.clone();
         stale.record_delivery(&[ONLINE], Some(&timed_query()), NOW);
         let mut legacy = held.clone();

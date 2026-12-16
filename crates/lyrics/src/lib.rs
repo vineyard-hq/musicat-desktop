@@ -243,6 +243,12 @@ pub fn matched(query: &LyricsQuery, hit: &LyricsHit) -> bool {
     )
 }
 
+/// Require the performance labels in both directions when saving a source's answer
+/// for this request. The same recording may include an extra guest credit.
+pub fn same_performance(query: &LyricsQuery, hit: &LyricsHit) -> bool {
+    matched(query, hit) && recording::same_performance(query, &hit.title, hit.album.as_deref())
+}
+
 /// [`matches`] with the album a source lists the song on, read as [`matched`] reads a hit's, so
 /// a song on a live or session record never takes a place a source keeps for its candidates.
 pub fn released(
@@ -990,11 +996,58 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_studio_sheets_survive_release_labels_and_guest_credits() {
+        for label in [
+            "Single Version",
+            "Original Version",
+            "Explicit Version",
+            "LP Version",
+            "Official Audio",
+            "Clean",
+            "Bonus Track",
+            "From 'Soundtrack'",
+            "with Guest",
+            "feat Guest",
+            "featuring Guest",
+        ] {
+            let title = format!("Jaded ({label})");
+            let hit = measured(&title, 263);
+            assert!(excellent(&query(), &hit), "{label}");
+            assert!(same_performance(&query(), &hit), "{label}");
+            let listing = LyricsQuery { title, ..query() };
+            assert!(
+                same_performance(&listing, &measured("Jaded", 263)),
+                "{label}"
+            );
+        }
+        for label in [
+            "Live",
+            "Session",
+            "Remix",
+            "Acoustic",
+            "KTV版伴奏",
+            "with Orchestra",
+            "Tribute version originally performed by Artist",
+        ] {
+            let title = format!("Jaded ({label})");
+            assert!(
+                !same_performance(&query(), &measured(&title, 263)),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
     fn a_live_track_accepts_a_live_sheet_and_keeps_an_unlabelled_one_as_a_fallback() {
         let mut live = query();
         live.title = "Jaded (Official Live Video)".to_owned();
 
         assert!(excellent(&live, &measured("Jaded (Live)", 263)));
+        assert!(same_performance(&live, &measured("Jaded (Live)", 263)));
+        assert!(!same_performance(
+            &live,
+            &measured("Jaded (Live in Paris)", 263)
+        ));
         let unlabelled = measured("Jaded", 263);
         assert!(eligible(&live, &unlabelled));
         assert!(!excellent(&live, &unlabelled));

@@ -326,6 +326,24 @@ impl Entry {
         }
     }
 
+    /// Takes the details of `track` asked for again, as `persist` writes them, so a corrected
+    /// title survives completion. An unlisted copy keeps no library fields.
+    fn refresh(&mut self, track: &Track, keep_meta: bool) {
+        self.listed |= keep_meta;
+        self.track = Some(kept_track(track, self.listed));
+    }
+
+    /// A listed song needs a playable library entry. Unlisted songs only
+    /// need the small set of fields used for a later lyrics lookup.
+    fn learn_listing(&mut self, track: &Track) -> Option<Track> {
+        if self.track.is_some() || (self.listed && !downloadable(track)) {
+            return None;
+        }
+        let kept = kept_track(track, self.listed);
+        self.track = Some(kept.clone());
+        Some(kept)
+    }
+
     /// A playlist may have enlisted the track while the stored list was unavailable.
     fn merge_restored(&mut self, single: bool, done: bool, track: Option<Track>) {
         self.done |= done;
@@ -700,6 +718,40 @@ impl Downloads {
                 entry.done && Arc::ptr_eq(&entry.membership.0.0, &owner.live.0)
             })
             && stamp_of(&self.store.database, &owner.provider) == owner.stamp
+    }
+
+    /// Older standalone downloads have no listing. Learn it once from a lookup
+    /// of the same song, without consulting listening history or the network.
+    pub(crate) fn learn_lyrics_track(
+        &mut self,
+        owner: &LyricsOwner,
+        track: &Track,
+        cx: &mut Context<Self>,
+    ) {
+        if track.provider_id() != Some(owner.id.as_str())
+            || track.name.trim().is_empty()
+            || !self.lyrics_current(owner)
+        {
+            return;
+        }
+        let Some(entry) = self.tracks.get_mut(&owner.id) else {
+            return;
+        };
+        let Some(kept) = entry.learn_listing(track) else {
+            return;
+        };
+        let listed = entry.listed;
+        self.complete_one(&owner.id);
+        if listed {
+            cx.notify();
+        }
+        let owner = owner.clone();
+        self.write_for(owner.provider.clone(), move |store| {
+            if owner.live.get() {
+                store.learn_track(&owner.provider, &owner.id, &kept)?;
+            }
+            Ok(())
+        });
     }
 
     /// Keeps the lyrics `encode` makes with the download `owner` names, while it is still
@@ -1710,11 +1762,7 @@ impl Downloads {
                     entry.membership = Membership::default();
                 }
                 entry.single |= single;
-                // Only a listed copy is refreshed, as before every download kept metadata.
-                if keep_meta || entry.track.is_none() {
-                    entry.track = Some(kept_track(track, keep_meta));
-                }
-                entry.listed |= keep_meta;
+                entry.refresh(track, keep_meta);
                 if !entry.done && (self.failed.remove(&id) || resumed) {
                     self.queue.push_back(id);
                 }
@@ -2859,18 +2907,23 @@ impl LyricsOwner {
     /// thread and never inside a downloads list edit. Fails when the list stays busy or
     /// unreadable for a while.
     pub(crate) fn read(&self) -> Result<Option<String>> {
+        self.read_within(LYRICS_WAIT)
+    }
+
+    fn read_within(&self, wait: Duration) -> Result<Option<String>> {
         if !self.live.get() {
             return Ok(None);
         }
         let (edit, read) = read_edit(self.provider.clone(), self.id.clone(), self.live.clone());
         let store = &self.reader.store;
-        if store.enqueue_write(self.provider.clone(), self.stamp, edit) && store.drain_once() {
+        // Drain on the runtime like every other write, so lock contention cannot outlast the wait.
+        if store.enqueue_write(self.provider.clone(), self.stamp, edit) {
             let store = store.clone();
             drop(self.reader.io.spawn(async move {
                 retry_storage(move || !store.drain_once()).await;
             }));
         }
-        match read.recv_timeout(LYRICS_WAIT) {
+        match read.recv_timeout(wait) {
             Ok(read) => Ok(read?.filter(|_| self.live.get())),
             // A purge moved the stamp on and the read was dropped with the rest.
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
@@ -3883,6 +3936,16 @@ impl Store {
              SET done = 1, track = COALESCE(?3, track)
              WHERE provider = ?1 AND track_id = ?2",
             params![provider, id, track],
+        )?;
+        Ok(())
+    }
+
+    /// Fill only a missing listing. A concurrent correction or removal wins.
+    fn learn_track(&self, provider: &str, id: &str, track: &Track) -> Result<()> {
+        self.open()?.execute(
+            "UPDATE downloads SET track = ?3
+             WHERE provider = ?1 AND track_id = ?2 AND done = 1 AND track IS NULL",
+            params![provider, id, serde_json::to_string(track)?],
         )?;
         Ok(())
     }
@@ -5886,6 +5949,90 @@ mod tests {
         assert_eq!(lyrics_of(&reopened, "owner", "t1").as_deref(), Some("copy"));
         let restored = reopened.restore("owner").unwrap();
         assert!(restored.tracks[0].done);
+    }
+
+    #[test]
+    fn an_old_single_can_learn_its_listing_without_being_downloaded_again() {
+        let (_dir, _db, store) = test_store();
+        completed(&store, "owner", "t1");
+        completed(&store, "other", "t1");
+        store.enlist("owner", &[("t2".into(), true, None)]).unwrap();
+        let track = super::kept_track(&sample_track("t1", "Song"), false);
+        store.learn_track("owner", "t1", &track).unwrap();
+        store
+            .learn_track("owner", "t1", &sample_track("t1", "Old"))
+            .unwrap();
+        store
+            .learn_track("owner", "t2", &sample_track("t2", "Pending"))
+            .unwrap();
+        store
+            .learn_track("owner", "t3", &sample_track("t3", "Removed"))
+            .unwrap();
+        let rows = store.restore("owner").unwrap().tracks;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].track, Some(track));
+        assert!(rows[1].track.is_none());
+        assert!(store.restore("other").unwrap().tracks[0].track.is_none());
+    }
+
+    #[test]
+    fn a_read_gives_up_on_a_busy_list_and_drains_later() {
+        let (_dir, _db, store) = test_store();
+        let io = Io::new().unwrap();
+        completed(&store, "owner", "t1");
+        store.save_lyrics("owner", "t1", "copy").unwrap();
+        let membership = Membership::default();
+        let owner = owner_of(&store, "owner", "t1", &membership, &io);
+        let busy = download_io();
+        let started = Instant::now();
+        assert!(
+            owner.read_within(Duration::from_millis(20)).is_err(),
+            "a held list times out"
+        );
+        assert!(started.elapsed() < LYRICS_WAIT * 4);
+        drop(busy);
+        assert_eq!(owner.read().unwrap().as_deref(), Some("copy"));
+    }
+
+    #[test]
+    fn re_enlisting_an_unlisted_download_keeps_the_corrected_details() {
+        let mut entry = Entry {
+            single: true,
+            unpinned: false,
+            done: false,
+            added_at: 1,
+            order: 0,
+            track: Some(super::kept_track(&sample_track("t1", "Old"), false)),
+            listed: false,
+            membership: Membership::default(),
+        };
+        let mut corrected = sample_track("t1", "New");
+        corrected.cover = Some("https://example.invalid/cover".into());
+        entry.refresh(&corrected, false);
+        let kept = entry.track.clone().unwrap();
+        assert_eq!(kept.name, "New");
+        assert!(
+            kept.cover.is_none(),
+            "an unlisted copy keeps no library fields"
+        );
+        // A listed copy stays listed and keeps every field.
+        entry.listed = true;
+        entry.refresh(&corrected, false);
+        assert_eq!(entry.track, Some(corrected.clone()));
+
+        // An older Musicat single with no saved details must learn a full,
+        // playable library listing, never an incomplete preview or stripped copy.
+        entry.track = None;
+        entry.done = true;
+        let mut preview = corrected.clone();
+        preview.playable = false;
+        assert!(entry.learn_listing(&preview).is_none());
+        assert_eq!(entry.learn_listing(&corrected), Some(corrected.clone()));
+        assert!(entry.learn_listing(&sample_track("t1", "Old")).is_none());
+        assert_eq!(entry.track, Some(corrected.clone()));
+        entry.track = None;
+        entry.listed = false;
+        assert_eq!(entry.learn_listing(&corrected), Some(kept));
     }
 
     #[test]

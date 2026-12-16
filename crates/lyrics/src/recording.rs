@@ -117,6 +117,54 @@ fn asked(query: &LyricsQuery) -> Vec<Named> {
     named(&query.title, query.album.as_deref())
 }
 
+/// A source answering this exact request may decorate the title with credits
+/// or release information. Retain unfamiliar labels, including backing tracks
+/// and tributes, which the version vocabulary may not recognize.
+pub(crate) fn same_performance(query: &LyricsQuery, title: &str, album: Option<&str>) -> bool {
+    fn labels(title: &str, album: Option<&str>) -> impl Iterator<Item = String> + use<> {
+        take_labels(title, album).into_iter().filter(|label| {
+            // “With” can introduce an arrangement as well as a guest credit.
+            if let Some(detail) = label.strip_prefix("with ") {
+                return version::named_by(detail)
+                    .iter()
+                    .any(|kind| !kind.keeps_recording());
+            }
+            let release = label
+                .strip_suffix(" version")
+                .or_else(|| label.strip_suffix(" ver"));
+            // Confirmed already compared recognized versions and venues in
+            // canonical form, so “Club Mix” can agree with “Club Remix”.
+            version::named_by(label).is_empty()
+                && !release.is_some_and(release_version)
+                && !matches!(label.as_str(), "bonus track" | "official audio")
+                && !matches!(
+                    label.split_whitespace().next(),
+                    Some("feat" | "featuring" | "ft" | "prod" | "from")
+                )
+        })
+    }
+    confirmed(query, title, album)
+        && labels(&query.title, query.album.as_deref()).eq(labels(title, album))
+}
+
+/// These version labels describe a release of the same recording.
+fn release_version(name: &str) -> bool {
+    matches!(
+        name,
+        "original"
+            | "single"
+            | "explicit"
+            | "studio"
+            | "album"
+            | "mono"
+            | "stereo"
+            | "lp"
+            | "main"
+            | "standard"
+            | "dirty"
+    )
+}
+
 /// Two live performances or remixes can be almost exactly the same length. Keep
 /// unfamiliar qualifiers too, since a catalogue may label a tribute or backing
 /// track only there, even when it credits the original artist.
@@ -312,20 +360,7 @@ fn distinctions(title: &str, album: Option<&str>, versions: &[Named]) -> Vec<Det
             .strip_suffix(" version")
             .or_else(|| key.strip_suffix(" ver"))
         {
-            if !matches!(
-                name,
-                "original"
-                    | "single"
-                    | "explicit"
-                    | "studio"
-                    | "album"
-                    | "mono"
-                    | "stereo"
-                    | "lp"
-                    | "main"
-                    | "standard"
-                    | "dirty"
-            ) {
+            if !release_version(name) {
                 labels.push(Detail::Variant(name.to_owned()));
             }
         } else if key.starts_with("recorded at ") || key.starts_with("recorded in ") {

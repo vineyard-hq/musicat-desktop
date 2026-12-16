@@ -39,7 +39,8 @@ impl LyricsProvider for MusicatLyrics {
     /// Only the retired uploads are private. The browser account's public catalog
     /// shares their slug prefix, but is a separate provider.
     fn sole(&self, track: &TrackKey) -> bool {
-        !track.is_musicat_catalog() && music::credentials::kind(track.provider) == SLUG
+        music::credentials::kind(track.provider) == SLUG
+            && !(track.is_musicat_catalog() && crate::api::video_id(&track.id))
     }
 
     async fn search(&self, _query: &LyricsQuery) -> Result<Vec<LyricsHit>> {

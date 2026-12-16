@@ -99,7 +99,8 @@ impl Found {
             .into_iter()
             .flat_map(|(_, hits)| hits)
             .filter(|hit| {
-                music::lyrics_wire::source(hit.source).is_some() && lyrics::matched(query, hit)
+                music::lyrics_wire::source(hit.source).is_some()
+                    && lyrics::same_performance(query, hit)
             })
             .collect();
         if revision
@@ -520,6 +521,46 @@ mod tests {
         assert_eq!(found.revision, Some(revision));
         assert_eq!(found.checked, NOW);
         assert!(SOURCES.iter().all(|source| found.answered.contains(source)));
+    }
+
+    #[test]
+    fn a_studio_fallback_cannot_become_the_live_download() {
+        let live = LyricsQuery {
+            title: "title (Live)".into(),
+            ..query()
+        };
+        let studio = layered(Duration::ZERO);
+        assert!(lyrics::matched(&live, &studio));
+        let answers = replies(std::slice::from_ref(&studio));
+        let published = publication(&live, HANDLE, std::slice::from_ref(&studio));
+        for response in [
+            Background::Fresh(published),
+            Background::Discovery {
+                stale: true,
+                revision: None,
+                replies: answers.clone(),
+            },
+            Background::Discovery {
+                stale: false,
+                revision: None,
+                replies: answers[..1].to_vec(),
+            },
+            Background::Discovery {
+                stale: false,
+                revision: None,
+                replies: answers,
+            },
+        ] {
+            let mut held = Found::default();
+            held.refresh(&live, response, NOW);
+            assert!(held.hits.is_empty());
+        }
+        let mut labelled = studio;
+        labelled.title.clone_from(&live.title);
+        let published = publication(&live, HANDLE, std::slice::from_ref(&labelled));
+        let mut held = Found::default();
+        assert!(held.refresh(&live, Background::Fresh(published), NOW));
+        assert_eq!(held.hits, [labelled]);
     }
 
     #[test]

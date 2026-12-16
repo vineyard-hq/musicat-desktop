@@ -68,7 +68,9 @@ Downloaded songs keep a separate copy in `state.sqlite`, including the native
 timing, voices, sources and credits. Clearing or evicting the disposable cache
 leaves these copies available offline. A completed download can also use the
 usual metadata lookup in the background to fill a missing copy or recover an
-expired handle. Desktop skips local files, stations and private uploads. Removing
+expired handle. If an older standalone download lacks song details, Desktop learns
+them from playback or Copy Lyrics before it can check that download in the
+background. Desktop skips local files, stations and private uploads. Removing
 the last download of a song or clearing downloads removes its permanent copy.
 Disabling lyrics stops lookups and hides the lyrics without removing downloads.
 
