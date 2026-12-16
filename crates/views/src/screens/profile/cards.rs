@@ -250,7 +250,7 @@ impl ProfileView {
         let key = occurrence_keys(std::slice::from_ref(&track)).remove(0);
         let row = track_row("profile-now", key, 0, &track, open, cx)
             .when(playing, |row| row.glyph(PLAYING));
-        rows([row.into_any_element()], cx)
+        rows(CardKind::NowPlaying, [row.into_any_element()], cx)
     }
 
     /// The most played songs in `range`, counted from the plays this computer kept, each with
@@ -282,7 +282,7 @@ impl ProfileView {
                 ranked(index, row, cx)
             })
             .collect();
-        rows(listed, cx)
+        rows(CardKind::TopTracks, listed, cx)
     }
 
     /// The most played artists in `range`, counted from the plays this computer kept, as the
@@ -314,7 +314,7 @@ impl ProfileView {
                 .into_any_element()
             })
             .collect();
-        tile_row(listed, cx)
+        tile_row(CardKind::TopArtists, listed, cx)
     }
 
     /// The last plays, newest first, a song played twice listed at each play.
@@ -332,7 +332,7 @@ impl ProfileView {
                 track_row("profile-recent", key, index, track, open, cx).into_any_element()
             })
             .collect();
-        rows(listed, cx)
+        rows(CardKind::Recent, listed, cx)
     }
 
     /// The playlists the listener pinned, or their first ones until they choose, or the library's
@@ -374,6 +374,30 @@ impl ProfileView {
         };
         if self.choosing {
             let full = picked.len() >= PINNED;
+            let count = playlists.len();
+            let choices = playlists.into_iter().enumerate().map(|(index, playlist)| {
+                let on = picked.contains(&playlist.id);
+                let id = playlist.id.clone();
+                let base = picked.clone();
+                Checkbox::new(
+                    SharedString::from(format!("profile-choose-box-{}", playlist.id.text())),
+                    on,
+                )
+                .label(playlist.name)
+                .disabled(!on && full)
+                .set_index(index)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut next = base.clone();
+                    match next.iter().position(|held| *held == id) {
+                        Some(at) => {
+                            next.remove(at);
+                        }
+                        None => next.push(id.clone()),
+                    }
+                    this.keep(cx, |kept| kept.pinned = Some(next));
+                }))
+            });
+            let choices: Vec<Checkbox> = choices.collect();
             return div()
                 .flex()
                 .flex_col()
@@ -385,40 +409,15 @@ impl ProfileView {
                         .text_color(theme.muted_foreground)
                         .text_size(theme.text(Text::Small)),
                 )
-                .children(playlists.into_iter().enumerate().map(|(index, playlist)| {
-                    let on = picked.contains(&playlist.id);
-                    let id = playlist.id.clone();
-                    let base = picked.clone();
+                .child(
                     div()
-                        .id(SharedString::from(format!(
-                            "profile-choose-{}",
-                            playlist.id.text()
-                        )))
-                        .set_index(index)
-                        .child(
-                            Checkbox::new(
-                                SharedString::from(format!(
-                                    "profile-choose-box-{}",
-                                    playlist.id.text()
-                                )),
-                                on,
-                            )
-                            .label(playlist.name)
-                            .disabled(!on && full)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    let mut next = base.clone();
-                                    match next.iter().position(|held| *held == id) {
-                                        Some(at) => {
-                                            next.remove(at);
-                                        }
-                                        None => next.push(id.clone()),
-                                    }
-                                    this.keep(cx, |kept| kept.pinned = Some(next));
-                                },
-                            )),
-                        )
-                }))
+                        .id("profile-choose-list")
+                        .list(t!("profile-choose-playlists", max = PINNED), Some(count))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(choices),
+                )
                 .child(
                     div().flex().child(
                         Button::new("profile-choose-done")
@@ -466,7 +465,7 @@ impl ProfileView {
                     .into_any_element()
             })
             .collect();
-        tile_row(listed, cx)
+        tile_row(CardKind::PinnedPlaylists, listed, cx)
     }
 
     /// The first albums the listener saved, as the covers albums are everywhere else.
@@ -506,7 +505,7 @@ impl ProfileView {
                     .into_any_element()
             })
             .collect();
-        tile_row(listed, cx)
+        tile_row(CardKind::SavedAlbums, listed, cx)
     }
 }
 
@@ -578,9 +577,13 @@ fn tile_gap(cx: &App) -> Pixels {
     cx.theme().metrics.pad * 1.5
 }
 
-/// Tiles side by side, wrapping where a card is too narrow for them all.
-fn tile_row(tiles: Vec<AnyElement>, cx: &App) -> AnyElement {
+/// Tiles side by side, wrapping where a card is too narrow for them all, as the list the card of
+/// `kind` names.
+fn tile_row(kind: CardKind, tiles: Vec<AnyElement>, cx: &App) -> AnyElement {
+    let count = tiles.len();
     div()
+        .id(SharedString::from(format!("{}-list", card_key(kind))))
+        .list(i18n::lookup(title_key(kind), None), Some(count))
         .flex()
         .flex_wrap()
         .gap(tile_gap(cx))
@@ -589,10 +592,15 @@ fn tile_row(tiles: Vec<AnyElement>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// Rows under a card's title. They reach past the card's inset by their own, so their covers
-/// line up with the title while their hover fills the card's width.
-fn rows(rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> AnyElement {
+/// Rows under a card's title, as the list the card of `kind` names. They reach past the card's
+/// inset by their own, so their covers line up with the title while their hover fills the
+/// card's width.
+fn rows(kind: CardKind, rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> AnyElement {
+    let rows: Vec<AnyElement> = rows.into_iter().collect();
+    let count = rows.len();
     div()
+        .id(SharedString::from(format!("{}-list", card_key(kind))))
+        .list(i18n::lookup(title_key(kind), None), Some(count))
         .flex()
         .flex_col()
         .mx(-cx.theme().metrics.pad)

@@ -5,7 +5,7 @@ use gpui::prelude::*;
 use gpui::{App, Div, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use music::ItemId;
-use state::{ImportProgress, Musicat};
+use state::{ImportProgress, ImportSaid, Musicat};
 use ui::{ActiveTheme as _, Announcement, ArrowRing, Button, Text};
 
 /// The quiet line an importing playlist carries, "Importing · 120 of 250 songs added", with Stop import.
@@ -48,10 +48,10 @@ impl ImportLine {
     }
 
     /// Lets screen readers read the line without announcing that the import is reading or
-    /// adding songs, for a stand-in the playlist's own line soon replaces and announces. Every
-    /// line drawn is announced as it appears, so a stand-in that announced the ordinary start as
-    /// well would say it twice. A stand-in still announces an import that waits, is paused or
-    /// is stopping, since that may go on before the playlist's own line is drawn.
+    /// adding songs, for a stand-in the playlist's own line soon replaces and announces. A
+    /// stand-in still announces an import that waits, is paused or is stopping, since that may go
+    /// on before the playlist's own line is drawn. Any line, quiet or not, announces a stage only
+    /// when no other line has said it, through `state::ImportSaid`.
     pub fn quiet(mut self) -> Self {
         self.quiet = true;
         self
@@ -101,7 +101,7 @@ impl Styled for ImportLine {
 }
 
 impl RenderOnce for ImportLine {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             base,
             playlist,
@@ -115,6 +115,21 @@ impl RenderOnce for ImportLine {
             return base.into_any_element();
         };
         let stage = Stage::of(progress, imports.read(cx).queued(&playlist));
+        let announced = stage.announced();
+        // A stand-in keeps quiet about an ordinary start, which the playlist's own line says.
+        // Any other line announces a stage only when no line has said it yet, so drawing the
+        // line anew, in the other library view or on the playlist's page, says nothing.
+        let quiet = match quiet && stage.running() {
+            true => true,
+            false => {
+                // which line this is, for as long as it stays drawn
+                let line = window
+                    .use_keyed_state("import-progress-line", cx, |_, _| ())
+                    .entity_id();
+                let said = ImportSaid::global(cx);
+                !said.update(cx, |said, _| said.speaks(&playlist, &announced, line))
+            }
+        };
         let theme = cx.theme();
         let text = stage.text(compact);
         // a row or a page holds one line, so ids of its own are unique among its siblings
@@ -134,12 +149,11 @@ impl RenderOnce for ImportLine {
             // a narrow row cuts the line short with an ellipsis rather than wrapping it
             // A screen reader announces the line as it appears and whenever where the import
             // stands changes. The counts are read out with it but not announced, so a song added
-            // says nothing. A line drawn anew, as the playlist's page opens, announces the stage
-            // it finds once more, which only a record of what was said could spare.
+            // says nothing, and a line drawn anew for a stage already said reads it quietly.
             .child(
-                Announcement::new("import-progress-said", stage.announced())
+                Announcement::new("import-progress-said", announced)
                     .when(stage.counts(), |said| said.detail(stage.text(false)))
-                    .when(quiet && stage.running(), Announcement::quiet)
+                    .when(quiet, Announcement::quiet)
                     .flex_1()
                     .min_w_0()
                     .truncate()

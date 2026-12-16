@@ -1,6 +1,6 @@
 //! Keeping the part of the review that holds the keyboard focus in view.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -8,11 +8,12 @@ use gpui::{App, Div, ElementId, FocusHandle, Window, canvas};
 
 use super::entry::Reveal;
 
-/// One part of the review that scrolls into view when the focus moves into it: whether it held
-/// the focus last frame, and whether it waits to be shown once it is laid out this frame.
+/// One part of the review that scrolls into view when the focus moves into it: which of its
+/// controls held the focus last frame, if any, and whether it waits to be shown once it is laid
+/// out this frame.
 #[derive(Clone)]
 struct Spot {
-    held: Rc<Cell<bool>>,
+    held: Rc<RefCell<Option<FocusHandle>>>,
     due: Rc<Cell<bool>>,
 }
 
@@ -55,7 +56,10 @@ impl KeepsInView for Div {
         cx: &mut App,
     ) -> Self {
         let holds = focus.contains_focused(window, cx);
-        watch(self.track_focus(focus), key, holds, reveal, window, cx)
+        // Tab from one control of the part to the next shows the part again, since the page may
+        // have moved it since the focus came in
+        let held = holds.then(|| window.focused(cx)).flatten();
+        watch(self.track_focus(focus), key, held, reveal, window, cx)
     }
 
     fn keeps_self_in_view(
@@ -66,16 +70,18 @@ impl KeepsInView for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let holds = focus.is_focused(window);
-        watch(self.track_focus(focus), key, holds, reveal, window, cx)
+        let held = focus.is_focused(window).then(|| focus.clone());
+        watch(self.track_focus(focus), key, held, reveal, window, cx)
     }
 }
 
-/// Asks `reveal` to show `tracked` on the first frame it is laid out after `holds` turned true.
+/// Asks `reveal` to show `tracked` on the first frame it is laid out after the focus came to
+/// `held`, a control inside it or the part itself, from anywhere else or from another control
+/// of the part.
 fn watch(
     tracked: Div,
     key: ElementId,
-    holds: bool,
+    held: Option<FocusHandle>,
     reveal: Option<&Reveal>,
     window: &mut Window,
     cx: &mut App,
@@ -85,15 +91,15 @@ fn watch(
     };
     let spot = window
         .use_keyed_state(key, cx, |_, _| Spot {
-            held: Rc::new(Cell::new(false)),
+            held: Rc::default(),
             due: Rc::new(Cell::new(false)),
         })
         .read(cx)
         .clone();
-    if holds && !spot.held.get() {
+    if arrives(spot.held.borrow().as_ref(), held.as_ref()) {
         spot.due.set(true);
     }
-    spot.held.set(holds);
+    spot.held.replace(held);
     let due = spot.due;
     tracked.relative().child(
         canvas(
@@ -108,4 +114,25 @@ fn watch(
         .absolute()
         .inset_0(),
     )
+}
+
+/// Whether the focus came to `now` from `was`, the control or part that held it last frame: from
+/// outside the part, or from another control of it.
+fn arrives<T: PartialEq>(was: Option<&T>, now: Option<&T>) -> bool {
+    now.is_some() && was != now
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arrives;
+
+    #[test]
+    fn tab_between_the_controls_of_a_part_shows_it_again() {
+        // into the part from elsewhere, and on from Accept to Find another
+        assert!(arrives(None, Some(&1)));
+        assert!(arrives(Some(&1), Some(&2)));
+        // the same control frame after frame, or the focus gone, asks nothing
+        assert!(!arrives(Some(&1), Some(&1)));
+        assert!(!arrives(Some(&1), None));
+    }
 }

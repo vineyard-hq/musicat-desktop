@@ -186,9 +186,9 @@ impl FolderView {
             .into_any_element()
     }
 
-    /// The folders and playlists directly inside, folders first, a grid row at a time. Only
-    /// the rows in view are built.
-    fn cards(&self, window: &Window, cx: &App) -> AnyElement {
+    /// The folders and playlists directly inside, folders first, a grid row at a time, as one
+    /// list named for the folder. Only the rows in view are built.
+    fn cards(&self, name: SharedString, window: &Window, cx: &App) -> AnyElement {
         let grid = CardGrid::layout(self.span(window, cx), window);
         let columns = grid.columns.max(1);
         let contents = self.contents.clone();
@@ -198,7 +198,7 @@ impl FolderView {
         let library = self.library.clone();
         let playback = self.playback.clone();
 
-        Deck::new("folder-deck")
+        let deck = Deck::new("folder-deck")
             .rows(std::iter::repeat_n(tile, rows))
             .gap(snapped(window.rem_size() * 1.5, window))
             .draw(move |row, _, cx| {
@@ -227,7 +227,13 @@ impl FolderView {
                     )
                 });
                 CardGrid::new(grid).children(cards).into_any_element()
-            })
+            });
+        div()
+            .id("folder-contents")
+            .list(name, Some(total))
+            .w_full()
+            .flex_none()
+            .child(deck)
             .into_any_element()
     }
 }
@@ -257,7 +263,10 @@ impl Render for FolderView {
                     .icon(PinKind::Folder.icon())
                     .into_any_element(),
             ],
-            Some(folder) => vec![self.header(folder, cx), self.cards(window, cx)],
+            Some(folder) => vec![
+                self.header(folder, cx),
+                self.cards(folder.name.clone().into(), window, cx),
+            ],
         };
 
         Page::new("folder-page", &self.scrollbar)

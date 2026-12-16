@@ -79,17 +79,18 @@ pub(crate) fn playlist_from_folder(cx: &mut App) {
     import_from(true, cx);
 }
 
-/// Asks for one file, or one folder when `folder` is set, and passes it to `then`. `title`
-/// titles the dialog, and `filters` are the kinds of file it lists, the first one shown at
-/// first; a folder dialog ignores them. A listener can still get past a filter, so `then`
-/// checks the file it is given. The two take separate dialogs, since Windows and the XDG
-/// portal pick only folders once folders are allowed at all.
+/// Asks for one file, or one folder when `folder` is set, and passes it to `then` once the
+/// dialog closes, or `None` when it was cancelled or could not open, so a caller can give the
+/// focus back either way. `title` titles the dialog, and `filters` are the kinds of file it
+/// lists, the first one shown at first; a folder dialog ignores them. A listener can still get
+/// past a filter, so `then` checks the file it is given. The two take separate dialogs, since
+/// Windows and the XDG portal pick only folders once folders are allowed at all.
 pub(crate) fn pick_path(
     folder: bool,
     title: Option<SharedString>,
     filters: Vec<PathPromptFilter>,
     subsystem: &'static str,
-    then: impl FnOnce(PathBuf, &mut App) + 'static,
+    then: impl FnOnce(Option<PathBuf>, &mut App) + 'static,
     cx: &mut App,
 ) {
     let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -110,9 +111,7 @@ pub(crate) fn pick_path(
             }
             _ => None,
         };
-        if let Some(path) = path {
-            cx.update(|cx| then(path, cx));
-        }
+        cx.update(|cx| then(path, cx));
     })
     .detach();
 }
@@ -187,7 +186,11 @@ fn import_from(folder: bool, cx: &mut App) {
         title,
         filters,
         "library",
-        move |path, cx| library.update(cx, |library, cx| library.import_playlist(path, cx)),
+        move |path, cx| {
+            if let Some(path) = path {
+                library.update(cx, |library, cx| library.import_playlist(path, cx));
+            }
+        },
         cx,
     );
 }

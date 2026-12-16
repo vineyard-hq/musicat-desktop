@@ -674,7 +674,12 @@ impl PlaylistEditor {
     /// the name under its label, a rule, and the link field with Choose file beside it, so Tab
     /// walks from one to the next and on to the dialog's buttons in `buttons`. Enter and Escape
     /// go on to the dialog around it.
-    fn name_form(&self, leading: Vec<FocusHandle>, buttons: Vec<FocusHandle>, cx: &App) -> Form {
+    fn name_form(
+        &self,
+        leading: Vec<FocusHandle>,
+        buttons: Vec<FocusHandle>,
+        cx: &mut Context<Self>,
+    ) -> Form {
         match self.links(cx) {
             true => Form::new("playlist-create-form")
                 .leading(leading)
@@ -691,10 +696,8 @@ impl PlaylistEditor {
 
     /// The link field of a blank streaming playlist, with Choose file at its end as tall as the
     /// field.
-    fn link_field(&self, cx: &App) -> Field {
+    fn link_field(&self, cx: &mut Context<Self>) -> Field {
         let offline = Network::lost(cx);
-        let imports = Musicat::global(cx).imports.clone();
-        let link = self.link.clone();
         let choose = Button::new("import-choose-file")
             .outline()
             .large()
@@ -704,21 +707,7 @@ impl PlaylistEditor {
             .label(t!("playlist-import-choose"))
             .disabled(offline)
             .flex_none()
-            .on_click(move |_, _, cx| {
-                let (link, imports) = (link.clone(), imports.clone());
-                crate::shared::local::pick_path(
-                    false,
-                    Some(t!("playlist-import-choose-prompt")),
-                    crate::shared::local::import_filters(),
-                    "imports",
-                    move |path, cx| {
-                        // the file takes the place of any link typed before it
-                        link.update(cx, |input, cx| input.set_text("", cx));
-                        imports.update(cx, |imports, cx| imports.choose_file(path, cx));
-                    },
-                    cx,
-                );
-            });
+            .on_click(cx.listener(|this, _, window, cx| this.choose_file(window, cx)));
         Field::new(&self.link, cx)
             .label(t!("playlist-import-label"))
             .end(choose)
@@ -818,14 +807,58 @@ impl PlaylistEditor {
         ))
     }
 
+    /// Asks for a playlist file to import in place of a link. Once the picker closes, whatever
+    /// it answered, the focus comes back to Choose file while the dialog is open, so a press
+    /// with the pointer, which leaves the focus where it was, ends the same as one from the
+    /// keyboard rather than on the page behind the dialog.
+    fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let imports = Musicat::global(cx).imports.clone();
+        let link = self.link.clone();
+        let (editor, at) = (cx.entity().downgrade(), window.window_handle());
+        crate::shared::local::pick_path(
+            false,
+            Some(t!("playlist-import-choose-prompt")),
+            crate::shared::local::import_filters(),
+            "imports",
+            move |path, cx| {
+                if let Some(path) = path {
+                    // the file takes the place of any link typed before it
+                    link.update(cx, |input, cx| input.set_text("", cx));
+                    imports.update(cx, |imports, cx| imports.choose_file(path, cx));
+                }
+                at.update(cx, |_, window, cx| {
+                    editor.update(cx, |this, cx| this.picked_file(window, cx))
+                })
+                .ok();
+            },
+            cx,
+        );
+    }
+
+    /// Gives the focus back once the file picker closed, while the dialog is still open.
+    fn picked_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_none() {
+            return;
+        }
+        let next = self.file_stop(cx);
+        window.focus(&next, cx);
+        cx.notify();
+    }
+
+    /// Where the focus goes when it comes back from a file: Choose file, or the link field while
+    /// Choose file is off for want of a network.
+    fn file_stop(&self, cx: &App) -> FocusHandle {
+        match FileStop::of(Network::lost(cx)) {
+            FileStop::Choose => self.buttons.choose.clone(),
+            FileStop::Link => self.link.read(cx).focus_handle(cx),
+        }
+    }
+
     /// Puts a chosen file away, which leaves the dialog making a blank playlist again. The
     /// button that did it goes with the file, so the focus moves first to Choose file, or to the
     /// link field while Choose file is off for want of a network.
     fn clear_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = match Network::lost(cx) {
-            true => self.link.read(cx).focus_handle(cx),
-            false => self.buttons.choose.clone(),
-        };
+        let next = self.file_stop(cx);
         window.focus(&next, cx);
         self.link.update(cx, |input, cx| input.set_text("", cx));
         Musicat::global(cx)
@@ -1448,6 +1481,24 @@ fn link_in_name(text: &str) -> bool {
 }
 
 /// How one edit of the name field came in, as the field reported it.
+/// The control the focus comes back to from a file chosen, cancelled or put away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileStop {
+    /// Choose file, which a file picked or put away leaves in place.
+    Choose,
+    /// The link field, while Choose file is off for want of a network and is no stop.
+    Link,
+}
+
+impl FileStop {
+    fn of(offline: bool) -> Self {
+        match offline {
+            true => Self::Link,
+            false => Self::Choose,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NameEdit {
     Typed,
@@ -1710,5 +1761,11 @@ mod tests {
         assert_eq!(pick(Err(())), None);
         let cover = PathBuf::from("/tmp/cover.png");
         assert_eq!(pick(Ok(Ok(Some(vec![cover.clone()])))), Some(cover));
+    }
+
+    #[test]
+    fn the_focus_comes_back_from_a_file_to_choose_file_or_the_link_while_offline() {
+        assert_eq!(FileStop::of(false), FileStop::Choose);
+        assert_eq!(FileStop::of(true), FileStop::Link);
     }
 }

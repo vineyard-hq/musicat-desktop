@@ -4,8 +4,7 @@ use std::rc::Rc;
 use gpui::accesskit::{Role, Toggled};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, Pixels, Render, ScrollHandle, SharedString,
-    Window, div,
+    AnyElement, App, Context, Entity, FontWeight, Render, ScrollHandle, SharedString, Window, div,
 };
 use i18n::t;
 use state::{
@@ -26,13 +25,6 @@ use crate::shared::trouble;
 
 /// How many rows of placeholder cards stand in for the feed while nothing has landed.
 const PENDING_ROWS: usize = 2;
-
-/// One row of the feed: a period's heading, or a row of that period's cards starting at a seat.
-#[derive(Clone, Copy)]
-enum Row {
-    Period(usize),
-    Cards { group: usize, start: usize },
-}
 
 /// The releases of the followed artists, newest first, under a heading for this week, last
 /// week and each month before, over a grid of its releases. Pills above the feed pick the kinds of release it shows.
@@ -227,8 +219,9 @@ impl ReleasesView {
             .into_any_element()
     }
 
-    /// The feed: each period's heading, then its releases a grid row at a time. Only the rows on
-    /// screen are built, so hundreds of followed artists scroll as lightly as one.
+    /// The feed: each period's heading, then its releases as one list, built a grid row at a
+    /// time. Only the rows on screen are built, so hundreds of followed artists scroll as
+    /// lightly as one.
     fn feed(
         &self,
         releases: Rc<Vec<NewRelease>>,
@@ -238,45 +231,29 @@ impl ReleasesView {
     ) -> AnyElement {
         let grid = CardGrid::layout(self.span(window, cx), window);
         let columns = grid.columns.max(1);
-        let card = grid.card;
-        let tile = Card::tile_height(card, window, cx);
+        let tile = Card::tile_height(grid.card, window, cx);
         let heading = snapped(window.rem_size() * 3., window);
         let gap = snapped(window.rem_size() * 1.5, window);
 
-        let mut rows = Vec::new();
-        for (index, group) in groups.iter().enumerate() {
-            rows.push(Row::Period(index));
-            rows.extend(
-                (0..group.releases.len())
-                    .step_by(columns)
-                    .map(|start| Row::Cards {
-                        group: index,
-                        start,
-                    }),
-            );
-        }
-        let heights: Vec<Pixels> = rows
-            .iter()
-            .map(|row| match row {
-                Row::Period(_) => heading,
-                Row::Cards { .. } => tile,
-            })
-            .collect();
-        let playback = self.playback.clone();
-
-        Deck::new("releases-deck")
-            .rows(heights)
+        div()
+            .flex()
+            .flex_col()
             .gap(gap)
-            .draw(move |index, _, cx| {
-                let Some(row) = rows.get(index).copied() else {
-                    return div().into_any_element();
-                };
-                match row {
-                    Row::Period(group) => period_heading(groups[group].period, cx),
-                    Row::Cards { group, start } => {
+            .children((0..groups.len()).flat_map(|group| {
+                let period = groups[group].period;
+                let total = groups[group].releases.len();
+                let (id, name) = period_name(period);
+                let releases = releases.clone();
+                let groups = groups.clone();
+                let playback = self.playback.clone();
+                // A deck of its own per period, so the period's list holds every row of it.
+                let deck = Deck::new(("releases-deck", group))
+                    .rows((0..total.div_ceil(columns)).map(|_| tile))
+                    .gap(gap)
+                    .draw(move |row, _, cx| {
                         let seats = &groups[group].releases;
-                        let total = seats.len();
-                        let end = (start + columns).min(total);
+                        let start = row * columns;
+                        let end = (start + columns).min(seats.len());
                         let cards = (start..end).filter_map(|seat| {
                             let release = releases.get(seats[seat])?;
                             let id = SharedString::from(format!(
@@ -285,16 +262,29 @@ impl ReleasesView {
                             ));
                             Some(
                                 cards::album_card(id, &release.album, &playback, cx)
-                                    .tile(card)
+                                    .tile(grid.card)
                                     .flat()
                                     .set_index(seat)
                                     .into_any_element(),
                             )
                         });
                         CardGrid::new(grid).children(cards).into_any_element()
-                    }
-                }
-            })
+                    });
+                [
+                    div()
+                        .h(heading)
+                        .flex_none()
+                        .child(period_heading(period, cx))
+                        .into_any_element(),
+                    div()
+                        .id(SharedString::from(format!("{id}-list")))
+                        .list(name, Some(total))
+                        .w_full()
+                        .flex_none()
+                        .child(deck)
+                        .into_any_element(),
+                ]
+            }))
             .into_any_element()
     }
 }
@@ -353,7 +343,21 @@ impl Render for ReleasesView {
 /// its year when that is not the current one.
 fn period_heading(period: ReleasePeriod, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let (id, label) = match period {
+    let (id, label) = period_name(period);
+    Label::new(label)
+        .heading(id, 2)
+        .size_full()
+        .flex()
+        .items_end()
+        .text_size(theme.text(Text::Title))
+        .font_weight(FontWeight::BOLD)
+        .into_any_element()
+}
+
+/// The element id of a period's heading and the words it shows, which also name the period's
+/// releases as a list.
+fn period_name(period: ReleasePeriod) -> (SharedString, SharedString) {
+    match period {
         ReleasePeriod::ThisWeek => ("releases-this-week".into(), t!("releases-this-week")),
         ReleasePeriod::LastWeek => ("releases-last-week".into(), t!("releases-last-week")),
         ReleasePeriod::Month { year, month } => {
@@ -369,15 +373,7 @@ fn period_heading(period: ReleasePeriod, cx: &App) -> AnyElement {
             };
             (id, label)
         }
-    };
-    Label::new(label)
-        .heading(id, 2)
-        .size_full()
-        .flex()
-        .items_end()
-        .text_size(theme.text(Text::Title))
-        .font_weight(FontWeight::BOLD)
-        .into_any_element()
+    }
 }
 
 /// The element id of a kind's filter pill.

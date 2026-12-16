@@ -172,6 +172,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Notifications with buttons, such as a finished playlist import's Review, now close by themselves, and those and any saying something went wrong stay long enough to read. A notification stays while you point at it or move to its buttons with Tab.
 - Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
 - Screen readers hear the names of playlists, albums and artists in the library's lists.
+- Screen readers say how many items a list, grid, rail or set of choices holds, across the sidebar, the queue, Home, artist, folder, profile, release and settings pages.
+- Screen readers no longer give table cells, column headers, buttons on tiles or a menu's search field a count meant for the list around them.
+- Screen readers name each song table after its playlist, album or section.
+- After Accept or Skip in an import review, the next song's buttons stay in view above the player bar, also when songs are added to the list above.
+- Screen readers no longer announce an import's progress again when you switch the library between Grid and List or open the playlist.
+- After you choose a playlist file with the mouse in New playlist, the keyboard stays in the dialog on Choose file.
 - Screen readers can read the message of a confirmation dialog.
 - Screen readers follow keyboard focus as soon as Musicat opens, without switching away and back.
 - Screen readers on Windows and macOS say when a button, checkbox, switch, menu item or option can't be used right now.

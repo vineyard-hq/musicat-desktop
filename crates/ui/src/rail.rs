@@ -1,3 +1,4 @@
+use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Pixels, ScrollEvent,
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use i18n::t;
 
+use crate::InSet as _;
 use crate::glide::Glide;
 use crate::motion::{Glowing as _, ease_out_cubic, paced};
 use crate::theme::ActiveTheme as _;
@@ -47,6 +49,17 @@ pub struct Rail {
     children: Vec<AnyElement>,
     arrows_at: Option<Pixels>,
     contained: bool,
+    set: Option<Set>,
+    /// What follows the items on the rail without being one of them, kept out of the set.
+    beside: Vec<AnyElement>,
+}
+
+/// What a rail tells screen readers about the items on it: the role of the set, its name and
+/// how many items it holds in all, when that is known.
+struct Set {
+    role: Role,
+    name: SharedString,
+    count: Option<usize>,
 }
 
 impl RailScroll {
@@ -117,7 +130,37 @@ impl Rail {
             children: Vec::new(),
             arrows_at: None,
             contained: false,
+            set: None,
+            beside: Vec::new(),
         }
+    }
+
+    /// Reads the rail as the list `name` of `count` items placed with `set_index`, or of an
+    /// unknown number when `None`. The arrows over its ends stay outside the list.
+    pub fn list(mut self, name: impl Into<SharedString>, count: Option<usize>) -> Self {
+        self.set = Some(Set {
+            role: Role::List,
+            name: name.into(),
+            count,
+        });
+        self
+    }
+
+    /// Reads the rail as the radio group `name` of `count` choices, the way `list` does.
+    pub fn choices(mut self, name: impl Into<SharedString>, count: Option<usize>) -> Self {
+        self.set = Some(Set {
+            role: Role::RadioGroup,
+            name: name.into(),
+            count,
+        });
+        self
+    }
+
+    /// Adds `child` after the items, scrolling with them but outside the list or radio group
+    /// they form, for a control such as a card that opens a folder rather than a choice.
+    pub fn beside(mut self, child: impl IntoElement) -> Self {
+        self.beside.push(child.into_any_element());
+        self
     }
 
     /// Keeps the items and arrows inside the column and fades only the ends with more to see.
@@ -155,6 +198,8 @@ impl RenderOnce for Rail {
             children,
             arrows_at,
             contained,
+            set,
+            beside,
         } = self;
 
         let rail = RailScroll::open((id.clone(), "rail"), window, cx);
@@ -197,8 +242,27 @@ impl RenderOnce for Rail {
                 }
                 false => row.mx(-FADE).px(FADE),
             })
+            .map(|row| {
+                let items = children
+                    .into_iter()
+                    .map(|child| div().flex_none().child(child));
+                match set {
+                    // The set is a node of its own, so what stands beside it reads no count.
+                    Some(set) => row.child(
+                        div()
+                            .id((id.clone(), "set"))
+                            .list(set.name, set.count)
+                            .role(set.role)
+                            .flex()
+                            .flex_none()
+                            .gap_3()
+                            .children(items),
+                    ),
+                    None => row.children(items),
+                }
+            })
             .children(
-                children
+                beside
                     .into_iter()
                     .map(|child| div().flex_none().child(child)),
             );

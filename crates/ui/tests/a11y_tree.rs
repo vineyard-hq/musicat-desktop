@@ -1172,8 +1172,8 @@ async fn grid_tile_under_the_keyboard_keeps_its_name_and_place(cx: &mut TestAppC
         "a grid tile does not read what is said after its title: {card}"
     );
     // AccessKit counts from 0 and reads the size off the grid around the tile, so the fourth
-    // tile carries 3 and no size of its own
-    assert_eq!(place, "position=Some(3) size=None");
+    // tile carries 3, and a size of 0 that only the play button and words inside it read
+    assert_eq!(place, "position=Some(3) size=Some(0)");
 }
 
 #[gpui::test]
@@ -1596,7 +1596,7 @@ async fn movable_row_keeps_its_role_name_and_place(cx: &mut TestAppContext) {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("place=Some(2) of=None")),
+            .any(|line| line.contains("place=Some(2) of=Some(0)")),
         "a row that can be dragged into a new order loses its place in the list: {lines:?}"
     );
 }
@@ -1874,7 +1874,8 @@ async fn announcement_over_a_card_stands_where_its_words_are(cx: &mut TestAppCon
 async fn a_list_carries_its_count_and_each_item_its_index_from_zero(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |_, _| {
         // AccessKit numbers an item from 0, and Windows and Linux add one and read the count off
-        // the nearest node above the item, so twelve tiles read 1 to 12 of 12 only this way
+        // the nearest node above the item, so twelve tiles read 1 to 12 of 12 only this way. An
+        // item's own size of 0 is what the nodes inside it read: no count.
         let list = div()
             .id("tiles")
             .role(Role::List)
@@ -1902,7 +1903,177 @@ async fn a_list_carries_its_count_and_each_item_its_index_from_zero(cx: &mut Tes
     let lines = rendered(&lines, "set");
     assert_eq!(
         lines,
-        ["list=Some(12) first=Some(0)/None last=Some(11)/None"],
+        ["list=Some(12) first=Some(0)/Some(0) last=Some(11)/Some(0)"],
         "a list and its items no longer place the items the way AccessKit counts them"
     );
+}
+
+/// A list of three songs, each holding a play button, with a heading laid among them and a
+/// second list whose total is not known.
+struct SongsWithHeading;
+
+impl Render for SongsWithHeading {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let song = |index: usize| {
+            div()
+                .id(("song", index))
+                .role(Role::ListItem)
+                .aria_label(format!("Song {index}"))
+                .set_index(index)
+                .child(Button::new(("play", index)).label("Play"))
+        };
+        div()
+            .size_full()
+            .child(
+                div()
+                    .id("songs")
+                    .list("Songs", Some(3))
+                    .child(
+                        div()
+                            .id("songs-heading-row")
+                            .role(Role::Row)
+                            .aria_label("Side A")
+                            .outside_set()
+                            .child(
+                                div()
+                                    .id("songs-heading")
+                                    .role(Role::Heading)
+                                    .aria_label("Side A heading"),
+                            ),
+                    )
+                    .children((0..3).map(song)),
+            )
+            .child(
+                div().id("more").list("More", None).child(
+                    div()
+                        .id("more-song")
+                        .role(Role::ListItem)
+                        .aria_label("More song")
+                        .set_index(4),
+                ),
+            )
+    }
+}
+
+/// The set size each named node would report on Windows and Linux: AccessKit's
+/// `size_of_set_from_container`, which starts at the node's parent, skips the generic containers
+/// its filter leaves out and takes the first size it meets. `None` and `Some(0)` both read as no
+/// count, 0 being what UI Automation reports for a node with none.
+fn reported_sizes(cx: &mut gpui::VisualTestContext) -> Vec<(String, Option<u64>, Option<u64>)> {
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a frame drawn with a screen reader connected sends its tree");
+    let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+    let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+    let mut parents = std::collections::HashMap::new();
+    for (key, node) in nodes {
+        for child in node["children"].as_array().into_iter().flatten() {
+            if let Some(child) = child.as_str() {
+                parents.insert(child.to_owned(), key.clone());
+            }
+        }
+    }
+    nodes
+        .iter()
+        .filter_map(|(key, node)| {
+            let label = node["aria"]["label"].as_str()?.to_owned();
+            let mut size = None;
+            let mut at = parents.get(key);
+            while let Some(parent) = at {
+                let above = &nodes[parent.as_str()]["aria"];
+                if above["role"] != "GenericContainer"
+                    && let Some(found) = above["size_of_set"].as_u64()
+                {
+                    size = Some(found);
+                    break;
+                }
+                at = parents.get(parent);
+            }
+            let place = node["aria"]["position_in_set"].as_u64();
+            Some((label, place, size.filter(|size| *size > 0)))
+        })
+        .collect()
+}
+
+#[gpui::test]
+async fn only_a_lists_items_announce_its_count(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_view, cx) = cx.add_window_view(|_, _| SongsWithHeading);
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let sizes = reported_sizes(cx);
+    let of = |label: &str| {
+        sizes
+            .iter()
+            .find(|(name, _, _)| name == label)
+            .map(|(_, place, size)| (*place, *size))
+            .unwrap_or_else(|| panic!("no node named {label}: {sizes:?}"))
+    };
+    // the songs read 1 to 3 of 3
+    assert_eq!(of("Song 0"), (Some(0), Some(3)));
+    assert_eq!(of("Song 2"), (Some(2), Some(3)));
+    // a button inside a song is not one of the songs
+    assert_eq!(of("Play"), (None, None), "{sizes:?}");
+    // nor is a heading among them, once something around it leaves the set
+    assert_eq!(of("Side A heading"), (None, None), "{sizes:?}");
+    // a list whose total is not known gives its items a place and no count
+    assert_eq!(of("More song"), (Some(4), None));
+    assert_eq!(of("Songs"), (None, None));
+}
+
+/// A rail of two themes to choose from, with a button after them that is not a theme.
+struct ThemeRail;
+
+impl Render for ThemeRail {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            ui::Rail::new("themes")
+                .choices("Theme", Some(2))
+                .children((0..2).map(|index| {
+                    div()
+                        .id(("theme", index))
+                        .role(Role::RadioButton)
+                        .aria_label(format!("Theme {index}"))
+                        .set_index(index)
+                }))
+                .beside(
+                    div()
+                        .id("open-folder")
+                        .role(Role::Button)
+                        .aria_label("Open folder"),
+                ),
+        )
+    }
+}
+
+#[gpui::test]
+async fn a_rail_of_choices_is_a_named_radio_group_counting_them(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_view, cx) = cx.add_window_view(|_, _| ThemeRail);
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a frame drawn with a screen reader connected sends its tree");
+    assert!(
+        json.contains("\"RadioGroup\""),
+        "the rail is no radio group: {json}"
+    );
+    let sizes = reported_sizes(cx);
+    let theme = sizes
+        .iter()
+        .find(|(name, _, _)| name == "Theme 1")
+        .unwrap_or_else(|| panic!("no second theme: {sizes:?}"));
+    assert_eq!((theme.1, theme.2), (Some(1), Some(2)), "{sizes:?}");
+    let open = sizes
+        .iter()
+        .find(|(name, _, _)| name == "Open folder")
+        .unwrap_or_else(|| panic!("no button beside the themes: {sizes:?}"));
+    assert_eq!((open.1, open.2), (None, None), "{sizes:?}");
 }

@@ -424,20 +424,27 @@ impl SidebarLeft {
             true => ui::Card::glance_size(window, cx),
             false => ui::snapped(cx.theme().metrics.list_row, window),
         };
+        // the pins and the library under them are one list, each entry placed across both
+        let deck = Deck::new("sidebar-pins-deck")
+            .rows((0..count).map(|_| row))
+            .gap(ROW_GAP)
+            .draw(cx.processor(move |this, index: usize, _, cx| {
+                let pin = match index < held {
+                    true => pinned.get(index),
+                    false => rest.get(index - held),
+                };
+                match pin {
+                    Some(pin) => this.pin_row(index, pin.clone(), held, cx),
+                    None => div().into_any_element(),
+                }
+            }));
         Some(
-            Deck::new("sidebar-pins-deck")
-                .rows((0..count).map(|_| row))
-                .gap(ROW_GAP)
-                .draw(cx.processor(move |this, index: usize, _, cx| {
-                    let pin = match index < held {
-                        true => pinned.get(index),
-                        false => rest.get(index - held),
-                    };
-                    match pin {
-                        Some(pin) => this.pin_row(index, pin.clone(), held, cx),
-                        None => div().into_any_element(),
-                    }
-                }))
+            div()
+                .id("sidebar-pins-list")
+                .list(i18n::lookup("nav-pinned", None), Some(count))
+                .w_full()
+                .flex_none()
+                .child(deck)
                 .into_any_element(),
         )
     }

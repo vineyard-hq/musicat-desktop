@@ -243,8 +243,12 @@ impl RenderOnce for Picks {
                 )
             })
             .when(!barren, |this| {
+                // skeletons are not picks, so a deck still loading declares no count
+                let count = (!empty).then_some(rows.len());
                 this.child(
                     div()
+                        .id(SharedString::from(format!("{id}-list")))
+                        .list(i18n::lookup(self.title, None), count)
                         .flex()
                         .gap_2()
                         .p_2()

@@ -228,7 +228,7 @@ impl Render for HistoryView {
             .pt(inset)
             .pb(inset)
             .child(Stage::new(self.header(cx), &self.scrollbar).accent())
-            .table(&self.table)
+            .table(&self.table, t!("nav-history"))
             .when_some(note, |this, note| this.child(note));
 
         div()

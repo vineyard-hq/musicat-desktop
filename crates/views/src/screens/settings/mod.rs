@@ -1617,22 +1617,27 @@ impl SettingsView {
             );
         }
         let row = snapped(theme.metrics.list_row, window);
+        let count = hits.len();
 
         // the cards pad their art in from their own edge, so the list reaches out by as much to
         // put the art in line with the column
         div().child(
-            div().mx(-theme.metrics.pad).child(
-                Deck::new("settings-results")
-                    .rows(hits.iter().map(|_| row))
-                    .draw(cx.processor(move |this: &mut Self, index: usize, _, cx| {
-                        match hits.get(index) {
-                            Some((page, slot)) => {
-                                this.result(index, *page, *slot, cx).into_any_element()
+            div()
+                .id("settings-results-list")
+                .list(t!("settings-search-results"), Some(count))
+                .mx(-theme.metrics.pad)
+                .child(
+                    Deck::new("settings-results")
+                        .rows(hits.iter().map(|_| row))
+                        .draw(cx.processor(move |this: &mut Self, index: usize, _, cx| {
+                            match hits.get(index) {
+                                Some((page, slot)) => {
+                                    this.result(index, *page, *slot, cx).into_any_element()
+                                }
+                                None => div().into_any_element(),
                             }
-                            None => div().into_any_element(),
-                        }
-                    })),
-            ),
+                        })),
+                ),
         )
     }
 

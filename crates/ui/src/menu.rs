@@ -297,6 +297,8 @@ impl SubmenuState {
 #[derive(Clone)]
 pub struct MenuSearch {
     input: Entity<Input>,
+    /// The Fluent key of the field's hint, which also names the search around it.
+    hint: &'static str,
     cursor: Rc<Cell<Option<usize>>>,
     asked: Rc<RefCell<String>>,
     restore: Rc<RefCell<Option<Option<FocusHandle>>>>,
@@ -306,6 +308,7 @@ impl MenuSearch {
     pub fn new(hint: &'static str, cx: &mut App) -> Self {
         Self {
             input: cx.new(|cx| Input::new(hint, cx).compact().tucked()),
+            hint,
             cursor: Rc::default(),
             asked: Rc::default(),
             restore: Rc::default(),
@@ -881,6 +884,7 @@ impl RenderOnce for Menu {
             beside,
         } = self;
         let header = header.map(|header| header(pressed.clone()));
+        let searched = search.as_ref().map(|search| search.hint);
 
         if let Some(search) = search.as_ref() {
             search.hold(window, cx);
@@ -1310,6 +1314,22 @@ impl RenderOnce for Menu {
                 .into_any_element(),
             None => content,
         };
+        // The items alone are the menu a screen reader counts. A header above them, such as a
+        // search field or a row of buttons, stands beside this node rather than inside it, so
+        // it reads none of the menu's count.
+        let body = div()
+            .id("menu-items")
+            .role(gpui::accesskit::Role::Menu)
+            // a menu of custom content alone has no items to count, and a size of 0 would
+            // reach whatever that content holds
+            .when(choices > 0, |this| this.set_size(choices))
+            .when_some(name, |this, name| this.aria_label(name))
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .when(scrolls, |this| this.flex_1().min_h_0())
+            .child(body);
         let body = match header {
             Some(header) => div()
                 .flex()
@@ -1323,10 +1343,21 @@ impl RenderOnce for Menu {
                     let panel = panel.clone();
                     move |bounds, _, _| panel.observe(bounds)
                 })
-                .child(div().w_full().child(header))
+                .child(
+                    div()
+                        .id("menu-header")
+                        .w_full()
+                        // A search field above the items stands in a search of its own, beside
+                        // the menu rather than in it.
+                        .when_some(searched, |this, hint| {
+                            this.role(gpui::accesskit::Role::Search)
+                                .aria_label(i18n::lookup(hint, None))
+                        })
+                        .child(header),
+                )
                 .child(body)
                 .into_any_element(),
-            None => body,
+            None => body.into_any_element(),
         };
         let shielded = should_defer && !nested;
         let chrome = snapped(theme.metrics.title_bar, window);
@@ -1396,11 +1427,6 @@ impl RenderOnce for Menu {
                 }
             })
             .id("menu-panel")
-            .role(gpui::accesskit::Role::Menu)
-            // a menu of custom content alone has no items to count, and a size of 0 would
-            // reach whatever the header holds
-            .when(choices > 0, |this| this.set_size(choices))
-            .when_some(name, |this, name| this.aria_label(name))
             .flex()
             .flex_col()
             // the menu sets its own type size and leading, since one opened from a large search

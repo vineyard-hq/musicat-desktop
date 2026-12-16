@@ -75,6 +75,12 @@ impl QueueSections {
         self.slots.is_empty()
     }
 
+    /// How many songs the sections hold, headings left out: the count a screen reader gives the
+    /// queue's rows, each placed by its song.
+    pub fn tracks(&self) -> usize {
+        self.past + usize::from(self.current) + self.upcoming
+    }
+
     pub fn current_index(&self) -> Option<usize> {
         self.current
             .then_some(self.past + usize::from(self.past > 0) + 1)
@@ -100,6 +106,15 @@ mod tests {
         (0..sections.len())
             .filter_map(|i| sections.slot(i))
             .collect()
+    }
+
+    #[test]
+    fn counts_the_songs_and_not_the_headings() {
+        let sections = Sections::new(2, true, [QueueKind::Context, QueueKind::Queued]);
+
+        assert_eq!(sections.tracks(), 5);
+        assert_eq!(sections.len(), 9);
+        assert_eq!(Sections::new(0, false, []).tracks(), 0);
     }
 
     #[test]

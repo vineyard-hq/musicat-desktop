@@ -1518,7 +1518,7 @@ impl SearchView {
                 .map(|this| gutter.pad(this))
                 .into_any_element();
         }
-        let plates = shelves::grid("genre", found, width, window, cx);
+        let plates = shelves::grid("genre", t!("search-browse"), found, width, window, cx);
 
         div()
             .flex()

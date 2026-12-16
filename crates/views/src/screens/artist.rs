@@ -744,8 +744,9 @@ impl ArtistView {
                 let card = grid.card;
                 let opened = cx.entity().downgrade();
                 let lead = self.release_lead.clone();
+                let count = shown.len();
 
-                Deck::new("artist-releases-deck")
+                let deck = Deck::new("artist-releases-deck")
                     .rows(std::iter::repeat_n(height, rows))
                     .gap(gap)
                     .on_measure(move |top, _, _| lead.set(Some(top)))
@@ -775,7 +776,13 @@ impl ArtistView {
                         });
 
                         CardGrid::new(grid).children(cards).into_any_element()
-                    })
+                    });
+                div()
+                    .id("artist-releases-list")
+                    .list(t!("artist-releases"), Some(count))
+                    .w_full()
+                    .flex_none()
+                    .child(deck)
                     .into_any_element()
             }
         };
@@ -906,6 +913,7 @@ impl ArtistView {
             .gap_2()
             .child(
                 table(&self.table)
+                    .name(t!("artist-popular"))
                     .rounded(theme.radius)
                     .border_1()
                     .border_color(theme.border),
@@ -1059,7 +1067,13 @@ impl ArtistView {
         Some(
             Modal::new("artist-favorites-dialog", t!("artist-favorite-songs"))
                 .w(cx.theme().metrics.cover * FAVORITES_WIDTH)
-                .child(rows)
+                .child(
+                    div()
+                        .id("artist-favorite-songs-list")
+                        .list(t!("artist-favorite-songs"), Some(count))
+                        .w_full()
+                        .child(rows),
+                )
                 .when(count == 0, |modal| {
                     modal.child(Label::new(t!("library-no-songs")).vacant())
                 })

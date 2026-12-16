@@ -1,5 +1,7 @@
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ElementId, Entity, Pixels, StyleRefinement, Window, div, px};
+use gpui::{
+    AnyElement, App, ElementId, Entity, Pixels, SharedString, StyleRefinement, Window, div, px,
+};
 
 use ui::ActiveTheme as _;
 use ui::{Listing, Scrollbar, Scroller, Table, TableSource, TableState, Viewport, scrolled};
@@ -99,9 +101,14 @@ impl Page {
     }
 
     /// Places the table that fills the page here among its children and keeps it in step with
-    /// the page. A page keeps one table, so a second call takes over from the first.
-    pub(crate) fn table<S: TableSource>(mut self, state: &Entity<TableState<S>>) -> Self {
-        let table = ui::table(state);
+    /// the page, named `name` for screen readers. A page keeps one table, so a second call
+    /// takes over from the first.
+    pub(crate) fn table<S: TableSource>(
+        mut self,
+        state: &Entity<TableState<S>>,
+        name: impl Into<SharedString>,
+    ) -> Self {
+        let table = ui::table(state).name(name);
         self.table = Some((self.parts.len(), state.boxed()));
         self.parts.push(Part::Table(Box::new(move |framed, cx| {
             bleed(table, framed, cx).into_any_element()

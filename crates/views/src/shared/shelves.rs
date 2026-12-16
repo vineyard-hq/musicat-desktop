@@ -207,6 +207,7 @@ impl Shelves {
                     .into_any_element()
             })
             .collect();
+        let title = i18n::translate(&section.title);
 
         div()
             .flex()
@@ -214,12 +215,16 @@ impl Shelves {
             .px(cx.theme().metrics.inset)
             .gap_3()
             .child(
-                PagedHead::new(self.id, i18n::translate(&section.title))
+                PagedHead::new(self.id, title.clone())
                     .place(place)
                     .more(section.more.as_ref().map(destination))
                     .h(head(window, cx)),
             )
-            .child(spread(cards, lanes))
+            .child(
+                spread(cards, lanes)
+                    .id(part(self.id, "list", Some(place)))
+                    .list(title, Some(total)),
+            )
             .into_any_element()
     }
 
@@ -247,6 +252,7 @@ impl Shelves {
                         .into_any_element()
                 }))
             });
+        let title = i18n::translate(&section.title);
 
         div()
             .flex()
@@ -254,12 +260,20 @@ impl Shelves {
             .px(cx.theme().metrics.inset)
             .gap_3()
             .child(
-                PagedHead::new(self.id, i18n::translate(&section.title))
+                PagedHead::new(self.id, title.clone())
                     .place(place)
                     .more(section.more.as_ref().map(destination))
                     .h(head(window, cx)),
             )
-            .child(div().flex().flex_col().gap(RAIL_GAP).children(rows))
+            .child(
+                div()
+                    .id(part(self.id, "list", Some(place)))
+                    .list(title, Some(section.items.len()))
+                    .flex()
+                    .flex_col()
+                    .gap(RAIL_GAP)
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -302,8 +316,11 @@ pub(crate) fn plate(
     cards::genre_card(id, genre).map(|card| dressed(card, tile, cx))
 }
 
+/// The genre plates as one list named `name`, a row of them at a time, only the rows in view
+/// built.
 pub(crate) fn grid(
     id: &'static str,
+    name: SharedString,
     genres: Rc<Vec<music::Genre>>,
     width: Pixels,
     window: &Window,
@@ -312,8 +329,9 @@ pub(crate) fn grid(
     let lanes = lanes(width);
     let row = snapped(cx.theme().metrics.list_row, window);
     let rows = genres.len().div_ceil(lanes);
+    let count = genres.len();
 
-    Deck::new(id)
+    let deck = Deck::new(id)
         .hold_items((0..rows).map(|row| row * lanes))
         .rows((0..rows).map(|_| row))
         .gap(LANE_GAP)
@@ -328,7 +346,13 @@ pub(crate) fn grid(
                 .gap_2()
                 .children(cells.map(|cell| div().flex().flex_col().flex_1().min_w_0().child(cell)))
                 .into_any_element()
-        })
+        });
+    div()
+        .id(part(id, "list", None))
+        .list(name, Some(count))
+        .w_full()
+        .flex_none()
+        .child(deck)
         .into_any_element()
 }
 
@@ -338,8 +362,15 @@ pub(crate) fn category_height(cx: &App) -> Pixels {
     metrics.row + metrics.pad * 4.
 }
 
-/// Displays the ordered cards of a Browse shelf or directory in a responsive grid.
-pub(crate) fn categories(id: &str, genres: &[music::Genre], width: Pixels, cx: &App) -> AnyElement {
+/// Displays the ordered cards of a Browse shelf or directory in a responsive grid, as one list
+/// named `name`.
+pub(crate) fn categories(
+    id: &str,
+    name: SharedString,
+    genres: &[music::Genre],
+    width: Pixels,
+    cx: &App,
+) -> AnyElement {
     let theme = *cx.theme();
     let gap = theme.metrics.pad;
     let columns = lanes(width);
@@ -349,6 +380,8 @@ pub(crate) fn categories(id: &str, genres: &[music::Genre], width: Pixels, cx: &
         *covers.entry(cover).or_insert(0) += 1;
     }
     div()
+        .id(part(id, "list", None))
+        .list(name, Some(genres.len()))
         .flex()
         .flex_col()
         .gap(gap)
@@ -590,7 +623,7 @@ impl RenderOnce for CardRail {
             };
         let inset = cx.theme().metrics.inset;
         let rail = div().flex().flex_col().gap_3();
-        let head = PagedHead::new(tag, title)
+        let head = PagedHead::new(tag, title.clone())
             .place(place)
             .more(more)
             .px(inset)
@@ -636,6 +669,7 @@ impl RenderOnce for CardRail {
                 scroll.handle(),
                 scroll
                     .surface(div(), (tag, place), inset)
+                    .list(title, Some(count))
                     .w_full()
                     .px(inset)
                     .h(tall)

@@ -101,6 +101,8 @@ impl InteractiveElement for Checkbox {
     }
 }
 
+impl StatefulInteractiveElement for Checkbox {}
+
 impl RenderOnce for Checkbox {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {

@@ -5,6 +5,7 @@ use gpui::{
 };
 use i18n::t;
 use state::{PlayerBarIsland, PlayerBarLayout};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, OptionCard, Switch};
 
 use super::rows::{Announced as _, grid};
@@ -93,6 +94,11 @@ impl SettingsView {
         let island = self.settings.read(cx).player_bar_island() != PlayerBarIsland::Off;
         let height = cx.theme().metrics.list_row * 1.6;
         grid(PlayerBarLayout::ALL.len() as u16, window, cx)
+            .id("player-bar-cards")
+            .choices(
+                t!("settings-page-player-bar"),
+                Some(PlayerBarLayout::ALL.len()),
+            )
             .children(
                 PlayerBarLayout::ALL
                     .into_iter()

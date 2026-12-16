@@ -128,7 +128,7 @@ impl Section {
         }
     }
 
-    /// What a screen reader calls the section's grid of tiles.
+    /// What a screen reader calls the section's grid of tiles or its table.
     fn label(self) -> &'static str {
         match self {
             Section::Songs => "nav-songs",
@@ -1810,10 +1810,16 @@ impl Render for LibraryView {
                         page.child(Stage::new(self.header(cx), &self.scrollbar).accent())
                     });
                 match section {
-                    Section::Songs => page.table(&self.songs),
-                    Section::Albums => page.table(&self.albums),
-                    Section::Playlists => page.table(&self.playlists),
-                    Section::Artists => page.table(&self.artists),
+                    Section::Songs => page.table(&self.songs, i18n::lookup(section.label(), None)),
+                    Section::Albums => {
+                        page.table(&self.albums, i18n::lookup(section.label(), None))
+                    }
+                    Section::Playlists => {
+                        page.table(&self.playlists, i18n::lookup(section.label(), None))
+                    }
+                    Section::Artists => {
+                        page.table(&self.artists, i18n::lookup(section.label(), None))
+                    }
                 }
                 .when_some(note, |this, note| this.child(note))
                 .into_any_element()

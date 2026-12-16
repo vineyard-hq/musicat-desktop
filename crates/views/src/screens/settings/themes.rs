@@ -82,45 +82,44 @@ impl SettingsView {
         }
 
         let settings = self.settings.clone();
-        cards.push(
-            OptionCard::new("open-theme-folder")
-                .role(Role::Button)
-                .aria_label(t!("settings-open-folder"))
-                .w(CARD)
-                .thumb_height(THUMB)
-                .dashed()
-                .thumb(
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(icons::path("icons/folder-plus.svg"))
-                                .size(GLYPH)
-                                .text_color(theme.muted_foreground),
-                        ),
-                )
-                .label(t!("settings-open-folder"))
-                .on_click(move |_, _, cx| {
-                    let path =
-                        settings.update(cx, |settings, _| settings.ensure_themes_directory());
-                    if let Err(error) = open::that_detached(&path) {
-                        log::warn!("settings: cannot open {}: {error}", path.display());
-                    }
-                })
-                .into_any_element(),
-        );
+        let open_folder = OptionCard::new("open-theme-folder")
+            .role(Role::Button)
+            .aria_label(t!("settings-open-folder"))
+            .w(CARD)
+            .thumb_height(THUMB)
+            .dashed()
+            .thumb(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path(icons::path("icons/folder-plus.svg"))
+                            .size(GLYPH)
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
+            .label(t!("settings-open-folder"))
+            .on_click(move |_, _, cx| {
+                let path = settings.update(cx, |settings, _| settings.ensure_themes_directory());
+                if let Err(error) = open::that_detached(&path) {
+                    log::warn!("settings: cannot open {}: {error}", path.display());
+                }
+            });
 
         // the ring around the chosen card stands outside it, so the rail leaves it room
         let room = theme.metrics.pad;
+        // the card that opens the folder is not a theme, so it stands beside the choices
         Rail::new("theme-cards")
+            .choices(t!("settings-theme"), Some(count))
             .contained()
             .px(OptionCard::ring_reach())
             .py(room)
             .arrows_at(room + THUMB / 2.)
             .children(cards)
+            .beside(open_folder)
             .into_any_element()
     }
 

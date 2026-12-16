@@ -3,7 +3,6 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{App, Entity, MouseDownEvent, SharedString, Window, div};
 use i18n::t;
@@ -11,6 +10,7 @@ use music::{ItemId, Track};
 use router::Destination;
 use state::{Origin, Playback};
 use ui::ActiveTheme as _;
+use ui::InSet as _;
 
 use crate::shared::shelves::PagedHead;
 use crate::shared::track_card::{ContextHandler, StartHandler, TrackCard};
@@ -95,21 +95,29 @@ impl RenderOnce for Place {
             .chosen(place == self.at)
         });
 
+        let count = self.tracks.len();
         div()
-            .id("song-place")
-            .role(Role::Group)
-            .aria_label(title.clone())
             .flex()
             .flex_col()
             .min_w_0()
             .child(
-                PagedHead::new("song-place", title)
+                PagedHead::new("song-place", title.clone())
                     .more(Some(Destination::Album(self.album.text().into())))
                     .pb_3(),
             )
             // the rows pad themselves for their hover, so they step out by as much and their
             // numbers line up with the heading
-            .child(div().flex().flex_col().gap_1().mx(-pad).children(rows))
+            // the rows are the album's songs around this one, each placed on the whole album
+            .child(
+                div()
+                    .id("song-place-list")
+                    .list(title, Some(count))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .mx(-pad)
+                    .children(rows),
+            )
     }
 }
 
