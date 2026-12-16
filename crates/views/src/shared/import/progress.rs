@@ -6,7 +6,7 @@ use gpui::{App, Div, SharedString, StyleRefinement, Window, div};
 use i18n::t;
 use music::ItemId;
 use state::{ImportProgress, Musicat};
-use ui::{ActiveTheme as _, ArrowRing, Button, Text};
+use ui::{ActiveTheme as _, Announcement, ArrowRing, Button, Text};
 
 /// The quiet line an importing playlist carries, "Importing · 120 of 250 songs added", with Stop import.
 /// It draws nothing while no import fills `playlist`.
@@ -17,6 +17,7 @@ pub(crate) struct ImportLine {
     given: Option<ImportProgress>,
     stop: bool,
     compact: bool,
+    quiet: bool,
 }
 
 impl ImportLine {
@@ -27,6 +28,7 @@ impl ImportLine {
             given: None,
             stop: false,
             compact: false,
+            quiet: false,
         }
     }
 
@@ -42,6 +44,16 @@ impl ImportLine {
     /// long form.
     pub fn compact(mut self) -> Self {
         self.compact = true;
+        self
+    }
+
+    /// Lets screen readers read the line without announcing that the import is reading or
+    /// adding songs, for a stand-in the playlist's own line soon replaces and announces. Every
+    /// line drawn is announced as it appears, so a stand-in that announced the ordinary start as
+    /// well would say it twice. A stand-in still announces an import that waits, is paused or
+    /// is stopping, since that may go on before the playlist's own line is drawn.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
         self
     }
 
@@ -96,6 +108,7 @@ impl RenderOnce for ImportLine {
             given,
             stop,
             compact,
+            quiet,
         } = self;
         let imports = Musicat::global(cx).imports.clone();
         let Some(progress) = given.or_else(|| imports.read(cx).progress(&playlist)) else {
@@ -103,12 +116,10 @@ impl RenderOnce for ImportLine {
         };
         let stage = Stage::of(progress, imports.read(cx).queued(&playlist));
         let theme = cx.theme();
-        let spoken = stage.text(false);
         let text = stage.text(compact);
         // a row or a page holds one line, so ids of its own are unique among its siblings
         base.id("import-progress")
             .role(Role::Status)
-            .aria_label(spoken)
             .flex()
             .items_center()
             .gap_2()
@@ -121,8 +132,14 @@ impl RenderOnce for ImportLine {
                 )
             })
             // a narrow row cuts the line short with an ellipsis rather than wrapping it
+            // A screen reader announces the line as it appears and whenever where the import
+            // stands changes. The counts are read out with it but not announced, so a song added
+            // says nothing. A line drawn anew, as the playlist's page opens, announces the stage
+            // it finds once more, which only a record of what was said could spare.
             .child(
-                div()
+                Announcement::new("import-progress-said", stage.announced())
+                    .when(stage.counts(), |said| said.detail(stage.text(false)))
+                    .when(quiet && stage.running(), Announcement::quiet)
                     .flex_1()
                     .min_w_0()
                     .truncate()
@@ -179,6 +196,26 @@ impl Stage {
                 total,
             },
         }
+    }
+
+    /// What a screen reader announces as the line changes: where the import stands, with no
+    /// counts, so a song added says nothing new and only a change of stage is heard.
+    fn announced(self) -> SharedString {
+        match self {
+            Self::Adding { .. } => t!("playlist-importing-adding"),
+            stage => stage.text(false),
+        }
+    }
+
+    /// Whether the import is going on as it ordinarily does, reading the list or adding songs,
+    /// rather than waiting, paused or stopping.
+    fn running(self) -> bool {
+        matches!(self, Self::Reading | Self::Adding { .. })
+    }
+
+    /// Whether the line gives numbers that `announced` leaves out.
+    fn counts(self) -> bool {
+        matches!(self, Self::Adding { .. })
     }
 
     /// What the line says, in the short form a tile has room for when `short` is set.
@@ -240,6 +277,63 @@ mod tests {
     #[test]
     fn a_list_still_being_read_gives_no_numbers() {
         assert_eq!(Stage::of(progress(0, 0, false), false), Stage::Reading);
+    }
+
+    #[test]
+    fn only_the_ordinary_start_is_left_to_the_playlists_own_line() {
+        assert!(Stage::Reading.running());
+        assert!(Stage::Adding { added: 3, total: 9 }.running());
+        assert!(!Stage::Queued.running() && !Stage::Paused.running());
+        assert!(!Stage::Stopping.running());
+    }
+
+    /// What a quiet stand-in announces as its import goes through `frames`, each the progress
+    /// and queue place `Imports::arriving` gives: the stages it is not quiet about, each once
+    /// as it changes to it.
+    fn stand_in_announces(frames: &[(ImportProgress, bool)]) -> Vec<SharedString> {
+        let mut said = Vec::new();
+        let mut last = None;
+        for &(progress, queued) in frames {
+            let stage = Stage::of(progress, queued);
+            let words = stage.announced();
+            if !stage.running() && last.as_ref() != Some(&words) {
+                said.push(words.clone());
+            }
+            last = Some(words);
+        }
+        said
+    }
+
+    #[test]
+    fn a_stand_in_says_nothing_of_an_import_starting_at_once_and_once_that_one_waits() {
+        // being saved with nothing under way, then taken on and run, then reading and adding
+        let fresh = [
+            (progress(0, 0, false), false),
+            (progress(0, 0, false), false),
+            (progress(0, 120, false), false),
+            (progress(4, 120, false), false),
+        ];
+        assert!(stand_in_announces(&fresh).is_empty());
+        // being saved behind a running import, then taken on behind it, then run
+        let behind = [
+            (progress(0, 0, true), true),
+            (progress(0, 0, true), true),
+            (progress(0, 0, false), false),
+            (progress(2, 120, false), false),
+        ];
+        assert_eq!(
+            stand_in_announces(&behind),
+            [t!("playlist-importing-queued")]
+        );
+    }
+
+    #[test]
+    fn a_song_added_announces_nothing_new_while_a_change_of_stage_does() {
+        let adding = |added| Stage::Adding { added, total: 150 };
+        assert_eq!(adding(45).announced(), adding(46).announced());
+        assert_ne!(adding(45).announced(), Stage::Paused.announced());
+        assert_ne!(Stage::Reading.announced(), adding(0).announced());
+        assert!(adding(45).counts() && !Stage::Reading.counts());
     }
 
     #[test]

@@ -13,8 +13,8 @@ use state::{
     Shelf, Toasts, cover_problem,
 };
 use ui::{
-    ActiveTheme as _, Artwork, Button, Field, Form, Input, Label, Modal, ModalFocus, Pasted,
-    PinKind, Separator, TabBar, Text, single_line, tabular,
+    ActiveTheme as _, AnnouncedArea, Announcement, Artwork, Button, Field, Form, Input, Label,
+    Modal, ModalFocus, Pasted, PinKind, Separator, TabBar, Text, single_line, tabular,
 };
 
 use router::{Destination, navigate};
@@ -354,7 +354,7 @@ impl PlaylistEditor {
             files: true,
             directories: false,
             multiple: false,
-            prompt: None,
+            ..Default::default()
         });
         self.picking = Some(cx.spawn_in(window, async move |this, cx| {
             // a dialog cancelled, failed or left empty gives Choose cover back at once
@@ -709,6 +709,7 @@ impl PlaylistEditor {
                 crate::shared::local::pick_path(
                     false,
                     Some(t!("playlist-import-choose-prompt")),
+                    crate::shared::local::import_filters(),
                     "imports",
                     move |path, cx| {
                         // the file takes the place of any link typed before it
@@ -761,30 +762,60 @@ impl PlaylistEditor {
         let editor = cx.entity().downgrade();
         let clear = self.buttons.clear.clone();
         let clears = chosen && !matches!(shown, Recognition::Reading);
-        let card = match shown {
-            Recognition::Reading => ImportCardLoading::new().into_any_element(),
-            Recognition::Found(found) => ImportCard::new(*found)
-                // titles and artists of a list searched for may go to the enrichment catalogs
-                .when(looks_up, |card| card.looks_up())
-                .when(chosen, |card| {
-                    card.on_clear(&clear, move |window, cx| {
-                        editor
-                            .update(cx, |this, cx| this.clear_file(window, cx))
-                            .ok();
-                    })
-                })
-                .into_any_element(),
-            Recognition::Problem(problem) => ImportTrouble::new(problem)
-                .when(chosen, |trouble| {
-                    trouble.on_clear(&clear, move |window, cx| {
-                        editor
-                            .update(cx, |this, cx| this.clear_file(window, cx))
-                            .ok();
-                    })
-                })
-                .into_any_element(),
+        // the words of the card, measured as it is laid out, which the announcement speaks for
+        let words = AnnouncedArea::new();
+        let (card, said) = match shown {
+            Recognition::Reading => (
+                ImportCardLoading::new()
+                    .words(words.clone())
+                    .into_any_element(),
+                ImportCardLoading::said(),
+            ),
+            Recognition::Found(found) => {
+                let card = ImportCard::new(*found)
+                    .words(words.clone())
+                    // titles and artists of a list searched for may go to the enrichment catalogs
+                    .when(looks_up, |card| card.looks_up())
+                    .when(chosen, |card| {
+                        card.on_clear(&clear, move |window, cx| {
+                            editor
+                                .update(cx, |this, cx| this.clear_file(window, cx))
+                                .ok();
+                        })
+                    });
+                let said = card.said();
+                (card.into_any_element(), said)
+            }
+            Recognition::Problem(problem) => {
+                let trouble =
+                    ImportTrouble::new(problem)
+                        .words(words.clone())
+                        .when(chosen, |trouble| {
+                            trouble.on_clear(&clear, move |window, cx| {
+                                editor
+                                    .update(cx, |this, cx| this.clear_file(window, cx))
+                                    .ok();
+                            })
+                        });
+                let said = trouble.said();
+                (trouble.into_any_element(), said)
+            }
         };
-        Some((div().child(card), clears))
+        // One node announces whatever the section says, under one id from the first frame the
+        // list is read to the card or the problem that takes its place, so a change of what it
+        // says is heard once rather than as a node leaving and another arriving. It lies over
+        // the cards, which draw the same words without announcing them, and a screen reader
+        // finds it over those words alone, so the buttons and notes beside them stay within
+        // reach as themselves. It takes no focus, so the Tab order is the cards' own.
+        Some((
+            div().relative().child(card).child(
+                Announcement::new("import-said", said)
+                    .over(words)
+                    .absolute()
+                    .inset_0(),
+            ),
+            clears,
+        ))
     }
 
     /// Puts a chosen file away, which leaves the dialog making a blank playlist again. The

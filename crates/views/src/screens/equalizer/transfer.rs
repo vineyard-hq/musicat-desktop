@@ -67,7 +67,7 @@ impl EqualizerView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: None,
+            ..Default::default()
         });
         self.file = Some(cx.spawn(async move |this, cx| {
             let path = match receiver.await {

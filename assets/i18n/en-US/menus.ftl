@@ -184,10 +184,19 @@ playlist-import-link-name = Playlist link
 playlist-import-clear-file = Remove file
 playlist-import-choose = Choose file
 playlist-import-choose-prompt = Choose a playlist file
+playlist-import-filter-supported = Playlist files
+playlist-import-filter-lists = CSV, TSV and text files
+playlist-import-filter-m3u = M3U playlists
+playlist-import-filter-all = All files
+playlist-import-local-prompt = Choose an M3U playlist
 playlist-import-placeholder = Paste a playlist link
 playlist-import-sign-in = Sign in to import playlists
 playlist-import-offline = You're offline
 playlist-import-reading = Reading the list…
+# the group around a found list's card, which a screen reader names apart from what the card says
+playlist-import-preview-name = Playlist preview
+# a problem as a screen reader hears it, the problem first and then what to do about it
+playlist-import-problem-said = { $title }. { $hint }
 playlist-import-start = Import
 playlist-import-update = Update playlist
 playlist-import-new = Import as new

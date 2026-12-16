@@ -567,7 +567,10 @@ impl ToastStack {
                 Outcome::Warning => card
                     .icon("icons/triangle-alert.svg")
                     .tint(theme.status_warning),
-                Outcome::Failed => card.icon("icons/octagon-x.svg").tint(theme.status_error),
+                Outcome::Failed => card
+                    .icon("icons/octagon-x.svg")
+                    .tint(theme.status_error)
+                    .urgent(),
                 Outcome::Loading => match toast.progress {
                     Some(done) => card.progress(done),
                     None => card.loading(),

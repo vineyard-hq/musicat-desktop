@@ -6,10 +6,11 @@
 //! exactly what the frame builder inspects before pushing a node. Add a case
 //! here with every new primitive so CI fails when a role or name goes missing.
 //!
-//! A full `TreeUpdate` dump is not possible here: `TestWindow::a11y_init` is a
-//! no-op, so the active flag never flips and `debug_a11y_tree_json` stays
-//! `None`. The `NO NODE` lines below are the silence: no role means no node,
-//! so a screen reader falls back to announcing the whole window.
+//! The test platform never reports a screen reader, so most cases snapshot the built element
+//! alone. The `NO NODE` lines below are the silence: no role means no node, so a screen reader
+//! falls back to announcing the whole window. A case that needs the nodes below a primitive's
+//! own draws it in a window with `Window::set_a11y_active_for_test` and reads the tree from
+//! `debug_a11y_tree_json`, as the drawn toast case does.
 //!
 //! Switch has no case on purpose: its render boxes the element into
 //! `AnyElement`/`AnimationElement` before returning, and neither forwards
@@ -29,7 +30,8 @@
 //! arrow buttons, and
 //! the sort state and focused row of a `Table`. `InfoCard`, `Fact`, `Notice`,
 //! `Vacancy` and `Kbd` return an `AnyElement` once `spoken` gives them an id,
-//! so they are manual passes too.
+//! so they are manual passes too. The `Announcement` a `Toast` holds is covered both on its
+//! own and in a drawn toast.
 //! The Expand and Collapse a `Popover` face answers sit on that nested trigger too, so they are
 //! a manual pass, while a `Button` that opens something is covered below, and so is `Expands`,
 //! the helper the face and every hand-made expandable control are built with. A menu item with a
@@ -41,16 +43,17 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
-    App, AppContext as _, Context, Element, InteractiveElement as _, IntoElement, Render,
-    RenderOnce, StatefulInteractiveElement as _, TestAppContext, Window,
+    App, AppContext as _, Context, Element, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, RenderOnce, StatefulInteractiveElement as _, Styled as _,
+    TestAppContext, Window,
     accesskit::{Action, Node, Role},
     div,
     prelude::FluentBuilder as _,
 };
 use ui::{
-    Button, Card, Checkbox, DraggedPin, Expands as _, Field, Form, Glowing as _, Hint, InSet as _,
-    Input, Label, OptionCard, OtpInput, Pin, PinKind, Pinnable as _, Radio, RangeScrubber,
-    RangeState, Scrubber, ScrubberState, Spot, Theme, Toast,
+    AnnouncedArea, Announcement, Button, Card, Checkbox, DraggedPin, Expands as _, Field, Form,
+    Glowing as _, Hint, InSet as _, Input, Label, OptionCard, OtpInput, Pin, PinKind,
+    Pinnable as _, Radio, RangeScrubber, RangeState, Scrubber, ScrubberState, Spot, Theme, Toast,
 };
 
 /// Formats what the frame builder would put in the tree for `element`.
@@ -67,7 +70,7 @@ fn snapshot(element_name: &str, element: &impl Element) -> String {
                 _ => node.label(),
             };
             format!(
-                "{element_name}: role={role:?} id={id:?} name={name:?} description={:?} click={} focus={} toggled={:?} value={:?} text={:?} placeholder={:?} selected={:?} expanded={:?} level={:?} step={} expand={} collapse={}",
+                "{element_name}: role={role:?} id={id:?} name={name:?} description={:?} click={} focus={} toggled={:?} value={:?} text={:?} placeholder={:?} selected={:?} expanded={:?} level={:?} step={} expand={} collapse={} live={:?}",
                 node.description(),
                 node.supports_action(Action::Click),
                 node.supports_action(Action::Focus),
@@ -81,6 +84,7 @@ fn snapshot(element_name: &str, element: &impl Element) -> String {
                 node.supports_action(Action::Increment) && node.supports_action(Action::Decrement),
                 node.supports_action(Action::Expand),
                 node.supports_action(Action::Collapse),
+                node.live(),
             )
         }
     }
@@ -123,6 +127,15 @@ fn open_probe(
         println!("{line}");
     }
     lines
+}
+
+/// The snapshots in `lines` one to a line, for a probe that joined several with newlines, so an
+/// assertion on one line cannot be met by another element's snapshot.
+fn each_snapshot(lines: &[String], what: &str) -> Vec<String> {
+    rendered(lines, what)
+        .iter()
+        .flat_map(|line| line.lines().map(str::to_owned))
+        .collect()
 }
 
 fn rendered(lines: &[String], what: &str) -> Vec<String> {
@@ -328,61 +341,120 @@ async fn otp_input_reads_as_a_named_field_with_its_code(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-async fn toast_announces_status_with_message(cx: &mut TestAppContext) {
+async fn toast_is_a_status_that_does_not_repeat_its_announcement(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
-        let element = Toast::new("saved", "Playlist saved")
+        let saved = Toast::new("saved", "Playlist saved")
             .render(window, cx)
             .into_element();
-        snapshot("toast", &element)
-    });
-    let lines = rendered(&lines, "toast");
-    assert!(
-        lines.iter().any(|line| line.contains("role=Status")),
-        "toast exposes no Role::Status, screen readers skip it: {lines:?}"
-    );
-    assert!(
-        lines.iter().any(|line| line.contains("Playlist saved")),
-        "toast exposes no accessible name for its message, screen readers announce nothing: {lines:?}"
-    );
-}
-
-#[gpui::test]
-async fn toast_with_an_outlined_cancel_keeps_its_status_and_message(cx: &mut TestAppContext) {
-    let lines = open_probe(cx, |window, cx| {
-        let element = Toast::new("imported", "Playlist imported")
+        let outlined = Toast::new("imported", "Playlist imported")
             .outlined_cancel()
             .cancel("Open playlist", |_, _, _| {})
             .action("Review 9 songs", |_, _, _| {})
+            .urgent()
             .render(window, cx)
             .into_element();
-        snapshot("toast-outlined", &element)
+        format!(
+            "{}\n{}",
+            snapshot("toast", &saved),
+            snapshot("toast-outlined", &outlined)
+        )
     });
-    let lines = rendered(&lines, "toast-outlined");
+    let lines = each_snapshot(&lines, "toast");
+    // The card holds the announcement and its buttons. A name or a live flag of its own would
+    // have screen readers say the message twice, so the card carries neither, buttons or not.
+    for card in ["toast:", "toast-outlined:"] {
+        assert!(
+            lines.iter().any(|line| line.starts_with(card)
+                && line.contains("role=Status")
+                && line.contains("name=None")
+                && line.contains("live=None")),
+            "{card} the card is no plain status, or repeats what its announcement says: {lines:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn announcement_gives_its_text_as_name_and_value_as_it_appears(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let saved = Announcement::new("saved", "Playlist saved")
+            .render(window, cx)
+            .into_element();
+        let failed = Announcement::new("failed", "Could not save the playlist")
+            .urgent()
+            .render(window, cx)
+            .into_element();
+        format!(
+            "{}\n{}",
+            snapshot("polite", &saved),
+            snapshot("urgent", &failed)
+        )
+    });
+    let lines = each_snapshot(&lines, "announcement");
+    // VoiceOver announces a live region from its value and Windows and Orca from its name, and
+    // a label is named by its value, so one value is heard once on all three
     assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("role=Status") && line.contains("Playlist imported")),
-        "a toast whose buttons are both outlined no longer announces its message: {lines:?}"
+        lines.iter().any(|line| line.starts_with("polite:")
+            && line.contains("role=Label")
+            && line.contains("name=Some(\"Playlist saved\")")
+            && line.contains("text=Some(\"Playlist saved\")")
+            && line.contains("live=Some(Polite)")
+            && !line.contains("Assertive")),
+        "an announcement lacks the name, value or live flag a screen reader announces it by: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("urgent:")
+            && line.contains("name=Some(\"Could not save the playlist\")")
+            && line.contains("text=Some(\"Could not save the playlist\")")
+            && line.contains("live=Some(Assertive)")
+            && !line.contains("Polite")),
+        "an urgent announcement waits its turn like any other: {lines:?}"
     );
 }
 
 #[gpui::test]
-async fn toast_names_itself_for_its_detail_too(cx: &mut TestAppContext) {
+async fn announcement_changes_its_value_with_the_stage_and_not_with_counts(
+    cx: &mut TestAppContext,
+) {
     let lines = open_probe(cx, |window, cx| {
-        let element = Toast::new("imported", "Playlist imported")
-            .detail("179 songs added · 3 repeats kept once")
+        let reading = Announcement::new("import", "Importing · reading the list")
             .render(window, cx)
             .into_element();
-        snapshot("toast-detail", &element)
+        let first = Announcement::new("import", "Importing songs")
+            .detail("Importing · 45 of 150 songs added")
+            .render(window, cx)
+            .into_element();
+        let next = Announcement::new("import", "Importing songs")
+            .detail("Importing · 46 of 150 songs added")
+            .render(window, cx)
+            .into_element();
+        format!(
+            "{}\n{}\n{}",
+            snapshot("reading", &reading),
+            snapshot("added-45", &first),
+            snapshot("added-46", &next)
+        )
     });
-    let lines = rendered(&lines, "toast-detail");
-    // UI Automation reads a status by its name alone, so the counts under the title go in it
+    let lines = each_snapshot(&lines, "announcement-stage");
+    let value = |prefix: &str| {
+        lines
+            .iter()
+            .find(|line| line.starts_with(prefix))
+            .and_then(|line| line.split(" text=").nth(1))
+            .and_then(|rest| rest.split(" placeholder=").next())
+            .map(str::to_owned)
+    };
+    // the adapters announce a change of name or value, so a stage changes them and a count not
+    assert_ne!(value("reading:"), value("added-45:"), "{lines:?}");
+    assert_eq!(value("added-45:"), value("added-46:"), "{lines:?}");
+    assert_eq!(
+        value("added-46:").as_deref(),
+        Some("Some(\"Importing songs\")"),
+        "{lines:?}"
+    );
     assert!(
-        lines.iter().any(|line| line.contains("role=Status")
-            && line.contains(
-                "name=Some(\"Playlist imported, 179 songs added · 3 repeats kept once\")"
-            )),
-        "a toast's detail is left out of its name, screen readers miss the counts: {lines:?}"
+        lines.iter().any(|line| line.starts_with("added-46:")
+            && line.contains("description=Some(\"Importing · 46 of 150 songs added\")")),
+        "the counts an announcement leaves out are not read out with it: {lines:?}"
     );
 }
 
@@ -1448,6 +1520,252 @@ async fn disabled_button_reads_its_reason_as_description(cx: &mut TestAppContext
     );
 }
 
+/// A window drawing one toast that names what it saved and can open it, with an action and a
+/// dismiss button, the way the toast stack draws one.
+struct DrawnToast;
+
+impl Render for DrawnToast {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            Toast::new("saved", "Saved to Road trip")
+                .strong("Road trip")
+                .on_open(|_, _| {})
+                .action("Undo", |_, _, _| {})
+                .on_dismiss(|_, _, _| {}),
+        )
+    }
+}
+
+#[gpui::test]
+async fn drawn_toast_holds_one_live_label_beside_its_buttons(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_view, cx) = cx.add_window_view(|_, _| DrawnToast);
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a frame drawn with a screen reader connected sends its tree");
+    let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+    let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+    let aria = |key: &str| &nodes[key]["aria"];
+    let live = |key: &str| aria(key)["live"].as_str().unwrap_or("None");
+    let status = nodes
+        .keys()
+        .find(|key| aria(key)["role"] == "Status")
+        .unwrap_or_else(|| panic!("a drawn toast is no status: {json}"));
+    // every node below the card, however deep, with what it says
+    let mut below = Vec::new();
+    let mut open = vec![status.clone()];
+    while let Some(key) = open.pop() {
+        for child in nodes[&key]["children"].as_array().into_iter().flatten() {
+            let child = child.as_str().expect("children are keys").to_owned();
+            below.push(child.clone());
+            open.push(child);
+        }
+    }
+    let announcing = below
+        .iter()
+        .filter(|key| matches!(live(key), "Polite" | "Assertive"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(live(status), "None", "the card itself is live: {json}");
+    // one node is live, and it is the label that says the message as its value
+    assert_eq!(announcing.len(), 1, "{announcing:?} are live: {json}");
+    let said = aria(announcing[0]);
+    assert_eq!(said["role"], "Label", "{json}");
+    assert_eq!(said["value"], "Saved to Road trip", "{json}");
+    assert_eq!(said["live"], "Polite", "{json}");
+    assert!(said["label"].is_null(), "{json}");
+    // the name that opens the playlist stays a node of its own, but quiet
+    assert!(
+        below.iter().any(|key| {
+            *key != *announcing[0]
+                && aria(key)["role"] == "Label"
+                && aria(key)["value"] == "Saved to Road trip"
+                && live(key) == "Off"
+        }),
+        "the clickable name inside the message is missing or announces too: {json}"
+    );
+    // the buttons sit beside the label in the card, named and quiet
+    for name in ["Undo", "Dismiss"] {
+        assert!(
+            below.iter().any(|key| aria(key)["role"] == "Button"
+                && aria(key)["label"]
+                    .as_str()
+                    .is_some_and(|label| label.contains(name))
+                && !matches!(live(key), "Polite" | "Assertive")),
+            "the toast has no quiet {name} button: {json}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn quiet_announcement_reads_its_text_without_announcing_it(cx: &mut TestAppContext) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Announcement::new("stand-in", "Importing · reading the list")
+            .quiet()
+            .render(window, cx)
+            .into_element();
+        snapshot("quiet", &element)
+    });
+    let lines = each_snapshot(&lines, "quiet");
+    // a stand-in for a line drawn elsewhere would say the same stage once more
+    assert!(
+        lines.iter().any(|line| line.starts_with("quiet:")
+            && line.contains("role=Label")
+            && line.contains("text=Some(\"Importing · reading the list\")")
+            && line.contains("live=None")),
+        "a quiet announcement is live or unreadable: {lines:?}"
+    );
+}
+
+/// A section that reads a list, then shows what came of it, the way the New playlist dialog
+/// does: whatever it draws, one announcement lies over it under one id.
+struct ChangingSection {
+    said: &'static str,
+}
+
+impl Render for ChangingSection {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let drawn = match self.said {
+            "Reading the list…" => div().id("reading").child(self.said),
+            _ => div()
+                .id("found")
+                .child(self.said)
+                .child(Button::new("clear").label("Remove file")),
+        };
+        div().size_full().child(
+            div()
+                .relative()
+                .child(drawn)
+                .child(Announcement::new("said", self.said).absolute().inset_0()),
+        )
+    }
+}
+
+#[gpui::test]
+async fn a_section_changing_what_it_says_keeps_one_announcing_node(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (view, cx) = cx.add_window_view(|_, _| ChangingSection {
+        said: "Reading the list…",
+    });
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    // the live nodes the last frame sent, as (node id, value)
+    let live = |cx: &mut gpui::VisualTestContext| -> Vec<(String, String)> {
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a frame drawn with a screen reader connected sends its tree");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+        tree["nodes"]
+            .as_object()
+            .expect("the tree lists its nodes")
+            .values()
+            .filter(|node| matches!(node["aria"]["live"].as_str(), Some("Polite" | "Assertive")))
+            .map(|node| {
+                (
+                    node["accesskit_id"].as_str().unwrap_or_default().to_owned(),
+                    node["aria"]["value"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .collect()
+    };
+    let reading = live(cx);
+    assert_eq!(reading.len(), 1, "{reading:?}");
+    assert_eq!(reading[0].1, "Reading the list…");
+
+    view.update(cx, |section, cx| {
+        section.said = "test, Exportify file · 3 songs, From test.csv";
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let found = live(cx);
+    // the same node takes the new words, so the adapters raise one change, not an arrival
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, reading[0].0, "the announcing node changed id");
+    assert_eq!(found[0].1, "test, Exportify file · 3 songs, From test.csv");
+
+    // a frame that changes nothing it says sends no new words
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let again = live(cx);
+    assert!(
+        again.is_empty() || again == found,
+        "a redraw changed what is announced: {again:?}"
+    );
+}
+
+/// A card whose words an announcement laid over the whole card speaks for, beside a button.
+struct CoveredWords;
+
+impl Render for CoveredWords {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let words = AnnouncedArea::new();
+        div().size_full().child(
+            div()
+                .relative()
+                .flex()
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .child("Road trip, 3 songs")
+                        .child(words.mark()),
+                )
+                .child(Button::new("clear").label("Remove file"))
+                .child(
+                    Announcement::new("said", "Road trip, 3 songs")
+                        .over(words)
+                        .absolute()
+                        .inset_0(),
+                ),
+        )
+    }
+}
+
+#[gpui::test]
+async fn announcement_over_a_card_stands_where_its_words_are(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_view, cx) = cx.add_window_view(|_, _| CoveredWords);
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a frame drawn with a screen reader connected sends its tree");
+    let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+    let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+    let rect = |role: &str| -> Vec<f64> {
+        let node = nodes
+            .values()
+            .find(|node| node["aria"]["role"] == role)
+            .unwrap_or_else(|| panic!("no {role}: {json}"));
+        node["bounds"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{role} has no bounds: {json}"))
+            .iter()
+            .filter_map(serde_json::Value::as_f64)
+            .collect()
+    };
+    let (said, button) = (rect("Label"), rect("Button"));
+    // a screen reader pointing at the button finds the button, not the words laid over it
+    assert!(
+        said[2] <= button[0] || button[2] <= said[0],
+        "the announcement {said:?} covers the button {button:?}"
+    );
+    assert!(said[2] > said[0] && said[3] > said[1], "{said:?}");
+}
 #[gpui::test]
 async fn a_list_carries_its_count_and_each_item_its_index_from_zero(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |_, _| {

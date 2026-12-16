@@ -218,6 +218,7 @@ impl PlaylistSource {
                 .child(
                     ImportLine::new(arriving.playlist.clone())
                         .at(arriving.progress)
+                        .quiet()
                         .min_w_0()
                         .overflow_hidden(),
                 )

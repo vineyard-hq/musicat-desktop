@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{App, ElementId, PathPromptOptions, SharedString};
+use gpui::{App, ElementId, PathPromptFilter, PathPromptOptions, SharedString};
 use i18n::t;
 use music::Playlist;
 use state::{Musicat, Outcome, Toasts};
@@ -47,7 +47,7 @@ fn prompt_folder(offline: Option<fn(&mut App)>, cx: &mut App) {
         files: false,
         directories: true,
         multiple: true,
-        prompt: None,
+        ..Default::default()
     });
     let library = Musicat::global(cx).library.clone();
     cx.spawn(async move |cx| {
@@ -79,12 +79,15 @@ pub(crate) fn playlist_from_folder(cx: &mut App) {
     import_from(true, cx);
 }
 
-/// Asks for one file, or one folder when `folder` is set, and passes it to `then`. `prompt`
-/// titles the dialog where the system shows one. The two take separate dialogs, since Windows
-/// and the XDG portal pick only folders once folders are allowed at all.
+/// Asks for one file, or one folder when `folder` is set, and passes it to `then`. `title`
+/// titles the dialog, and `filters` are the kinds of file it lists, the first one shown at
+/// first; a folder dialog ignores them. A listener can still get past a filter, so `then`
+/// checks the file it is given. The two take separate dialogs, since Windows and the XDG
+/// portal pick only folders once folders are allowed at all.
 pub(crate) fn pick_path(
     folder: bool,
-    prompt: Option<SharedString>,
+    title: Option<SharedString>,
+    filters: Vec<PathPromptFilter>,
     subsystem: &'static str,
     then: impl FnOnce(PathBuf, &mut App) + 'static,
     cx: &mut App,
@@ -93,7 +96,9 @@ pub(crate) fn pick_path(
         files: !folder,
         directories: folder,
         multiple: false,
-        prompt,
+        title,
+        filters,
+        ..Default::default()
     });
     cx.spawn(async move |cx| {
         let path = match receiver.await {
@@ -110,6 +115,25 @@ pub(crate) fn pick_path(
         }
     })
     .detach();
+}
+
+/// The kinds of file the create playlist dialog imports: every one of them first, then
+/// spreadsheets and text lists, then M3U playlists.
+pub(crate) fn import_filters() -> Vec<PathPromptFilter> {
+    let every = state::IMPORT_LIST_EXTENSIONS
+        .into_iter()
+        .chain(state::IMPORT_M3U_EXTENSIONS);
+    vec![
+        PathPromptFilter::new(t!("playlist-import-filter-supported"), every),
+        PathPromptFilter::new(
+            t!("playlist-import-filter-lists"),
+            state::IMPORT_LIST_EXTENSIONS,
+        ),
+        PathPromptFilter::new(
+            t!("playlist-import-filter-m3u"),
+            state::IMPORT_M3U_EXTENSIONS,
+        ),
+    ]
 }
 
 /// Asks where to save a file named `name` and passes the chosen path to `then`.
@@ -143,9 +167,25 @@ pub(crate) fn save_path(
 
 fn import_from(folder: bool, cx: &mut App) {
     let library = Musicat::global(cx).library.clone();
+    // Folder picking keeps the system's own title and lists no files. The library reads any
+    // file it is given as M3U, so a list of paths saved under another name stays a choice.
+    let (title, filters) = match folder {
+        true => (None, Vec::new()),
+        false => (
+            Some(t!("playlist-import-local-prompt")),
+            vec![
+                PathPromptFilter::new(
+                    t!("playlist-import-filter-m3u"),
+                    state::IMPORT_M3U_EXTENSIONS,
+                ),
+                PathPromptFilter::any(t!("playlist-import-filter-all")),
+            ],
+        ),
+    };
     pick_path(
         folder,
-        None,
+        title,
+        filters,
         "library",
         move |path, cx| library.update(cx, |library, cx| library.import_playlist(path, cx)),
         cx,

@@ -122,7 +122,8 @@ pub(crate) fn arriving_playlist_card(
         .bare_meta(
             ImportLine::new(arriving.playlist.clone())
                 .at(arriving.progress)
-                .compact(),
+                .compact()
+                .quiet(),
         )
 }
 
