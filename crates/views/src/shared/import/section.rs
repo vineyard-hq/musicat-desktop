@@ -8,7 +8,7 @@ use gpui::prelude::*;
 use gpui::{App, Div, ElementId, FocusHandle, FontWeight, StyleRefinement, Window, div, relative};
 use i18n::t;
 use ui::{
-    ActiveTheme as _, Button, InSet as _, Label, NextField, PreviousField, Room, SelectNext,
+    ActiveTheme as _, Button, InSet as _, Label, Menu, NextField, PreviousField, Room, SelectNext,
     SelectPrevious, Separator, Text,
 };
 
@@ -151,6 +151,9 @@ impl ImportReview {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if Menu::any_open(cx) {
+            return;
+        }
         match around(back, list.is_focused(window)) {
             Around::Next => window.focus_next(cx),
             Around::Previous => window.focus_prev(cx),
@@ -365,6 +368,10 @@ impl RenderOnce for ImportReview {
             let (end, heading_focus, rows_held) =
                 (end.clone(), heading_focus.clone(), rows_held.clone());
             Rc::new(move |back: bool, window: &mut Window, cx: &mut App| {
+                // a menu or a popover over the page keeps the focus where it is
+                if Menu::any_open(cx) {
+                    return;
+                }
                 let step = |window: &mut Window, cx: &mut App| match back {
                     true => window.focus_prev(cx),
                     false => window.focus_next(cx),

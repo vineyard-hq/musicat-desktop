@@ -361,8 +361,8 @@ impl RenderOnce for Field {
 
 /// Lets Tab and Shift-Tab walk every tab stop of the window, in the order they were drawn, from
 /// anywhere inside the element: the page's controls, then a list or grid as one stop, then on.
-/// A form, a menu or a review nearer the focus answers Tab first. While a dialog is open the walk
-/// waits, since the dialog keeps its own order and the page under it must not take the focus.
+/// A form, a menu or a review nearer the focus answers Tab first. While a dialog, a menu or a
+/// popover is open the walk waits, since the page under it must not take the focus.
 pub trait TabThroughWindow: InteractiveElement + Sized {
     fn tabs_through_window(self) -> Self {
         self.on_action(|_: &NextField, window, cx| walk_window(true, window, cx))
@@ -394,9 +394,10 @@ pub fn step_focus(order: &[FocusHandle], by: isize, window: &mut Window, cx: &mu
     window.focus(&order[next as usize], cx);
 }
 
-/// Moves the focus to the window's next or previous tab stop, unless a dialog is open.
+/// Moves the focus to the window's next or previous tab stop, unless a dialog, a menu or a
+/// popover is open, so the page under it never takes the focus.
 fn walk_window(forward: bool, window: &mut Window, cx: &mut App) {
-    if crate::Modal::any_open(window, cx) {
+    if crate::Modal::any_open(window, cx) || crate::menu::menu_open(cx) {
         return;
     }
     match forward {
@@ -417,6 +418,8 @@ mod tests {
         button: FocusHandle,
         grid: FocusHandle,
         after: FocusHandle,
+        /// Draws a context menu over the page while set.
+        menu: bool,
     }
 
     impl Render for Page {
@@ -428,23 +431,41 @@ mod tests {
                 .child(div().track_focus(&self.button))
                 .child(div().track_focus(&self.grid))
                 .child(div().track_focus(&self.after))
+                .when(self.menu, |page| {
+                    page.child(
+                        crate::Menu::new("page-menu")
+                            .on_dismiss(|_, _, _| {})
+                            .item(crate::MenuItem::new("page-item", "Item")),
+                    )
+                })
         }
     }
 
-    #[gpui::test]
-    fn tab_from_a_focused_page_walks_its_stops_and_leaves_the_grid(cx: &mut TestAppContext) {
+    /// Binds Tab and Shift-Tab to the window walk inside the page.
+    fn bind_tab(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.bind_keys([
                 KeyBinding::new("tab", NextField, Some("Page")),
                 KeyBinding::new("shift-tab", PreviousField, Some("Page")),
             ])
         });
-        let (page, cx) = cx.add_window_view(|_, cx| Page {
+    }
+
+    /// A page with a button, a grid and a control after it as tab stops.
+    fn page(cx: &mut Context<Page>, menu: bool) -> Page {
+        Page {
             main: cx.focus_handle(),
             button: cx.focus_handle().tab_stop(true),
             grid: cx.focus_handle().tab_stop(true),
             after: cx.focus_handle().tab_stop(true),
-        });
+            menu,
+        }
+    }
+
+    #[gpui::test]
+    fn tab_from_a_focused_page_walks_its_stops_and_leaves_the_grid(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        let (page, cx) = cx.add_window_view(|_, cx| page(cx, false));
         let cx: &mut VisualTestContext = cx;
         let focused = |cx: &mut VisualTestContext, pick: fn(&Page) -> &FocusHandle| {
             let handle = page.read_with(cx, |page, _| pick(page).clone());
@@ -465,5 +486,32 @@ mod tests {
         assert!(focused(cx, |page| &page.grid));
         cx.simulate_keystrokes("shift-tab");
         assert!(focused(cx, |page| &page.button));
+    }
+
+    #[gpui::test]
+    fn tab_under_an_open_menu_leaves_the_page_alone(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::Theme::dark()));
+        bind_tab(cx);
+        let (page, cx) = cx.add_window_view(|_, cx| page(cx, true));
+        let cx: &mut VisualTestContext = cx;
+        let main = page.read_with(cx, |page, _| page.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| crate::menu::menu_open(cx)));
+
+        cx.simulate_keystrokes("tab");
+        assert!(cx.update(|window, _| main.is_focused(window)));
+        cx.simulate_keystrokes("shift-tab");
+        assert!(cx.update(|window, _| main.is_focused(window)));
+
+        // once the menu is put away Tab walks the page again
+        page.update(cx, |page, cx| {
+            page.menu = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        let button = page.read_with(cx, |page, _| page.button.clone());
+        assert!(cx.update(|window, _| button.is_focused(window)));
     }
 }

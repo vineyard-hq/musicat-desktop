@@ -676,6 +676,12 @@ pub struct Menu {
 }
 
 impl Menu {
+    /// Whether a menu, a submenu or a popover is open over the window, so a key that would move
+    /// the focus on the page under it leaves the page alone.
+    pub fn any_open(cx: &App) -> bool {
+        menu_open(cx)
+    }
+
     #[track_caller]
     pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
