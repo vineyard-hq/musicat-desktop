@@ -5,14 +5,16 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
 
+/// How long a finished toast with no button stays.
 const LINGER: Duration = Duration::from_secs(4);
-/// How long a toast with Undo stays, long enough to read it and reach the button.
-const UNDO_LINGER: Duration = Duration::from_secs(10);
+/// How long a finished toast with a button, such as Undo, Review or Retry, stays: long enough to
+/// read it and reach the button.
+const ACTION_LINGER: Duration = Duration::from_secs(10);
 
 type Run = Rc<dyn Fn(&mut App)>;
 
 /// What a toast reports, which picks its icon. `Loading` stays up until it is settled or
-/// dismissed.
+/// dismissed, since the work it reports is still going on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// A plain message with no icon.
@@ -101,8 +103,9 @@ pub struct Toast {
     dismissed: Option<Run>,
     /// Runs when the toast's clock runs out. Closing it from code or by hand runs nothing.
     expired: Option<Run>,
-    /// How long the toast stays while nobody holds it, or `None` to stay until dismissed.
-    linger: Option<Duration>,
+    /// Whether the toast stays until dismissed even once the work it reports is over, which only
+    /// a toast whose button can be reached nowhere else may ask for.
+    lasting: bool,
     /// A separate local cleanup action that stays available across account switches.
     device_retry: bool,
     /// When the clock last started running.
@@ -132,10 +135,7 @@ impl Toast {
             expired: None,
             single_line: false,
             device_retry: false,
-            linger: match outcome {
-                Outcome::Loading => None,
-                _ => Some(LINGER),
-            },
+            lasting: false,
             rest: Instant::now(),
             spent: Duration::ZERO,
             order: 0,
@@ -260,10 +260,7 @@ impl Toast {
     /// Adds an Undo button. `run` puts back what the toast reports was removed, and has to cope
     /// with everything that may have changed since, since the toast stays up for about ten
     /// seconds, unless it was made to last.
-    pub fn undo(mut self, run: impl Fn(&mut App) + 'static) -> Self {
-        if self.linger.is_some() {
-            self.linger = Some(UNDO_LINGER);
-        }
+    pub fn undo(self, run: impl Fn(&mut App) + 'static) -> Self {
         self.action("common-undo", run)
     }
 
@@ -292,9 +289,11 @@ impl Toast {
         self
     }
 
-    /// Keeps the toast up until the user or the code dismisses it.
+    /// Keeps the toast up until the user or the code dismisses it. Only for a toast whose button
+    /// the listener has to press and can reach nowhere else: a finished result closes by itself,
+    /// buttons or not, and a loading toast stays until it is settled without asking.
     pub fn lasting(mut self) -> Self {
-        self.linger = None;
+        self.lasting = true;
         self
     }
 
@@ -307,7 +306,20 @@ impl Toast {
 
     /// Whether the toast stays until the user or the code dismisses it.
     pub fn is_lasting(&self) -> bool {
-        self.linger.is_none()
+        self.linger().is_none()
+    }
+
+    /// How long the toast stays while nobody holds it, or `None` while it stays until dismissed:
+    /// a loading toast until it settles, and a toast made to last. A finished result with a
+    /// button stays long enough to reach it.
+    fn linger(&self) -> Option<Duration> {
+        if self.lasting || self.outcome == Outcome::Loading {
+            return None;
+        }
+        match self.action.is_some() || self.cancel.is_some() {
+            true => Some(ACTION_LINGER),
+            false => Some(LINGER),
+        }
     }
 
     /// How long a running clock still has to go, or `None` for a toast that never expires.
@@ -318,7 +330,7 @@ impl Toast {
     /// How long a clock running at `now` still has to go.
     fn left_at(&self, now: Instant) -> Option<Duration> {
         let ran = self.spent + now.saturating_duration_since(self.rest);
-        self.linger.map(|linger| linger.saturating_sub(ran))
+        self.linger().map(|linger| linger.saturating_sub(ran))
     }
 
     /// Whether the toast can act on or lead into the account it was shown for. A loading toast
@@ -347,7 +359,8 @@ impl Toast {
 }
 
 /// The toasts on screen, oldest first. Every toast's clock stops while the stack is paused,
-/// which it is while the pointer is over it.
+/// which it is while the pointer is over it or keyboard focus is on one of its buttons. A toast
+/// piled behind newer ones keeps its clock running.
 pub struct Toasts {
     shown: Vec<Toast>,
     next: usize,
@@ -623,13 +636,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lasting_retries_for_distinct_batches_do_not_coalesce() {
+    fn device_retries_for_distinct_batches_do_not_coalesce() {
         let retry = || {
             Toast::new(Outcome::Failed, "toast-local-delete-cleanup-failed")
                 .count(1)
                 .action("trouble-retry", |_| {})
                 .device_retry()
-                .lasting()
         };
         assert!(!retry().same(&retry()));
         assert!(!retry().bound());
@@ -641,12 +653,107 @@ mod tests {
     }
 
     #[test]
-    fn a_toast_with_undo_stays_long_enough_to_reach_the_button() {
+    fn a_finished_toast_with_a_button_stays_long_enough_to_reach_it_and_then_closes() {
         let skipped = Toast::new(Outcome::Info, "toast-import-review-skipped").undo(|_| {});
-        assert_eq!(skipped.linger, Some(UNDO_LINGER));
-        assert_eq!(Toast::new(Outcome::Info, "plain").linger, Some(LINGER));
+        assert_eq!(skipped.linger(), Some(ACTION_LINGER));
+        let target = Target::Playlist("playlist".into());
+        let review = Toast::new(Outcome::Warning, "toast-import-done")
+            .open_beside("toast-open-playlist", target.clone())
+            .lead("toast-import-review", target, |_| {});
+        assert_eq!(review.linger(), Some(ACTION_LINGER));
+        assert!(!review.is_lasting());
+        assert_eq!(Toast::new(Outcome::Info, "plain").linger(), Some(LINGER));
+        // a loading toast stays until it settles, whatever buttons it has
+        let loading = Toast::new(Outcome::Loading, "toast-import-started").cancel("stop", |_| {});
+        assert_eq!(loading.linger(), None);
+        // and a toast made to last stays whichever way round it was built
         let kept = Toast::new(Outcome::Info, "kept").lasting().undo(|_| {});
-        assert_eq!(kept.linger, None);
+        assert_eq!(kept.linger(), None);
+        let kept = Toast::new(Outcome::Info, "kept").undo(|_| {}).lasting();
+        assert_eq!(kept.linger(), None);
+    }
+
+    /// Whether toast `id` is still on screen.
+    fn up(id: usize, cx: &mut gpui::TestAppContext) -> bool {
+        cx.update(|cx| {
+            Toasts::entity(cx)
+                .read(cx)
+                .shown()
+                .iter()
+                .any(|toast| toast.id == id)
+        })
+    }
+
+    /// Moves the test clock on by `by` and runs whatever came due.
+    fn wait(by: Duration, cx: &mut gpui::TestAppContext) {
+        cx.executor().advance_clock(by);
+        cx.run_until_parked();
+    }
+
+    const MARGIN: Duration = Duration::from_millis(100);
+
+    #[gpui::test]
+    fn a_result_with_an_action_expires_after_the_longer_time(cx: &mut gpui::TestAppContext) {
+        let expired = Rc::new(std::cell::Cell::new(false));
+        let id = cx.update(|cx| {
+            let expired = expired.clone();
+            let toast = Toast::new(Outcome::Done, "toast-import-done")
+                .open("toast-open-playlist", Target::Playlist("one".into()))
+                .on_expire(move |_| expired.set(true));
+            Toasts::post(toast, cx)
+        });
+        // newer toasts piled in front leave its clock running
+        let plain = cx.update(|cx| Toasts::post(Toast::new(Outcome::Info, "plain"), cx));
+        cx.update(|cx| Toasts::post(Toast::new(Outcome::Info, "newer"), cx));
+        wait(LINGER + MARGIN, cx);
+        assert!(!up(plain, cx));
+        assert!(up(id, cx));
+        wait(ACTION_LINGER - LINGER - MARGIN * 2, cx);
+        assert!(up(id, cx));
+        assert!(!expired.get());
+        wait(MARGIN * 2, cx);
+        assert!(!up(id, cx));
+        assert!(expired.get());
+    }
+
+    #[gpui::test]
+    fn a_loading_toast_stays_and_its_result_runs_its_clock_from_when_it_settles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let loading = Toast::new(Outcome::Loading, "toast-import-queued");
+        let id = cx.update(|cx| Toasts::post(loading, cx));
+        wait(Duration::from_secs(300), cx);
+        assert!(up(id, cx));
+        // the queued import starts: still loading, still staying
+        cx.update(|cx| {
+            Toasts::settle(id, Toast::new(Outcome::Loading, "toast-import-started"), cx)
+        });
+        wait(Duration::from_secs(300), cx);
+        assert!(up(id, cx));
+        // the result with Review gets its whole time from now
+        let target = Target::Playlist("one".into());
+        let result = Toast::new(Outcome::Warning, "toast-import-done")
+            .open_beside("toast-open-playlist", target.clone())
+            .lead("toast-import-review", target, |_| {});
+        cx.update(|cx| Toasts::settle(id, result, cx));
+        wait(ACTION_LINGER - MARGIN, cx);
+        assert!(up(id, cx));
+        wait(MARGIN * 2, cx);
+        assert!(!up(id, cx));
+    }
+
+    #[gpui::test]
+    fn holding_the_stack_stops_the_clock(cx: &mut gpui::TestAppContext) {
+        let id = cx.update(|cx| Toasts::post(Toast::new(Outcome::Info, "plain"), cx));
+        let toasts = cx.update(Toasts::entity);
+        toasts.update(cx, |toasts, cx| toasts.pause(true, cx));
+        wait(Duration::from_secs(60), cx);
+        assert!(up(id, cx));
+        toasts.update(cx, |toasts, cx| toasts.pause(false, cx));
+        wait(LINGER - MARGIN, cx);
+        assert!(up(id, cx));
+        wait(MARGIN * 2, cx);
+        assert!(!up(id, cx));
     }
 
     #[test]
@@ -669,7 +776,7 @@ mod tests {
         let undo = Toast::new(Outcome::Info, "undo")
             .undo(|_| {})
             .begun(3, 6, changed);
-        assert_eq!(undo.left_at(changed), Some(UNDO_LINGER));
+        assert_eq!(undo.left_at(changed), Some(ACTION_LINGER));
     }
 
     #[test]
@@ -677,7 +784,6 @@ mod tests {
         let warning = || {
             Toast::new(Outcome::Failed, "toast-settings-save-failed")
                 .open("settings-local-music-folders", Target::MusicFolders)
-                .lasting()
         };
         assert!(warning().same(&warning()));
     }
