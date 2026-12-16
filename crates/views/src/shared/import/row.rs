@@ -32,9 +32,20 @@ pub struct ReviewRow {
     handlers: ReviewHandlers,
     /// The row's place in the section, from 0. The section's list carries the count.
     place: usize,
-    find_focus: Option<FocusHandle>,
-    row_focus: Option<FocusHandle>,
+    focuses: Option<RowFocus>,
     labelled: bool,
+}
+
+/// The focus of a row and of its Accept, Find another and Skip, which the section keeps so it can
+/// tell whether the row holds the focus and hand the focus on to the row taking its place.
+#[derive(Clone)]
+pub struct RowFocus {
+    /// The focus the whole row follows, which Up and Down move onto.
+    pub row: FocusHandle,
+    pub accept: FocusHandle,
+    /// Escape in the part Find another opens returns here.
+    pub find: FocusHandle,
+    pub skip: FocusHandle,
 }
 
 /// How a row lays out its two sides and its controls for the room the page has.
@@ -72,8 +83,7 @@ impl ReviewRow {
             entry,
             handlers: ReviewHandlers::default(),
             place: 0,
-            find_focus: None,
-            row_focus: None,
+            focuses: None,
             labelled: true,
         }
     }
@@ -89,17 +99,10 @@ impl ReviewRow {
         self
     }
 
-    /// The focus of the row's Find another, kept by the section so it can move the focus to it.
-    /// Escape in the part Find another opens returns there.
-    pub fn find_focus(mut self, focus: FocusHandle) -> Self {
-        self.find_focus = Some(focus);
-        self
-    }
-
-    /// The focus the whole row follows, which tells the section whether a control of the row
-    /// holds the focus.
-    pub fn row_focus(mut self, focus: FocusHandle) -> Self {
-        self.row_focus = Some(focus);
+    /// The focus of the row and its controls, kept by the section so it can move the focus
+    /// between rows. A row given none keeps its own.
+    pub fn focuses(mut self, focuses: RowFocus) -> Self {
+        self.focuses = Some(focuses);
         self
     }
 
@@ -108,6 +111,33 @@ impl ReviewRow {
     pub fn labelled(mut self, labelled: bool) -> Self {
         self.labelled = labelled;
         self
+    }
+}
+
+impl RowFocus {
+    /// The row's controls in order, Accept, Find another and Skip, each with whether it can be
+    /// pressed now. A row whose choice is being applied has none to press.
+    pub(super) fn controls(
+        &self,
+        entry: &ReviewEntry,
+        handlers: &ReviewHandlers,
+    ) -> [(FocusHandle, bool); 3] {
+        let free = !entry.busy;
+        [
+            (
+                self.accept.clone(),
+                free && entry.proposal.is_some() && handlers.accept.is_some(),
+            ),
+            (self.find.clone(), free),
+            (self.skip.clone(), free && handlers.skip.is_some()),
+        ]
+    }
+
+    /// Whether one of the row's controls holds the focus, even one no longer drawn.
+    pub(super) fn holds_control(&self, window: &Window) -> bool {
+        [&self.accept, &self.find, &self.skip]
+            .iter()
+            .any(|control| control.is_focused(window))
     }
 }
 
@@ -124,8 +154,7 @@ impl RenderOnce for ReviewRow {
             entry,
             handlers,
             place,
-            find_focus,
-            row_focus,
+            focuses,
             labelled,
         } = self;
         let theme = *cx.theme();
@@ -133,23 +162,33 @@ impl RenderOnce for ReviewRow {
         let key = entry.id.get();
         let id = ElementId::from(("import-entry", key));
         let named = |child: &'static str| ElementId::NamedChild(Arc::new(id.clone()), child.into());
-        let mut focus = |child: &'static str, given: Option<FocusHandle>, stop: bool| {
-            given.unwrap_or_else(|| {
-                window
-                    .use_keyed_state(named(child), cx, |_, cx| match stop {
-                        true => cx.focus_handle().tab_stop(true),
-                        false => cx.focus_handle(),
-                    })
-                    .read(cx)
-                    .clone()
-            })
+        let mut focus = |child: &'static str, stop: bool| {
+            window
+                .use_keyed_state(named(child), cx, |_, cx| match stop {
+                    true => cx.focus_handle().tab_stop(true),
+                    false => cx.focus_handle(),
+                })
+                .read(cx)
+                .clone()
         };
-        let find_focus = focus("find-focus", find_focus, true);
-        let find_focus_held = find_focus.clone();
-        let row_focus = focus("row-focus", row_focus, false);
-        let pair_focus = focus("pair-focus", None, false);
-        let accept_focus = focus("accept-focus", None, true);
-        let skip_focus = focus("skip-focus", None, true);
+        let focuses = match focuses {
+            Some(focuses) => focuses,
+            None => RowFocus {
+                row: focus("row-focus", false),
+                accept: focus("accept-focus", true),
+                find: focus("find-focus", true),
+                skip: focus("skip-focus", true),
+            },
+        };
+        let pair_focus = focus("pair-focus", false);
+        // the row's controls in order, each with whether it can be pressed now
+        let controls = focuses.controls(&entry, &handlers);
+        let RowFocus {
+            row: row_focus,
+            accept: accept_focus,
+            find: find_focus,
+            skip: skip_focus,
+        } = focuses;
         let layout = Layout::of(Chrome::room(window, cx));
         // whether Find another is open, and how many times it has opened, which names each
         // opening afresh so it starts again from the matcher's songs and the first words
@@ -378,12 +417,6 @@ impl RenderOnce for ReviewRow {
                 })
         });
 
-        // the row's controls in order, each with whether it can be pressed now
-        let controls = [
-            (accept_focus, !busy && proposed && handlers.accept.is_some()),
-            (find_focus_held, !busy),
-            (skip_focus, !busy && handlers.skip.is_some()),
-        ];
         let mut row = base
             // Up and Down move the focus onto the row itself, which then scrolls into view
             .keeps_self_in_view(
@@ -439,7 +472,7 @@ pub(super) fn from(source: SourceKind) -> gpui::SharedString {
 }
 
 /// The first of a row's `controls` that can be pressed now, each given with whether it can.
-fn first_enabled<T>(controls: &[(T, bool)]) -> Option<&T> {
+pub(super) fn first_enabled<T>(controls: &[(T, bool)]) -> Option<&T> {
     controls
         .iter()
         .find(|(_, enabled)| *enabled)

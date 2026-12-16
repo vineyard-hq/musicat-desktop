@@ -14,7 +14,7 @@ use ui::{
 
 use super::entry::{EntryId, ReviewEntry, ReviewHandlers};
 use super::reveal::KeepsInView as _;
-use super::row::{ORIGINAL, ReviewRow, from};
+use super::row::{ORIGINAL, ReviewRow, RowFocus, first_enabled, from};
 use crate::chrome::Chrome;
 
 /// The recordings of an import that were not added, under a heading with their count and one
@@ -43,6 +43,17 @@ pub struct ImportReview {
 /// row that takes its place once it is accepted or skipped.
 #[derive(Clone, Copy, Default)]
 struct Held(Option<(EntryId, usize)>);
+
+/// Where the focus goes once the row holding it left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heir {
+    /// The control, by its place in its row, of the row that took the place of the one that left.
+    Control { row: usize, control: usize },
+    /// That row itself, while none of its controls can be pressed.
+    Row(usize),
+    /// Out of the section, with no row left.
+    Exit,
+}
 
 /// Where one step of Tab or Shift-Tab from inside the section landed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,44 +210,47 @@ impl RenderOnce for ImportReview {
         };
         let wide = Chrome::room(window, cx).fits(Room::Wide);
 
-        // each row's Find another keeps its focus here, so the section can hand the focus on
-        let finds: Vec<FocusHandle> = entries
+        // each row's focus and its controls' stay here, so the section can hand the focus on
+        let focuses: Vec<RowFocus> = entries
             .iter()
             .map(|entry| {
-                window
-                    .use_keyed_state(
-                        ElementId::NamedChild(
-                            Arc::new(named("find-focus")),
-                            entry.id.get().to_string().into(),
-                        ),
-                        cx,
-                        |_, cx| cx.focus_handle().tab_stop(true),
-                    )
-                    .read(cx)
-                    .clone()
+                let mut keep = |child: &'static str, stop: bool| {
+                    window
+                        .use_keyed_state(
+                            ElementId::NamedChild(
+                                Arc::new(named(child)),
+                                entry.id.get().to_string().into(),
+                            ),
+                            cx,
+                            |_, cx| match stop {
+                                true => cx.focus_handle().tab_stop(true),
+                                false => cx.focus_handle(),
+                            },
+                        )
+                        .read(cx)
+                        .clone()
+                };
+                RowFocus {
+                    row: keep("row-focus", false),
+                    accept: keep("accept-focus", true),
+                    find: keep("find-focus", true),
+                    skip: keep("skip-focus", true),
+                }
             })
             .collect();
-        let rows_held: Vec<FocusHandle> = entries
-            .iter()
-            .map(|entry| {
-                window
-                    .use_keyed_state(
-                        ElementId::NamedChild(
-                            Arc::new(named("row-focus")),
-                            entry.id.get().to_string().into(),
-                        ),
-                        cx,
-                        |_, cx| cx.focus_handle(),
-                    )
-                    .read(cx)
-                    .clone()
-            })
-            .collect();
+        // a choice being applied takes the row's controls away, so the focus waits on the row
+        // itself until the row leaves, rather than falling out of the page
+        for (entry, focus) in entries.iter().zip(&focuses) {
+            if entry.busy && focus.holds_control(window) {
+                window.focus(&focus.row, cx);
+            }
+        }
+        let rows_held: Vec<FocusHandle> = focuses.iter().map(|focus| focus.row.clone()).collect();
         hand_on(
             &named("held"),
             &entries,
-            &finds,
-            &rows_held,
+            &focuses,
+            &handlers,
             exit.as_ref(),
             window,
             cx,
@@ -340,7 +354,7 @@ impl RenderOnce for ImportReview {
         });
 
         let mut rows = Vec::with_capacity(total * 2);
-        for (place, (entry, find)) in entries.iter().zip(finds).enumerate() {
+        for (place, (entry, focus)) in entries.iter().zip(focuses).enumerate() {
             if place > 0 {
                 rows.push(Separator::horizontal().into_any_element());
             }
@@ -348,8 +362,7 @@ impl RenderOnce for ImportReview {
                 ReviewRow::new(entry.clone())
                     .handlers(handlers.clone())
                     .place(place)
-                    .find_focus(find)
-                    .row_focus(rows_held[place].clone())
+                    .focuses(focus)
                     .labelled(!wide)
                     .into_any_element(),
             );
@@ -480,37 +493,60 @@ fn around(back: bool, on_list: bool) -> Around {
 }
 
 /// Moves the focus on to the row that took the place of the row holding it, once that row was
-/// accepted or skipped and left, so the keyboard carries on from where it was. With no row left
-/// to take its place, only notes, the focus goes to the page's `exit`, its song list. A review
-/// left with no notes either is not drawn at all, so the page around it hands the focus on.
-/// Notes which row holds the focus now for the next frame.
+/// accepted or skipped and left, so the keyboard carries on from where it was: to the first of
+/// its controls that can be pressed, or to the row itself while none can. With no row left to
+/// take its place, only notes, the focus goes to the page's `exit`, its song list. A review left
+/// with no notes either is not drawn at all, so the page around it hands the focus on. Notes
+/// which row holds the focus now for the next frame.
 fn hand_on(
     key: &ElementId,
     entries: &[ReviewEntry],
-    finds: &[FocusHandle],
-    rows: &[FocusHandle],
+    focuses: &[RowFocus],
+    handlers: &ReviewHandlers,
     exit: Option<&FocusHandle>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let held = window.use_keyed_state(key.clone(), cx, |_, _| Held::default());
     let was = held.read(cx).0;
-    let now = rows
+    let now = focuses
         .iter()
-        .position(|row| row.contains_focused(window, cx))
+        .position(|focus| focus.row.contains_focused(window, cx))
         .map(|place| (entries[place].id, place));
     if let Some((gone, place)) = was
         && entries.iter().all(|entry| entry.id != gone)
     {
-        let next = match successor(place, finds.len()) {
-            Some(next) => finds.get(next).cloned(),
-            None => exit.cloned(),
+        let controls: Vec<_> = entries
+            .iter()
+            .zip(focuses)
+            .map(|(entry, focus)| focus.controls(entry, handlers))
+            .collect();
+        let pressable: Vec<[bool; 3]> = controls
+            .iter()
+            .map(|controls| controls.each_ref().map(|(_, can)| *can))
+            .collect();
+        let next = match heir(place, &pressable) {
+            Heir::Control { row, control } => Some(controls[row][control].0.clone()),
+            Heir::Row(row) => Some(focuses[row].row.clone()),
+            Heir::Exit => exit.cloned(),
         };
         if let Some(next) = next {
             window.on_next_frame(move |window, cx| window.focus(&next, cx));
         }
     }
     held.update(cx, |held, _| held.0 = now);
+}
+
+/// Where the focus goes once the row at `place` left, given which controls of each row still
+/// there can be pressed.
+fn heir(place: usize, pressable: &[[bool; 3]]) -> Heir {
+    let Some(row) = successor(place, pressable.len()) else {
+        return Heir::Exit;
+    };
+    match first_enabled(&[0, 1, 2].map(|control| (control, pressable[row][control]))) {
+        Some(&control) => Heir::Control { row, control },
+        None => Heir::Row(row),
+    }
 }
 
 /// The row a step up or `down` from the row at `at` among `count` rows, or None when no row has
@@ -555,6 +591,21 @@ mod tests {
     #[test]
     fn with_no_row_left_the_focus_leaves_the_section() {
         assert_eq!(successor(0, 0), None);
+        assert_eq!(heir(0, &[]), Heir::Exit);
+    }
+
+    #[test]
+    fn the_focus_lands_on_the_first_control_of_the_row_taking_the_place() {
+        // Accept, Find another and Skip of the two rows left
+        let left = [[true, true, true], [false, true, true]];
+        // the first row left: the row now first takes it, on its Accept
+        assert_eq!(heir(0, &left), Heir::Control { row: 0, control: 0 });
+        // the row in the middle left: the one after it, with nothing to accept, on Find another
+        assert_eq!(heir(1, &left), Heir::Control { row: 1, control: 1 });
+        // the last row left: the row before it
+        assert_eq!(heir(2, &left), Heir::Control { row: 1, control: 1 });
+        // a row whose choice is being applied has nothing to press, so the row itself
+        assert_eq!(heir(0, &[[false, false, false]]), Heir::Row(0));
     }
 
     #[test]
