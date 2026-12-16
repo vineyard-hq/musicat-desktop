@@ -23,6 +23,8 @@ common-paste = Paste
 common-show-all = Show all
 common-show-less = Show less
 common-open-named = Open { $name }
+# what a screen reader calls a thing: its title, then a fact as important as the title
+common-name-with-fact = { $title }, { $fact }
 shelf-earlier = Earlier
 common-local-files = Local files
 common-server-address = Server address

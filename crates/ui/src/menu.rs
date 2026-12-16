@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use crate::Artwork;
+use crate::InSet as _;
 use crate::form::Submit;
 use crate::glass::{Glass as _, blurring, popover_fill};
 use crate::input::{FocusAfterFrame as _, FocusFallback, Input};
@@ -139,6 +140,28 @@ impl SubmenuState {
 
     fn is_open(&self) -> bool {
         self.open.get()
+    }
+
+    /// Opens or closes the submenu at a screen reader's expand or collapse. Those bring no
+    /// pointer that would hold it open, so it stays as they leave it until the pointer comes
+    /// near it or the menu closes.
+    fn set_open(&self, open: bool, cx: &mut App) {
+        if self.settle_open(open) {
+            cx.refresh_windows();
+        }
+    }
+
+    /// Leaves the submenu open or closed as `open` says and answers whether that changed it. Any
+    /// close the pointer leaving set off before is called off, so it cannot undo this.
+    fn settle_open(&self, open: bool) -> bool {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        if self.open.replace(open) == open {
+            return false;
+        }
+        if !open {
+            self.flip.set(None);
+        }
+        true
     }
 
     fn touched(&self) -> bool {
@@ -653,6 +676,12 @@ pub struct Menu {
 }
 
 impl Menu {
+    /// Whether a menu, a submenu or a popover is open over the window, so a key that would move
+    /// the focus on the page under it leaves the page alone.
+    pub fn any_open(cx: &App) -> bool {
+        menu_open(cx)
+    }
+
     #[track_caller]
     pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
@@ -986,6 +1015,7 @@ impl RenderOnce for Menu {
                 false => releasing(press, &row_searches),
             });
             let submenu_state = submenu.as_ref().map(|submenu| submenu.state.clone());
+            let spoken_submenu = submenu_state.clone();
             let expanded = submenu.as_ref().map(|submenu| submenu.state.is_open());
             let has_artwork = artwork.is_some();
             let leading = leading.filter(|_| !has_artwork && icon.is_none());
@@ -1023,14 +1053,21 @@ impl RenderOnce for Menu {
                 .role(gpui::accesskit::Role::MenuItem)
                 .aria_label(label.clone())
                 .when_some(positions[place], |this, position| {
-                    this.aria_position_in_set(position)
-                        .aria_size_of_set(choices)
+                    this.set_index(position - 1)
                 })
                 .when(selected, |this| this.aria_selected(true))
                 .when(checked, |this| {
                     this.aria_toggled(gpui::accesskit::Toggled::True)
                 })
                 .when_some(expanded, |this, open| this.aria_expanded(open))
+                // UI Automation offers an item with a submenu only its expand and collapse
+                .when_some(spoken_submenu, |this, state| {
+                    let (action, open) = match state.is_open() {
+                        true => (gpui::accesskit::Action::Collapse, false),
+                        false => (gpui::accesskit::Action::Expand, true),
+                    };
+                    this.on_a11y_action(action, move |_, _, cx| state.set_open(open, cx))
+                })
                 .when_else(
                     disabled,
                     |this| this.text_color(theme.muted_foreground).cursor_default(),
@@ -1348,6 +1385,9 @@ impl RenderOnce for Menu {
             })
             .id("menu-panel")
             .role(gpui::accesskit::Role::Menu)
+            // a menu of custom content alone has no items to count, and a size of 0 would
+            // reach whatever the header holds
+            .when(choices > 0, |this| this.set_size(choices))
             .when_some(name, |this, name| this.aria_label(name))
             .flex()
             .flex_col()
@@ -1592,6 +1632,35 @@ mod tests {
 
     use super::*;
     use crate::Theme;
+
+    #[test]
+    fn a_screen_reader_expand_or_collapse_calls_off_a_pending_hover_close() {
+        let state = SubmenuState::default();
+        // a close the pointer leaving set off would check this generation once its delay ran
+        let pending = state.generation.get();
+        assert!(state.settle_open(true));
+        assert!(state.is_open());
+        assert_ne!(state.generation.get(), pending);
+        // even a collapse and expand that leave it as it was call the close off again
+        let pending = state.generation.get();
+        assert!(!state.settle_open(true));
+        assert_ne!(state.generation.get(), pending);
+        assert!(state.settle_open(false));
+        assert!(!state.is_open());
+    }
+
+    #[test]
+    fn a_collapse_and_expand_inside_the_hover_delay_outlive_the_pointer_leaving() {
+        let state = SubmenuState::default();
+        assert!(state.settle_open(true));
+        // the pointer left, setting off a close that will check this generation after the delay
+        let leaving = state.generation.get();
+        assert!(state.settle_open(false));
+        assert!(state.settle_open(true));
+        // the close finds the generation moved on and leaves the submenu open
+        assert_ne!(state.generation.get(), leaving);
+        assert!(state.is_open());
+    }
 
     /// Draws a shielded menu while `shown`, and nothing once it is not.
     struct Host {

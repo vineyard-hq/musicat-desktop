@@ -181,6 +181,12 @@ impl TableSource for ArtistSource {
         self.artists(cx).len()
     }
 
+    /// The artist's name, which is what a screen reader announces for its row.
+    fn name(&self, row: usize, cx: &App) -> Option<SharedString> {
+        let artist = self.artists(cx).get(row)?;
+        Some(SharedString::from(artist.name.clone()))
+    }
+
     fn matches(&self, row: usize, query: &str, cx: &App) -> bool {
         self.artists(cx).get(row).is_some_and(|artist| {
             if self.starred && !self.library.read(cx).saved_artist(&artist.id) {

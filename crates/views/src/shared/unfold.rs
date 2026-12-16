@@ -1,7 +1,6 @@
 //! The button under something folded that shows the rest of it.
 
 use gpui::ElementId;
-use gpui::prelude::*;
 use i18n::t;
 use ui::Button;
 
@@ -20,5 +19,5 @@ pub(crate) fn unfold(id: impl Into<ElementId>, expanded: bool) -> Button {
         })
         .small()
         .ghost()
-        .aria_expanded(expanded)
+        .expanded(expanded)
 }

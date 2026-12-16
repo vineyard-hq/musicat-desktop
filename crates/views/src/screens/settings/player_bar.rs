@@ -100,12 +100,7 @@ impl SettingsView {
                     .map(|(place, layout)| {
                         let held = island && layout == PlayerBarLayout::Compact;
                         OptionCard::new(layout.id())
-                            .choice(
-                                i18n::lookup(layout.key(), None),
-                                layout == chosen,
-                                place,
-                                PlayerBarLayout::ALL.len(),
-                            )
+                            .choice(i18n::lookup(layout.key(), None), layout == chosen, place)
                             .thumb_height(height)
                             .thumb(sketch(layout, island && !held, transparent, height, cx))
                             .label(i18n::lookup(layout.key(), None))

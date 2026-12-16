@@ -15,6 +15,7 @@ mod glass;
 mod glide;
 mod hint;
 mod hold;
+mod in_set;
 mod info_card;
 mod inline_links;
 mod input;
@@ -79,7 +80,7 @@ pub use artwork::{
     marked, prefetch, prefetching, set_artwork_variants,
 };
 pub use badge::Badge;
-pub use button::{Button, PRESSABLE_CONTEXT, SMALL_INSET};
+pub use button::{Button, Expands, PRESSABLE_CONTEXT, SMALL_INSET};
 pub use card::CARD_GROUP;
 pub use card::Card;
 pub use checkbox::Checkbox;
@@ -93,11 +94,14 @@ pub use filters::{
     Filter, FilterChange, FlagAxis, RangeAxis, RangeScrubber, RangeState, SortAxis, Unit,
 };
 pub use flight::{Flight, Zoom};
-pub use form::{FORM_CONTEXT, Field, Form, NextField, PreviousField, Submit, step_focus};
+pub use form::{
+    FORM_CONTEXT, Field, Form, NextField, PreviousField, Submit, TabThroughWindow, step_focus,
+};
 pub use glass::{BAR_FILL, GLASS_BLUR, GLASS_FILL, Glass, blurring, popover_fill};
 pub use glide::{Glide, ScrollPosition, scrolling};
 pub use hint::Hint;
 pub use hold::{Held, Hold, held};
+pub use in_set::InSet;
 pub use info_card::{Fact, InfoCard};
 pub use inline_links::{InlineLink, InlineLinks};
 pub use input::{

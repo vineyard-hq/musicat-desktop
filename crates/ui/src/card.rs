@@ -7,10 +7,11 @@ use gpui::{
     MouseDownEvent, Pixels, SharedString, Stateful, StyleRefinement, Window, div, px, relative,
     rems, svg,
 };
+use i18n::t;
 
 use crate::artwork::cover_palette;
 use crate::artwork::{Artwork, Avatar};
-use crate::button::Button;
+use crate::button::{Button, FOCUS_RING};
 use crate::glass::{Glass, blurring};
 use crate::label::{TAILS, Tails as _};
 use crate::metrics::{Text, snapped};
@@ -103,6 +104,10 @@ pub struct Card {
     /// Whether the play control stops rather than pauses, as it does for a live broadcast.
     stops: bool,
     chosen: bool,
+    /// Whether the keyboard is on the card in a grid that holds the focus, see [`Card::caret`].
+    caret: bool,
+    /// What a screen reader reads right after the title as part of the card's name.
+    said: Option<SharedString>,
     tucked: bool,
     glance: bool,
     action: Option<AnyElement>,
@@ -153,6 +158,8 @@ impl Card {
             playing: false,
             stops: false,
             chosen: false,
+            caret: false,
+            said: None,
             tucked: false,
             glance: false,
             action: None,
@@ -414,6 +421,24 @@ impl Card {
         self
     }
 
+    /// Marks the card as the one the arrow keys reached in a grid that holds the keyboard focus:
+    /// a screen reader reports it as the focused item, and while the keys drive the app it wears
+    /// the accent ring a focused button wears around its cover, drawn inside the cover's edge so
+    /// it keeps clear of the title and a clipped row keeps it.
+    /// Pass true only while the grid around the card holds the focus.
+    pub fn caret(mut self, caret: bool) -> Self {
+        self.caret = caret;
+        self
+    }
+
+    /// Reads `said` right after the title as part of the card's name, for a fact as important as
+    /// the title, such as how far an import filling the playlist has got. A screen reader then
+    /// says it wherever it reads the name, where a description may go unread.
+    pub fn said(mut self, said: impl Into<SharedString>) -> Self {
+        self.said = Some(said.into());
+        self
+    }
+
     /// Fills the card with `color` while `lit`, for a row that marks where the app is. Under the
     /// pointer alone it takes the theme's `table_hover`, the hover every row shares. Either comes
     /// on at once and fades out the way a hover does.
@@ -486,6 +511,8 @@ impl RenderOnce for Card {
             playing,
             stops,
             chosen,
+            caret,
+            said,
             tucked,
             glance,
             action,
@@ -733,6 +760,25 @@ impl RenderOnce for Card {
             }
             (CoverOverlay::None, _) | (CoverOverlay::PlayControl, None) => leading,
         };
+        // the keyboard's card is ringed while the keys drive the app, around its cover and inside
+        // the cover's edge, so the ring keeps clear of the title and a clipped row keeps it
+        let ringed = caret && window.last_input_was_keyboard();
+        let leading = match ringed {
+            true => div()
+                .relative()
+                .flex_none()
+                .child(leading)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(corner)
+                        .border(FOCUS_RING)
+                        .border_color(theme.primary),
+                )
+                .into_any_element(),
+            false => leading,
+        };
 
         // The meta line is an element no reader can reach, so the description or the eyebrow
         // stands in for it, followed by any badges and—in glance mode, where no cover play
@@ -745,7 +791,14 @@ impl RenderOnce for Card {
             glance,
             playing,
         );
-        let name = title.clone();
+        let name = match said.filter(|said| !said.is_empty()) {
+            Some(said) => t!(
+                "common-name-with-fact",
+                title = title.as_ref(),
+                fact = said.as_ref()
+            ),
+            None => title.clone(),
+        };
         let name_tip = title.clone();
         let title = div()
             .id("card-title")
@@ -945,6 +998,11 @@ impl RenderOnce for Card {
             false => card,
         };
         card.style().refine(&overrides);
+        // the keyboard's card claims the focus a screen reader reports
+        let card = match caret {
+            true => card.aria_active_descendant(),
+            false => card,
+        };
         let heard = ahead.map(|ahead| {
             Box::new(move |hovered: &bool, _: &mut Window, cx: &mut App| ahead(*hovered, cx))
                 as Box<dyn Fn(&bool, &mut Window, &mut App)>

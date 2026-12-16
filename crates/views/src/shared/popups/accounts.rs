@@ -5,6 +5,7 @@ use gpui::prelude::*;
 use gpui::{App, FontWeight, SharedString, Window, div, px};
 use i18n::t;
 use music::{AccountChoice, AccountChoices, AccountKind};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Glowing as _, Initials, Modal, Text};
 
 const AVATAR: gpui::Pixels = px(32.);
@@ -73,7 +74,6 @@ impl RenderOnce for AccountPicker {
             .w(px(440.))
             .detail(detail)
             .child(div().flex().flex_col().gap_2().children({
-                let total = accounts.len();
                 accounts
                     .into_iter()
                     .enumerate()
@@ -87,8 +87,7 @@ impl RenderOnce for AccountPicker {
                             .when_some(account.detail.clone(), |this, detail| {
                                 this.aria_description(SharedString::from(detail))
                             })
-                            .aria_position_in_set(place + 1)
-                            .aria_size_of_set(total)
+                            .set_index(place)
                             .flex()
                             .items_center()
                             .gap_3()

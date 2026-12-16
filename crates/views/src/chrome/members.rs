@@ -15,6 +15,7 @@ use i18n::t;
 use music::Contributor;
 use router::{Destination, Link as _};
 use state::{Listening, Musicat, RoomMember};
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Avatar, Button, Glowing as _, Label, Perch, Text, Theme, Tipped as _, snapped,
 };
@@ -147,8 +148,7 @@ impl Render for Members {
                 .id(SharedString::from(format!("member-{}", member.id)))
                 .role(Role::ListItem)
                 .aria_label(shown.clone())
-                .aria_position_in_set(index + 1)
-                .aria_size_of_set(count)
+                .set_index(index)
                 .when(picked, |this| this.aria_description(t!("members-picked")))
                 .flex()
                 .items_center()
@@ -249,6 +249,7 @@ impl Render for Members {
             div()
                 .id("members-list")
                 .role(Role::List)
+                .set_size(count)
                 .aria_label(t!("members-title"))
                 .flex()
                 .flex_col()

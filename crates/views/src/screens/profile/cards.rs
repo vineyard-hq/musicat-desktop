@@ -15,6 +15,7 @@ use logic::profile::{CardKind, Move, Range, top_artists, top_tracks};
 use music::{ItemId, Track, TrackId};
 use router::{Destination, LibraryTab, navigate};
 use state::{HistoryState, LibraryState, Musicat, PlaybackState};
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Button, Card, Checkbox, InfoCard, Label, MenuItem, Picker, Skeleton, Text,
     Vacancy,
@@ -247,7 +248,7 @@ impl ProfileView {
         };
         let playing = matches!(playback.state(), PlaybackState::Playing);
         let key = occurrence_keys(std::slice::from_ref(&track)).remove(0);
-        let row = track_row("profile-now", key, 0, 1, &track, open, cx)
+        let row = track_row("profile-now", key, 0, &track, open, cx)
             .when(playing, |row| row.glyph(PLAYING));
         rows([row.into_any_element()], cx)
     }
@@ -261,14 +262,13 @@ impl ProfileView {
         if tops.is_empty() {
             return loading_or(history.state(), "profile-top-none", cx);
         }
-        let count = tops.len();
         let tracks: Vec<Track> = tops.iter().map(|(track, _)| track.clone()).collect();
         let listed: Vec<AnyElement> = tops
             .iter()
             .zip(occurrence_keys(&tracks))
             .enumerate()
             .map(|(index, ((track, plays), key))| {
-                let row = track_row("profile-top", key, index, count, track, open, cx)
+                let row = track_row("profile-top", key, index, track, open, cx)
                     .description(t!(
                         "profile-track-plays",
                         artists = track.artists.to_string(),
@@ -294,7 +294,6 @@ impl ProfileView {
         if tops.is_empty() {
             return loading_or(history.state(), "profile-top-none", cx);
         }
-        let count = tops.len();
         let listed: Vec<AnyElement> = tops
             .into_iter()
             .enumerate()
@@ -311,8 +310,7 @@ impl ProfileView {
                 .fallback("icons/user-round.svg")
                 .meta(t!("profile-plays", count = artist.plays))
                 .flat()
-                .aria_position_in_set(index + 1)
-                .aria_size_of_set(count)
+                .set_index(index)
                 .into_any_element()
             })
             .collect();
@@ -326,13 +324,12 @@ impl ProfileView {
         if tracks.is_empty() {
             return loading_or(history.state(), "profile-recent-none", cx);
         }
-        let count = tracks.len();
         let listed: Vec<AnyElement> = tracks
             .iter()
             .zip(occurrence_keys(&tracks))
             .enumerate()
             .map(|(index, (track, key))| {
-                track_row("profile-recent", key, index, count, track, open, cx).into_any_element()
+                track_row("profile-recent", key, index, track, open, cx).into_any_element()
             })
             .collect();
         rows(listed, cx)
@@ -376,7 +373,6 @@ impl ProfileView {
                 .collect(),
         };
         if self.choosing {
-            let count = playlists.len();
             let full = picked.len() >= PINNED;
             return div()
                 .flex()
@@ -398,8 +394,7 @@ impl ProfileView {
                             "profile-choose-{}",
                             playlist.id.text()
                         )))
-                        .aria_position_in_set(index + 1)
-                        .aria_size_of_set(count)
+                        .set_index(index)
                         .child(
                             Checkbox::new(
                                 SharedString::from(format!(
@@ -449,7 +444,6 @@ impl ProfileView {
                 .spoken("profile-playlists-unpinned")
                 .into_any_element();
         }
-        let count = shown.len();
         let listed: Vec<AnyElement> = shown
             .into_iter()
             .enumerate()
@@ -468,8 +462,7 @@ impl ProfileView {
                     .fallback("icons/list-music.svg")
                     .meta(detail)
                     .flat()
-                    .aria_position_in_set(index + 1)
-                    .aria_size_of_set(count)
+                    .set_index(index)
                     .into_any_element()
             })
             .collect();
@@ -492,10 +485,10 @@ impl ProfileView {
                 .spoken("profile-albums-none")
                 .into_any_element();
         }
-        let shown: Vec<_> = albums.iter().take(most).cloned().collect();
-        let count = shown.len();
-        let listed: Vec<AnyElement> = shown
-            .into_iter()
+        let listed: Vec<AnyElement> = albums
+            .iter()
+            .take(most)
+            .cloned()
             .enumerate()
             .map(|(index, album)| {
                 let id = SharedString::from(format!("profile-album-{}", album.id.text()));
@@ -509,8 +502,7 @@ impl ProfileView {
                     .size(Text::Label)
                     .fallback("icons/disc-3.svg")
                     .flat()
-                    .aria_position_in_set(index + 1)
-                    .aria_size_of_set(count)
+                    .set_index(index)
                     .into_any_element()
             })
             .collect();
@@ -673,7 +665,6 @@ fn track_row(
     kind: &'static str,
     key: SharedString,
     index: usize,
-    count: usize,
     track: &Track,
     open: bool,
     cx: &App,
@@ -693,8 +684,7 @@ fn track_row(
     });
     card.fallback("icons/music.svg")
         .meta(SharedString::from(track.artists.to_string()))
-        .aria_position_in_set(index + 1)
-        .aria_size_of_set(count)
+        .set_index(index)
         .map(|card| match destination {
             Some(destination) => card.press(move |_, _, cx| navigate(destination.clone(), cx)),
             None => card.flat(),

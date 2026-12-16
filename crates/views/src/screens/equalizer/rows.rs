@@ -10,6 +10,7 @@ use music::equalizer::{
     PREAMP_RANGE, Preamp, Q_RANGE, Width, apo,
 };
 use state::{Outcome, Toast, Toasts};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Glowing as _, Input, Label, MenuItem, Picker, Switch, Text};
 
 use super::{EqualizerView, FILTERS_ICON, heading};
@@ -236,7 +237,6 @@ impl EqualizerView {
         index: usize,
         filter: Filter,
         selected: bool,
-        count: usize,
         wide: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -300,8 +300,7 @@ impl EqualizerView {
             .role(Role::ListItem)
             .aria_label(t!("equalizer-filter", number = number))
             .aria_selected(selected)
-            .aria_position_in_set(number)
-            .aria_size_of_set(count)
+            .set_index(number - 1)
             .flex()
             .items_center()
             .gap_2()
@@ -395,7 +394,7 @@ impl EqualizerView {
             .into_iter()
             .enumerate()
             .map(|(index, filter)| {
-                self.filter_row(index, filter, selected == Some(index), count, wide, cx)
+                self.filter_row(index, filter, selected == Some(index), wide, cx)
             })
             .collect();
         let add = self.add_button(full, cx).into_any_element();
@@ -420,6 +419,7 @@ impl EqualizerView {
                         .id("equalizer-filter-list")
                         .role(Role::List)
                         .aria_label(t!("equalizer-filters"))
+                        .set_size(count)
                         .flex()
                         .flex_col()
                         .when(!wide, |list| list.gap_1())

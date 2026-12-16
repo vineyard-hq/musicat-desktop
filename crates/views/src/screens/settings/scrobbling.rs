@@ -97,7 +97,7 @@ impl SettingsView {
     pub(super) fn scrobble_cards(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let count = self.scrobbling.read(cx).rows().len();
         let cards = (0..count)
-            .map(|index| self.scrobble_card((index, count), cx))
+            .map(|index| self.scrobble_card(index, cx))
             .collect::<Vec<_>>();
         let columns = match super::Layout::of(window, cx).room() {
             Room::Tight => 1,
@@ -112,15 +112,15 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// A service's card at `place`, its index and the length of the list, drawn as a streaming
+    /// A service's card at `place`, its index in the list, drawn as a streaming
     /// provider's is. Not linked, the card is a dashed outline and its click starts the link.
     /// Linking, it offers to stop. Linked, it carries the switch that turns scrobbling to it on
     /// and the button that disconnects it, and it is edged in the accent while it scrobbles. A
     /// link that failed or was turned down says so in red.
-    fn scrobble_card(&self, place: (usize, usize), cx: &mut Context<Self>) -> AnyElement {
+    fn scrobble_card(&self, place: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
-        let (title, detail) = self.scrobble_meta(place.0, cx).unwrap_or_default();
-        let row = &self.scrobbling.read(cx).rows()[place.0];
+        let (title, detail) = self.scrobble_meta(place, cx).unwrap_or_default();
+        let row = &self.scrobbling.read(cx).rows()[place];
         let service = row.id();
         let link = row.link();
         let linked = row.linked();

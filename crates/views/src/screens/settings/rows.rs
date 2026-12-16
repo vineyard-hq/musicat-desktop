@@ -6,6 +6,7 @@ use gpui::{
     AnyElement, App, Div, ElementId, Hsla, PathBuilder, Pixels, SharedString, Window, canvas, div,
     point, px,
 };
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Label, OptionCard, Picker, Room, SpokenLabel, Switch, TabBar};
 
 /// How long the dashes of a dashed outline run, how far apart they stand, and how thick its
@@ -281,14 +282,13 @@ impl<V: Copy + 'static> RenderOnce for Stepper<V> {
 /// What an option card says to screen readers. The card draws its name but puts nothing in the
 /// accessibility tree by itself, so each settings page announces its cards through this.
 pub(super) trait Announced: StatefulInteractiveElement + Sized {
-    /// Announces the card as the radio button at `place` among `count` options, named `name`
-    /// and checked while `chosen`.
-    fn choice(self, name: SharedString, chosen: bool, place: usize, count: usize) -> Self {
+    /// Announces the card as the radio button at `place` among its options, counted from 0,
+    /// named `name` and checked while `chosen`.
+    fn choice(self, name: SharedString, chosen: bool, place: usize) -> Self {
         self.role(Role::RadioButton)
             .aria_label(name)
             .aria_toggled(Toggled::from(chosen))
-            .aria_position_in_set(place + 1)
-            .aria_size_of_set(count)
+            .set_index(place)
     }
 }
 

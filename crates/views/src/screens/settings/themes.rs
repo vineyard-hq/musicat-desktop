@@ -63,7 +63,7 @@ impl SettingsView {
                     Entry::Kind(kind) => kind.id() == selected,
                     Entry::Family(family) => chosen_family.as_ref() == Some(&family.id),
                 };
-                self.theme_card(entry, chosen, adaptive, (place, count), cx)
+                self.theme_card(entry, chosen, adaptive, place, cx)
             })
             .collect::<Vec<_>>();
 
@@ -71,7 +71,7 @@ impl SettingsView {
             let name = t!("common-unavailable", name = selected);
             cards.push(
                 OptionCard::new("unavailable-theme")
-                    .choice(name.clone(), true, count - 1, count)
+                    .choice(name.clone(), true, count - 1)
                     .w(CARD)
                     .thumb_height(THUMB)
                     .label(name)
@@ -124,7 +124,7 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// One card, placed by its index and the rail's length: its miniature and its name. A
+    /// One card, placed by its index on the rail: its miniature and its name. A
     /// family of several variants names the variant a click picks after its own name, and that
     /// line opens the menu of all of them.
     fn theme_card(
@@ -132,7 +132,7 @@ impl SettingsView {
         entry: Entry,
         chosen: bool,
         adaptive: bool,
-        (place, count): (usize, usize),
+        place: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let look = self.look(cx);
@@ -145,7 +145,7 @@ impl SettingsView {
                     kind => vec![Theme::for_kind(kind)],
                 };
                 OptionCard::new(kind.id())
-                    .choice(kind.label(), chosen, place, count)
+                    .choice(kind.label(), chosen, place)
                     .w(CARD)
                     .thumb_height(THUMB)
                     .thumb(sliced(&palettes, radius, 1.))
@@ -186,7 +186,7 @@ impl SettingsView {
 
                 let card =
                     OptionCard::new(SharedString::from(format!("theme-family:{}", family.id)))
-                        .choice(SharedString::from(label.clone()), chosen, place, count)
+                        .choice(SharedString::from(label.clone()), chosen, place)
                         .w(CARD)
                         .thumb_height(THUMB)
                         .thumb(sliced(&palettes, radius, 1.))

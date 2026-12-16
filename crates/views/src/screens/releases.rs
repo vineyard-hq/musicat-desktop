@@ -12,6 +12,7 @@ use state::{
     Musicat, NewRelease, Playback, ReleaseGroup, ReleaseKind, ReleasePeriod, Releases,
     ReleasesState, release_groups,
 };
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Card, Deck, Label, Scrollbar, Steady, Text, Vacancy, snapped};
 
 use crate::chrome::Chrome;
@@ -286,8 +287,7 @@ impl ReleasesView {
                                 cards::album_card(id, &release.album, &playback, cx)
                                     .tile(card)
                                     .flat()
-                                    .aria_position_in_set(seat + 1)
-                                    .aria_size_of_set(total)
+                                    .set_index(seat)
                                     .into_any_element(),
                             )
                         });

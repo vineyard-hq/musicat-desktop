@@ -7,6 +7,7 @@ use gpui::{
 use i18n::t;
 use input::{NextSettingsTab, PreviousSettingsTab, SETTINGS_CONTEXT};
 use router::{Destination, SettingsGroup, SettingsPage, SettingsTab, navigate};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Button, Label, Modal, Scrollbar, Scroller};
 
 use super::layout::Nav;
@@ -149,8 +150,7 @@ impl SettingsModal {
                     true => theme.foreground,
                     false => theme.muted_foreground,
                 })
-                .aria_position_in_set(index + 1)
-                .aria_size_of_set(count)
+                .set_index(index)
                 .when(calm == Some(tab), Button::hoverless)
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     if !hovered && this.calm == Some(tab) {
@@ -203,6 +203,7 @@ impl Render for SettingsModal {
         let list = div()
             .id("settings-categories")
             .role(Role::TabList)
+            .set_size(SettingsTab::ALL.len())
             .aria_label(t!("nav-settings"))
             .relative()
             .flex_1()

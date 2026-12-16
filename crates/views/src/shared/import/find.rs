@@ -8,6 +8,7 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{App, Div, ElementId, Focusable as _, SharedString, StyleRefinement, Window, div};
 use i18n::t;
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Button, Dismiss, FORM_CONTEXT, InfoCard, Input, Label, Spinner, Submit, Text,
     single_line,
@@ -135,7 +136,8 @@ impl RenderOnce for FindAnother {
         };
         let total = picks.len();
         let list_id = Arc::new(named("list"));
-        let rows = picks.into_iter().enumerate().map(|(place, candidate)| {
+        let mut rows = Vec::with_capacity(total);
+        for (place, candidate) in picks.into_iter().enumerate() {
             let name = candidate.song.spoken();
             let track = candidate.track.clone();
             let choose = handlers.use_alternative.clone();
@@ -143,12 +145,22 @@ impl RenderOnce for FindAnother {
             let item = ElementId::NamedChild(list_id.clone(), candidate.track.to_string().into());
             let line = ElementId::NamedChild(Arc::new(item.clone()), "song".into());
             let use_id = ElementId::NamedChild(Arc::new(item.clone()), "use".into());
-            div()
+            // a match the keyboard reaches comes into view, however far down the list it is
+            let spot = ElementId::NamedChild(Arc::new(item.clone()), "spot".into());
+            let held = window
+                .use_keyed_state(
+                    ElementId::NamedChild(Arc::new(item.clone()), "focus".into()),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone();
+            let row = div()
+                .keeps_in_view(spot, &held, handlers.reveal.as_ref(), window, cx)
                 .id(item)
                 .role(Role::ListItem)
                 .aria_label(name.clone())
-                .aria_position_in_set(place + 1)
-                .aria_size_of_set(total)
+                .set_index(place)
                 .child(
                     CandidateLine::new(line, candidate)
                         .preview(handlers.preview.clone())
@@ -168,8 +180,9 @@ impl RenderOnce for FindAnother {
                                     }
                                 }),
                         ),
-                )
-        });
+                );
+            rows.push(row);
+        }
         let list = (total > 0).then(|| {
             div()
                 .flex()
@@ -180,6 +193,7 @@ impl RenderOnce for FindAnother {
                     div()
                         .id(named("list"))
                         .role(Role::List)
+                        .set_size(total)
                         .aria_label(eyebrow)
                         .flex()
                         .flex_col()

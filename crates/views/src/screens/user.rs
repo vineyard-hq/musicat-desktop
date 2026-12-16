@@ -3,6 +3,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, Render, ScrollHandle, SharedString, Window, div};
 use i18n::t;
 use state::{Playback, Profile, Shelf};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Card, Label, Scrollbar, Steady};
 
 use crate::chrome::Chrome;
@@ -108,7 +109,6 @@ impl UserView {
         let listed = profile.playlists();
         let layout = CardGrid::layout(self.span(window, cx), window);
 
-        let total = listed.len();
         let cards = match loading {
             true => (0..PENDING)
                 .map(|place| {
@@ -125,8 +125,7 @@ impl UserView {
                     let card = cards::playlist_card(id, playlist, &self.playback, cx)
                         .tile(layout.card)
                         .flat()
-                        .aria_position_in_set(place + 1)
-                        .aria_size_of_set(total);
+                        .set_index(place);
                     ui::held(("user-playlist-card", place), card).into_any_element()
                 })
                 .collect::<Vec<_>>(),

@@ -20,6 +20,7 @@ use gpui::{
 use i18n::t;
 use music::{Comment, TrackId};
 use state::{CommentsState, Musicat, Network, Playback};
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Badge, Button, Glass as _, Glowing as _, Label, Scrollbar, Scroller,
     Skeleton, Text, clock, ease_out_cubic, snapped, tabular,
@@ -377,7 +378,6 @@ impl CommentList {
         let theme = *cx.theme();
         let thread = Musicat::global(cx).comments.read(cx);
         let comments = thread.comments();
-        let total = comments.len();
         let Some(comment) = comments.get(index).cloned() else {
             let more = thread.has_more();
             return div()
@@ -399,7 +399,7 @@ impl CommentList {
         };
         let me = cx.entity();
         let lit = self.lit(&comment.id, Instant::now());
-        let row = self.row(&comment, None, (index, total), &me, cx);
+        let row = self.row(&comment, None, index, &me, cx);
         let row = match lit > 0. {
             true => div()
                 .rounded(theme.radius)
@@ -440,6 +440,15 @@ impl Render for CommentList {
                     .id("comments-list")
                     .role(Role::List)
                     .aria_label(t!("comments-title"))
+                    // the comments come a page at a time and the service gives no total, so
+                    // the list says how many it holds only once every page is in
+                    .map(|list| {
+                        let thread = Musicat::global(cx).comments.read(cx);
+                        match thread.has_more() {
+                            true => list,
+                            false => list.set_size(thread.comments().len()),
+                        }
+                    })
                     .size_full()
                     .child(list(self.rows.clone(), cx.processor(Self::item)).size_full()),
             )
@@ -454,7 +463,7 @@ impl CommentList {
         &self,
         comment: &Comment,
         answered: Option<&Comment>,
-        (index, total): (usize, usize),
+        index: usize,
         me: &Entity<Self>,
         cx: &App,
     ) -> AnyElement {
@@ -514,8 +523,7 @@ impl CommentList {
             .id(SharedString::from(format!("comment-{key}")))
             .role(Role::ListItem)
             .aria_label(label)
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(total)
+            .set_index(index)
             .flex()
             .gap_3()
             .px_2()
@@ -648,7 +656,6 @@ impl CommentList {
             true => thread.replies(&comment.id).to_vec(),
             false => Vec::new(),
         };
-        let shown = replies.len();
         let key = comment.id.as_str();
         let toggled = comment.clone();
         let toggle = inline(
@@ -684,7 +691,7 @@ impl CommentList {
         let rows = replies
             .iter()
             .enumerate()
-            .map(|(index, reply)| self.row(reply, Some(comment), (index, shown), me, cx))
+            .map(|(index, reply)| self.row(reply, Some(comment), index, me, cx))
             .collect::<Vec<_>>();
         let theme = *cx.theme();
 
@@ -711,6 +718,8 @@ impl CommentList {
                                     .id(SharedString::from(format!("comment-replies-{key}")))
                                     .role(Role::List)
                                     .aria_label(t!("comments-replies", count = total))
+                                    // the thread's own count, not the page of it loaded
+                                    .when(total > 0, |list| list.set_size(total))
                                     .flex()
                                     .flex_col()
                                     .children(rows),

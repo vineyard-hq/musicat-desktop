@@ -13,6 +13,7 @@ use gpui::{
 use i18n::t;
 use music::{Encoding, Normalisation};
 use state::{Following, SignalPath};
+use ui::InSet as _;
 use ui::{ActiveTheme as _, Label, Text, tabular};
 
 use crate::screens::settings::SettingsView;
@@ -168,13 +169,14 @@ pub(in crate::screens::settings) fn preview(
         .id("signal-path")
         .role(Role::List)
         .aria_label(t!("settings-signal-path"))
+        .set_size(count)
         .flex()
         // every step stands as tall as the tallest, the one with a figure under its name
         .items_stretch()
         .gap_2()
         .w_full();
     for (index, step) in steps.into_iter().enumerate() {
-        row = row.child(node(step, (index, count), cx));
+        row = row.child(node(step, index, cx));
         if index + 1 < count {
             row = row.child(
                 div().flex().flex_none().items_center().child(
@@ -226,7 +228,7 @@ pub(in crate::screens::settings) fn preview(
 /// one. The tiles share the row's width equally and what a tile holds sits in its middle, so a
 /// step with no figure does not leave a gap at its foot. Screen readers hear it as one item of
 /// the path, named by what it is and described by its figure.
-fn node(step: Step, (index, count): (usize, usize), cx: &gpui::App) -> Stateful<Div> {
+fn node(step: Step, index: usize, cx: &gpui::App) -> Stateful<Div> {
     let theme = cx.theme();
 
     div()
@@ -236,8 +238,7 @@ fn node(step: Step, (index, count): (usize, usize), cx: &gpui::App) -> Stateful<
         .when_some(step.detail.clone(), |this, detail| {
             this.aria_description(detail)
         })
-        .aria_position_in_set(index + 1)
-        .aria_size_of_set(count)
+        .set_index(index)
         .flex_1()
         .min_w_0()
         .flex()

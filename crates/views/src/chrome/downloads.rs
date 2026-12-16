@@ -11,6 +11,7 @@ use i18n::t;
 use music::ItemId;
 use router::{Destination, navigate};
 use state::{Active, Collection, Downloads, Musicat, Pending, Subject};
+use ui::InSet as _;
 use ui::{
     ActiveTheme as _, ArrowRing, Artwork, Button, Faint as _, Glowing as _, Label, Menu, Picker,
     Popovers, Scrollbar, Scroller, Text, Theme,
@@ -86,7 +87,12 @@ impl DownloadsButton {
     fn list(&self, cx: &mut Context<Self>) -> AnyElement {
         let row = cx.theme().metrics.control_small;
         let height = (row * self.rows.len() as f32).min(LIST);
+        // the songs count among themselves, apart from the headings over them
         div()
+            .id("downloads-songs")
+            .role(Role::Group)
+            .aria_label(t!("downloads-active"))
+            .set_size(self.songs)
             .w_full()
             .h(height)
             .child(
@@ -184,8 +190,7 @@ impl DownloadsButton {
                 base(format!("download-song-{key}"))
                     .role(Role::MenuItem)
                     .aria_label(pending.name.clone())
-                    .aria_position_in_set(*place)
-                    .aria_size_of_set(self.songs)
+                    .set_index(*place - 1)
                     .rounded(theme.radius)
                     .cursor_pointer()
                     .child(div().flex_none().child(ring(&key, pending, &theme)))

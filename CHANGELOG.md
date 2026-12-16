@@ -19,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Read listeners' comments on SoundCloud and YouTube Music songs in the Comments panel, with long comments folded behind Read more and timed comments popping up in the lower third as the song plays.
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
+- Move through the library's albums, playlists and artists with the arrow keys, Home, End and the page keys, and open the marked tile with Enter or Space.
 - Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.
 - Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.
@@ -160,6 +161,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
+- Screen readers hear the names of playlists, albums and artists in the library's lists.
+- Screen readers can read the message of a confirmation dialog.
+- Tab reaches every button of the New playlist and playlist details dialogs, in the order they stand.
 - Lyrics prepare for the next playable song, including when the queue repeats, and check for improvements after a quick skip.
 - Local TTML lyrics now show songwriter credits from the selected file or embedded tag.
 - Lyrics favor the right recording over a differently timed version and skip unreliable word highlights.

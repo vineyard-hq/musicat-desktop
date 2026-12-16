@@ -169,8 +169,16 @@ impl EscapeGuard {
     }
 }
 
-/// Lives in a modal's element state for as long as the modal is drawn.
-struct Drawn;
+/// Lives in a modal's element state for as long as the modal is drawn: its own focus, the
+/// controls Tab walks and which of them last held the focus, so a control that goes away while
+/// it holds the focus hands it to another control of the dialog rather than to the page behind.
+#[derive(Default)]
+struct Drawn {
+    focus: Option<FocusHandle>,
+    order: Vec<FocusHandle>,
+    /// The place in `order` of the control that last held the focus.
+    held: Option<usize>,
+}
 
 /// The modals currently drawn in each window, kept as weak handles to their element state so a
 /// modal that stops rendering drops out automatically.
@@ -366,6 +374,36 @@ impl Modal {
         bar.read(cx).scroll().set_offset(Point::default());
     }
 
+    /// Gives the focus to the topmost dialog drawn in `window` after the control holding it went
+    /// away or was turned off, answering whether there was a dialog to take it. The control that
+    /// now stands where the lost one stood in the dialog's Tab order takes it, or the last when
+    /// it stood last, and a dialog without one takes it itself. The window's focus-lost handler
+    /// asks this before it falls back to the page, which a dialog's keys never reach.
+    pub fn recover_focus(window: &mut Window, cx: &mut App) -> bool {
+        let at = window.window_handle().window_id();
+        let Some(drawn) = cx.try_global::<OpenModals>().and_then(|open| {
+            open.0
+                .iter()
+                .rev()
+                .filter(|(window, _)| *window == at)
+                .find_map(|(_, drawn)| drawn.upgrade())
+        }) else {
+            return false;
+        };
+        let drawn = drawn.read(cx);
+        let next = heir(drawn.held, drawn.order.len())
+            .and_then(|place| drawn.order.get(place))
+            .or(drawn.focus.as_ref())
+            .cloned();
+        match next {
+            Some(next) => {
+                window.focus(&next, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Whether any modal is currently drawn in `window`, with or without a focus handle.
     pub fn any_open(window: &Window, cx: &App) -> bool {
         let window = window.window_handle().window_id();
@@ -418,8 +456,19 @@ impl RenderOnce for Modal {
         let drawn = window.use_keyed_state(
             ElementId::NamedChild(Arc::new(id.clone()), "open".into()),
             cx,
-            |_, _| Drawn,
+            |_, _| Drawn::default(),
         );
+        let held = order
+            .iter()
+            .position(|control| control.contains_focused(window, cx));
+        drawn.update(cx, |drawn, _| {
+            drawn.focus = focus.clone();
+            drawn.order = order.clone();
+            // a control that left keeps its place, which its heir now holds
+            if held.is_some() {
+                drawn.held = held;
+            }
+        });
         track_open(window_id, drawn.downgrade(), cx);
         let mark = LATEST.with(|latest| {
             latest.set(latest.get() + 1);
@@ -561,8 +610,13 @@ impl RenderOnce for Modal {
                                                 .child(title),
                                         )
                                         .when_some(detail, |this, detail| {
+                                            // a node of its own, so the message reads where the
+                                            // dialog's description goes unread
                                             this.child(
                                                 div()
+                                                    .id("modal-detail")
+                                                    .role(gpui::accesskit::Role::Label)
+                                                    .aria_value(detail.clone())
                                                     .text_size(theme.text(Text::Body))
                                                     .text_color(theme.muted_foreground)
                                                     .child(detail),
@@ -737,6 +791,14 @@ fn title_band(
         .into_any_element()
 }
 
+/// The place in a dialog's Tab order of `count` controls that takes the focus from the control
+/// that stood at `held` and went away: the one now standing there, the last when it stood last,
+/// and the first when none held it. None for a dialog with no controls to walk.
+fn heir(held: Option<usize>, count: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    Some(held.unwrap_or(0).min(last))
+}
+
 /// Records `drawn` as an open modal in `window` and prunes any modals that stopped rendering.
 fn track_open(window: WindowId, drawn: WeakEntity<Drawn>, cx: &mut App) {
     let open = cx.default_global::<OpenModals>();
@@ -762,6 +824,17 @@ mod tests {
 
     use super::*;
     use crate::Theme;
+
+    #[test]
+    fn a_dialog_control_that_goes_away_hands_the_focus_to_the_one_now_in_its_place() {
+        // Remove cover stood second of four and went: the third, now second, takes the focus
+        assert_eq!(heir(Some(1), 3), Some(1));
+        // the last control went, so the one before it takes the focus
+        assert_eq!(heir(Some(3), 3), Some(2));
+        assert_eq!(heir(None, 3), Some(0));
+        // with no controls left, the dialog keeps the focus itself
+        assert_eq!(heir(Some(0), 0), None);
+    }
 
     /// Draws up to two focusless modals while `first` and `second` are true.
     struct Host {

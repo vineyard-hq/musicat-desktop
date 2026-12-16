@@ -8,7 +8,8 @@ use gpui::prelude::*;
 use gpui::{App, Div, ElementId, FocusHandle, StyleRefinement, Window, div, relative};
 use i18n::t;
 use music::import::SourceKind;
-use ui::{ActiveTheme as _, Button, Label, Room, Spinner, Text};
+use ui::InSet as _;
+use ui::{Activate, ActiveTheme as _, Button, Label, Room, Spinner, Text};
 
 use super::candidate::{CandidateLine, SongLine};
 use super::entry::{ReviewEntry, ReviewHandlers};
@@ -29,11 +30,22 @@ pub struct ReviewRow {
     base: Div,
     entry: ReviewEntry,
     handlers: ReviewHandlers,
-    /// The row's place in the section and how many rows there are, from 0.
-    place: (usize, usize),
-    find_focus: Option<FocusHandle>,
-    row_focus: Option<FocusHandle>,
+    /// The row's place in the section, from 0. The section's list carries the count.
+    place: usize,
+    focuses: Option<RowFocus>,
     labelled: bool,
+}
+
+/// The focus of a row and of its Accept, Find another and Skip, which the section keeps so it can
+/// tell whether the row holds the focus and hand the focus on to the row taking its place.
+#[derive(Clone)]
+pub struct RowFocus {
+    /// The focus the whole row follows, which Up and Down move onto.
+    pub row: FocusHandle,
+    pub accept: FocusHandle,
+    /// Escape in the part Find another opens returns here.
+    pub find: FocusHandle,
+    pub skip: FocusHandle,
 }
 
 /// How a row lays out its two sides and its controls for the room the page has.
@@ -70,9 +82,8 @@ impl ReviewRow {
             base: div(),
             entry,
             handlers: ReviewHandlers::default(),
-            place: (0, 1),
-            find_focus: None,
-            row_focus: None,
+            place: 0,
+            focuses: None,
             labelled: true,
         }
     }
@@ -82,23 +93,16 @@ impl ReviewRow {
         self
     }
 
-    /// Where the row stands among `total` rows, from 0, which screen readers announce.
-    pub fn place(mut self, place: usize, total: usize) -> Self {
-        self.place = (place, total);
+    /// Where the row stands among the section's rows, from 0, which screen readers announce.
+    pub fn place(mut self, place: usize) -> Self {
+        self.place = place;
         self
     }
 
-    /// The focus of the row's Find another, kept by the section so it can move the focus to it.
-    /// Escape in the part Find another opens returns there.
-    pub fn find_focus(mut self, focus: FocusHandle) -> Self {
-        self.find_focus = Some(focus);
-        self
-    }
-
-    /// The focus the whole row follows, which tells the section whether a control of the row
-    /// holds the focus.
-    pub fn row_focus(mut self, focus: FocusHandle) -> Self {
-        self.row_focus = Some(focus);
+    /// The focus of the row and its controls, kept by the section so it can move the focus
+    /// between rows. A row given none keeps its own.
+    pub fn focuses(mut self, focuses: RowFocus) -> Self {
+        self.focuses = Some(focuses);
         self
     }
 
@@ -107,6 +111,33 @@ impl ReviewRow {
     pub fn labelled(mut self, labelled: bool) -> Self {
         self.labelled = labelled;
         self
+    }
+}
+
+impl RowFocus {
+    /// The row's controls in order, Accept, Find another and Skip, each with whether it can be
+    /// pressed now. A row whose choice is being applied has none to press.
+    pub(super) fn controls(
+        &self,
+        entry: &ReviewEntry,
+        handlers: &ReviewHandlers,
+    ) -> [(FocusHandle, bool); 3] {
+        let free = !entry.busy;
+        [
+            (
+                self.accept.clone(),
+                free && entry.proposal.is_some() && handlers.accept.is_some(),
+            ),
+            (self.find.clone(), free),
+            (self.skip.clone(), free && handlers.skip.is_some()),
+        ]
+    }
+
+    /// Whether one of the row's controls holds the focus, even one no longer drawn.
+    pub(super) fn holds_control(&self, window: &Window) -> bool {
+        [&self.accept, &self.find, &self.skip]
+            .iter()
+            .any(|control| control.is_focused(window))
     }
 }
 
@@ -122,9 +153,8 @@ impl RenderOnce for ReviewRow {
             mut base,
             entry,
             handlers,
-            place: (place, total),
-            find_focus,
-            row_focus,
+            place,
+            focuses,
             labelled,
         } = self;
         let theme = *cx.theme();
@@ -132,20 +162,33 @@ impl RenderOnce for ReviewRow {
         let key = entry.id.get();
         let id = ElementId::from(("import-entry", key));
         let named = |child: &'static str| ElementId::NamedChild(Arc::new(id.clone()), child.into());
-        let mut focus = |child: &'static str, given: Option<FocusHandle>, stop: bool| {
-            given.unwrap_or_else(|| {
-                window
-                    .use_keyed_state(named(child), cx, |_, cx| match stop {
-                        true => cx.focus_handle().tab_stop(true),
-                        false => cx.focus_handle(),
-                    })
-                    .read(cx)
-                    .clone()
-            })
+        let mut focus = |child: &'static str, stop: bool| {
+            window
+                .use_keyed_state(named(child), cx, |_, cx| match stop {
+                    true => cx.focus_handle().tab_stop(true),
+                    false => cx.focus_handle(),
+                })
+                .read(cx)
+                .clone()
         };
-        let find_focus = focus("find-focus", find_focus, true);
-        let row_focus = focus("row-focus", row_focus, false);
-        let pair_focus = focus("pair-focus", None, false);
+        let focuses = match focuses {
+            Some(focuses) => focuses,
+            None => RowFocus {
+                row: focus("row-focus", false),
+                accept: focus("accept-focus", true),
+                find: focus("find-focus", true),
+                skip: focus("skip-focus", true),
+            },
+        };
+        let pair_focus = focus("pair-focus", false);
+        // the row's controls in order, each with whether it can be pressed now
+        let controls = focuses.controls(&entry, &handlers);
+        let RowFocus {
+            row: row_focus,
+            accept: accept_focus,
+            find: find_focus,
+            skip: skip_focus,
+        } = focuses;
         let layout = Layout::of(Chrome::room(window, cx));
         // whether Find another is open, and how many times it has opened, which names each
         // opening afresh so it starts again from the matcher's songs and the first words
@@ -204,6 +247,7 @@ impl RenderOnce for ReviewRow {
                 .reachable()
                 .label(t!("import-review-accept"))
                 .name(t!("import-review-accept-named", song = name.as_ref()))
+                .focus(&accept_focus)
                 .disabled(busy || accept.is_none())
                 .on_click(move |_, window, cx| {
                     if let Some(accept) = &accept {
@@ -249,6 +293,7 @@ impl RenderOnce for ReviewRow {
                 .reachable()
                 .label(t!("import-review-skip"))
                 .name(t!("import-review-skip-named", song = spoken.as_ref()))
+                .focus(&skip_focus)
                 .disabled(busy || skip.is_none())
                 .on_click(move |_, window, cx| {
                     if let Some(skip) = &skip {
@@ -373,12 +418,33 @@ impl RenderOnce for ReviewRow {
         });
 
         let mut row = base
-            .keeps_in_view(named("row-spot"), &row_focus, None, window, cx)
+            // Up and Down move the focus onto the row itself, which then scrolls into view
+            .keeps_self_in_view(
+                named("row-spot"),
+                &row_focus,
+                handlers.reveal.as_ref(),
+                window,
+                cx,
+            )
             .id(id.clone())
             .role(Role::ListItem)
             .aria_label(t!("import-review-entry", song = spoken.as_ref()))
-            .aria_position_in_set(place + 1)
-            .aria_size_of_set(total)
+            .set_index(place)
+            .key_context(input::REVIEW_ROW_CONTEXT)
+            // Enter on the row itself steps into its first control that can be pressed, and
+            // leaves the focus on the row while none can
+            .on_action({
+                let row_focus = row_focus.clone();
+                move |_: &Activate, window, cx| {
+                    if !row_focus.is_focused(window) {
+                        cx.propagate();
+                        return;
+                    }
+                    if let Some(control) = first_enabled(&controls) {
+                        window.focus(control, cx);
+                    }
+                }
+            })
             .flex()
             .flex_col()
             .gap(theme.metrics.pad)
@@ -403,4 +469,31 @@ pub(super) fn from(source: SourceKind) -> gpui::SharedString {
         SourceKind::Csv | SourceKind::M3u => "file",
     };
     t!("import-review-from", source = source)
+}
+
+/// The first of a row's `controls` that can be pressed now, each given with whether it can.
+pub(super) fn first_enabled<T>(controls: &[(T, bool)]) -> Option<&T> {
+    controls
+        .iter()
+        .find(|(_, enabled)| *enabled)
+        .map(|(focus, _)| focus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_on_a_row_steps_into_its_first_control_that_can_be_pressed() {
+        // Accept, Find another and Skip, with nothing proposed to accept
+        assert_eq!(
+            first_enabled(&[("accept", false), ("find", true), ("skip", true)]),
+            Some(&"find")
+        );
+        // a busy row has nothing to press, so the focus stays on the row
+        assert_eq!(
+            first_enabled(&[("accept", false), ("find", false), ("skip", false)]),
+            None
+        );
+    }
 }

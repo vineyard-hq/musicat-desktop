@@ -11,8 +11,8 @@ use input::WORKSPACE_CONTEXT;
 use state::{AppSettings, Musicat, Playback, Queue, SideTab};
 use ui::{
     Activate, ActiveTheme as _, Deselect, Entrance, Listing, PageDown, PageUp, Remove,
-    SelectAllRows, SelectFirst, SelectLast, SelectNext, SelectPrevious, Sprung, VeilEdge, VeilRamp,
-    Veiled as _, shown_listing, veil,
+    SelectAllRows, SelectFirst, SelectLast, SelectNext, SelectPrevious, Sprung,
+    TabThroughWindow as _, VeilEdge, VeilRamp, Veiled as _, shown_listing, veil,
 };
 
 use crate::chrome::{
@@ -500,6 +500,7 @@ impl Render for Workspace {
             .min_h_0()
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
+            .tabs_through_window()
             // a dialog over the page keeps the page's list keys to itself, so a key pressed in
             // settings never walks or plays the rows beneath it
             .when(self.dialog.is_none(), |this| {
