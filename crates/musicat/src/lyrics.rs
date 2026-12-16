@@ -1,13 +1,22 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
-use music::lyrics_wire::{Event, ONLINE, RESPONSE_LIMIT, Request, SOURCES, answers};
+use music::lyrics_wire::{
+    CHECK_TIME, Event, HANDLE, ONLINE, RESPONSE_LIMIT, Request, Revision, SOURCES, answers,
+    valid_handle,
+};
 use music::{LyricsHit, LyricsProvider, LyricsQuery, Streamed, TrackKey};
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap, IF_NONE_MATCH,
+};
+use reqwest::{Response, StatusCode};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::{NAME, SLUG};
+
+type Batch = (&'static str, Vec<LyricsHit>);
 
 /// Keeps a track of the retired Musicat project from every other lyrics source. Musicat decided
 /// which of its uploads could be looked up elsewhere, so such a track is still claimed here
@@ -41,52 +50,152 @@ impl LyricsProvider for MusicatLyrics {
 pub struct OnlineLyrics {
     endpoint: String,
     http: reqwest::Result<reqwest::Client>,
+    /// Conditional checks read the exact bytes the tag was computed over, so this client never
+    /// decompresses on its own.
+    check: reqwest::Result<reqwest::Client>,
+}
+
+/// Why a conditional check gave no usable answer.
+enum Refusal {
+    /// The handle, tag or body could not be trusted, or the check failed in transit. One
+    /// ordinary lookup may replace it.
+    Recover,
+    /// The lookup was cancelled or the server refused this client. Asking again would be a
+    /// second request it does not want.
+    Stop(anyhow::Error),
 }
 
 impl OnlineLyrics {
     pub fn new(api: &str) -> Self {
-        let http = music::tls::preconfigure(reqwest::Client::builder())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build();
+        let client = || {
+            music::tls::preconfigure(reqwest::Client::builder())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+        };
         Self {
             endpoint: format!("{api}/lyrics"),
-            http,
+            http: client().build(),
+            check: client().no_gzip().build(),
         }
     }
 
     /// One response may carry several independent answers. Only a Done event confirms the
     /// lookup completed. A dropped connection must not cache a failure as an empty answer.
-    /// Returns whether the completed answer was a saved one the server marked stale.
+    /// Returns whether the completed answer was a saved one the server marked stale, and, when
+    /// `keep` is set, the revision a fresh complete answer with a handle can be checked by later.
     async fn receive(
         &self,
         query: &LyricsQuery,
-        replies: UnboundedSender<(&'static str, Vec<LyricsHit>)>,
-    ) -> Result<bool> {
+        replies: UnboundedSender<Batch>,
+        keep: bool,
+    ) -> Result<(bool, Option<Revision>)> {
         ensure!(!query.title.trim().is_empty(), "missing lyrics title");
         let client = self
             .http
             .as_ref()
             .map_err(|_| anyhow::anyhow!("cannot build lyrics client"))?;
+        let request = Request::from(query);
         let mut response = client
             .post(&self.endpoint)
-            .json(&Request::from(query))
+            .json(&request)
             .send()
             .await
-            .context("cannot fetch lyrics")?;
+            .map_err(|_| anyhow::anyhow!("cannot fetch lyrics"))?;
         ensure!(
-            response.status().is_success(),
+            response.status() == StatusCode::OK,
             "lyrics server returned {}",
             response.status()
         );
+        // Only a body that is kept whole from its first byte can become a revision.
+        let handle = keep.then(|| handle_of(response.headers())).flatten();
+        let mut raw = handle.as_ref().map(|_| Vec::new());
         let mut stream = Stream::default();
-        while let Some(chunk) = response.chunk().await? {
-            if let Some(stale) = stream.push(&chunk, &replies)? {
-                return Ok(stale);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| anyhow::anyhow!("interrupted lyrics stream"))?
+        {
+            if let Some(kept) = &mut raw {
+                ensure!(
+                    kept.len() + chunk.len() <= RESPONSE_LIMIT,
+                    "oversize lyrics answer"
+                );
+                kept.extend_from_slice(&chunk);
             }
+            let end = stream.received + chunk.len();
+            let Some(stale) = stream.push(&chunk, &replies)? else {
+                continue;
+            };
+            ensure!(stream.received == end, "invalid lyrics stream ending");
+            // Freshness needs a clean EOF within the existing request deadline. Stale answers
+            // only start a retry cooldown and can be used as soon as Done arrives.
+            if keep && !stale {
+                ensure!(
+                    matches!(response.chunk().await, Ok(None)),
+                    "invalid lyrics stream ending"
+                );
+            }
+            let revision = match (stale, handle, raw) {
+                (false, Some(handle), Some(raw)) => {
+                    Revision::new(request.fingerprint(), &handle, &raw)
+                }
+                _ => None,
+            };
+            return Ok((stale, revision));
         }
         anyhow::bail!("incomplete lyrics stream")
+    }
+
+    /// Ask whether `prior` is still the representation the server holds for `request`. Returns
+    /// the revision to replay: `prior` itself after a matching 304, or the validated new one
+    /// after a 200. Nothing from the response is trusted before it is validated whole.
+    async fn check(&self, request: &Request, prior: &Revision) -> Result<Revision, Refusal> {
+        let client = self.check.as_ref().map_err(|_| Refusal::Recover)?;
+        let response = client
+            .get(&self.endpoint)
+            .header(HANDLE, prior.handle())
+            .header(IF_NONE_MATCH, prior.etag())
+            .header(ACCEPT_ENCODING, "identity")
+            .timeout(CHECK_TIME)
+            .send()
+            .await
+            .map_err(|_| Refusal::Recover)?;
+        let status = response.status();
+        match status {
+            StatusCode::NOT_MODIFIED => {
+                let same = tag_of(response.headers()) == Some(prior.etag());
+                let body = read_body(response).await.ok_or(Refusal::Recover)?;
+                match same && body.is_empty() {
+                    true => Ok(prior.clone()),
+                    false => Err(Refusal::Recover),
+                }
+            }
+            StatusCode::OK => {
+                let headers = response.headers();
+                if !single(headers, CONTENT_TYPE)
+                    .and_then(|value| value.split(';').next())
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/x-ndjson"))
+                {
+                    return Err(Refusal::Recover);
+                }
+                let tag = tag_of(headers).map(str::to_owned).ok_or(Refusal::Recover)?;
+                let body = read_body(response).await.ok_or(Refusal::Recover)?;
+                let revision = Revision::new(request.fingerprint(), prior.handle(), &body)
+                    .ok_or(Refusal::Recover)?;
+                match revision.etag() == tag && revision.body().as_bytes() == body {
+                    true => Ok(revision),
+                    false => Err(Refusal::Recover),
+                }
+            }
+            StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::SERVICE_UNAVAILABLE => Err(Refusal::Stop(anyhow::anyhow!(
+                "lyrics server returned {status}"
+            ))),
+            _ => Err(Refusal::Recover),
+        }
     }
 }
 
@@ -98,7 +207,7 @@ impl LyricsProvider for OnlineLyrics {
 
     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        self.receive(query, tx).await?;
+        self.receive(query, tx, false).await?;
         let mut all = Vec::new();
         while let Some((_, mut hits)) = rx.recv().await {
             all.append(&mut hits);
@@ -111,11 +220,50 @@ impl LyricsProvider for OnlineLyrics {
         query: &LyricsQuery,
         replies: UnboundedSender<(&'static str, Vec<LyricsHit>)>,
     ) -> Result<Streamed> {
-        let stale = self.receive(query, replies).await?;
+        let (stale, _) = self.receive(query, replies, false).await?;
         Ok(Streamed {
             hits: Vec::new(),
             stale,
         })
+    }
+
+    /// A held revision of this recording is checked with a conditional GET first. A 304 or a
+    /// validated 200 replays a complete fresh lookup. A failed check can fall back to one
+    /// ordinary lookup unless the server refused the request or asked the client to wait.
+    async fn revalidate(
+        &self,
+        query: &LyricsQuery,
+        replies: UnboundedSender<(&'static str, Vec<LyricsHit>)>,
+        prior: Option<Revision>,
+    ) -> Result<(Streamed, Option<Revision>)> {
+        ensure!(!query.title.trim().is_empty(), "missing lyrics title");
+        let request = Request::from(query);
+        // A stored revision is trusted only once it is shown to be this recording and intact.
+        if let Some(prior) = prior.filter(|prior| prior.matches(&request) && prior.valid()) {
+            ensure!(!replies.is_closed(), "lyrics lookup cancelled");
+            match self.check(&request, &prior).await {
+                Ok(revision) => {
+                    // Both status paths have already validated the whole body. Replaying the
+                    // batches keeps the same source coverage and matching as a fresh lookup.
+                    let end = Stream::default().push(revision.body().as_bytes(), &replies)?;
+                    ensure!(end == Some(false), "incomplete lyrics revision");
+                    return Ok((Streamed::default(), Some(revision)));
+                }
+                Err(Refusal::Stop(error)) => return Err(error),
+                Err(Refusal::Recover) => {
+                    log::debug!("lyrics: conditional check unusable, asking once more");
+                }
+            }
+        }
+        ensure!(!replies.is_closed(), "lyrics lookup cancelled");
+        let (stale, revision) = self.receive(query, replies, true).await?;
+        Ok((
+            Streamed {
+                hits: Vec::new(),
+                stale,
+            },
+            revision,
+        ))
     }
 }
 
@@ -171,6 +319,54 @@ impl Stream {
         }
         Ok(None)
     }
+}
+
+/// The single valid opaque handle the response carries, if any.
+fn handle_of(headers: &HeaderMap) -> Option<String> {
+    let value = single(headers, HANDLE)?;
+    valid_handle(value).then(|| value.to_owned())
+}
+
+/// The single entity tag the response carries, without a weak prefix. A list, a repeated header
+/// or a malformed value is no tag, so it can never equal a held one.
+fn tag_of(headers: &HeaderMap) -> Option<&str> {
+    let value = single(headers, ETAG)?;
+    Some(value.strip_prefix("W/").unwrap_or(value))
+}
+
+fn single(headers: &HeaderMap, name: impl reqwest::header::AsHeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    match values.next() {
+        Some(_) => None,
+        None => value.to_str().ok(),
+    }
+}
+
+/// The whole identity-encoded body of a conditional answer, or `None` when it is encoded,
+/// oversized or cut off.
+async fn read_body(mut response: Response) -> Option<Vec<u8>> {
+    let identity = response
+        .headers()
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"));
+    let declared = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+        .unwrap_or(0);
+    if !identity || declared > RESPONSE_LIMIT {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > RESPONSE_LIMIT {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 
 #[cfg(test)]
@@ -315,5 +511,411 @@ mod tests {
         assert!(stream.push(&filler, &tx).unwrap().is_none());
         assert!(stream.push(&filler, &tx).is_err());
         assert_eq!(rx.try_recv().unwrap().0, "Kugou");
+    }
+
+    mod conditional {
+        use std::sync::{Arc, Mutex};
+
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        use super::*;
+
+        const HANDLE_A: &str = "0123456789abcdef0123456789abcdef";
+        const HANDLE_B: &str = "fedcba9876543210fedcba9876543210";
+
+        struct Seen {
+            method: String,
+            path: String,
+            headers: Vec<(String, String)>,
+            body: Vec<u8>,
+        }
+
+        impl Seen {
+            fn header(&self, name: &str) -> Option<&str> {
+                self.headers
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str())
+            }
+        }
+
+        type Log = Arc<Mutex<Vec<Seen>>>;
+
+        /// A loopback server that answers each request with `respond` and closes the
+        /// connection, recording what it was asked. Nothing leaves the machine.
+        async fn serve(
+            respond: impl Fn(&Seen) -> Vec<u8> + Send + Sync + 'static,
+        ) -> (String, Log) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let log: Log = Arc::default();
+            let recorded = log.clone();
+            let respond = Arc::new(respond);
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let recorded = recorded.clone();
+                    let respond = respond.clone();
+                    tokio::spawn(async move {
+                        let seen = read(&mut socket).await;
+                        let reply = respond(&seen);
+                        recorded.lock().unwrap().push(seen);
+                        let _ = socket.write_all(&reply).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            (base, log)
+        }
+
+        async fn read(socket: &mut tokio::net::TcpStream) -> Seen {
+            let mut reader = BufReader::new(socket);
+            let mut first = String::new();
+            reader.read_line(&mut first).await.unwrap();
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_owned();
+            let path = parts.next().unwrap_or_default().to_owned();
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let Some((name, value)) = line.trim_end().split_once(": ") else {
+                    break;
+                };
+                headers.push((name.to_ascii_lowercase(), value.to_owned()));
+            }
+            let length = headers
+                .iter()
+                .find(|(name, _)| name == "content-length")
+                .and_then(|(_, value)| value.parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            Seen {
+                method,
+                path,
+                headers,
+                body,
+            }
+        }
+
+        fn http(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+            let mut out = format!("HTTP/1.1 {status}\r\nconnection: close\r\n");
+            for (name, value) in headers {
+                out.push_str(&format!("{name}: {value}\r\n"));
+            }
+            if !status.starts_with("304") {
+                out.push_str("content-type: application/x-ndjson\r\n");
+                out.push_str(&format!("content-length: {}\r\n", body.len()));
+            }
+            out.push_str("\r\n");
+            [out.into_bytes(), body.to_vec()].concat()
+        }
+
+        fn query() -> LyricsQuery {
+            LyricsQuery {
+                title: "Synthetic Song".to_owned(),
+                artist: "Synthetic Artist".to_owned(),
+                duration: Duration::from_secs(200),
+                ..LyricsQuery::default()
+            }
+        }
+
+        /// A complete fresh body with its core replies in a non-canonical order. `words`
+        /// gives LrcLib a sheet, so two bodies can differ.
+        fn body(words: Option<&'static str>) -> Vec<u8> {
+            let mut sources: Vec<&'static str> = SOURCES.to_vec();
+            sources.reverse();
+            let mut out = Vec::new();
+            for source in sources {
+                let hits = match (source, words) {
+                    ("LrcLib", Some(words)) => vec![LyricsHit {
+                        title: words.to_owned(),
+                        ..sheet("LrcLib")
+                    }],
+                    _ => vec![],
+                };
+                out.extend(line(Event::reply(source, hits)));
+            }
+            out.extend(line(Event::DONE));
+            out
+        }
+
+        fn revision(handle: &str, words: Option<&'static str>) -> Revision {
+            let recording = Request::from(&query()).fingerprint();
+            Revision::new(recording, handle, &body(words)).unwrap()
+        }
+
+        fn drain(rx: &mut mpsc::UnboundedReceiver<Batch>) -> Vec<Batch> {
+            let mut batches = Vec::new();
+            while let Ok(batch) = rx.try_recv() {
+                batches.push(batch);
+            }
+            batches
+        }
+
+        fn titles(batches: &[Batch]) -> Vec<String> {
+            batches
+                .iter()
+                .flat_map(|(_, hits)| hits.iter().map(|hit| hit.title.clone()))
+                .collect()
+        }
+
+        /// What a POST answers: a fresh complete stream, with a handle unless `handle` is None.
+        fn discovery(handle: Option<&str>, words: Option<&'static str>) -> Vec<u8> {
+            let headers: Vec<_> = handle.map(|handle| (HANDLE, handle)).into_iter().collect();
+            http("200 OK", &headers, &body(words))
+        }
+
+        #[tokio::test]
+        async fn an_unchanged_sheet_is_confirmed_by_a_bodyless_304_and_replayed() {
+            let prior = revision(HANDLE_A, Some("held"));
+            let tag = prior.etag().to_owned();
+            let (base, log) =
+                serve(move |_| http("304 Not Modified", &[("etag", &tag)], b"")).await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (streamed, kept) = OnlineLyrics::new(&base)
+                .revalidate(&query(), tx, Some(prior.clone()))
+                .await
+                .unwrap();
+            assert!(!streamed.stale);
+            assert!(kept.unwrap().same_content(&prior));
+            let batches = drain(&mut rx);
+            let sources: Vec<_> = batches.iter().map(|(source, _)| *source).collect();
+            assert_eq!(sources, SOURCES);
+            assert_eq!(titles(&batches), ["held"]);
+
+            let log = log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            let get = &log[0];
+            assert_eq!((get.method.as_str(), get.path.as_str()), ("GET", "/lyrics"));
+            assert_eq!(get.header(HANDLE), Some(HANDLE_A));
+            assert_eq!(get.header("if-none-match"), Some(prior.etag()));
+            assert_eq!(get.header("accept-encoding"), Some("identity"));
+            assert!(get.body.is_empty());
+            // Neither the URL nor any header carries what the recording is.
+            assert!(
+                !get.headers
+                    .iter()
+                    .any(|(_, value)| value.contains("Synthetic"))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_weak_304_counts_only_with_the_exact_tag() {
+            let prior = revision(HANDLE_A, None);
+            let weak = format!("W/{}", prior.etag());
+            let (base, log) =
+                serve(move |_| http("304 Not Modified", &[("etag", &weak)], b"")).await;
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (_, kept) = OnlineLyrics::new(&base)
+                .revalidate(&query(), tx, Some(prior.clone()))
+                .await
+                .unwrap();
+            assert!(kept.unwrap().same_content(&prior));
+            assert_eq!(log.lock().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_changed_sheet_arrives_whole_with_its_new_tag() {
+            let prior = revision(HANDLE_A, Some("old"));
+            let next = revision(HANDLE_A, Some("corrected"));
+            let expected = next.clone();
+            let (base, _) = serve(move |_| {
+                http(
+                    "200 OK",
+                    &[("etag", expected.etag())],
+                    expected.body().as_bytes(),
+                )
+            })
+            .await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (streamed, kept) = OnlineLyrics::new(&base)
+                .revalidate(&query(), tx, Some(prior))
+                .await
+                .unwrap();
+            assert!(!streamed.stale);
+            let kept = kept.unwrap();
+            assert!(kept.same_content(&next));
+            assert_eq!((kept.handle(), kept.etag()), (HANDLE_A, next.etag()));
+            assert_eq!(titles(&drain(&mut rx)), ["corrected"]);
+        }
+
+        /// Each of these GET answers is untrustworthy. None of it reaches the caller, and one
+        /// ordinary lookup replaces it.
+        #[tokio::test]
+        async fn an_untrustworthy_check_emits_nothing_and_asks_once_more() {
+            let prior = revision(HANDLE_A, Some("held"));
+            let next = revision(HANDLE_A, Some("changed"));
+            let held = prior.etag().to_owned();
+            let changed = next.etag().to_owned();
+            let both = format!("{held}, {changed}");
+            let wrong = [
+                // A 304 naming another tag, a list, or none at all.
+                http("304 Not Modified", &[("etag", &changed)], b""),
+                http("304 Not Modified", &[("etag", &both)], b""),
+                http("304 Not Modified", &[], b""),
+                // A 200 whose tag is not the body's, or which has none.
+                http("200 OK", &[("etag", &held)], next.body().as_bytes()),
+                http("200 OK", &[], next.body().as_bytes()),
+                // A 200 that is partial, trailed, encoded or reordered relative to the tag.
+                http(
+                    "200 OK",
+                    &[("etag", &changed)],
+                    &next.body().as_bytes()[..40],
+                ),
+                http(
+                    "200 OK",
+                    &[("etag", &changed)],
+                    &[next.body().as_bytes(), &b"{\"type\":\"done\"}\n"[..]].concat(),
+                ),
+                http(
+                    "200 OK",
+                    &[("etag", &changed), ("content-encoding", "gzip")],
+                    next.body().as_bytes(),
+                ),
+                http("200 OK", &[("etag", &changed)], &body(Some("changed"))),
+                // An unknown or evicted handle, a server fault and a redirect.
+                http("404 Not Found", &[], b""),
+                http("500 Internal Server Error", &[], b""),
+                http("302 Found", &[("location", "http://127.0.0.1:1/x")], b""),
+            ];
+            for (case, answer) in wrong.into_iter().enumerate() {
+                let (base, log) = serve(move |seen| match seen.method.as_str() {
+                    "GET" => answer.clone(),
+                    _ => discovery(Some(HANDLE_B), Some("posted")),
+                })
+                .await;
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let (streamed, kept) = OnlineLyrics::new(&base)
+                    .revalidate(&query(), tx, Some(prior.clone()))
+                    .await
+                    .unwrap();
+                assert!(!streamed.stale, "case {case}");
+                assert_eq!(titles(&drain(&mut rx)), ["posted"], "case {case}");
+                let kept = kept.unwrap();
+                assert_eq!(kept.handle(), HANDLE_B, "case {case}");
+                let methods: Vec<_> = log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|seen| seen.method.clone())
+                    .collect();
+                assert_eq!(methods, ["GET", "POST"], "case {case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_refusal_or_a_cancelled_lookup_never_asks_twice() {
+            let prior = revision(HANDLE_A, None);
+            for status in [
+                "403 Forbidden",
+                "429 Too Many Requests",
+                "503 Service Unavailable",
+            ] {
+                let (base, log) = serve(move |_| http(status, &[], b"")).await;
+                let (tx, _rx) = mpsc::unbounded_channel();
+                let error = OnlineLyrics::new(&base)
+                    .revalidate(&query(), tx, Some(prior.clone()))
+                    .await
+                    .unwrap_err();
+                let text = format!("{error:#}");
+                assert!(!text.contains(HANDLE_A) && !text.contains(prior.etag()));
+                assert!(!text.contains("127.0.0.1"));
+                assert_eq!(log.lock().unwrap().len(), 1, "{status}");
+            }
+
+            let (base, log) = serve(|_| http("404 Not Found", &[], b"")).await;
+            let (tx, rx) = mpsc::unbounded_channel();
+            drop(rx);
+            assert!(
+                OnlineLyrics::new(&base)
+                    .revalidate(&query(), tx, Some(prior.clone()))
+                    .await
+                    .is_err()
+            );
+            assert!(log.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_revision_of_another_recording_is_never_sent() {
+            let other = LyricsQuery {
+                title: "Another Song".to_owned(),
+                ..query()
+            };
+            let recording = Request::from(&other).fingerprint();
+            let foreign = Revision::new(recording, HANDLE_A, &body(None)).unwrap();
+            let (base, log) = serve(|_| discovery(Some(HANDLE_B), None)).await;
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (_, kept) = OnlineLyrics::new(&base)
+                .revalidate(&query(), tx, Some(foreign))
+                .await
+                .unwrap();
+            assert_eq!(kept.unwrap().handle(), HANDLE_B);
+            let log = log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].method, "POST");
+            assert!(log[0].header(HANDLE).is_none() && log[0].header("if-none-match").is_none());
+        }
+
+        #[tokio::test]
+        async fn discovery_keeps_only_a_whole_fresh_stream_with_a_handle() {
+            let expected = revision(HANDLE_B, Some("posted"));
+            let stale = [
+                &body(None)[..body(None).len() - 16],
+                b"{\"type\":\"done\",\"stale\":true}\n",
+            ]
+            .concat();
+            let cases = [
+                (discovery(Some(HANDLE_B), Some("posted")), true),
+                (discovery(None, Some("posted")), false),
+                (discovery(Some("not-a-handle"), Some("posted")), false),
+                (http("200 OK", &[(HANDLE, HANDLE_B)], &stale), false),
+            ];
+            for (case, (answer, keeps)) in cases.into_iter().enumerate() {
+                let (base, _) = serve(move |_| answer.clone()).await;
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let (_, kept) = OnlineLyrics::new(&base)
+                    .revalidate(&query(), tx, None)
+                    .await
+                    .unwrap();
+                assert!(!drain(&mut rx).is_empty(), "case {case}");
+                assert_eq!(kept.is_some(), keeps, "case {case}");
+                if let Some(kept) = kept {
+                    assert!(kept.same_content(&expected) && kept.etag() == expected.etag());
+                }
+            }
+            let (base, _) = serve(|_| {
+                http(
+                    "200 OK",
+                    &[(HANDLE, HANDLE_B)],
+                    &[&body(Some("posted"))[..], b"trailing"].concat(),
+                )
+            })
+            .await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            assert!(
+                OnlineLyrics::new(&base)
+                    .revalidate(&query(), tx, None)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(titles(&drain(&mut rx)), ["posted"]);
+        }
+
+        #[tokio::test]
+        async fn an_ordinary_stream_neither_checks_nor_keeps() {
+            let (base, log) = serve(|_| discovery(Some(HANDLE_B), Some("posted"))).await;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let streamed = OnlineLyrics::new(&base)
+                .search_stream(&query(), tx)
+                .await
+                .unwrap();
+            assert!(!streamed.stale);
+            assert_eq!(titles(&drain(&mut rx)), ["posted"]);
+            let log = log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].method, "POST");
+        }
     }
 }

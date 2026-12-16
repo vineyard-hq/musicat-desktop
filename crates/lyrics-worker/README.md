@@ -1,6 +1,6 @@
 # Musicat lyrics worker
 
-Desktop uses `POST https://api.musicat.studio/lyrics` for online lyrics. The public
+Desktop looks up and rechecks lyrics at `https://api.musicat.studio/lyrics`. The public
 Musicat API validates the lookup and relays the response from this private worker.
 Keep the worker on an internal network. It has no user authentication.
 
@@ -14,7 +14,7 @@ Start the local Musicat API with `MUSICAT_LYRICS_URL=http://127.0.0.1:8789`.
 Set `MUSICAT_API_URL` for the development player or probe to the **API** base URL.
 Keep response buffering off on the route so early replies reach the player.
 
-Each request carries recording metadata only. The [wire types](../music/src/lyrics_wire.rs)
+Each `POST /lyrics` carries recording metadata only. The [wire types](../music/src/lyrics_wire.rs)
 define the JSON request and newline-delimited response. Each successful source
 sends one reply, including empty results. A missing reply indicates failure. The
 final `done` event distinguishes completion from a dropped connection. The worker
@@ -54,7 +54,7 @@ before a caller joined. The last disconnect cancels an unfinished search. Only a
 lookup with every core reply inside the relay budget can publish a revision.
 It keeps original timestamps, voices, credits and alternatives, with the winning
 source first. If a trial fails to answer, its previous reply stays when it fits
-the relay budget. The revision and check time stay private to the worker.
+the relay budget. The SQLite revision and check time stay private to the worker.
 When the worker serves an expired sheet, the closing line is
 `{"type":"done","stale":true}`, even if a background search cannot start.
 Live and fresh responses keep the original `{"type":"done"}` ending. Older clients
@@ -74,6 +74,31 @@ The worker keeps at most 4,096 answers and 512 MiB of response data, evicting mi
 first and then the least recently checked. SQLite indexes, free space and journals are extra.
 A cache read that takes over 50 ms falls back to the live search.
 
+## Checking for changes
+
+With the cache enabled, the worker can return an opaque `Lyrics-Handle` header
+on a POST. Desktop sends that handle in a request header on `GET /lyrics`.
+Keep handles, validators and recording metadata out of URLs and logs.
+Forward `If-None-Match`, `ETag` and `Vary: Lyrics-Handle` through any proxy and
+disable response transformations. Both requests work without signing in.
+
+The GET body contains the original reply lines in a fixed source order and
+a fresh closing line. The strong ETag covers the exact recording request and
+those bytes, including native timing, vocal parts and credits. Desktop can
+construct a candidate tag from a complete fresh POST using the same ordering.
+It keeps this body separately from the hits it ranks for playback. The worker
+checks the current publication on every GET. It may include a retained trial
+reply that the streamed lookup lacked.
+
+A match returns `304 Not Modified` with the ETag and no body. Otherwise the
+worker returns `200 OK` with the body and its ETag. An expired or missing
+publication or an unknown handle returns `404`. Handles live in a bounded
+table in one worker process. Restarting it loses the handles but preserves
+the SQLite answers. Desktop can recover with one ordinary POST. Without a
+handle, including on older servers, lookups continue to use POST.
+Neither the handle nor the ETag identifies an approved recording or tells
+which candidate appeared first on screen.
+
 Desktop checks a complete excellent answer on play after six hours, an instrumental
 after fifteen minutes and a partial answer on the next play. A complete stale
 delivery keeps the previous check time and allows a retry for the same recording on a play at least 75
@@ -85,7 +110,8 @@ Desktop looks one playable track ahead once the current song has a sheet or its
 1,300 ms cold budget expires. Playback takes over a matching lookup with its
 elapsed time and best result so far. A complete, fresh prefetch can cover the next
 play of the same recording within five minutes, even for a fallback or confirmed miss.
-Only playback rechecks an overdue answer.
+Only playback rechecks an overdue sheet. If a stale reply left no usable
+sheet, Copy Lyrics can also retry after the cooldown.
 File lyrics still get the first chance to display, and offline and local metadata
 permissions still apply. The first automatic sheet stays locked through pauses
 and seeks. A better answer can appear on a later play.
