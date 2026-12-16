@@ -125,6 +125,7 @@ impl RenderOnce for Switch {
             // this node during prepaint.
             .role(gpui::accesskit::Role::Switch)
             .aria_toggled(gpui::accesskit::Toggled::from(checked))
+            .aria_disabled(disabled)
             .when_some(name, |this, name| this.aria_label(name))
             .flex()
             .flex_none()

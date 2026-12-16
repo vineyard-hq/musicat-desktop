@@ -173,6 +173,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
 - Screen readers hear the names of playlists, albums and artists in the library's lists.
 - Screen readers can read the message of a confirmation dialog.
+- Screen readers follow keyboard focus as soon as Musicat opens, without switching away and back.
+- Screen readers on Windows and macOS say when a button, checkbox, switch, menu item or option can't be used right now.
 - Tab reaches every button of the New playlist and playlist details dialogs, in the order they stand.
 - Lyrics prepare for the next playable song, including when the queue repeats, and check for improvements after a quick skip.
 - Fixed a crash when saving lyrics after a background check.
