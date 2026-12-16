@@ -3805,7 +3805,7 @@ mod tests {
 
         // an earlier import whose save failed no longer holds the one after it
         let mut starting = vec![first.clone(), second.clone()];
-        let mut saved = HashMap::from([("b".to_owned(), vec![second.clone()])]);
+        let mut saved = HashMap::from([("b".to_owned(), vec![second])]);
         let mut jobs = Vec::new();
         admit(&mut starting, &mut saved, &mut jobs);
         assert!(jobs.is_empty());
@@ -3825,9 +3825,10 @@ mod tests {
     fn a_job_read_back_before_its_save_answered_counts_once_and_never_waits_for_itself() {
         let fresh = job(1, "fresh");
         // the read of the saved jobs took it on while its save had not answered yet
-        let line: Vec<(String, bool)> = in_line(std::slice::from_ref(&fresh), &[fresh.clone()])
-            .map(|(_, job, behind)| (job.playlist.clone(), behind))
-            .collect();
+        let line: Vec<(String, bool)> =
+            in_line(std::slice::from_ref(&fresh), std::slice::from_ref(&fresh))
+                .map(|(_, job, behind)| (job.playlist.clone(), behind))
+                .collect();
         assert_eq!(line, [("fresh".to_owned(), false)]);
         // a later part still being saved waits behind it once
         let later = job(2, "later");
