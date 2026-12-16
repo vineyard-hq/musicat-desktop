@@ -45,6 +45,12 @@ pub(crate) trait Tool {
         true
     }
 
+    /// Whether the item shows and hides a panel beside its button, which screen readers then
+    /// hear as expanded or collapsed and can close again as they opened it.
+    fn reveals(&self) -> bool {
+        false
+    }
+
     /// Whether a press does anything now.
     fn enabled(&self, _cx: &App) -> bool {
         true
@@ -359,6 +365,10 @@ impl Tool for Side {
     fn on(&self, cx: &App) -> Option<bool> {
         let settings = Musicat::global(cx).settings.read(cx);
         Some(settings.sidebar_right_open() && settings.sidebar_right_tab() == self.0)
+    }
+
+    fn reveals(&self) -> bool {
+        true
     }
 
     fn press(&self, window: &mut Window, cx: &mut App) {
