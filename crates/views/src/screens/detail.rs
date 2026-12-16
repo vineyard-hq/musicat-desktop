@@ -71,10 +71,13 @@ enum LeftReview {
 
 impl LeftReview {
     /// What the list does, told whether the review held the focus last frame, whether the page
-    /// still draws it, and whether the list holds the focus now.
-    fn of(held: bool, shown: bool, list_focused: bool) -> Option<Self> {
+    /// still draws it, whether the list holds the focus now, and whether the focus still rests
+    /// on a control of the review as it was last drawn (`kept`). A review that went away after
+    /// the focus left it for something else, such as a dialog opened from it, leaves that
+    /// focus where it is.
+    fn of(held: bool, shown: bool, list_focused: bool, kept: bool) -> Option<Self> {
         match (held, shown, list_focused) {
-            (true, false, _) => Some(Self::Focus),
+            (true, false, _) if kept || list_focused => Some(Self::Focus),
             (true, true, true) => Some(Self::Show),
             _ => None,
         }
@@ -1141,7 +1144,14 @@ impl Render for DetailView {
         }
         let held = review.is_some() && self.review_focus.contains_focused(window, cx);
         let list = self.table.read(cx).focus_handle(cx);
-        match LeftReview::of(self.review_held, review.is_some(), list.is_focused(window)) {
+        // measured against the page as last drawn, where the review still stands
+        let kept = self.review_focus.contains_focused(window, cx);
+        match LeftReview::of(
+            self.review_held,
+            review.is_some(),
+            list.is_focused(window),
+            kept,
+        ) {
             Some(LeftReview::Focus) => {
                 // the list takes the focus in this frame, since nothing holds it until it does
                 window.focus(&list, cx);
@@ -1579,18 +1589,35 @@ mod tests {
     #[test]
     fn a_review_emptied_under_the_focus_hands_it_to_the_song_list() {
         // the last song left with no note behind it, so the review is no longer drawn
-        assert_eq!(LeftReview::of(true, false, false), Some(LeftReview::Focus));
+        assert_eq!(
+            LeftReview::of(true, false, false, true),
+            Some(LeftReview::Focus)
+        );
+        // also when the section already handed the list the focus as it emptied
+        assert_eq!(
+            LeftReview::of(true, false, true, false),
+            Some(LeftReview::Focus)
+        );
+    }
+
+    #[test]
+    fn a_review_gone_after_a_dialog_took_the_focus_leaves_it_with_the_dialog() {
+        // the dialog's field holds the focus, so the list claims none in the frame it opens
+        assert_eq!(LeftReview::of(true, false, false, false), None);
     }
 
     #[test]
     fn tab_from_the_review_to_the_list_brings_the_list_into_view() {
-        assert_eq!(LeftReview::of(true, true, true), Some(LeftReview::Show));
+        assert_eq!(
+            LeftReview::of(true, true, true, false),
+            Some(LeftReview::Show)
+        );
     }
 
     #[test]
     fn the_list_is_left_alone_while_the_review_did_not_hold_the_focus() {
-        assert_eq!(LeftReview::of(false, false, true), None);
-        assert_eq!(LeftReview::of(false, true, true), None);
-        assert_eq!(LeftReview::of(true, true, false), None);
+        assert_eq!(LeftReview::of(false, false, true, false), None);
+        assert_eq!(LeftReview::of(false, true, true, false), None);
+        assert_eq!(LeftReview::of(true, true, false, true), None);
     }
 }
