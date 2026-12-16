@@ -4478,4 +4478,117 @@ mod tests {
             ..Viewport::default()
         }
     }
+
+    /// A window laid out as the shell lays it out, drawn out of order: the player bar first, a
+    /// page with a toolbar button over a song table, a sidebar button and a title bar button.
+    struct Shell {
+        main: FocusHandle,
+        table: Entity<TableState<Rows>>,
+        back: FocusHandle,
+        nav: FocusHandle,
+        sort: FocusHandle,
+        play: FocusHandle,
+    }
+
+    impl Render for Shell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{JumpsRegions as _, Region, Regioned as _, TabThroughWindow as _};
+            let stop = |handle: &FocusHandle| div().track_focus(handle);
+            div()
+                .key_context("Shell")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .jumps_regions()
+                .child(div().region(Region::PlayerBar).child(stop(&self.play)))
+                .child(
+                    div()
+                        .region(Region::Page)
+                        .child(stop(&self.sort))
+                        .child(self.table.clone()),
+                )
+                .child(div().region(Region::Sidebar).child(stop(&self.nav)))
+                .child(div().region(Region::TitleBar).child(stop(&self.back)))
+        }
+    }
+
+    #[gpui::test]
+    async fn tab_stops_on_a_song_table_in_page_order_and_enters_on_its_first_row_in_view(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::KeyBinding;
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            cx.bind_keys([
+                KeyBinding::new("tab", crate::NextField, Some("Shell")),
+                KeyBinding::new("shift-tab", crate::PreviousField, Some("Shell")),
+                KeyBinding::new("f6", crate::NextRegion, Some("Shell")),
+                KeyBinding::new("down", crate::SelectNext, Some(TABLE_CONTEXT)),
+            ])
+        });
+        let (shell, cx) = cx.add_window_view(|_, cx| {
+            let bar = cx.new(|_| Scrollbar::new(ScrollHandle::new()));
+            let table = cx.new(|cx| {
+                let mut table =
+                    TableState::new(TableDelegate::new(Rows::default(), px(800.), cx), cx)
+                        .follow(&bar, cx);
+                table.set_viewport(seen_from(px(0.)));
+                table
+            });
+            Shell {
+                main: cx.focus_handle(),
+                table,
+                back: cx.focus_handle().tab_stop(true),
+                nav: cx.focus_handle().tab_stop(true),
+                sort: cx.focus_handle().tab_stop(true),
+                play: cx.focus_handle().tab_stop(true),
+            }
+        });
+        let main = shell.read_with(cx, |shell, _| shell.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        let table = shell.read_with(cx, |shell, _| shell.table.clone());
+        let focused = |cx: &mut VisualTestContext, pick: fn(&Shell) -> FocusHandle| {
+            let handle = shell.read_with(cx, |shell, _| pick(shell));
+            cx.update(|window, _| handle.is_focused(window))
+        };
+        let on_table = |cx: &mut VisualTestContext| {
+            let handle = table.read_with(cx, |table, _| table.focus.clone());
+            cx.update(|window, _| handle.is_focused(window))
+        };
+
+        // title bar, sidebar, the page's toolbar, then the table, then the player bar
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |shell| shell.back.clone()));
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |shell| shell.nav.clone()));
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |shell| shell.sort.clone()));
+        assert_eq!(
+            table.read_with(cx, |table, _| table.delegate.selected),
+            None
+        );
+        cx.simulate_keystrokes("tab");
+        assert!(on_table(cx));
+        cx.run_until_parked();
+        // coming on from the keyboard picks the first row in view, and the arrows go on from it
+        assert_eq!(
+            table.read_with(cx, |table, _| table.delegate.selected),
+            Some(0)
+        );
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            table.read_with(cx, |table, _| table.delegate.selected),
+            Some(1)
+        );
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |shell| shell.play.clone()));
+        // back onto the table, the picked row stays where the keys left it
+        cx.simulate_keystrokes("shift-tab");
+        assert!(on_table(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            table.read_with(cx, |table, _| table.delegate.selected),
+            Some(1)
+        );
+    }
 }
