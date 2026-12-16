@@ -17,7 +17,7 @@ use storage::Database;
 
 use super::review::Decision;
 use super::update::Kept;
-use super::{Entry, EntryOutcome, Failure, Job, Phase};
+use super::{Counts, Entry, EntryOutcome, Failure, Job, Phase};
 
 /// The phases a job is still under way in, as stored.
 const UNDER_WAY: &str = "('retrieving', 'matching', 'saving')";
@@ -98,7 +98,10 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
 }
 
 /// The jobs `filter`, the rest of a `WHERE` clause over `import_jobs` that `params` fill, picks
-/// out. A job whose source cannot be read is left out.
+/// out. A job whose source cannot be read is left out. Each comes back counting the entries it
+/// keeps and those written, so a job carried on or read back at launch shows how far it got
+/// from its first frame rather than reading as a list still being read until its run counts
+/// them again. The rest of its counts wait for the run.
 fn read_jobs(
     connection: &rusqlite::Connection,
     filter: &str,
@@ -107,7 +110,10 @@ fn read_jobs(
     let mut statement = connection.prepare(&format!(
         "SELECT id, source, name, artwork, expected, completeness, part, playlist_id, created,
                 phase, halt, started_at, COALESCE(batch, id), refresh, revisit, stop_asked,
-                create_sent
+                create_sent,
+                (SELECT COUNT(*) FROM import_entries kept WHERE kept.job = import_jobs.id),
+                (SELECT COUNT(*) FROM import_entries kept
+                 WHERE kept.job = import_jobs.id AND kept.written = 1)
          FROM import_jobs WHERE {filter}"
     ))?;
     let rows = statement
@@ -132,6 +138,7 @@ fn read_jobs(
                     row.get::<_, bool>(15)?,
                     row.get::<_, bool>(16)?,
                 ),
+                (row.get::<_, u32>(17)?, row.get::<_, u32>(18)?),
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -152,6 +159,7 @@ fn read_jobs(
                 halt,
                 started_at,
                 (batch, refresh, revisit, stop_asked, create_sent),
+                (entries, written),
             )| {
                 let source: SourceRef = serde_json::from_str(&source)
                     .inspect_err(|error| log::warn!("imports: a saved job cannot be read: {error}"))
@@ -173,7 +181,11 @@ fn read_jobs(
                     phase: Phase::read(&phase)?,
                     failure: halt.as_deref().and_then(Failure::read),
                     started_at,
-                    counts: Default::default(),
+                    counts: Counts {
+                        entries,
+                        written,
+                        ..Counts::default()
+                    },
                     revisit,
                     stop_asked,
                 })
@@ -1494,6 +1506,10 @@ mod tests {
         // Continue import sends it back under way from where it stopped
         let resumed = resume(&database, &scope, "playlist-of-s").unwrap().unwrap();
         assert_eq!(resumed.id, "s");
+        // it does not read its list again, so its line says songs are being added, 1 of 4, from
+        // the start rather than that the list is being read
+        let progress = resumed.progress(false, false);
+        assert_eq!((progress.written, progress.total), (1, 4));
         let carried = jobs(&database, SCOPE).unwrap();
         assert_eq!(carried.len(), 1);
         assert_eq!(carried[0].phase, Phase::Matching);
