@@ -8,9 +8,8 @@ use gpui::{
     AbsoluteLength, Anchor, AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, DefiniteLength,
     Div, ElementId, Entity, EntityId, FocusHandle, Focusable as _, Global, HoverListenerMode,
     Interactivity, KeyDownEvent, Length, MouseButton, MouseClickEvent, MouseDownEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, ScrollEvent, SharedString, Size, Stateful,
-    StyleRefinement, WeakEntity, WeakFocusHandle, Window, actions, anchored, deferred, div, phi,
-    point, px, svg,
+    MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Size, Stateful, StyleRefinement,
+    WeakEntity, WeakFocusHandle, Window, actions, anchored, deferred, div, phi, point, px, svg,
 };
 
 use crate::Artwork;
@@ -439,6 +438,8 @@ struct Steering {
     restore: Option<WeakFocusHandle>,
     /// Whether the menu has taken the keyboard yet.
     taken: bool,
+    /// Whether a key opened the menu, so no button is down whose release would pick a row.
+    by_keys: bool,
 }
 
 impl Steering {
@@ -471,6 +472,7 @@ impl Steering {
                 lit: None,
                 restore: None,
                 taken: false,
+                by_keys: false,
             }
         })
     }
@@ -638,8 +640,27 @@ impl Steer {
         self.steering.read(cx).header.contains_focused(window, cx)
     }
 
-    /// Lights `row`, scrolls it into view and keeps the keyboard on the menu's rows.
+    /// Closes every open submenu but the one of `keep`, so a key that moves the highlight off a
+    /// row, or into another row's submenu, leaves only one branch open.
+    fn close_others(&self, keep: Option<usize>, cx: &mut App) {
+        let mut closed = false;
+        for (row, state) in self.submenus.iter().enumerate() {
+            let Some(state) = state.as_ref().filter(|_| Some(row) != keep) else {
+                continue;
+            };
+            if state.is_open() {
+                closed |= state.settle_open(false);
+            }
+        }
+        if closed {
+            cx.refresh_windows();
+        }
+    }
+
+    /// Lights `row`, scrolls it into view and keeps the keyboard on the menu's rows. A submenu
+    /// open from another row closes.
     fn light(&self, row: Option<usize>, window: &mut Window, cx: &mut App) {
+        self.close_others(row, cx);
         let focus = self.steering.update(cx, |steering, cx| {
             steering.lit = row;
             cx.notify();
@@ -658,18 +679,44 @@ impl Steer {
         self.light(stepped(&self.open, lit, step), window, cx);
     }
 
-    /// Down: from the header back down to the first row, else to the next row.
+    /// Whether any row can take the highlight. A menu without one, such as one drawn all in
+    /// its header, is walked through the header's buttons instead.
+    fn has_rows(&self) -> bool {
+        self.open.iter().any(|open| *open)
+    }
+
+    /// Down: from the header back down to the first row, else to the next row. A menu without
+    /// rows walks its header's buttons.
     fn down(&self, window: &mut Window, cx: &mut App) {
-        match self.holds_header(window, cx) {
-            true => self.walk(Step::First, window, cx),
-            false => self.walk(Step::Next, window, cx),
+        match (self.holds_header(window, cx), self.has_rows()) {
+            (true, true) => self.walk(Step::First, window, cx),
+            (true, false) => self.walk_header(true, window, cx),
+            (false, true) => {
+                if !self.enter_open_submenu(cx) {
+                    self.walk(Step::Next, window, cx);
+                }
+            }
+            (false, false) => {
+                self.enter_header(window, cx);
+            }
         }
     }
 
     /// Up: from the first row up into the header when there is one, else to the row above,
-    /// wrapping round. Up in the header stays there.
+    /// wrapping round. Up in the header stays there, unless there are no rows to come back to,
+    /// when it walks the header's buttons backwards.
     fn up(&self, window: &mut Window, cx: &mut App) {
         if self.holds_header(window, cx) {
+            if !self.has_rows() {
+                self.walk_header(false, window, cx);
+            }
+            return;
+        }
+        if !self.has_rows() {
+            self.enter_header(window, cx);
+            return;
+        }
+        if self.enter_open_submenu(cx) {
             return;
         }
         let lit = self.steering.read(cx).lit;
@@ -680,23 +727,39 @@ impl Steer {
         self.walk(Step::Previous, window, cx);
     }
 
+    /// Moves the keyboard into the submenu the pointer opened from the lit row, answering whether
+    /// there was one. The pointer resting on that row means the arrows go on into it rather
+    /// than closing it under the pointer.
+    fn enter_open_submenu(&self, cx: &mut App) -> bool {
+        let Some(row) = self.steering.read(cx).lit else {
+            return false;
+        };
+        let open = self
+            .submenus
+            .get(row)
+            .and_then(Option::as_ref)
+            .is_some_and(SubmenuState::is_open);
+        open && self.enter_submenu(row, cx)
+    }
+
     /// Moves the keyboard onto the first button of the header, answering whether there was one.
     fn enter_header(&self, window: &mut Window, cx: &mut App) -> bool {
+        if !self.header {
+            return false;
+        }
         let (focus, header) = {
             let steering = self.steering.read(cx);
             (steering.focus.clone(), steering.header.clone())
         };
-        window.focus(&header, cx);
-        window.focus_next(cx);
-        if header.contains_focused(window, cx) && !header.is_focused(window) {
-            self.steering.update(cx, |steering, cx| {
-                steering.lit = None;
-                cx.notify();
-            });
-            return true;
+        if !into_header(&header, &focus, window, cx) {
+            return false;
         }
-        window.focus(&focus, cx);
-        false
+        self.close_others(None, cx);
+        self.steering.update(cx, |steering, cx| {
+            steering.lit = None;
+            cx.notify();
+        });
+        true
     }
 
     /// Moves among the header's buttons, wrapping round at either end.
@@ -754,6 +817,7 @@ impl Steer {
         let Some(state) = self.submenus.get(row).cloned().flatten() else {
             return false;
         };
+        self.close_others(Some(row), cx);
         state.enter.set(true);
         state.settle_open(true);
         cx.refresh_windows();
@@ -1296,7 +1360,6 @@ impl RenderOnce for Menu {
             back,
             parent,
         } = self;
-        let header = header.map(|header| header(pressed.clone()));
         let searched = search.as_ref().map(|search| search.hint);
         let nested = hover_guard.is_some();
         let keyed = search.is_none();
@@ -1343,6 +1406,7 @@ impl RenderOnce for Menu {
                 steering.taken = true;
                 if opening {
                     steering.restore = before.clone();
+                    steering.by_keys = window.last_input_was_keyboard();
                 }
                 if by_keys && keyed {
                     steering.lit = first;
@@ -1351,10 +1415,26 @@ impl RenderOnce for Menu {
             if opening {
                 cx.set_global(Handed(Some((steering.entity_id(), before))));
             }
-            if keyed {
-                focus.focus_after_frame(window, cx);
+            // A menu with nothing but its header, opened by a key, starts on the header's first
+            // button, once the frame that draws the buttons is over.
+            let to_header = by_keys && keyed && first.is_none() && header.is_some();
+            match (keyed, to_header) {
+                (false, _) => {}
+                (true, false) => focus.focus_after_frame(window, cx),
+                (true, true) => {
+                    let (focus, header) = (focus.clone(), header_focus.clone());
+                    window.defer(cx, move |window, cx| {
+                        if !into_header(&header, &focus, window, cx) {
+                            window.focus(&focus, cx);
+                        }
+                    });
+                }
             }
         }
+        // A menu a key opened, as the Menu key does with a press made up at the item, has no
+        // button down, so a later right click inside it does not pick on release.
+        let pressed = pressed.filter(|_| !steering.read(cx).by_keys);
+        let header = header.map(|header| header(pressed.clone()));
         let back: Option<Back> = match nested {
             true => back,
             false => {
@@ -2136,13 +2216,6 @@ impl RenderOnce for Menu {
                         return;
                     }
                     dismiss(&(), window, cx);
-                    // The shield took this press, so a right click on another row would only
-                    // close the menu. It reaches the page once the shield is gone, and opens
-                    // the menu of whatever it landed on.
-                    if shielded && event.button == MouseButton::Right && event.position.y >= chrome
-                    {
-                        press_again(event.clone(), window);
-                    }
                 })
             })
             .when(shielded, |this| {
@@ -2247,22 +2320,21 @@ fn grown(bounds: Bounds<Pixels>, x: Pixels, y: Pixels) -> Bounds<Pixels> {
     }
 }
 
-/// Presses `event` again once the frame that still draws the closed menu's shield has made way
-/// for one without it, and lets go at once, as the press that closed the menu would have done
-/// on the page.
-fn press_again(event: MouseDownEvent, window: &Window) {
-    window.on_next_frame(move |window, _| {
-        window.on_next_frame(move |window, cx| {
-            let up = MouseUpEvent {
-                button: event.button,
-                position: event.position,
-                modifiers: event.modifiers,
-                click_count: event.click_count,
-            };
-            window.dispatch_event(PlatformInput::MouseDown(event), cx);
-            window.dispatch_event(PlatformInput::MouseUp(up), cx);
-        })
-    });
+/// Moves the keyboard onto the first button inside `header`, answering whether there was one.
+/// Without one it leaves the keyboard on `items`.
+fn into_header(
+    header: &FocusHandle,
+    items: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    window.focus(header, cx);
+    window.focus_next(cx);
+    if header.contains_focused(window, cx) && !header.is_focused(window) {
+        return true;
+    }
+    window.focus(items, cx);
+    false
 }
 
 /// Hands focus back from every search in `searches`, before the menu holding them goes away.
@@ -2414,14 +2486,18 @@ mod tests {
             cx.bind_keys([
                 KeyBinding::new("down", SelectNext, Some("Page")),
                 KeyBinding::new("menu", ShowContextMenu, None),
+                KeyBinding::new("shift-f10", ShowContextMenu, None),
                 KeyBinding::new("down", SelectNext, Some(MENU_CONTEXT)),
                 KeyBinding::new("up", SelectPrevious, Some(MENU_CONTEXT)),
+                KeyBinding::new("home", SelectFirst, Some(MENU_CONTEXT)),
+                KeyBinding::new("end", SelectLast, Some(MENU_CONTEXT)),
                 KeyBinding::new("right", SelectRight, Some(MENU_CONTEXT)),
                 KeyBinding::new("left", SelectLeft, Some(MENU_CONTEXT)),
                 KeyBinding::new("enter", Submit, Some(MENU_CONTEXT)),
                 KeyBinding::new("escape", Dismiss, Some(MENU_CONTEXT)),
                 KeyBinding::new("tab", NextField, Some(MENU_CONTEXT)),
                 KeyBinding::new("down", SelectNext, Some(MENU_HEADER_CONTEXT)),
+                KeyBinding::new("up", SelectPrevious, Some(MENU_HEADER_CONTEXT)),
                 KeyBinding::new("right", SelectRight, Some(MENU_HEADER_CONTEXT)),
                 KeyBinding::new("left", SelectLeft, Some(MENU_HEADER_CONTEXT)),
                 // a focused button takes Enter for itself, as in the app
@@ -2448,6 +2524,14 @@ mod tests {
         one: FocusHandle,
         two: FocusHandle,
         opened: usize,
+        /// Whether the menu has rows under its header, or is drawn all in its header.
+        rows: bool,
+        /// Whether a second submenu row, "Also", follows "More".
+        siblings: bool,
+        also: SubmenuState,
+        /// Whether the page opens its menu as for a pointer even when a key asked, as an owner
+        /// that hands the menu a made-up press does.
+        as_pointer: bool,
     }
 
     impl Keyed {
@@ -2457,6 +2541,10 @@ mod tests {
                 two: cx.focus_handle().tab_stop(true),
                 row: cx.focus_handle(),
                 opened: 0,
+                rows: true,
+                siblings: false,
+                also: SubmenuState::default(),
+                as_pointer: false,
                 open: false,
                 by_keys: false,
                 downs: 0,
@@ -2491,19 +2579,28 @@ mod tests {
                             ),
                     )
                 })
-                .item(MenuItem::new("play", "Play").on_click(pick("play", cx)))
-                .item(
-                    MenuItem::new("gone", "Gone")
-                        .disabled()
-                        .on_click(pick("gone", cx)),
-                )
-                .item(
-                    MenuItem::new("more", "More").submenu(
-                        Menu::new("inner")
-                            .item(MenuItem::new("inner-item", "Inner").on_click(pick("inner", cx))),
-                        self.state.clone(),
-                    ),
-                );
+                .when(self.rows, |menu| {
+                    menu.item(MenuItem::new("play", "Play").on_click(pick("play", cx)))
+                        .item(
+                            MenuItem::new("gone", "Gone")
+                                .disabled()
+                                .on_click(pick("gone", cx)),
+                        )
+                        .item(MenuItem::new("more", "More").submenu(
+                            Menu::new("inner").item(
+                                MenuItem::new("inner-item", "Inner").on_click(pick("inner", cx)),
+                            ),
+                            self.state.clone(),
+                        ))
+                })
+                .when(self.siblings, |menu| {
+                    menu.item(MenuItem::new("also", "Also").submenu(
+                        Menu::new("also-inner").item(
+                            MenuItem::new("also-item", "Also inner").on_click(pick("also", cx)),
+                        ),
+                        self.also.clone(),
+                    ))
+                });
             let at = point(px(40.), px(40.));
             div()
                 .size_full()
@@ -2538,7 +2635,7 @@ mod tests {
                 .when(self.open, |this| {
                     let popup = crate::Popup::new(at, menu);
                     this.child(
-                        match self.by_keys {
+                        match self.by_keys && !self.as_pointer {
                             true => popup.by_keys(),
                             false => popup,
                         }
@@ -2765,6 +2862,10 @@ mod tests {
         cx.run_until_parked();
         assert!(state.is_open());
         page.read_with(cx, |page, _| assert!(page.open));
+        // the arrow went on into the submenu, whose first row Enter picks
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        page.read_with(cx, |page, _| assert_eq!(page.picked, ["inner"]));
     }
 
     #[test]
@@ -2912,11 +3013,11 @@ mod tests {
         assert!(!cx.update(|_, cx| menu_open(cx)));
     }
 
-    /// A right press on the page while a menu is up lands on the shield, so it closes that menu.
-    /// The replay that reopens one under it waits two frames, which a test window never draws,
-    /// so this covers the close and the press after it.
+    /// A right press on the page while a menu is up lands on the shield, so it only closes that
+    /// menu: what was under it then cannot be known, so it is never sent on to whatever is there
+    /// later. The press after it opens a menu as usual.
     #[gpui::test]
-    async fn a_right_press_on_the_page_closes_the_menu_and_the_next_opens_one(
+    async fn a_right_press_on_the_page_only_closes_the_menu_and_the_next_opens_one(
         cx: &mut TestAppContext,
     ) {
         let (page, cx) = keyed(false, false, cx);
@@ -2941,5 +3042,144 @@ mod tests {
             page.read_with(cx, |page, _| (page.open, page.opened)),
             (true, 2)
         );
+    }
+
+    /// Which header button holds the keyboard: 1, 2 or 0 for neither.
+    fn on_button(page: &Entity<Keyed>, cx: &mut VisualTestContext) -> usize {
+        let (one, two) = page.read_with(cx, |page, _| (page.one.clone(), page.two.clone()));
+        cx.update(
+            |window, _| match (one.is_focused(window), two.is_focused(window)) {
+                (true, _) => 1,
+                (_, true) => 2,
+                _ => 0,
+            },
+        )
+    }
+
+    /// Opens a menu drawn all in its header, by a key or by the pointer.
+    fn header_only(
+        by_keys: bool,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Keyed>, &mut VisualTestContext) {
+        let (page, cx) = keyed(false, true, cx);
+        page.update(cx, |page, cx| {
+            page.rows = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        match by_keys {
+            true => cx.simulate_keystrokes("shift-f10"),
+            false => page.update(cx, |page, cx| {
+                page.open = true;
+                cx.notify();
+            }),
+        }
+        cx.run_until_parked();
+        (page, cx)
+    }
+
+    #[gpui::test]
+    async fn a_menu_all_header_opened_by_a_key_starts_on_its_first_button(cx: &mut TestAppContext) {
+        let (page, cx) = header_only(true, cx);
+        assert!(page.read_with(cx, |page, _| page.open));
+        assert_eq!(on_button(&page, cx), 1);
+        // the arrows walk the buttons and wrap
+        cx.simulate_keystrokes("down");
+        assert_eq!(on_button(&page, cx), 2);
+        cx.simulate_keystrokes("down");
+        assert_eq!(on_button(&page, cx), 1);
+        cx.simulate_keystrokes("up");
+        assert_eq!(on_button(&page, cx), 2);
+        cx.simulate_keystrokes("left");
+        assert_eq!(on_button(&page, cx), 1);
+        // Escape closes it and gives the keyboard back
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!page.read_with(cx, |page, _| page.open));
+        assert!(row_focused(&page, cx));
+        assert_eq!(page.read_with(cx, |page, _| page.downs), 0);
+    }
+
+    #[gpui::test]
+    async fn a_menu_all_header_opened_by_the_pointer_reaches_its_buttons_on_an_arrow(
+        cx: &mut TestAppContext,
+    ) {
+        let (page, cx) = header_only(false, cx);
+        assert_eq!(on_button(&page, cx), 0);
+        assert!(!row_focused(&page, cx));
+        cx.simulate_keystrokes("down");
+        assert_eq!(on_button(&page, cx), 1);
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert!(!page.read_with(cx, |page, _| page.open));
+        assert!(row_focused(&page, cx));
+    }
+
+    #[gpui::test]
+    async fn a_key_leaves_only_one_submenu_open(cx: &mut TestAppContext) {
+        let (page, cx) = keyed(false, false, cx);
+        page.update(cx, |page, cx| {
+            page.siblings = true;
+            page.open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let (more, also) = page.read_with(cx, |page, _| (page.state.clone(), page.also.clone()));
+        let hover_open = |state: &SubmenuState, cx: &mut VisualTestContext| {
+            state.settle_open(true);
+            cx.update(|_, cx| cx.refresh_windows());
+            cx.run_until_parked();
+        };
+        // the pointer opened More, then a key moves the highlight off it
+        hover_open(&more, cx);
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert!(!more.is_open());
+        // with Also lit, More opened by the pointer closes as Right moves into Also
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        hover_open(&more, cx);
+        assert!(more.is_open());
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert!(also.is_open());
+        assert!(!more.is_open());
+    }
+
+    /// The middle of the row the tree names `label`, in window pixels.
+    fn row_middle(label: &str, cx: &mut VisualTestContext) -> Point<Pixels> {
+        let tree: serde_json::Value = cx.update(|window, cx| {
+            window.set_a11y_active_for_test(true);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            serde_json::from_str(&window.debug_a11y_tree_json().expect("a tree")).expect("json")
+        });
+        let node = tree["nodes"]
+            .as_object()
+            .and_then(|nodes| nodes.values().find(|node| node["aria"]["label"] == label))
+            .cloned()
+            .expect("the row is in the tree");
+        let scale = cx.update(|window, _| window.scale_factor());
+        let bounds = node["bounds"].as_array().expect("the row has bounds");
+        let at = |ix: usize| bounds[ix].as_f64().expect("a number") as f32 / scale;
+        point(px((at(0) + at(2)) / 2.), px((at(1) + at(3)) / 2.))
+    }
+
+    #[gpui::test]
+    async fn a_menu_a_key_opened_picks_nothing_on_a_right_release(cx: &mut TestAppContext) {
+        let (page, cx) = keyed(false, false, cx);
+        page.update(cx, |page, cx| {
+            page.as_pointer = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-f10");
+        cx.run_until_parked();
+        assert!(page.read_with(cx, |page, _| page.open));
+        let play = row_middle("Play", cx);
+        cx.simulate_mouse_down(play, MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(play, MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        page.read_with(cx, |page, _| assert!(page.picked.is_empty()));
     }
 }

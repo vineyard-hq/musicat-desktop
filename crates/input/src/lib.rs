@@ -59,6 +59,7 @@ actions!(
         PowerbarQueue,
         SearchQueue,
         ShowMembers,
+        ToggleMembers,
         ToggleComments,
         CloseWindow,
         MinimizeWindow,
@@ -337,6 +338,7 @@ fn menus() -> Vec<KeyBinding> {
         KeyBinding::new("tab", NextField, menu),
         KeyBinding::new("shift-tab", PreviousField, menu),
         KeyBinding::new("down", SelectNext, header),
+        KeyBinding::new("up", SelectPrevious, header),
         KeyBinding::new("right", SelectRight, header),
         KeyBinding::new("left", SelectLeft, header),
     ];

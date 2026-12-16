@@ -172,9 +172,13 @@ impl DownloadsButton {
                                 cx.refresh_windows();
                             }),
                     )
-                    .child(cancel(format!("download-cancel-{key}"), move |cx| {
-                        downloads.update(cx, |downloads, cx| downloads.cancel_set(kind, &set, cx));
-                    }))
+                    .child(
+                        cancel(format!("download-cancel-{key}"), move |cx| {
+                            downloads
+                                .update(cx, |downloads, cx| downloads.cancel_set(kind, &set, cx));
+                        })
+                        .reachable(),
+                    )
                     .into_any_element()
             }
             Row::Song {
@@ -225,9 +229,13 @@ impl DownloadsButton {
                     .when(*alone, |this| {
                         let downloads = self.downloads.clone();
                         let id = pending.id.clone();
-                        this.child(cancel(format!("download-cancel-{key}"), move |cx| {
-                            downloads.update(cx, |downloads, cx| downloads.cancel_song(&id, cx));
-                        }))
+                        this.child(
+                            cancel(format!("download-cancel-{key}"), move |cx| {
+                                downloads
+                                    .update(cx, |downloads, cx| downloads.cancel_song(&id, cx));
+                            })
+                            .reachable(),
+                        )
                     })
                     .on_click(move |_, _, cx| {
                         popovers.close();
