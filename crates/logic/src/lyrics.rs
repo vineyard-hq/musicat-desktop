@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use lyrics::romanize::{Romanizer, Scripts};
+use music::lyrics_wire::{ONLINE, Request, Revision};
 use music::{LyricsHit, LyricsProvider, LyricsQuery, TrackKey};
 use tokio::task::JoinSet;
 
@@ -111,12 +112,14 @@ pub fn allowed<T>(
 /// the ones still looking for the track's lyrics. A provider in neither failed, and its silence
 /// is not a reply. `stale` says Musicat Online completed, every core source included, from a
 /// saved answer it wants asked again. It is never set for a partial or failed lookup, which
-/// stays retryable on its own.
+/// stays retryable on its own. `revision` is the reusable representation of a complete, fresh
+/// Musicat Online answer for the queried recording, and is never set otherwise.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Gathered {
     pub answered: Vec<&'static str>,
     pub pending: Vec<&'static str>,
     pub stale: bool,
+    pub revision: Option<Revision>,
 }
 
 /// Asks every provider at once and sends each one's name and hits for the queried track as
@@ -127,55 +130,81 @@ pub async fn gather(
     query: LyricsQuery,
     sender: tokio::sync::mpsc::UnboundedSender<Reply>,
 ) -> anyhow::Result<Gathered> {
+    gather_with_revision(providers, query, sender, None).await
+}
+
+/// [`gather`], with `prior`, a revision held from an earlier complete Musicat Online answer,
+/// offered to Musicat Online alone so it can check it rather than fetch it again. A revision
+/// made for another recording is never offered or returned.
+pub async fn gather_with_revision(
+    providers: Vec<Arc<dyn LyricsProvider>>,
+    query: LyricsQuery,
+    sender: tokio::sync::mpsc::UnboundedSender<Reply>,
+    prior: Option<Revision>,
+) -> anyhow::Result<Gathered> {
     // A skip or permission change may drop the consumer before tokio starts this lookup.
     if sender.is_closed() {
         return Ok(Gathered::default());
     }
+    let request = Request::from(&query);
+    let prior = prior.filter(|prior| prior.matches(&request));
     let mut tasks = JoinSet::new();
     let (replies, mut sources) = tokio::sync::mpsc::unbounded_channel();
     for provider in providers {
         let query = query.clone();
         let updates = replies.clone();
+        let online = provider.name() == ONLINE;
+        let prior = prior.clone().filter(|_| online);
         tasks.spawn(async move {
             let name = provider.name();
             let mut pending = false;
             let mut stale = false;
-            let found =
-                tokio::time::timeout(SOURCE_TIME_LIMIT, provider.search_stream(&query, updates))
-                    .await
-                    .unwrap_or_else(|_| Err(anyhow!("timed out after {SOURCE_TIME_LIMIT:?}")))
-                    .inspect_err(|error| {
-                        pending = error.downcast_ref::<music::LyricsPending>().is_some();
-                        match pending {
-                            true => log::debug!("lyrics: {name} is still looking"),
-                            false => log::warn!("lyrics: {name} did not answer: {error:#}"),
-                        }
-                    })
-                    .ok()
-                    .map(|streamed| {
-                        stale = streamed.stale;
-                        let mut found = streamed.hits;
-                        // Hits for another track are dropped here, before the lookup holds and
-                        // copies them.
-                        found.retain(|hit| lyrics::matched(&query, hit));
-                        log::debug!(
-                            "lyrics: {name} returned {} matching answer(s) for {}",
-                            found.len(),
-                            query.title
-                        );
-                        found
-                    });
-            (name, found, pending, stale)
+            let mut revision = None;
+            // A failed conditional GET must leave time for the full discovery POST.
+            let limit = match prior.is_some() {
+                true => SOURCE_TIME_LIMIT + music::lyrics_wire::CHECK_TIME,
+                false => SOURCE_TIME_LIMIT,
+            };
+            let found = tokio::time::timeout(limit, provider.revalidate(&query, updates, prior))
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {limit:?}")))
+                .inspect_err(|error| {
+                    pending = error.downcast_ref::<music::LyricsPending>().is_some();
+                    match pending {
+                        true => log::debug!("lyrics: {name} is still looking"),
+                        false => log::warn!("lyrics: {name} did not answer: {error:#}"),
+                    }
+                })
+                .ok()
+                .map(|(streamed, revised)| {
+                    stale = streamed.stale;
+                    revision = revised.filter(|_| online);
+                    let mut found = streamed.hits;
+                    // Hits for another track are dropped here, before the lookup holds and
+                    // copies them.
+                    found.retain(|hit| lyrics::matched(&query, hit));
+                    log::debug!(
+                        "lyrics: {name} returned {} matching answer(s) for {}",
+                        found.len(),
+                        query.title
+                    );
+                    found
+                });
+            (name, found, pending, stale, revision)
         });
     }
     drop(replies);
     let mut gathered = Gathered::default();
     let mut online_stale = false;
+    let mut revision = None;
     while !tasks.is_empty() || !sources.is_empty() {
         tokio::select! {
             // Dropping the foreground lookup (including on a provider change) must also
             // stop its network requests. Dropping this JoinSet aborts the remaining tasks.
-            _ = sender.closed() => break,
+            _ = sender.closed() => {
+                revision = None;
+                break;
+            }
             // A stream can deliver several source batches before finishing. An upstream that
             // returned nothing still answered, while a missing batch must remain retryable.
             Some((name, mut hits)) = sources.recv() => {
@@ -184,8 +213,11 @@ pub async fn gather(
                 sender.send((Some(name), hits)).ok();
             }
             found = tasks.join_next(), if !tasks.is_empty() => {
-                if let Some(Ok((name, found, pending, stale))) = found {
-                    online_stale |= stale && name == music::lyrics_wire::ONLINE;
+                if let Some(Ok((name, found, pending, stale, revised))) = found {
+                    online_stale |= stale && name == ONLINE;
+                    if revised.is_some() {
+                        revision = revised;
+                    }
                     match (&found, pending) {
                         (Some(_), _) => gathered.answered.push(name),
                         (None, true) => gathered.pending.push(name),
@@ -205,7 +237,11 @@ pub async fn gather(
             .answered
             .retain(|s| *s != music::lyrics_wire::ONLINE);
     }
-    gathered.stale = online_stale && gathered.answered.contains(&music::lyrics_wire::ONLINE);
+    let online = gathered.answered.contains(&ONLINE);
+    gathered.stale = online_stale && online;
+    // Only a whole fresh answer for this recording can be checked again later.
+    gathered.revision =
+        revision.filter(|revision| online && !online_stale && revision.matches(&request));
     Ok(gathered)
 }
 
@@ -559,5 +595,188 @@ mod tests {
     async fn only_musicat_online_can_mark_a_lookup_stale() {
         let gathered = ended("Elsewhere", music::lyrics_wire::SOURCES).await;
         assert!(!gathered.stale);
+    }
+
+    /// A complete body for `query` from every core source, with no sheets.
+    fn revision(query: &LyricsQuery, handle: &str) -> Revision {
+        let mut body = String::new();
+        for source in music::lyrics_wire::SOURCES {
+            let event = music::lyrics_wire::Event::reply(source, Vec::new());
+            body += &(serde_json::to_string(&event).unwrap() + "\n");
+        }
+        body += "{\"type\":\"done\"}\n";
+        Revision::new(Request::from(query).fingerprint(), handle, body.as_bytes()).unwrap()
+    }
+
+    const HANDLE: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A source that remembers the revision it was offered, replies for `sources`, then ends
+    /// with `stale` and `returns`, or waits to be cancelled.
+    struct Revising {
+        name: &'static str,
+        sources: &'static [&'static str],
+        stale: bool,
+        returns: Option<Revision>,
+        offered: std::sync::Mutex<Vec<Option<Revision>>>,
+        hang: bool,
+    }
+
+    impl Revising {
+        fn new(name: &'static str, returns: Option<Revision>) -> Self {
+            Self {
+                name,
+                sources: music::lyrics_wire::SOURCES,
+                stale: false,
+                returns,
+                offered: std::sync::Mutex::default(),
+                hang: false,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LyricsProvider for Revising {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        async fn search(&self, _: &LyricsQuery) -> anyhow::Result<Vec<LyricsHit>> {
+            unreachable!()
+        }
+        async fn revalidate(
+            &self,
+            _: &LyricsQuery,
+            replies: tokio::sync::mpsc::UnboundedSender<(&'static str, Vec<LyricsHit>)>,
+            prior: Option<Revision>,
+        ) -> anyhow::Result<(music::Streamed, Option<Revision>)> {
+            self.offered.lock().unwrap().push(prior);
+            for source in self.sources {
+                replies.send((source, Vec::new())).unwrap();
+            }
+            if self.hang {
+                return std::future::pending().await;
+            }
+            let streamed = music::Streamed {
+                hits: Vec::new(),
+                stale: self.stale,
+            };
+            Ok((streamed, self.returns.clone()))
+        }
+    }
+
+    async fn revised(providers: Vec<Arc<dyn LyricsProvider>>, prior: Option<Revision>) -> Gathered {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        gather_with_revision(providers, query("youtube"), tx, prior)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_musicat_online_is_offered_a_revision_of_this_recording() {
+        let held = revision(&query("youtube"), HANDLE);
+        let online = Arc::new(Revising::new(ONLINE, None));
+        let other = Arc::new(Revising::new("Elsewhere", None));
+        revised(vec![online.clone(), other.clone()], Some(held.clone())).await;
+        assert_eq!(*online.offered.lock().unwrap(), [Some(held)]);
+        assert_eq!(*other.offered.lock().unwrap(), [None]);
+
+        let elsewhere = LyricsQuery {
+            title: "Another song".to_owned(),
+            ..query("youtube")
+        };
+        let foreign = revision(&elsewhere, HANDLE);
+        let online = Arc::new(Revising::new(ONLINE, None));
+        revised(vec![online.clone()], Some(foreign)).await;
+        assert_eq!(*online.offered.lock().unwrap(), [None]);
+    }
+
+    #[tokio::test]
+    async fn a_complete_fresh_online_answer_keeps_its_revision() {
+        let fresh = revision(&query("youtube"), HANDLE);
+        let gathered = revised(
+            vec![Arc::new(Revising::new(ONLINE, Some(fresh.clone())))],
+            None,
+        )
+        .await;
+        assert_eq!(gathered.revision, Some(fresh));
+        assert!(!gathered.stale);
+        // the plain lookup reaches the same answer
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let plain = gather(
+            vec![Arc::new(Revising::new(
+                ONLINE,
+                Some(revision(&query("youtube"), HANDLE)),
+            ))],
+            query("youtube"),
+            tx,
+        )
+        .await
+        .unwrap();
+        assert!(plain.revision.is_some());
+    }
+
+    #[tokio::test]
+    async fn stale_partial_foreign_or_other_revisions_are_dropped() {
+        let fresh = || Some(revision(&query("youtube"), HANDLE));
+        let stale = Revising {
+            stale: true,
+            ..Revising::new(ONLINE, fresh())
+        };
+        let gathered = revised(vec![Arc::new(stale)], None).await;
+        assert!(gathered.stale && gathered.revision.is_none());
+
+        let partial = Revising {
+            sources: &["Kugou", "NetEase"],
+            ..Revising::new(ONLINE, fresh())
+        };
+        assert!(
+            revised(vec![Arc::new(partial)], None)
+                .await
+                .revision
+                .is_none()
+        );
+
+        let elsewhere = LyricsQuery {
+            title: "Another song".to_owned(),
+            ..query("youtube")
+        };
+        let foreign = Revising::new(ONLINE, Some(revision(&elsewhere, HANDLE)));
+        assert!(
+            revised(vec![Arc::new(foreign)], None)
+                .await
+                .revision
+                .is_none()
+        );
+
+        let other = Revising::new("Elsewhere", fresh());
+        assert!(
+            revised(vec![Arc::new(other)], None)
+                .await
+                .revision
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_lookup_keeps_no_revision() {
+        let hanging = Arc::new(Revising {
+            hang: true,
+            ..Revising::new(ONLINE, Some(revision(&query("youtube"), HANDLE)))
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let lookup = tokio::spawn(gather_with_revision(
+            vec![hanging],
+            query("youtube"),
+            tx,
+            None,
+        ));
+        rx.recv().await.unwrap();
+        drop(rx);
+        let gathered = tokio::time::timeout(std::time::Duration::from_secs(1), lookup)
+            .await
+            .expect("the lookup must stop")
+            .unwrap()
+            .unwrap();
+        assert!(gathered.revision.is_none());
+        assert!(!gathered.answered.contains(&ONLINE));
     }
 }

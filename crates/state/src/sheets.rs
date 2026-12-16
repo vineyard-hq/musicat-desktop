@@ -5,8 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use music::lyrics_wire::Revision;
 use music::{Lyrics as Sheet, LyricsHit};
 use serde::{Deserialize, Serialize};
+
+mod packed;
 
 const VERSION: u32 = 7;
 const PASSING: bool = cfg!(debug_assertions);
@@ -15,7 +18,9 @@ const CAPACITY: usize = 500;
 /// Everything the services said about one track. A service in `answered` replied, even if it had
 /// nothing, so a lookup asks it again only while nothing usable is stored. One that failed is
 /// left out and gets asked next time. A stale delivery has its own retry clock, so saving it
-/// never advances the last complete, fresh online check.
+/// never advances the last complete, fresh online check. The worker's validated representation
+/// travels in the same row as the sheets, so the two are written and dropped together, and
+/// `changed` says when that representation last differed from the one held before it.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     stored: u64,
@@ -27,6 +32,10 @@ struct Kept {
     answered: Vec<String>,
     #[serde(default)]
     hits: Vec<Held>,
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    changed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "packed")]
+    revision: Option<Revision>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,6 +73,17 @@ pub(crate) struct Stored {
     pub(crate) answered: Vec<&'static str>,
     pub(crate) checked: u64,
     pub(crate) stale: Option<Stale>,
+    /// The worker's representation, only once its body, tag and handle check out again.
+    pub(crate) revision: Option<Revision>,
+    pub(crate) changed: u64,
+}
+
+/// The clocks and revision a sheet is saved with, none of which saving changes by itself.
+pub(crate) struct Online {
+    pub(crate) checked: u64,
+    pub(crate) stale: Option<Stale>,
+    pub(crate) revision: Option<Revision>,
+    pub(crate) changed: u64,
 }
 
 /// One track's answer on its way to the database.
@@ -103,17 +123,18 @@ impl Sheets {
         key: String,
         hits: &[LyricsHit],
         answered: &[&'static str],
-        checked: u64,
-        stale: Option<Stale>,
+        online: Online,
     ) -> Unsaved {
         Unsaved {
             key,
             kept: Kept {
                 stored: now(),
-                checked,
-                stale,
+                checked: online.checked,
+                stale: online.stale,
                 answered: answered.iter().map(|name| (*name).to_owned()).collect(),
                 hits: hits.iter().map(Held::of).collect(),
+                changed: online.changed,
+                revision: online.revision,
             },
         }
     }
@@ -199,12 +220,27 @@ fn read(value: &str, known: &[&'static str]) -> Option<Stored> {
         .into_iter()
         .filter_map(|held| held.hit(known))
         .collect();
+    // Deserializing proves nothing about the body, so the whole revision is checked again here,
+    // off the main thread, before anything may send its tag.
+    let revision = kept.revision.filter(|revision| {
+        let valid = revision.valid();
+        if !valid {
+            log::warn!("lyrics: dropped a cached lyrics revision that failed its check");
+        }
+        valid
+    });
     Some(Stored {
         hits,
         answered,
         checked: kept.checked,
         stale: kept.stale,
+        changed: kept.changed,
+        revision,
     })
+}
+
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn legacy_path() -> PathBuf {
@@ -242,7 +278,53 @@ pub(crate) fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sheets, Stale, read};
+    use music::lyrics_wire::{Event, Request, Revision, SOURCES};
+    use music::{LyricsHit, LyricsQuery};
+
+    use super::{Online, Sheets, Stale, read};
+
+    const HANDLE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn sheet() -> LyricsHit {
+        LyricsHit {
+            source: "Kugou",
+            lyrics: lyrics::plain("line"),
+            title: "title".to_owned(),
+            artist: "artist".to_owned(),
+            writers: vec!["Writer".to_owned()],
+            ..Default::default()
+        }
+    }
+
+    /// A complete body from every core source, with `hit` in its own source's reply.
+    pub(super) fn revision(hit: &LyricsHit) -> Revision {
+        let mut body = String::new();
+        for source in SOURCES {
+            let hits = match *source == hit.source {
+                true => vec![hit.clone()],
+                false => Vec::new(),
+            };
+            body += &(serde_json::to_string(&Event::reply(source, hits)).unwrap() + "\n");
+        }
+        body += "{\"type\":\"done\"}\n";
+        let recording = Request::from(&LyricsQuery::default()).fingerprint();
+        Revision::new(recording, HANDLE, body.as_bytes()).unwrap()
+    }
+
+    fn saved(revision: Option<Revision>) -> String {
+        let unsaved = Sheets::unsaved(
+            "key".to_owned(),
+            &[sheet()],
+            &["Musicat Online", "Kugou"],
+            Online {
+                checked: 7,
+                stale: None,
+                revision,
+                changed: 5,
+            },
+        );
+        serde_json::to_string(&unsaved.kept).unwrap()
+    }
 
     #[test]
     fn a_sheet_stored_before_online_checks_were_kept_reads_as_never_checked() {
@@ -251,6 +333,39 @@ mod tests {
         assert_eq!(stored.checked, 0);
         assert_eq!(stored.stale, None);
         assert_eq!(stored.answered, ["Musicat Online"]);
+        assert_eq!(stored.changed, 0);
+        assert!(stored.revision.is_none());
+    }
+
+    #[test]
+    fn a_revision_is_kept_in_the_same_row_as_its_sheets() {
+        let revision = revision(&sheet());
+        let value = saved(Some(revision.clone()));
+        let stored = read(&value, &["Musicat Online", "Kugou"]).unwrap();
+        assert_eq!(stored.revision, Some(revision));
+        assert_eq!((stored.checked, stored.changed), (7, 5));
+        assert_eq!(stored.hits, [sheet()]);
+        // a row without one writes nothing for it, as older builds expect
+        assert!(!saved(None).contains("revision"));
+    }
+
+    #[test]
+    fn a_damaged_revision_is_dropped_without_losing_the_sheets() {
+        let value = saved(Some(revision(&sheet())));
+        let mut row: serde_json::Value = serde_json::from_str(&value).unwrap();
+        let truncated = row["revision"].as_str().unwrap()[..16].to_string();
+        for shape in [
+            serde_json::json!(truncated),
+            serde_json::json!("text"),
+            serde_json::json!(42),
+            serde_json::json!({"recording": "zz"}),
+            serde_json::Value::Null,
+        ] {
+            row["revision"] = shape;
+            let stored = read(&row.to_string(), &["Musicat Online", "Kugou"]).unwrap();
+            assert!(stored.revision.is_none());
+            assert_eq!(stored.hits, [sheet()]);
+        }
     }
 
     #[test]
@@ -260,7 +375,13 @@ mod tests {
             at: 45,
             repeated: true,
         });
-        let unsaved = Sheets::unsaved("key".to_owned(), &[], &["Musicat Online"], 7, stale.clone());
+        let online = Online {
+            checked: 7,
+            stale: stale.clone(),
+            revision: None,
+            changed: 0,
+        };
+        let unsaved = Sheets::unsaved("key".to_owned(), &[], &["Musicat Online"], online);
         assert_eq!(unsaved.kept.checked, 7);
         assert!(unsaved.kept.stored > 7);
         let value = serde_json::to_string(&unsaved.kept).unwrap();

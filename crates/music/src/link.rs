@@ -15,7 +15,7 @@ const PAGE_LIMIT: usize = 2 * 1024 * 1024;
 /// What ends an address written into a page.
 const ADDRESS_END: [char; 7] = ['"', '\'', '<', '>', '\\', ' ', '`'];
 /// Hosts of music services a link is recognised on even when pasted without its scheme.
-const KNOWN_HOSTS: [&str; 18] = [
+const KNOWN_HOSTS: [&str; 19] = [
     "open.spotify.com",
     "play.spotify.com",
     "spotify.link",
@@ -31,9 +31,30 @@ const KNOWN_HOSTS: [&str; 18] = [
     "deezer.com",
     "link.deezer.com",
     "deezer.page.link",
+    "dzr.page.link",
     "tidal.com",
     "listen.tidal.com",
     "tidal.link",
+];
+/// The hosts a short link may start on, by service, and the hosts its redirects may lead
+/// through, a host's subdomains included. A link is followed only within its own service, so
+/// no request goes to a host its service does not answer from.
+const SERVICES: [(&[&str], &[&str]); 6] = [
+    (
+        &["spotify.link", "spotify.app.link"],
+        &["spotify.link", "spotify.app.link", "spotify.com"],
+    ),
+    (
+        &["link.deezer.com", "deezer.page.link", "dzr.page.link"],
+        &["deezer.com", "deezer.page.link", "dzr.page.link"],
+    ),
+    (&["apple.co"], &["apple.co", "apple.com"]),
+    (&["on.soundcloud.com"], &["soundcloud.com"]),
+    (
+        &["youtu.be", "youtube.com", "music.youtube.com"],
+        &["youtu.be", "youtube.com"],
+    ),
+    (&["tidal.link"], &["tidal.link", "tidal.com"]),
 ];
 /// What may close a sentence or wrap a link in pasted text without being part of the link.
 const WRAPPING: [char; 14] = [
@@ -100,8 +121,8 @@ pub struct Followed {
 pub enum Unfollowed {
     /// The link's host could not be reached, or the request failed on the way.
     Unreachable,
-    /// The link is not an https address, or it redirects off https or round in circles, so it
-    /// leads nowhere it could be read from.
+    /// The link is not an https address of a service's short link, or it redirects off https,
+    /// off its service's hosts or round in circles, so it leads nowhere it could be read from.
     Dead,
 }
 
@@ -185,11 +206,12 @@ pub async fn follow(link: &str) -> Option<Followed> {
 }
 
 /// Like [`follow`], saying why a link could not be followed: a host that cannot be reached is
-/// [`Unfollowed::Unreachable`], and a link that is no https address or whose redirects leave
-/// https or loop is [`Unfollowed::Dead`].
+/// [`Unfollowed::Unreachable`], and a link that is no https address on a service's short-link
+/// host, or whose redirects leave https or that service's hosts or loop, is
+/// [`Unfollowed::Dead`], the first without being contacted.
 pub async fn follow_to(link: &str) -> Result<Followed, Unfollowed> {
     let url = address(link)
-        .filter(|url| url.scheme() == "https")
+        .filter(|url| url.scheme() == "https" && service(url).is_some())
         .and_then(follow_address)
         .ok_or(Unfollowed::Dead)?;
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
@@ -258,10 +280,41 @@ fn follow_address(mut url: Url) -> Option<Url> {
     Some(url)
 }
 
-/// Follows a redirect only to another https address and only within `REDIRECTS` hops.
+/// The hosts a short link starting at `url` may lead through, when `url` is on a service's
+/// short-link host.
+fn service(url: &Url) -> Option<&'static [&'static str]> {
+    let host = host(url)?;
+    SERVICES
+        .iter()
+        .find(|(starts, _)| starts.contains(&host))
+        .map(|(_, hosts)| *hosts)
+}
+
+/// Whether a redirect from the short link `first` to `next` stays on https and on the hosts of
+/// the short link's service.
+fn stays_within(first: &Url, next: &Url) -> bool {
+    let Some((hosts, host)) = service(first).zip(next.host_str()) else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    next.scheme() == "https"
+        && hosts.iter().any(|allowed| {
+            host == *allowed
+                || host
+                    .strip_suffix(allowed)
+                    .is_some_and(|sub| sub.ends_with('.'))
+        })
+}
+
+/// Follows a redirect only to another https address of the short link's own service and only
+/// within `REDIRECTS` hops.
 fn https_only(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
-    if attempt.url().scheme() != "https" {
-        attempt.error("redirect leaves https")
+    let within = attempt
+        .previous()
+        .first()
+        .is_some_and(|first| stays_within(first, attempt.url()));
+    if !within {
+        attempt.error("redirect leaves the short link's service")
     } else if attempt.previous().len() > REDIRECTS {
         attempt.error("too many redirects")
     } else {
@@ -283,10 +336,71 @@ mod tests {
             "http://apple.co/abc",
             "ftp://link.deezer.com/s/1",
             "not a link",
+            // no short link of a service
+            "https://example.com/abc",
+            "https://bit.ly/abc",
+            "https://evil.spotify.link.example.com/abc",
         ] {
             let followed = futures::executor::block_on(follow_to(link));
             assert_eq!(followed.err(), Some(Unfollowed::Dead), "{link}");
         }
+    }
+
+    #[test]
+    fn a_short_link_is_followed_only_through_its_own_services_hosts() {
+        let url = |text: &str| Url::parse(text).unwrap();
+        let within = |from: &str, to: &str| stays_within(&url(from), &url(to));
+        assert!(within(
+            "https://spotify.link/abc",
+            "https://spotify.app.link/abc?_p=1"
+        ));
+        assert!(within(
+            "https://spotify.app.link/abc",
+            "https://open.spotify.com/playlist/37i9"
+        ));
+        assert!(within(
+            "https://link.deezer.com/s/30abc",
+            "https://www.deezer.com/en/playlist/908622995"
+        ));
+        assert!(within(
+            "https://apple.co/3xYz",
+            "https://music.apple.com/us/playlist/pl.u-1"
+        ));
+        // every short-link host the Deezer reader knows is followed, an old Firebase one too
+        assert!(within(
+            "https://dzr.page.link/abc",
+            "https://www.deezer.com/en/playlist/908622995"
+        ));
+        assert!(within(
+            "https://deezer.page.link/abc",
+            "https://dzr.page.link/abc?d=1"
+        ));
+        assert!(within(
+            "https://on.soundcloud.com/AbCdE",
+            "https://m.soundcloud.com/artist/sets/mix"
+        ));
+        assert!(within(
+            "https://www.youtube.com/@handle",
+            "https://consent.youtube.com/m?continue=1"
+        ));
+        // another service, a lookalike host, plain http or no short link at the start
+        assert!(!within(
+            "https://spotify.link/abc",
+            "https://www.deezer.com/x"
+        ));
+        assert!(!within(
+            "https://spotify.link/abc",
+            "https://notspotify.com/x"
+        ));
+        assert!(!within(
+            "https://apple.co/3xYz",
+            "https://apple.com.example.net/x"
+        ));
+        assert!(!within("https://apple.co/3xYz", "http://music.apple.com/x"));
+        assert!(!within(
+            "https://example.com/abc",
+            "https://open.spotify.com/x"
+        ));
     }
 
     #[test]

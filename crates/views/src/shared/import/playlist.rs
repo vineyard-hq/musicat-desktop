@@ -113,6 +113,8 @@ impl RenderOnce for PlaylistReview {
         let unnamed = held.unavailable_unnamed(&playlist);
         let repeats = held.repeats(&playlist);
         let (retrying, choosing) = (held.retrying(), held.choosing());
+        // a stopped import is never reopened, so its section keeps its choices but no Try again
+        let retryable = held.retryable();
         let entries: Vec<ReviewEntry> = unresolved
             .iter()
             .map(|entry| review_entry(entry, previewing.as_ref()))
@@ -124,6 +126,9 @@ impl RenderOnce for PlaylistReview {
             .when(!entries.is_empty() || unnamed > 0 || repeats > 0, |this| {
                 let mut handlers = handlers(&imports, &playback, &playlist, keys);
                 handlers.reveal = reveal;
+                if !retryable {
+                    handlers.retry = None;
+                }
                 let handlers = handlers.previews_off(together);
                 this.child(
                     ImportReview::new(id, Rc::new(entries))

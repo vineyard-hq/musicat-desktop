@@ -8,7 +8,9 @@ use std::sync::{Condvar, Mutex, PoisonError, RwLock};
 
 use anyhow::{Context as _, Result, bail};
 use logic::matching::{Candidate, Doubt, Memory};
-use music::import::{Completeness, ListKind, SourceKey, SourceKind, SourceRecording, SourceRef};
+use music::import::{
+    Completeness, Isrc, ListKind, SourceKey, SourceKind, SourceRecording, SourceRef,
+};
 use music::{Track, TrackId};
 use rusqlite::{OptionalExtension as _, params};
 use storage::Database;
@@ -27,6 +29,9 @@ const ENDED_OR_FAILED: &str = "('done', 'needs-attention', 'stopped', 'failed')"
 const UNSETTLED: &str = "('\"ambiguous\"', '\"unresolved\"')";
 /// How `import_decisions.verdict` stores a confirmed pick; a rejected one is `0`.
 const CONFIRMED: i64 = 1;
+/// The field of a remembered decision's JSON that holds the ISRC of the recording it was made
+/// for.
+const DECIDED_FOR: &str = "decided_for_isrc";
 
 /// Held for reading by every write of an import and for writing by [`forget`], so a save still on
 /// its way when an account is removed finishes before its rows go, or is refused.
@@ -73,7 +78,8 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
     let connection = database.open()?;
     let mut statement = connection.prepare(&format!(
         "SELECT id, source, name, artwork, expected, completeness, part, playlist_id, created,
-                phase, halt, started_at, COALESCE(batch, id), refresh, revisit, stop_asked
+                phase, halt, started_at, COALESCE(batch, id), refresh, revisit, stop_asked,
+                create_sent
          FROM import_jobs WHERE scope = ?1 AND phase IN {UNDER_WAY}
          ORDER BY started_at, rowid"
     ))?;
@@ -97,6 +103,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                     row.get::<_, bool>(13)?,
                     row.get::<_, bool>(14)?,
                     row.get::<_, bool>(15)?,
+                    row.get::<_, bool>(16)?,
                 ),
             ))
         })?
@@ -117,7 +124,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                 phase,
                 halt,
                 started_at,
-                (batch, refresh, revisit, stop_asked),
+                (batch, refresh, revisit, stop_asked, create_sent),
             )| {
                 let source: SourceRef = serde_json::from_str(&source)
                     .inspect_err(|error| log::warn!("imports: a saved job cannot be read: {error}"))
@@ -135,6 +142,7 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
                     part,
                     playlist,
                     created,
+                    create_sent,
                     phase: Phase::read(&phase)?,
                     failure: halt.as_deref().and_then(Failure::read),
                     started_at,
@@ -147,7 +155,9 @@ pub(super) fn jobs(database: &Database, scope: &str) -> Result<Vec<Job>> {
         .collect())
 }
 
-/// Saves the job as it is now.
+/// Saves the job as it is now. A job that ended because the listener deleted its playlist stays
+/// so: a save its run began before the deletion was confirmed, still on its way, never brings
+/// it back to a phase that is under way.
 pub(super) fn save_job(database: &Database, scope: &Admitted, job: &Job) -> Result<()> {
     guarded(scope, || write_job(&database.open()?, scope, job))
 }
@@ -159,14 +169,16 @@ fn write_job(connection: &rusqlite::Connection, scope: &str, job: &Job) -> Resul
     connection.execute(
         "INSERT INTO import_jobs (id, scope, source_kind, source_id, list_kind, source, name,
              artwork, expected, completeness, part, playlist_id, created, phase, halt, matcher,
-             started_at, updated_at, batch, refresh, revisit, stop_asked)
+             started_at, updated_at, batch, refresh, revisit, stop_asked, create_sent)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17,
-             ?18, ?19, ?20, ?21)
+             ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, artwork = excluded.artwork,
              expected = excluded.expected, completeness = excluded.completeness,
              created = excluded.created, phase = excluded.phase, halt = excluded.halt,
              updated_at = excluded.updated_at, revisit = excluded.revisit,
-             stop_asked = MAX(stop_asked, excluded.stop_asked)",
+             stop_asked = MAX(stop_asked, excluded.stop_asked),
+             create_sent = MAX(create_sent, excluded.create_sent)
+         WHERE NOT (import_jobs.phase = 'failed' AND import_jobs.halt IS 'gone')",
         params![
             job.id,
             scope,
@@ -189,6 +201,7 @@ fn write_job(connection: &rusqlite::Connection, scope: &str, job: &Job) -> Resul
             job.refresh,
             job.revisit,
             job.stop_asked,
+            job.create_sent,
         ],
     )?;
     Ok(())
@@ -341,7 +354,9 @@ fn write_outcome(database: &Database, job: &str, entry: &Entry) -> Result<()> {
 
 /// What the listener decided for recordings of `scope`'s imports before: the picks they
 /// confirmed and the songs they rejected, by the recording's key. Each row's `track` is a
-/// matcher candidate as JSON.
+/// matcher candidate as JSON, with the ISRC of the recording it was decided for beside the
+/// candidate's own fields when that recording had one; a row written before that reads as a
+/// decision for a recording whose ISRC is not known.
 pub(super) fn memory(database: &Database, scope: &str) -> Result<Memory> {
     let connection = database.open()?;
     let mut statement = connection.prepare(
@@ -365,8 +380,8 @@ pub(super) fn memory(database: &Database, scope: &str) -> Result<Memory> {
             continue;
         };
         match verdict {
-            CONFIRMED => match serde_json::from_str::<Candidate>(&track) {
-                Ok(pick) => memory.confirm(key, pick),
+            CONFIRMED => match decided(&track) {
+                Ok((pick, isrc)) => memory.confirm_for(key, pick, isrc),
                 Err(error) => log::warn!("imports: a remembered pick cannot be read: {error}"),
             },
             _ => memory.reject(key, TrackId::from(id.as_str())),
@@ -609,8 +624,8 @@ pub(super) fn kept_before(database: &Database, playlist: &str, job: &str) -> Res
         .collect())
 }
 
-/// The latest import of `scope` into `playlist` that made it, with its source, as long as it is
-/// over, or `None` while it runs or when there is none. An update that failed or was stopped
+/// The latest import of `scope` into `playlist` that made it, with its source and how it ended,
+/// as long as it is over, or `None` while it runs or when there is none. An update that failed or was stopped
 /// before it saved any entries is passed over, so the import before it keeps its songs to
 /// review. Its entries
 /// are read with [`entries`].
@@ -618,7 +633,7 @@ pub(super) fn latest(
     database: &Database,
     scope: &str,
     playlist: &str,
-) -> Result<Option<(String, SourceRef)>> {
+) -> Result<Option<(String, SourceRef, Phase)>> {
     let connection = database.open()?;
     let latest = connection
         .query_row(
@@ -640,15 +655,13 @@ pub(super) fn latest(
     let Some((id, source, phase)) = latest else {
         return Ok(None);
     };
-    if !matches!(
-        Phase::read(&phase),
-        Some(Phase::Done | Phase::NeedsAttention | Phase::Stopped)
-    ) {
+    let Some(phase @ (Phase::Done | Phase::NeedsAttention | Phase::Stopped)) = Phase::read(&phase)
+    else {
         return Ok(None);
-    }
+    };
     let source: SourceRef =
         serde_json::from_str(&source).context("cannot read an import source")?;
-    Ok(Some((id, source)))
+    Ok(Some((id, source, phase)))
 }
 
 /// Saves what the listener chose for `entry` of `job` together with the decisions it teaches
@@ -680,7 +693,7 @@ fn resolve_in(
         let Some(id) = decision.candidate.track.id.as_ref() else {
             continue;
         };
-        let track = serde_json::to_string(&decision.candidate).context("cannot write a pick")?;
+        let track = decision_json(&decision.candidate, entry.original.isrc.as_ref())?;
         let verdict = match decision.confirmed {
             true => CONFIRMED,
             false => 0,
@@ -942,6 +955,27 @@ fn settled(scope: &str) {
         .unwrap_or_else(PoisonError::into_inner);
 }
 
+/// A remembered decision's `track` column: the candidate as JSON with the ISRC of the
+/// recording it was decided for beside its fields, so no column is added for it.
+fn decision_json(candidate: &Candidate, isrc: Option<&Isrc>) -> Result<String> {
+    let mut value = serde_json::to_value(candidate).context("cannot write a pick")?;
+    if let (Some(isrc), Some(fields)) = (isrc, value.as_object_mut()) {
+        fields.insert(DECIDED_FOR.to_owned(), serde_json::to_value(isrc)?);
+    }
+    Ok(value.to_string())
+}
+
+/// Reads a remembered decision's `track` column back into its candidate and the ISRC of the
+/// recording it was decided for, `None` when that was not known or not kept.
+fn decided(track: &str) -> serde_json::Result<(Candidate, Option<Isrc>)> {
+    let mut value: serde_json::Value = serde_json::from_str(track)?;
+    let isrc = value
+        .as_object_mut()
+        .and_then(|fields| fields.remove(DECIDED_FOR))
+        .and_then(|isrc| serde_json::from_value::<Isrc>(isrc).ok());
+    Ok((serde_json::from_value(value)?, isrc))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -976,6 +1010,7 @@ mod tests {
             part: 1,
             playlist: format!("playlist-of-{id}"),
             created,
+            create_sent: created,
             phase,
             failure: None,
             started_at: 1,
@@ -1327,6 +1362,41 @@ mod tests {
     }
 
     #[test]
+    fn a_create_that_may_have_gone_out_is_never_forgotten_by_a_later_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        let waiting = job("c", Phase::Matching, false);
+        save_job(&database, &admit(SCOPE), &waiting).unwrap();
+        assert!(!jobs(&database, SCOPE).unwrap()[0].create_sent);
+        let mut sent = waiting.clone();
+        sent.create_sent = true;
+        save_job(&database, &admit(SCOPE), &sent).unwrap();
+        // a save of the job as it was before the create, landing late
+        save_job(&database, &admit(SCOPE), &waiting).unwrap();
+        assert!(jobs(&database, SCOPE).unwrap()[0].create_sent);
+    }
+
+    #[test]
+    fn a_run_save_that_lands_after_its_playlist_was_deleted_leaves_the_import_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::at(dir.path().join("state.sqlite"));
+        save_job(&database, &admit(SCOPE), &job("g", Phase::Matching, true)).unwrap();
+        let mut gone = job("g", Phase::Failed, true);
+        gone.failure = Some(Failure::Gone);
+        save_job(&database, &admit(SCOPE), &gone).unwrap();
+        // the run's own save, begun before the deletion was confirmed, commits last
+        save_job(&database, &admit(SCOPE), &job("g", Phase::Saving, true)).unwrap();
+        assert!(
+            jobs(&database, SCOPE).unwrap().is_empty(),
+            "a job whose playlist is gone must not run again"
+        );
+        // any other ending is saved over as before
+        save_job(&database, &admit(SCOPE), &job("f", Phase::Failed, true)).unwrap();
+        save_job(&database, &admit(SCOPE), &job("f", Phase::Saving, true)).unwrap();
+        assert_eq!(jobs(&database, SCOPE).unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_part_stopped_before_a_read_saves_its_siblings_stays_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let database = Database::at(dir.path().join("state.sqlite"));
@@ -1570,7 +1640,7 @@ mod tests {
         let found = |database: &Database| {
             latest(database, SCOPE, "playlist-of-a")
                 .unwrap()
-                .map(|(id, _)| id)
+                .map(|(id, _, _)| id)
         };
         assert_eq!(found(&database).as_deref(), Some("a"));
         // nor does one stopped before it read anything
@@ -1580,6 +1650,21 @@ mod tests {
         save_job(&database, &scope, &update("c", 4)).unwrap();
         save_entries(&database, &scope, "c", &[entry(0, "one", true)]).unwrap();
         assert_eq!(found(&database), None);
+    }
+
+    #[test]
+    fn a_remembered_decision_keeps_the_isrc_it_was_made_for() {
+        let pick = Candidate::song(Track {
+            id: Some(TrackId::Provider("mine".to_owned())),
+            ..Track::default()
+        });
+        let isrc = Isrc::new("USAAA0000001");
+        let (read, kept) = decided(&decision_json(&pick, isrc.as_ref()).unwrap()).unwrap();
+        assert_eq!((read, kept), (pick.clone(), isrc));
+        let (read, kept) = decided(&decision_json(&pick, None).unwrap()).unwrap();
+        assert_eq!((read, kept), (pick.clone(), None));
+        let (read, kept) = decided(&serde_json::to_string(&pick).unwrap()).unwrap();
+        assert_eq!((read, kept), (pick, None));
     }
 
     #[test]
@@ -1609,6 +1694,10 @@ mod tests {
         let remembered = memory(&database, SCOPE).unwrap();
         assert_eq!(remembered.confirmed(&source), Some(&pick));
         assert!(remembered.rejects(&source, &TrackId::Provider("wrong".to_owned())));
+        // a row written before decisions kept their ISRC serves a row with any
+        let mut coded = source.clone();
+        coded.isrc = Isrc::new("USAAA0000002");
+        assert_eq!(remembered.confirmed(&coded), Some(&pick));
         assert!(
             memory(&database, "musicat:someone-else")
                 .unwrap()

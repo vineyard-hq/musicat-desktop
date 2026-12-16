@@ -14,8 +14,8 @@ mod update;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -304,6 +304,9 @@ struct Job {
     playlist: String,
     /// Whether the account confirmed it made the playlist.
     created: bool,
+    /// Whether a create of the playlist may have gone out. Saved before the first one is sent,
+    /// so a Stop reads back, and may keep as made, only a playlist the job may have made.
+    create_sent: bool,
     phase: Phase,
     failure: Option<Failure>,
     started_at: i64,
@@ -326,6 +329,9 @@ enum Ended {
     /// for a failure that is not a lost connection, of which a job takes only [`TRIES`] in a
     /// row, and `progressed` once the run saved some progress, which starts the count again.
     Wait { counted: bool, progressed: bool },
+    /// Like an uncounted wait, for a service that asked to be left alone for `after`, which the
+    /// wait lasts at least, up to the longest wait between runs.
+    Busy { after: Duration, progressed: bool },
     /// The account went away under it.
     Gone,
 }
@@ -357,6 +363,32 @@ struct Retries {
     attempt: usize,
     tries: usize,
     waits: usize,
+}
+
+/// The waits services asked for, until when, by account and job. They are timers rather than
+/// provider data, so they last for the life of the process, through a sign-out and a reload of
+/// the saved jobs, and go as they pass or as their job is taken off the list.
+#[derive(Debug, Default)]
+struct Holds(HashMap<(String, String), Instant>);
+
+/// A Stop pressed whose save has not reached the disk yet: the account it was let in under, the
+/// job, and the run of the job it was pressed in, which a reopening of the job ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnkeptStop {
+    scope: store::Admitted,
+    job: String,
+    run: u64,
+}
+
+/// The Stops whose save has not reached the disk yet, which the app saves again as it quits,
+/// with the run each reopened job is on. Shared with the reopening off the app thread, which
+/// ends a job's run under the same lock as the save at quit reads it, so once a reopening
+/// committed the Stops of the runs before are gone for that save.
+#[derive(Debug, Default)]
+struct UnkeptStops {
+    stops: Vec<UnkeptStop>,
+    /// The run each job reopened in this process is on; a job never reopened is on run 0.
+    runs: HashMap<String, u64>,
 }
 
 /// What one run of a job needs, gathered on the app thread.
@@ -406,6 +438,10 @@ pub struct Imports {
     retries: Retries,
     /// The job set aside after waiting too long, which its next run ends.
     aside: Option<String>,
+    /// The job a service asked to be left alone, and until when, capped at the longest wait
+    /// between runs. No run of that job starts before it, whatever woke the queue, unless the
+    /// listener stopped it.
+    holds: Holds,
     preview_task: Option<Task<()>>,
     /// The saves of accepted imports, by batch, each kept until its jobs join the queue, so a
     /// second import accepted meanwhile never drops the first.
@@ -417,6 +453,10 @@ pub struct Imports {
     /// The saves of jobs nothing waits on, one after another in the order they were asked for.
     /// It outlives a sign-out, so a stop is never lost to one.
     keep_task: Option<Task<()>>,
+    /// The Stops pressed whose save has not reached the disk yet, saved again as the app quits,
+    /// so an exit while one waits behind earlier saves never lets the job carry on as ordinary
+    /// work at the next start.
+    unkept_stops: Arc<Mutex<UnkeptStops>>,
     /// The songs a playlist's page offers for review, and the choices being applied to them.
     review: review::Review,
     /// The loading toast each import posted as it started, by batch, which the end of its last
@@ -456,6 +496,27 @@ impl Imports {
             }
         })
         .detach();
+        cx.on_app_quit(|this, _| {
+            let (database, unkept) = (this.database.clone(), this.unkept_stops.clone());
+            // Each Stop is kept on its own, so one the store refuses (its account's imports were
+            // forgotten) never keeps another account's Stop from being saved.
+            let saved = this.io.spawn_blocking(move || {
+                // held while saving, so a reopening never commits between the read and the save
+                let unkept = lock(&unkept);
+                for stop in &unkept.stops {
+                    if let Err(error) = store::ask_stop(&database, &stop.scope, &stop.job) {
+                        log::warn!("imports: cannot keep that an import was stopped: {error:#}");
+                    }
+                }
+                Ok(())
+            });
+            async move {
+                if let Err(error) = join(saved).await {
+                    log::warn!("imports: cannot keep that an import was stopped: {error:#}");
+                }
+            }
+        })
+        .detach();
         let mut imports = Self {
             session,
             library,
@@ -473,6 +534,7 @@ impl Imports {
             waiting: false,
             retries: Retries::default(),
             aside: None,
+            holds: Holds::default(),
             preview_task: None,
             start_tasks: Vec::new(),
             load_task: None,
@@ -480,6 +542,7 @@ impl Imports {
             retry_task: None,
             revisit_task: None,
             keep_task: None,
+            unkept_stops: Arc::default(),
             review: review::Review::default(),
             toasts: HashMap::new(),
             queued_toasts: HashSet::new(),
@@ -821,6 +884,7 @@ impl Imports {
                     completeness: Completeness::Unknown,
                     part,
                     created: update.is_some(),
+                    create_sent: update.is_some(),
                     playlist: update.unwrap_or_else(|| feature.mint_id()),
                     // a file was read as it was chosen, so its jobs start at matching
                     phase: match file {
@@ -938,6 +1002,12 @@ impl Imports {
         self.jobs[index].stop_asked = true;
         let id = self.jobs[index].id.clone();
         self.keep_stop(id, cx);
+        // the saved jobs are being read, and may hold this one as it was before Stop, so it
+        // stays listed as stopped for the read to take in, and is settled once it is in
+        if self.load_task.is_some() {
+            cx.notify();
+            return;
+        }
         if index == 0 && self.run_task.is_some() {
             // the run ends itself: nothing more goes out, a request already out is let finish
             // and what it may have changed is read back, and only then does the next import
@@ -979,6 +1049,7 @@ impl Imports {
             self.retries = Retries::default();
         }
         let mut job = self.jobs.remove(index);
+        self.release(&job.id);
         log::info!("imports: the playlist of an import was deleted, so the import ends");
         job.phase = Phase::Failed;
         job.failure = Some(Failure::Gone);
@@ -994,6 +1065,7 @@ impl Imports {
     fn end_stopped(&mut self, index: usize, cx: &mut Context<Self>) {
         let mut job = self.jobs.remove(index);
         job.phase = Phase::Stopped;
+        self.release(&job.id);
         if index == 0 {
             self.retry_task = None;
             self.waiting = false;
@@ -1001,6 +1073,10 @@ impl Imports {
         }
         self.keep(&job, cx);
         self.lend(&job);
+        // the playlist's page, when open, shows what the stopped import left for review
+        if job.created {
+            self.review_again(&job.playlist, cx);
+        }
         self.say_ended_now(&job, ended_toast(&job), cx);
         self.run(cx);
         cx.notify();
@@ -1026,19 +1102,15 @@ impl Imports {
             return;
         }
         let (database, id) = (self.database.clone(), playlist.as_str().to_owned());
-        let read = self.io.spawn_blocking(move || {
-            let reopened = store::reopen(&database, &scope, MATCHER, &id)?;
-            match reopened.is_empty() {
-                true => Ok(Vec::new()),
-                false => Ok(store::jobs(&database, &scope)?
-                    .into_iter()
-                    .filter(|job| reopened.contains(&job.id))
-                    .collect()),
-            }
-        });
+        // reopened once a Stop on its way is on disk, so the reopening clears it
+        let saved = self.after_saves(cx);
+        let io = self.io.clone();
+        let unkept = self.unkept_stops.clone();
+        let read = move || reopen_jobs(&database, &scope, MATCHER, &id, &unkept);
         let scope = self.scope.clone();
         self.revisit_task = Some(cx.spawn(async move |this, cx| {
-            let reopened = join(read).await;
+            saved.await.ok();
+            let reopened = join(io.spawn_blocking(read)).await;
             this.update(cx, |this, cx| {
                 this.revisit_task = None;
                 this.taken_in(reopened, scope.as_deref(), cx)
@@ -1047,14 +1119,15 @@ impl Imports {
         }));
     }
 
-    /// Adds the jobs a second look reopened, unless the account changed meanwhile.
+    /// Adds the jobs a second look reopened, unless the account changed meanwhile. `reopened`
+    /// holds the ids of every job the reopening committed and those of them read back.
     fn taken_in(
         &mut self,
-        reopened: Result<Vec<Job>>,
+        reopened: Result<(Vec<String>, Vec<Job>)>,
         scope: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        match reopened {
+        match reopened.map(|(_, jobs)| jobs) {
             Ok(jobs) if self.scope.as_deref() == scope => {
                 for mut job in jobs {
                     if self.jobs.iter().all(|held| held.id != job.id) {
@@ -1156,16 +1229,15 @@ impl Imports {
                         if !jobs.is_empty() {
                             log::info!("imports: an earlier run left {} to finish", jobs.len());
                         }
-                        // an import accepted while the read went on may be in it or not yet
-                        for job in std::mem::take(&mut this.jobs) {
-                            if !jobs.iter().any(|kept| kept.id == job.id) {
-                                jobs.push(job);
-                            }
-                        }
+                        merge_loaded(&mut jobs, std::mem::take(&mut this.jobs));
                         this.jobs = jobs;
                         this.run(cx);
                     }
-                    Err(error) => log::warn!("imports: cannot read the saved imports: {error:#}"),
+                    Err(error) => {
+                        log::warn!("imports: cannot read the saved imports: {error:#}");
+                        // an import accepted while the read went on still runs
+                        this.run(cx);
+                    }
                 }
                 cx.notify();
             })
@@ -1199,7 +1271,8 @@ impl Imports {
         cx.notify();
     }
 
-    /// Goes again at once with a job waiting for a connection.
+    /// Goes again at once with a job waiting for a connection, or for its wait to end. A job a
+    /// service asked to be left alone still waits out what is left of that.
     fn retry_now(&mut self, cx: &mut Context<Self>) {
         if !self.waiting {
             return;
@@ -1218,6 +1291,23 @@ impl Imports {
         let Some(job) = self.jobs.first().cloned() else {
             return;
         };
+        // a service that asked to be left alone is left alone however the queue was woken, by a
+        // reconnect, a sign-in or a set-aside run alike, while Stop still settles the job at once.
+        // The queue goes in order, so the jobs behind it wait too.
+        let wait = match self.scope.as_deref() {
+            Some(scope) => self.holds.before(scope, &job, Instant::now()),
+            None => None,
+        };
+        if let Some(wait) = wait {
+            self.waiting = true;
+            log::info!("imports: the service asked to wait {wait:?} more before going on");
+            self.retry_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |this, cx| this.retry_now(cx)).ok();
+            }));
+            cx.notify();
+            return;
+        }
         // a lost connection pauses the job until the network comes back
         if Network::lost(cx) {
             self.waiting = true;
@@ -1263,6 +1353,14 @@ impl Imports {
     fn ended(&mut self, id: &str, ended: Ended, cx: &mut Context<Self>) {
         self.run_task = None;
         let (stopped, online) = (self.stop.load(Ordering::Relaxed), !Network::lost(cx));
+        if let Some(scope) = self.scope.as_deref() {
+            match ended {
+                Ended::Busy { after, .. } if !stopped => {
+                    self.holds.hold(scope, id, after, Instant::now())
+                }
+                _ => self.holds.release(scope, id),
+            }
+        }
         match self.retries.after(ended, stopped, online) {
             Next::Nothing => {}
             Next::Finish => self.finish(id, None, cx),
@@ -1303,6 +1401,7 @@ impl Imports {
     /// how it ended and starts the next.
     fn finish(&mut self, id: &str, failure: Option<Failure>, cx: &mut Context<Self>) {
         self.retries = Retries::default();
+        self.release(id);
         if self.aside.as_deref() == Some(id) {
             self.aside = None;
         }
@@ -1416,16 +1515,44 @@ impl Imports {
             return;
         };
         let (database, io) = (self.database.clone(), self.io.clone());
+        let unkept = lock(&self.unkept_stops).hold(scope.clone(), id.clone());
+        let before = self.keep_task.take();
+        self.keep_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(before) = before {
+                before.await;
+            }
+            let saved = join(io.spawn_blocking(move || store::ask_stop(&database, &scope, &id)));
+            match saved.await {
+                Ok(()) => {
+                    this.update(cx, |this, _| lock(&this.unkept_stops).kept(&unkept))
+                        .ok();
+                }
+                Err(error) => {
+                    log::warn!("imports: cannot keep that an import was stopped: {error:#}")
+                }
+            }
+        }));
+    }
+
+    /// Answers once every save asked for before is on disk or has failed, a Stop among them, so
+    /// what follows reads or changes the jobs after it.
+    fn after_saves(&mut self, cx: &mut Context<Self>) -> futures::channel::oneshot::Receiver<()> {
+        let (kept, saved) = futures::channel::oneshot::channel::<()>();
         let before = self.keep_task.take();
         self.keep_task = Some(cx.spawn(async move |_, _| {
             if let Some(before) = before {
                 before.await;
             }
-            let saved = join(io.spawn_blocking(move || store::ask_stop(&database, &scope, &id)));
-            if let Err(error) = saved.await {
-                log::warn!("imports: cannot keep that an import was stopped: {error:#}");
-            }
+            kept.send(()).ok();
         }));
+        saved
+    }
+
+    /// Lets go of the wait a service asked for of the job `id`, as the job is taken off the list.
+    fn release(&mut self, id: &str) {
+        if let Some(scope) = self.scope.as_deref() {
+            self.holds.release(scope, id);
+        }
     }
 
     /// Saves a job off the app thread, for a change nothing waits on, after every save asked
@@ -1473,6 +1600,13 @@ impl Drop for Aborting {
 }
 
 impl Phase {
+    /// Whether an import that ended so can be reopened for Try again or a second look, as
+    /// `store::reopen` reads it: one that ended with songs left, never one the listener stopped
+    /// or one under way or failed.
+    fn reopens(self) -> bool {
+        matches!(self, Self::Done | Self::NeedsAttention)
+    }
+
     fn key(self) -> &'static str {
         match self {
             Self::Retrieving => "retrieving",
@@ -1559,20 +1693,21 @@ impl Retries {
     /// Stop while it went on and `online` when the app has a connection, counting the wait when
     /// one follows. A wait for a lost connection is never counted: no import can run without one.
     fn after(&mut self, ended: Ended, stopped: bool, online: bool) -> Next {
-        let (counted, progressed) = match ended {
+        let (counted, progressed, after) = match ended {
             Ended::Gone => return Next::Nothing,
             Ended::Over => {
                 *self = Self::default();
                 return Next::Finish;
             }
-            Ended::Wait { .. } if stopped => {
+            Ended::Wait { .. } | Ended::Busy { .. } if stopped => {
                 *self = Self::default();
                 return Next::Stop;
             }
             Ended::Wait {
                 counted,
                 progressed,
-            } => (counted, progressed),
+            } => (counted, progressed, Duration::ZERO),
+            Ended::Busy { after, progressed } => (false, progressed, after),
         };
         // a run that got somewhere starts the count again, so a long import outlasts hiccups
         if progressed {
@@ -1590,9 +1725,75 @@ impl Retries {
                 return Next::SetAside;
             }
         }
+        let longest = RETRY_BACKOFF[RETRY_BACKOFF.len() - 1];
         let delay = RETRY_BACKOFF[self.attempt.min(RETRY_BACKOFF.len() - 1)];
         self.attempt += 1;
-        Next::Wait { delay }
+        Next::Wait {
+            delay: delay.max(after.min(longest)),
+        }
+    }
+}
+
+impl UnkeptStops {
+    /// Holds a Stop of `scope`'s job `job`, in the run it is on now, until its save reaches the
+    /// disk.
+    fn hold(&mut self, scope: store::Admitted, job: String) -> UnkeptStop {
+        let run = self.runs.get(&job).copied().unwrap_or_default();
+        let stop = UnkeptStop { scope, job, run };
+        self.stops.push(stop.clone());
+        stop
+    }
+
+    /// The save of `stop` reached the disk.
+    fn kept(&mut self, stop: &UnkeptStop) {
+        self.stops.retain(|held| held != stop);
+    }
+
+    /// The jobs `reopened` were reopened, which cleared their Stop on disk: each starts a new
+    /// run, and the Stops of its runs before are let go, while one asked in the new run stays.
+    fn reopened<'a>(&mut self, reopened: impl IntoIterator<Item = &'a str>) {
+        for job in reopened {
+            *self.runs.entry(job.to_owned()).or_default() += 1;
+        }
+        let runs = &self.runs;
+        self.stops
+            .retain(|held| runs.get(&held.job).copied().unwrap_or_default() == held.run);
+    }
+}
+
+impl Holds {
+    /// Keeps that a service asked at `now` that `scope`'s job `id` come back after `after`,
+    /// capped at the longest wait between runs so a service asking for hours never holds the
+    /// queue for good. Waits that passed go.
+    fn hold(&mut self, scope: &str, id: &str, after: Duration, now: Instant) {
+        let longest = RETRY_BACKOFF[RETRY_BACKOFF.len() - 1];
+        self.0.retain(|_, until| *until > now);
+        self.0
+            .insert((scope.to_owned(), id.to_owned()), now + after.min(longest));
+    }
+
+    /// How much longer `scope`'s job `id` has to wait at `now`, or `None` when it may go.
+    fn left(&mut self, scope: &str, id: &str, now: Instant) -> Option<Duration> {
+        self.0.retain(|_, until| *until > now);
+        self.0
+            .get(&(scope.to_owned(), id.to_owned()))
+            .map(|until| until.saturating_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
+
+    /// How long `job` of `scope`, at the front of the queue, has to wait at `now` before its next
+    /// run may start, or `None` when it may go: a job the listener stopped goes at once to be
+    /// settled.
+    fn before(&mut self, scope: &str, job: &Job, now: Instant) -> Option<Duration> {
+        match job.stop_asked {
+            true => None,
+            false => self.left(scope, &job.id, now),
+        }
+    }
+
+    /// Lets go of the wait of `scope`'s job `id`.
+    fn release(&mut self, scope: &str, id: &str) {
+        self.0.remove(&(scope.to_owned(), id.to_owned()));
     }
 }
 
@@ -1653,6 +1854,7 @@ async fn drive(mut job: Job, run: Run, this: &WeakEntity<Imports>, cx: &mut Asyn
             counted: false,
             progressed,
         },
+        Err(Halt::Busy(after)) => Ended::Busy { after, progressed },
         Err(Halt::Retry) => Ended::Wait {
             counted: true,
             progressed,
@@ -1680,6 +1882,8 @@ async fn drive(mut job: Job, run: Run, this: &WeakEntity<Imports>, cx: &mut Asyn
 enum Halt {
     /// Offline or signed out for now.
     Wait,
+    /// A service asked Musicat to leave it alone this long.
+    Busy(Duration),
     /// Something else went wrong that may pass.
     Retry,
     Gone,
@@ -1761,7 +1965,7 @@ async fn settle_stopped(
         let (database, id) = (run.database.clone(), job.id.clone());
         blocking(run, move || store::entries(&database, &id)).await?
     };
-    if !job.created {
+    if settles_on_stop(job) {
         let (feature, id) = (run.feature.clone(), job.playlist.clone());
         let probe = network(run, async move { feature.held(&id).await }).await;
         if made_on_stop(probe.map(|_| ())) {
@@ -1780,10 +1984,11 @@ async fn settle_stopped(
     stopped(job, run, &entries, this, cx).await
 }
 
-/// Whether Stop on `job` is settled by a run rather than ended at once: a job past reading its
-/// list whose playlist is not known to be made may have sent a create whose answer was lost.
+/// Whether Stop on `job` is settled by a run rather than ended at once: a job whose playlist is
+/// not known to be made may have sent a create whose answer was lost. One that never sent a
+/// create, such as one waiting on a lookup, has no playlist to read back.
 fn settles_on_stop(job: &Job) -> bool {
-    !job.created && job.phase != Phase::Retrieving
+    !job.created && job.create_sent
 }
 
 /// Whether a stopped job's playlist counts as made, from `probe`, a read-back of it: only one
@@ -1846,6 +2051,14 @@ impl Writer {
                     true => Ok(false),
                     false => Err(Halt::Fail(Failure::Empty)),
                 };
+            }
+            if !job.create_sent {
+                // kept before the create goes out, so a Stop that finds no answer to it keeps
+                // only a playlist this job may have made
+                job.create_sent = true;
+                save_job(run, job).await?;
+                this.update(cx, |this, cx| this.report(job, cx))
+                    .map_err(|_| Halt::Gone)?;
             }
             if !self.create(job, run).await? {
                 return Ok(true);
@@ -2188,6 +2401,7 @@ async fn matching(
         // the source's own fuller word on the song is kept with it for review
         if let Some(described) = described {
             entry.original = *described;
+            entry.original.artwork = read::web(entry.original.artwork.take());
         }
         if looked {
             entry.looked = Some(MATCHER);
@@ -2236,6 +2450,9 @@ async fn matching(
                 return Ok(true);
             }
             Err(match why {
+                Lookup::Throttled {
+                    retry_after: Some(after),
+                } => Halt::Busy(after),
                 Lookup::Offline | Lookup::Throttled { .. } => Halt::Wait,
                 Lookup::Failed => Halt::Retry,
             })
@@ -2298,6 +2515,9 @@ async fn look_up_songs(
         .await
         .map_err(|_| Halt::Retry)?
         .map_err(|why| match why {
+            Lookup::Throttled {
+                retry_after: Some(after),
+            } => Halt::Busy(after),
             Lookup::Offline | Lookup::Throttled { .. } => Halt::Wait,
             Lookup::Failed => Halt::Retry,
         })?;
@@ -2341,7 +2561,11 @@ fn looked_up(
 fn file_entries<'a>(originals: impl IntoIterator<Item = &'a SourceRecording>) -> Vec<Entry> {
     let mut entries: Vec<Entry> = originals
         .into_iter()
-        .map(|original| Entry::pending(original.clone(), None))
+        .map(|original| {
+            let mut original = original.clone();
+            original.artwork = read::web(original.artwork);
+            Entry::pending(original, None)
+        })
         .collect();
     let occurrences = plan::occurrences(entries.iter().map(|entry| {
         let song = entry.original.native.as_ref();
@@ -2580,6 +2804,9 @@ async fn retrieve(
     if entries.is_empty() {
         return Err(Halt::Fail(Failure::Empty));
     }
+    // the app's copy moves past the read with the disk's, so a run that fails before matching
+    // reports anything goes again from the entries kept rather than reading the list again
+    publish(job, &entries, this, cx)?;
     Ok(entries)
 }
 
@@ -2679,6 +2906,9 @@ fn unread(count: u32, completeness: Completeness) -> std::result::Result<(), Hal
 
 fn read_halt(error: RetrieveError) -> Halt {
     match error {
+        RetrieveError::RateLimited {
+            retry_after: Some(after),
+        } => Halt::Busy(after),
         RetrieveError::Offline | RetrieveError::RateLimited { .. } => Halt::Wait,
         RetrieveError::Changed => Halt::Retry,
         error => Halt::Fail(Failure::of(error)),
@@ -2706,6 +2936,7 @@ fn further_parts(
                 name: part_name(base, part),
                 part,
                 created: update.is_some(),
+                create_sent: update.is_some(),
                 playlist: update.unwrap_or_else(&mut mint),
                 phase: Phase::Retrieving,
                 failure: None,
@@ -2717,6 +2948,18 @@ fn further_parts(
             }
         })
         .collect()
+}
+
+/// Takes the jobs accepted while the saved ones were read into `loaded`: each may be in the read
+/// or not yet, and one the listener stopped meanwhile stays stopped, even when the read holds it
+/// as it was before.
+fn merge_loaded(loaded: &mut Vec<Job>, held: Vec<Job>) {
+    for job in held {
+        match loaded.iter_mut().find(|kept| kept.id == job.id) {
+            Some(kept) => kept.stop_asked |= job.stop_asked,
+            None => loaded.push(job),
+        }
+    }
 }
 
 /// The playlist `earlier` names for `part`.
@@ -3125,6 +3368,49 @@ pub(crate) fn forget(database: Database, scope: String) -> impl FnOnce() + Send 
     }
 }
 
+/// The pending Stops, whatever a panic elsewhere left them as.
+fn lock(unkept: &Mutex<UnkeptStops>) -> std::sync::MutexGuard<'_, UnkeptStops> {
+    unkept
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Reopens the ended imports into `playlist` decided under a matcher older than `matcher`, ending
+/// the runs of the jobs it reopened in `unkept`, and answers the ids of the jobs the reopening
+/// committed with those of them read back. A read
+/// that fails after the reopening committed still answers its ids, with no jobs, which the next
+/// sign-in reads.
+fn reopen_jobs(
+    database: &storage::Database,
+    scope: &store::Admitted,
+    matcher: u32,
+    playlist: &str,
+    unkept: &Mutex<UnkeptStops>,
+) -> Result<(Vec<String>, Vec<Job>)> {
+    // the runs before end as the reopening commits, under the lock the save at quit holds, so
+    // that save never writes a Stop of them over the run the reopening began
+    let reopened = {
+        let mut unkept = lock(unkept);
+        let reopened = store::reopen(database, scope, matcher, playlist)?;
+        unkept.reopened(reopened.iter().map(String::as_str));
+        reopened
+    };
+    if reopened.is_empty() {
+        return Ok((reopened, Vec::new()));
+    }
+    let jobs = match store::jobs(database, scope) {
+        Ok(jobs) => jobs
+            .into_iter()
+            .filter(|job| reopened.contains(&job.id))
+            .collect(),
+        Err(error) => {
+            log::warn!("imports: cannot read the reopened imports: {error:#}");
+            Vec::new()
+        }
+    };
+    Ok((reopened, jobs))
+}
+
 #[cfg(test)]
 mod tests {
     use music::import::SourceRecording;
@@ -3293,6 +3579,22 @@ mod tests {
     }
 
     #[test]
+    fn a_files_artwork_is_kept_only_from_a_services_cover_host() {
+        let mut local = SourceRecording::new(0, "One");
+        local.artwork = Some("file:///home/someone/cover.png".to_owned());
+        let mut elsewhere = SourceRecording::new(1, "Two");
+        elsewhere.artwork = Some("https://example.com/cover.png".to_owned());
+        let mut cover = SourceRecording::new(2, "Three");
+        cover.artwork = Some("https://i.scdn.co/image/ab67".to_owned());
+        let entries = file_entries(&[local, elsewhere, cover]);
+        let kept: Vec<bool> = entries
+            .iter()
+            .map(|entry| entry.original.artwork.is_some())
+            .collect();
+        assert_eq!(kept, [false, false, true]);
+    }
+
+    #[test]
     fn a_refusal_of_the_account_waits_for_sign_in_also_as_context() {
         let refused = anyhow::anyhow!("401")
             .context(SignInFailure(music::SignInProblem::Credentials))
@@ -3327,6 +3629,7 @@ mod tests {
             part,
             playlist: playlist.to_owned(),
             created: false,
+            create_sent: false,
             phase: Phase::Retrieving,
             failure: None,
             started_at: 100 + i64::from(part) - 1,
@@ -3341,8 +3644,12 @@ mod tests {
         // a list not read yet has sent no create, so Stop ends it at once
         let mut waiting = job(1, "one");
         assert!(!settles_on_stop(&waiting));
-        // past the read, a create may have gone out with its answer lost, so a run settles it
+        // nor has one past the read that waits on a lookup, which a read-back while offline
+        // would otherwise keep as made
         waiting.phase = Phase::Matching;
+        assert!(!settles_on_stop(&waiting));
+        // once a create may have gone out with its answer lost, a run settles it
+        waiting.create_sent = true;
         assert!(settles_on_stop(&waiting));
         waiting.created = true;
         assert!(!settles_on_stop(&waiting));
@@ -3351,6 +3658,19 @@ mod tests {
         assert!(made_on_stop(Err(Halt::Wait)));
         assert!(made_on_stop(Err(Halt::Retry)));
         assert!(!made_on_stop(Err(Halt::Fail(Failure::Gone))));
+    }
+
+    #[test]
+    fn a_job_stopped_while_the_saved_ones_are_read_stays_stopped() {
+        let mut loaded = vec![job(1, "one"), job(2, "two")];
+        let mut stopped = job(2, "two");
+        stopped.stop_asked = true;
+        merge_loaded(&mut loaded, vec![stopped, job(3, "three")]);
+        let asked: Vec<(u32, bool)> = loaded
+            .iter()
+            .map(|job| (job.part, job.stop_asked))
+            .collect();
+        assert_eq!(asked, [(1, false), (2, true), (3, false)]);
     }
 
     #[test]
@@ -3398,6 +3718,175 @@ mod tests {
         let added = further_parts(&job(1, "one"), 2, &[1], &[], || "fresh".to_owned());
         assert_eq!(added[0].playlist, "fresh");
         assert!(!added[0].created);
+    }
+
+    #[test]
+    fn a_service_that_asks_for_a_wait_is_left_alone_that_long() {
+        let busy = |seconds| Ended::Busy {
+            after: Duration::from_secs(seconds),
+            progressed: false,
+        };
+        assert_eq!(
+            read_halt(RetrieveError::RateLimited {
+                retry_after: Some(Duration::from_secs(90))
+            }),
+            Halt::Busy(Duration::from_secs(90))
+        );
+        let mut retries = Retries::default();
+        assert_eq!(
+            retries.after(busy(90), false, true),
+            Next::Wait {
+                delay: Duration::from_secs(90)
+            }
+        );
+        // a wait shorter than the backoff takes the backoff, and a longer one than any wait
+        // between runs is kept to the longest
+        assert_eq!(
+            retries.after(busy(1), false, true),
+            Next::Wait {
+                delay: RETRY_BACKOFF[1]
+            }
+        );
+        assert_eq!(
+            retries.after(busy(86_400), false, true),
+            Next::Wait {
+                delay: RETRY_BACKOFF[RETRY_BACKOFF.len() - 1]
+            }
+        );
+        // it counts towards setting the job aside as any other wait while online
+        assert_eq!(retries.waits, 3);
+        assert_eq!(retries.after(busy(90), true, true), Next::Stop);
+    }
+
+    /// The pending Stops across reopenings: a Stop of an ended run is never saved over the run
+    /// a committed reopening began (R2-1), a reopening that failed or reopened nothing lets no
+    /// Stop go (N5, P2), and a Stop asked in the new run stays until its own save (P1).
+    #[test]
+    fn a_pending_stop_belongs_to_the_run_it_was_asked_in() {
+        let scope = store::admit("youtube:one");
+        let jobs = |unkept: &UnkeptStops| -> Vec<(String, u64)> {
+            unkept
+                .stops
+                .iter()
+                .map(|stop| (stop.job.clone(), stop.run))
+                .collect()
+        };
+        // R2-1: the Stop save fails, the run completes, Try again reopens it, the app quits
+        let mut unkept = UnkeptStops::default();
+        unkept.hold(scope.clone(), "a".to_owned());
+        unkept.hold(scope.clone(), "b".to_owned());
+        unkept.reopened(["a"]);
+        assert_eq!(jobs(&unkept), vec![("b".to_owned(), 0)]);
+        // N5 and P2: both saves failed and the job is still under way on disk, so the reopening
+        // of its playlist fails or reopens nothing, and the Stop stays for the save at quit
+        let mut unkept = UnkeptStops::default();
+        unkept.hold(scope.clone(), "a".to_owned());
+        unkept.reopened(std::iter::empty());
+        unkept.reopened(["other"]);
+        assert_eq!(jobs(&unkept), vec![("a".to_owned(), 0)]);
+        // P1: a Stop asked in the reopened run stays until its own save, which an older run's
+        // save never stands in for
+        let mut unkept = UnkeptStops::default();
+        let old = unkept.hold(scope.clone(), "a".to_owned());
+        unkept.reopened(["a"]);
+        let new = unkept.hold(scope.clone(), "a".to_owned());
+        assert_eq!(new.run, 1);
+        unkept.kept(&old);
+        assert_eq!(jobs(&unkept), vec![("a".to_owned(), 1)]);
+        // a Stop asked during the retry is saved at quit, and let go once its save succeeds
+        unkept.kept(&new);
+        assert!(unkept.stops.is_empty());
+        // a second reopening ends the second run's Stop too
+        unkept.hold(scope, "a".to_owned());
+        unkept.reopened(["a"]);
+        assert!(unkept.stops.is_empty());
+    }
+
+    #[test]
+    fn a_service_hold_outlasts_a_reconnect_a_sign_in_and_a_set_aside_run_for_its_job_only() {
+        let now = Instant::now();
+        let mut holds = Holds::default();
+        holds.hold("yt:one", "a", Duration::from_secs(90), now);
+        // whatever wakes the queue early, a sign-in again included, the held job waits out what
+        // is left of the hold
+        assert_eq!(
+            holds.left("yt:one", "a", now),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            holds.left("yt:one", "a", now + Duration::from_secs(10)),
+            Some(Duration::from_secs(80))
+        );
+        assert_eq!(
+            holds.left("yt:one", "a", now + Duration::from_secs(90)),
+            None
+        );
+        // another job, or the same job id of another account, is never held by it
+        assert_eq!(holds.left("yt:one", "b", now), None);
+        assert_eq!(holds.left("yt:two", "a", now), None);
+        // a hold is capped at the longest wait between runs, and goes once it passed
+        let longest = RETRY_BACKOFF[RETRY_BACKOFF.len() - 1];
+        holds.hold("yt:one", "b", Duration::from_secs(86_400), now);
+        assert_eq!(holds.left("yt:one", "b", now), Some(longest));
+        holds.hold("yt:one", "c", Duration::from_secs(1), now + longest);
+        assert_eq!(holds.0.len(), 1);
+        // and as its job is taken off the list
+        holds.release("yt:one", "c");
+        assert!(holds.0.is_empty());
+    }
+
+    /// The queue goes strictly in order: a held set-aside job at the front holds every job
+    /// behind it until its deadline and then runs first, Stop on it lets it go at once, and a job
+    /// queued meanwhile starts only once the held job is off the list.
+    #[test]
+    fn a_held_job_at_the_front_holds_the_queue_until_its_deadline() {
+        let now = Instant::now();
+        let (held, behind) = (job(1, "one"), job(2, "two"));
+        let mut holds = Holds::default();
+        holds.hold("yt:one", &held.id, Duration::from_secs(90), now);
+        // only the front job is ever asked about, so the one behind waits with it
+        assert_eq!(
+            holds.before("yt:one", &held, now + Duration::from_secs(30)),
+            Some(Duration::from_secs(60))
+        );
+        // at its deadline the held job goes, first
+        assert_eq!(
+            holds.before("yt:one", &held, now + Duration::from_secs(90)),
+            None
+        );
+        // Stop lets it go at once, to be settled
+        let mut stopped = held.clone();
+        stopped.stop_asked = true;
+        holds.hold("yt:one", &held.id, Duration::from_secs(90), now);
+        assert_eq!(holds.before("yt:one", &stopped, now), None);
+        // once the held job is off the list, the job queued behind it starts
+        holds.release("yt:one", &held.id);
+        assert_eq!(holds.before("yt:one", &behind, now), None);
+        assert_eq!(holds.before("yt:one", &held, now), None);
+        // waits that passed go as soon as any is read
+        holds.hold("yt:two", "old", Duration::from_secs(1), now);
+        assert_eq!(
+            holds.left("yt:one", "x", now + Duration::from_secs(2)),
+            None
+        );
+        assert!(holds.0.is_empty());
+    }
+
+    #[test]
+    fn only_an_import_that_ended_unstopped_offers_try_again() {
+        let reopens = |phase: Phase| phase.reopens();
+        assert!(reopens(Phase::Done));
+        assert!(reopens(Phase::NeedsAttention));
+        // a stopped import is never reopened, so its section offers no Try again
+        assert!(!reopens(Phase::Stopped));
+        for phase in [
+            Phase::Retrieving,
+            Phase::Matching,
+            Phase::Saving,
+            Phase::Failed,
+        ] {
+            assert!(!reopens(phase), "{phase:?}");
+        }
     }
 
     #[test]

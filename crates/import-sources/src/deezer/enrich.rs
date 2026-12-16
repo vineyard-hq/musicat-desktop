@@ -200,16 +200,18 @@ fn length(row: &Row) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-/// The year a song came out, from its own date or its album's.
+/// The year a song came out, from its own date or, when that says none, such as
+/// `0000-00-00`, its album's.
 fn year(row: &Row) -> Option<i32> {
     row.release_date
         .as_deref()
+        .and_then(read::year)
         .or_else(|| {
             row.album
                 .as_ref()
                 .and_then(|album| album.release_date.as_deref())
+                .and_then(read::year)
         })
-        .and_then(read::year)
 }
 
 /// `text` safe inside a quoted term of Deezer's advanced search.
@@ -252,6 +254,17 @@ mod tests {
         let hit = pick(&source(Some(331)), hits(SEARCH)).unwrap();
         assert_eq!(hit.id, 2);
         assert!(pick(&source(Some(200)), hits(SEARCH)).is_none());
+    }
+
+    #[test]
+    fn a_song_dated_with_no_year_takes_its_albums() {
+        let row: Row = serde_json::from_str(
+            r#"{"id":3,"title":"One More Time","release_date":"0000-00-00",
+                "artist":{"id":27,"name":"Daft Punk"},
+                "album":{"id":302,"title":"Discovery","release_date":"2001-03-07"}}"#,
+        )
+        .unwrap();
+        assert_eq!(year(&row), Some(2001));
     }
 
     #[test]
