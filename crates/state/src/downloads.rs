@@ -5786,13 +5786,15 @@ mod tests {
         let owner = owner_of(&store, "lyrics-purged", "t1", &membership, &io);
         let other = Membership::default();
         let kept = owner_of(&store, "lyrics-kept", "t1", &other, &io);
-        assert_eq!(owner.read().unwrap().as_deref(), Some("gone"));
+        // Allow for other tests holding the shared download lock while we check purge ordering.
+        let wait = Duration::from_secs(5);
+        assert_eq!(owner.read_within(wait).unwrap().as_deref(), Some("gone"));
         let finish = forget_provider(db, "lyrics-purged".into());
         // The read of the old epoch is dropped with the other stale edits.
-        assert_eq!(owner.read().unwrap(), None);
+        assert_eq!(owner.read_within(wait).unwrap(), None);
         finish();
         assert_eq!(lyrics_of(&store, "lyrics-purged", "t1"), None);
-        assert_eq!(kept.read().unwrap().as_deref(), Some("kept"));
+        assert_eq!(kept.read_within(wait).unwrap().as_deref(), Some("kept"));
         drop(other);
         assert_eq!(
             kept.read().unwrap(),
