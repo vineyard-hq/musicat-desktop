@@ -297,6 +297,8 @@ impl SubmenuState {
 #[derive(Clone)]
 pub struct MenuSearch {
     input: Entity<Input>,
+    /// The Fluent key of the field's hint, which also names the search around it.
+    hint: &'static str,
     cursor: Rc<Cell<Option<usize>>>,
     asked: Rc<RefCell<String>>,
     restore: Rc<RefCell<Option<Option<FocusHandle>>>>,
@@ -306,6 +308,7 @@ impl MenuSearch {
     pub fn new(hint: &'static str, cx: &mut App) -> Self {
         Self {
             input: cx.new(|cx| Input::new(hint, cx).compact().tucked()),
+            hint,
             cursor: Rc::default(),
             asked: Rc::default(),
             restore: Rc::default(),
@@ -881,6 +884,7 @@ impl RenderOnce for Menu {
             beside,
         } = self;
         let header = header.map(|header| header(pressed.clone()));
+        let searched = search.as_ref().map(|search| search.hint);
 
         if let Some(search) = search.as_ref() {
             search.hold(window, cx);
@@ -1311,7 +1315,19 @@ impl RenderOnce for Menu {
                     let panel = panel.clone();
                     move |bounds, _, _| panel.observe(bounds)
                 })
-                .child(div().w_full().child(header))
+                .child(
+                    div()
+                        .id("menu-header")
+                        .w_full()
+                        // The field sits in the menu above its items, so it stands in a search
+                        // of its own that keeps it from announcing how many items the menu holds.
+                        .when_some(searched, |this, hint| {
+                            this.role(gpui::accesskit::Role::Search)
+                                .aria_label(i18n::lookup(hint, None))
+                                .outside_set()
+                        })
+                        .child(header),
+                )
                 .child(body)
                 .into_any_element(),
             None => body,

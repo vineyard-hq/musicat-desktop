@@ -2145,7 +2145,7 @@ impl<S: TableSource> TableState<S> {
         top: Corners<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> gpui::Stateful<Div> {
         let theme = *cx.theme();
         let table = cx.entity().downgrade();
         let last = self.delegate.columns.len().saturating_sub(1);
@@ -2202,6 +2202,12 @@ impl<S: TableSource> TableState<S> {
             .collect();
 
         div()
+            // The column headers sit in the table beside its rows, so the head is a row of its
+            // own that keeps them from announcing the table's row count.
+            .id("table-head")
+            .role(gpui::accesskit::Role::Row)
+            .aria_label(t!("table-columns"))
+            .outside_set()
             .relative()
             .flex()
             .flex_none()

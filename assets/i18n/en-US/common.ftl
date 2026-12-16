@@ -34,6 +34,7 @@ common-not-connected = Not connected
 common-musicat = Musicat
 common-more-count = +{ $count }
 option-variants = Variants of { $name }
+table-columns = Columns
 table-sorted-ascending = Sorted ascending
 table-sorted-descending = Sorted descending
 range-from = From
