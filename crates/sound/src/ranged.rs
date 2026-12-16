@@ -474,6 +474,12 @@ impl<B: Body> Reach<B> {
         }
     }
 
+    /// Once a decoder has opened a separate range, the main spool alone no
+    /// longer identifies every byte played from this load.
+    pub fn used_range(&self) -> bool {
+        lock(&self.ahead).is_some()
+    }
+
     /// Waits for a download that is less than `bytes` short of a seek's target rather than
     /// starting another, in place of the `NEARBY` default, for a stream whose bytes hold more
     /// time than lossless audio does.

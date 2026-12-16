@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Error;
-use gpui::{Context, Entity, EventEmitter, Task};
+use gpui::{App, Context, Entity, EventEmitter, Task};
 use i18n::t;
 use music::features::{Downloads, PlaylistManagement, Qualities, WholeAnswers};
 use music::link::Linked;
@@ -396,6 +396,43 @@ impl Session {
             false => (None, None),
         };
         storage_scope_for(has_identity, on_musicat, slug, saved)
+    }
+
+    /// Read the selected channel once per sign-in, including a restore without
+    /// a live client. Older credentials with no page keep a local key until
+    /// sign-out without ever rewriting their saved credentials.
+    fn remember_timing(&self, index: usize, cx: &mut Context<Self>) {
+        let provider = &self.providers[index];
+        if provider.kind() != music::YOUTUBE {
+            return;
+        }
+        self.settings.update(cx, |settings, cx| {
+            let owner = if provider.stored() && !provider.stored_guest() {
+                provider
+                    .stored_timing_owner()
+                    .or_else(|| settings.youtube_timing().map(str::to_owned))
+                    .or_else(|| Some(uuid::Uuid::new_v4().to_string()))
+            } else {
+                None
+            };
+            settings.set_youtube_timing(owner, cx);
+        });
+    }
+
+    /// The download list alone can name both a guest and a signed-in catalog.
+    /// Keep their lyric timing separate even when restoring without a client.
+    pub(crate) fn lyric_scope(&self, cx: &App) -> Option<(Arc<str>, bool)> {
+        let provider = &self.providers[self.active?];
+        let list = self.downloads_list()?;
+        let guest = match self.client {
+            Some(_) => self.guest(),
+            None => self.providers[self.active?].stored_guest(),
+        };
+        if !guest && provider.kind() == music::YOUTUBE {
+            let owner = self.settings.read(cx).youtube_timing()?;
+            return Some((format!("{list}/{owner}").into(), false));
+        }
+        Some((list, guest))
     }
 
     /// The signed-in account, which the saved play queue belongs to.
@@ -1074,6 +1111,7 @@ impl Session {
     fn restore_at(&mut self, index: usize, cx: &mut Context<Self>) {
         self.supersede_retry(cx);
         self.active = Some(index);
+        self.remember_timing(index, cx);
         // In offline mode the account is not reached at all. Going online tries it again.
         if self.settings.read(cx).offline_mode() && self.providers[index].stored() {
             log::info!("session: offline mode is on, carrying on offline");
@@ -1608,6 +1646,10 @@ impl Session {
     fn sign_out_of(&mut self, index: usize, cx: &mut Context<Self>) {
         let provider = &self.providers[index];
         let Err(error) = provider.try_sign_out() else {
+            if provider.kind() == music::YOUTUBE {
+                self.settings
+                    .update(cx, |settings, cx| settings.set_youtube_timing(None, cx));
+            }
             return;
         };
         log::warn!(
@@ -1746,6 +1788,9 @@ impl Session {
         self.passed.clear();
         let slug = self.providers[index].slug();
         self.keep_spares();
+        if !stored {
+            self.remember_timing(index, cx);
+        }
         self.settings.update(cx, |settings, cx| {
             settings.set_provider(slug, cx);
         });

@@ -58,7 +58,12 @@ impl MiniLyrics {
         let ticks = playback.read(cx).ticks().clone();
         cx.observe(&ticks, |this, _, cx| this.follow(cx)).detach();
         // a new answer, a recheck asking to be drawn or lyrics turned off always redraw
-        cx.observe(&lyrics, |_, _, cx| cx.notify()).detach();
+        cx.observe(&lyrics, |this, _, cx| {
+            this.deadline = None;
+            this.wake = None;
+            cx.notify();
+        })
+        .detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         Self {
             playback,
@@ -106,11 +111,19 @@ impl MiniLyrics {
             ),
         };
         self.playing = playing;
+        let lyrics = self.lyrics.read(cx);
+        let Some(clock) = lyrics.sheet_time(at) else {
+            // During the delay, wake when the sheet reaches zero. A cue at zero
+            // must stay dim until then, including after a seek while paused.
+            let until = (playing && self.visible).then(|| lyrics.audio_time(Duration::ZERO));
+            return (Some(Verse::Ahead(0)), at, until);
+        };
         let worded = self.settings.read(cx).karaoke_lyrics();
         let until = (playing && self.visible)
-            .then(|| next_change(lines, at, worded))
-            .flatten();
-        (verse(lines, at, worded), at, until)
+            .then(|| next_change(lines, clock, worded))
+            .flatten()
+            .map(|cue| lyrics.audio_time(cue));
+        (verse(lines, clock, worded), at, until)
     }
 
     /// Wakes the strip at song time `until`, dropping the wake set before. Nothing is set while
@@ -136,11 +149,12 @@ impl MiniLyrics {
         &self,
         lines: &[LyricsLine],
         verse: Verse,
-        at: Duration,
+        clock: Option<Duration>,
         window: &Window,
         cx: &App,
     ) -> (AnyElement, Option<Duration>) {
         let theme = cx.theme();
+        let at = clock.unwrap_or_default();
         let (index, lit) = match verse {
             Verse::Sung { line, words } => (line, words),
             Verse::Ahead(line) => (line, Some(0)),
@@ -222,7 +236,9 @@ impl MiniLyrics {
                 .or_else(|| lines.get(index + 1).map(|line| line.start))
                 .unwrap_or(line.start + BREAK);
             let progress = portion(at, line.start, end);
-            let phase = if moving {
+            let phase = if clock.is_none() {
+                0.
+            } else if moving {
                 animate |= (0.1..0.9).contains(&progress);
                 ((progress - 0.1) / 0.8).clamp(0., 1.)
             } else {
@@ -331,11 +347,15 @@ impl Render for MiniLyrics {
         self.drawn = shown;
         let lyrics = self.lyrics.read(cx);
         let (body, next_page) = match (synced(lyrics), shown) {
-            (Some(lines), Some(verse)) => self.draw_verse(lines, verse, at, window, cx),
+            (Some(lines), Some(verse)) => {
+                self.draw_verse(lines, verse, lyrics.sheet_time(at), window, cx)
+            }
             _ => (div().into_any_element(), None),
         };
         self.paged = next_page.is_some();
-        let page_wake = next_page.filter(|next| self.playing && self.visible && *next > at);
+        let page_wake = next_page
+            .map(|cue| lyrics.audio_time(cue))
+            .filter(|next| self.playing && self.visible && *next > at);
         self.arm(at, until.into_iter().chain(page_wake).min(), cx);
         div()
             .id("mini-lyrics")

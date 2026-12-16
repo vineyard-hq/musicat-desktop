@@ -345,6 +345,7 @@ fn hit(track: &Track, lyric: &Lyric) -> Option<LyricsHit> {
         album: track.album().map(str::to_owned),
         duration: track.length(),
         writers,
+        candidate: None,
     })
 }
 

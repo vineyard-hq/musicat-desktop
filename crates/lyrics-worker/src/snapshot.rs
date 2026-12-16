@@ -232,6 +232,7 @@ pub(crate) mod tests {
             album: None,
             duration: Some(Duration::from_secs(263)),
             writers: Vec::new(),
+            candidate: None,
         }
     }
 

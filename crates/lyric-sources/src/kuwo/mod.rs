@@ -389,6 +389,7 @@ fn hit(song: &Song, text: &str) -> Option<LyricsHit> {
         album: song.album.clone(),
         duration: song.length,
         writers,
+        candidate: None,
     })
 }
 

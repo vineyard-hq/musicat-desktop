@@ -322,6 +322,7 @@ fn hit(song: &Song, krc: &str, title: &str) -> Option<LyricsHit> {
         album: (!song.album.is_empty()).then(|| song.album.clone()),
         duration: song.length(),
         writers: Vec::new(),
+        candidate: None,
     })
 }
 
@@ -432,6 +433,7 @@ mod tests {
             album: None,
             duration: Some(Duration::from_secs(200)),
             writers: Vec::new(),
+            candidate: None,
         }
     }
 

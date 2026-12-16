@@ -148,6 +148,7 @@ impl Match {
             album: (!self.album_name.is_empty()).then(|| self.album_name.clone()),
             duration: self.length(),
             writers: sheet.writers,
+            candidate: None,
         })
     }
 }

@@ -166,6 +166,7 @@ fn hit(found: Found) -> Option<LyricsHit> {
         album: found.album_name.filter(|name| !name.is_empty()),
         duration,
         writers: Vec::new(),
+        candidate: None,
     })
 }
 

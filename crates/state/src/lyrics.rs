@@ -21,7 +21,11 @@ use crate::{
 };
 
 mod refresh;
+mod report;
 mod sync;
+mod timing;
+
+pub use report::ReportState;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LyricsState {
@@ -127,6 +131,8 @@ pub struct Lyrics {
     revision: u64,
     play: Play,
     following: Option<TrackId>,
+    timing: timing::Timing,
+    report: Option<report::Submission>,
     following_query: Option<LyricsQuery>,
     /// The query the followed track's lookup was started with. Unlike `following_query`, it
     /// stays put when playback learns the length, so a repeat only reuses a lookup that searched
@@ -218,7 +224,16 @@ impl Lyrics {
             this.prefetch(cx);
         })
         .detach();
+        // Sign-out can wait for disk cleanup before it emits SignedOut, even when
+        // playback is paused. Cancel pending evidence and uploads immediately.
+        cx.observe(&session, |this, session, cx| {
+            if session.read(cx).signing_out() {
+                this.close_report(cx);
+            }
+        })
+        .detach();
         cx.subscribe(&session, |this, _, event, cx| {
+            this.close_report(cx);
             match event {
                 SessionEvent::LocalChanged => {
                     this.recent.retain(|(id, _)| !id.is_local());
@@ -244,6 +259,7 @@ impl Lyrics {
                 SessionEvent::SignedOut => Some(false),
                 _ => None,
             };
+            this.restore_timing(cx);
             this.restart_sync(reconnect, cx);
         })
         .detach();
@@ -279,6 +295,7 @@ impl Lyrics {
             }
             this.local_online = local_online;
             this.offline = offline;
+            this.close_report(cx);
             this.task = None;
             this.ahead = None;
             this.preparing.clear();
@@ -311,6 +328,8 @@ impl Lyrics {
             revision: 0,
             play: Play::Local(0),
             following: None,
+            timing: timing::Timing::default(),
+            report: None,
             following_query: None,
             searched: None,
             waiting: None,
@@ -580,13 +599,17 @@ impl Lyrics {
             return None;
         };
         let playback = self.playback.read(cx);
-        let position = playback.shown_time(cx).0;
+        let position = self.sheet_time(playback.shown_time(cx).0)?;
         lyrics::active(lines, position)
     }
 
     fn follow(&mut self, cx: &mut Context<Self>) {
         if !self.enabled {
             return self.forget(cx);
+        }
+        // A reload keeps the lyrics locked but can open a different encoding.
+        if self.report_state().is_some() {
+            self.check_report(cx);
         }
         // playback ticks twice a second, almost always with the same track
         let playback = self.playback.read(cx);
@@ -620,6 +643,7 @@ impl Lyrics {
                 if self.task.is_some()
                     && reuses(self.searched.as_ref(), &query, self.reads_file(id))
                 {
+                    self.close_report(cx);
                     self.play = play;
                     if self.locked
                         && self
@@ -642,11 +666,13 @@ impl Lyrics {
                 self.recent.retain(|(held, _)| held != id);
             }
         }
+        self.close_report(cx);
         self.play = play;
         self.task = None;
         self.following_query = Some(query);
         let (track, id) = (track.clone(), id.to_owned());
         self.following = Some(id.clone());
+        self.restore_timing(cx);
         self.revision = self.revision.wrapping_add(1);
         self.recheck = None;
         self.rechecks = 0;
@@ -1262,6 +1288,8 @@ impl Lyrics {
         }
         self.task = None;
         self.following = None;
+        self.timing = timing::Timing::default();
+        self.close_report(cx);
         self.following_query = None;
         self.searched = None;
         self.waiting = None;
@@ -1895,7 +1923,8 @@ impl Lyrics {
 
 /// Whether two hits are the same sheet from the same source.
 fn same(left: &LyricsHit, right: &LyricsHit) -> bool {
-    left.source == right.source
+    left.candidate == right.candidate
+        && left.source == right.source
         && left.title == right.title
         && left.artist == right.artist
         && left.album == right.album

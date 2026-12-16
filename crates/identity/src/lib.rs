@@ -25,7 +25,7 @@ use anyhow::{Context as _, Result, anyhow};
 use reqwest::Client;
 use tokio::sync::oneshot;
 
-pub use config::{Config, ISSUER};
+pub use config::{API, Config, ISSUER};
 
 use grant::Grant;
 use loopback::Listener;

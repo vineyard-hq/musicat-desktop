@@ -9,6 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Move lyrics earlier or later for one song and reset the timing whenever you like.
+- Report the wrong song, incorrect words or a timing problem from the lyrics panel.
 - Keep lyrics with downloaded songs for offline playback, even after clearing the cache.
 - Get updated lyrics on a later play after Musicat checks for changes in the background.
 - Open a compact player with synchronized lyrics from the tray or with Alt+Shift+O.

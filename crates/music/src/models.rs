@@ -1250,7 +1250,9 @@ impl LyricsQuery {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One sheet a lyrics source found. Two hits are equal when they say the same thing, whichever
+/// server reply carried them, so `candidate` takes no part in comparisons.
+#[derive(Clone, Debug, Default)]
 pub struct LyricsHit {
     pub source: &'static str,
     pub trust: u32,
@@ -1261,7 +1263,38 @@ pub struct LyricsHit {
     pub album: Option<String>,
     pub duration: Option<Duration>,
     pub writers: Vec<String>,
+    /// The exact server reply line and place this sheet arrived in, bound on receipt. `None`
+    /// for a sheet from any other source, or one kept before candidates were.
+    pub candidate: Option<crate::lyrics_wire::Candidate>,
 }
+
+impl PartialEq for LyricsHit {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            source,
+            trust,
+            lyrics,
+            instrumental,
+            title,
+            artist,
+            album,
+            duration,
+            writers,
+            candidate: _,
+        } = self;
+        *source == other.source
+            && *trust == other.trust
+            && *lyrics == other.lyrics
+            && *instrumental == other.instrumental
+            && *title == other.title
+            && *artist == other.artist
+            && *album == other.album
+            && *duration == other.duration
+            && *writers == other.writers
+    }
+}
+
+impl Eq for LyricsHit {}
 
 /// Something the provider keeps sidebar pins for, with whether it is pinned now. Its kind and id
 /// are what `Pins::set_pinned` takes.

@@ -16,7 +16,7 @@
 use std::marker::PhantomData;
 use std::mem::DropGuard;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -24,8 +24,9 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use music::vault::Shelf;
 use music::{
-    Ask, Encoding, Fraction, Normalisation, PlayRequest, PlaybackConfig, PlaybackEvent,
-    PlaybackEvents, PlaybackFactory, Player, Releases, TrackId, TrackSignal, Tuning,
+    Ask, AudioEvidence, EncodedAudio, Encoding, Fraction, Normalisation, PlayRequest,
+    PlaybackConfig, PlaybackEvent, PlaybackEvents, PlaybackFactory, Player, Releases, TrackId,
+    TrackSignal, Tuning,
 };
 use sound::audio::{Chain, Volume};
 use sound::decode::{Decoded, Interrupter, PreparedSeek};
@@ -142,6 +143,14 @@ pub trait Fetch: Send + Sync + 'static {
         None
     }
 
+    /// The encoded file the track decodes from, exactly as opened, for a lyrics report to name
+    /// the recording heard. It must be cheap, since the audio thread asks as it opens a track,
+    /// and must not keep the download alive. The default names none, and the engine then
+    /// offers no evidence for the track.
+    fn encoded(&self, _loaded: &Self::Loaded) -> Option<EncodedAudio> {
+        None
+    }
+
     /// Whether a failed load means the listener has to sign in. The engine reports that as
     /// gated rather than as the track being unavailable.
     fn gated(&self, _error: &anyhow::Error) -> bool {
@@ -253,9 +262,16 @@ pub fn start<F: Fetch>(
     let variants = fetch.variants();
     let any_cached_quality = fetch.any_cached_quality();
     let interrupts = fetch.interrupts();
+    let (cue, written) = Cue::new();
+    let heard = Heard::default();
+    let sound = Sound {
+        cue: cue.clone(),
+        written,
+        heard: heard.clone(),
+    };
     let spawned = std::thread::Builder::new()
         .name(format!("{name}-playback"))
-        .spawn(move || run(fetch, config, command_rx, events, engine_spectrum));
+        .spawn(move || run(fetch, config, command_rx, events, engine_spectrum, sound));
     if let Err(error) = spawned {
         log::error!("playback: cannot spawn the {name} engine thread: {error}");
     }
@@ -271,6 +287,8 @@ pub fn start<F: Fetch>(
             variants,
             any_cached_quality,
             interrupts,
+            heard,
+            cue,
         }),
         Box::new(Events(event_rx)),
     )
@@ -390,6 +408,18 @@ struct Handle {
     any_cached_quality: bool,
     /// Whether a seek interrupts an older one, as [`Fetch::interrupts`] said.
     interrupts: bool,
+    /// The track being heard, shared with the audio thread, read for lyrics evidence.
+    heard: Heard,
+    /// What the output has drawn, which places the heard track's position.
+    cue: Cue,
+}
+
+/// The output's side of an engine, made with its handle so the handle can read where the sound
+/// is without asking the engine thread.
+struct Sound {
+    cue: Cue,
+    written: UnboundedReceiver<u32>,
+    heard: Heard,
 }
 
 impl Player for Handle {
@@ -469,6 +499,10 @@ impl Player for Handle {
 
     fn spectrum(&self) -> Option<Spectrum> {
         Some(self.spectrum.clone())
+    }
+
+    fn audio_evidence(&self, track_id: &TrackId, request: PlayRequest) -> Option<AudioEvidence> {
+        self.heard.evidence(&self.cue, track_id, request)
     }
 
     fn download(&self, track_id: &TrackId, progress: Fraction) -> BoxFuture<'static, Result<()>> {
@@ -1018,6 +1052,7 @@ fn run<F: Fetch>(
     commands: UnboundedReceiver<Command>,
     events: UnboundedSender<PlaybackEvent>,
     spectrum: Spectrum,
+    sound: Sound,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1029,7 +1064,9 @@ fn run<F: Fetch>(
             return;
         }
     };
-    runtime.block_on(engine_loop(fetch, config, commands, events, spectrum));
+    runtime.block_on(engine_loop(
+        fetch, config, commands, events, spectrum, sound,
+    ));
 }
 
 async fn engine_loop<F: Fetch>(
@@ -1038,10 +1075,14 @@ async fn engine_loop<F: Fetch>(
     commands: UnboundedReceiver<Command>,
     events: UnboundedSender<PlaybackEvent>,
     spectrum: Spectrum,
+    sound: Sound,
 ) {
-    let (cue, written) = Cue::new();
+    let Sound {
+        cue,
+        written,
+        heard,
+    } = sound;
     let (changed, gone) = unbounded_channel();
-    let heard = Heard::default();
     let heard_audio = heard.clone();
     let seek_gate = SeekGate::default();
     let audio_seek_gate = seek_gate.clone();
@@ -1825,6 +1866,14 @@ struct Playing<F: Fetch> {
     /// The track's normalisation gain, applied to every sample as it is decoded. Each track
     /// carries its own, so a gapless join changes it on the first sample of the next one.
     gain: f32,
+
+    /// The encoded file this decoder reads, as [`Fetch::encoded`] named it.
+    audio: Option<EncodedAudio>,
+
+    /// Whether this is a gapless follower still reporting under the request of the track it
+    /// follows, until a load of its own adopts it. Its sound is not that request's, so it offers
+    /// no lyrics evidence meanwhile. Playback itself never looks at this.
+    awaiting: bool,
 }
 
 /// What one read from the active decoder produced.
@@ -1866,6 +1915,7 @@ impl<F: Fetch> Playing<F> {
             Opening::Seek(at, seek) => (seek.open(at).map_err(OpenError::Failed)?, at),
         };
         let gain = normalisation(normalise, fetch.loudness(&loaded));
+        let audio = fetch.encoded(&loaded);
         let (channels, rate) = (source.channels(), source.sample_rate());
         let playing = Self {
             load: active.load,
@@ -1878,9 +1928,18 @@ impl<F: Fetch> Playing<F> {
             base,
             offset,
             gain,
+            audio,
+            awaiting: false,
         };
         playing.announce(fetch, normalise, events);
         Ok(playing)
+    }
+
+    /// Marks this decoder as a gapless follower opened under the request of the track ahead,
+    /// which answers no evidence until a load of its own adopts it.
+    fn following(mut self) -> Self {
+        self.awaiting = true;
+        self
     }
 
     /// Returns this decoder's active slot identity and request.
@@ -1923,6 +1982,8 @@ impl<F: Fetch> Playing<F> {
             rate,
             base: self.base,
             offset: self.offset,
+            audio: self.audio.clone(),
+            awaiting: self.awaiting,
         }
     }
 
@@ -1950,6 +2011,11 @@ struct Mark {
     rate: u32,
     base: Duration,
     offset: u64,
+    /// The encoded file of the track heard, when its fetch named one.
+    audio: Option<EncodedAudio>,
+    /// Whether the track heard is a gapless follower whose request is still borrowed from the
+    /// track ahead, as [`Playing::awaiting`] says.
+    awaiting: bool,
 }
 
 impl Mark {
@@ -1983,6 +2049,7 @@ impl Heard {
         let mut mark = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(heard) = mark.as_mut().filter(|heard| heard.load == load) {
             heard.request = request;
+            heard.awaiting = false;
             return true;
         }
         false
@@ -1992,6 +2059,33 @@ impl Heard {
     fn position(&self, cue: &Cue) -> Option<(TrackId, Duration)> {
         let mark = self.get()?;
         Some((mark.id.clone(), mark.at(cue)))
+    }
+
+    /// Evidence of the file being heard and where, only while the sound reaching the output is
+    /// `id` played under `request`. A clear means a seek, stop or load has not been heard yet,
+    /// so nothing is answered until the output settles, and a clear while reading is refused.
+    /// A gapless follower still under the request of the track ahead answers nothing until a
+    /// load of its own adopts it. The read never waits on the audio thread: a mark being moved
+    /// right now answers `None`, as a clear would.
+    fn evidence(&self, cue: &Cue, id: &TrackId, request: PlayRequest) -> Option<AudioEvidence> {
+        let generation = cue.generation();
+        let mark = {
+            let guard = match self.0.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => return None,
+            };
+            guard
+                .as_ref()
+                .filter(|mark| &mark.id == id && mark.request == request && !mark.awaiting)?
+                .clone()
+        };
+        let audio = mark.audio.as_ref()?;
+        if cue.cleared() {
+            return None;
+        }
+        let at = mark.at(cue);
+        (cue.generation() == generation && !cue.cleared()).then(|| audio.heard_at(at))
     }
 }
 
@@ -2007,6 +2101,9 @@ struct Join<F: Fetch> {
     at: u64,
     /// Present when `ended` stopped with a terminal read error; carries whether it timed out.
     failure: Option<bool>,
+    /// Whether `ended` was a gapless follower no load had adopted yet, which a seek back into
+    /// it keeps, as [`Playing::awaiting`] says.
+    awaiting: bool,
 }
 
 impl<F: Fetch> Join<F> {
@@ -2283,6 +2380,7 @@ fn audio_loop<F: Fetch>(
                                     normalise,
                                     &events,
                                 )
+                                .map(Playing::following)
                             },
                         );
                         seek_gate.set(current.as_ref().and_then(|held| held.source.interrupter()));
@@ -2414,7 +2512,8 @@ fn audio_loop<F: Fetch>(
                         normalise,
                         &events,
                     ) {
-                        Ok(opened) => {
+                        Ok(mut opened) => {
+                            opened.awaiting = join.awaiting;
                             seek_gate.set(opened.source.interrupter());
                             current = Some(opened);
                             if seek_gate.superseded(seq) {
@@ -2472,7 +2571,9 @@ fn audio_loop<F: Fetch>(
                                 normalise,
                                 &events,
                             ) {
-                                Ok(fresh) => {
+                                Ok(mut fresh) => {
+                                    // a second decoder of the same load keeps its standing
+                                    fresh.awaiting = held.awaiting;
                                     seek_gate.set(fresh.source.interrupter());
                                     current = Some(fresh);
                                 }
@@ -2577,6 +2678,7 @@ fn audio_loop<F: Fetch>(
                     request,
                     loaded,
                     source,
+                    awaiting,
                     ..
                 }) = current.take()
                 else {
@@ -2608,6 +2710,7 @@ fn audio_loop<F: Fetch>(
                                 normalise,
                                 &events,
                             )
+                            .map(Playing::following)
                         },
                     );
                     current.as_ref().map(|_| (active, duration))
@@ -2639,6 +2742,7 @@ fn audio_loop<F: Fetch>(
                     next,
                     at,
                     failure: error.as_deref().map(music::trouble::timed_out),
+                    awaiting,
                 });
                 continue;
             }
@@ -2761,6 +2865,7 @@ fn adopt_request<F: Fetch>(
     }
     if let Some(held) = current.as_mut().filter(|held| held.load == load) {
         held.request = request;
+        held.awaiting = false;
         if let Some((next, _)) = queued.as_mut() {
             next.request = request;
         }
@@ -2769,6 +2874,8 @@ fn adopt_request<F: Fetch>(
     if let Some(join) = joining.as_mut() {
         if join.ended.load == load {
             join.ended.request = request;
+            join.awaiting = false;
+            // the follower carries the request on, but it is still not a load of its own
             if let Some((next, _)) = join.next.as_mut() {
                 next.request = request;
                 if let Some(held) = current.as_mut().filter(|held| held.load == next.load) {
@@ -3657,10 +3764,199 @@ mod tests {
             rate: 44_100,
             base: Duration::from_secs(10),
             offset: 0,
+            audio: None,
+            awaiting: false,
         };
         let (cue, _written) = Cue::new();
         cue.arm();
         assert_eq!(mark.at(&cue), Duration::from_secs(10));
+    }
+
+    /// A whole file handed out in one chunk.
+    struct Whole(Option<bytes::Bytes>);
+
+    impl sound::stream::Source for Whole {
+        async fn chunk(&mut self) -> Result<Option<bytes::Bytes>> {
+            Ok(self.0.take())
+        }
+    }
+
+    /// Evidence names only the track the output is drawing, under the request it is heard as,
+    /// and nothing while a clear waits to be heard or for a fetch that names no file.
+    #[tokio::test]
+    async fn evidence_answers_only_for_the_track_and_request_heard() {
+        let bytes = bytes::Bytes::from_static(b"encoded audio");
+        let stream = sound::stream::Stream::pulling(
+            Whole(Some(bytes.clone())),
+            Some(bytes.len() as u64),
+            sound::stream::Plain,
+        );
+        stream.finished().await;
+        let (one, two) = (TrackId::from("one"), TrackId::from("two"));
+        let (first, second) = (PlayRequest::fresh(), PlayRequest::fresh());
+        let mark = |audio| Mark {
+            load: LoadId(1),
+            id: one.clone(),
+            request: first,
+            channels: 1,
+            rate: 1_000,
+            base: Duration::from_secs(10),
+            offset: 0,
+            audio,
+            awaiting: false,
+        };
+        let (cue, _written) = Cue::new();
+        let heard = Heard::default();
+        assert!(heard.evidence(&cue, &one, first).is_none());
+
+        heard.set(Some(mark(None)));
+        cue.arm();
+        assert!(heard.evidence(&cue, &one, first).is_none());
+
+        heard.set(Some(mark(Some(EncodedAudio::stream(&stream)))));
+        let evidence = heard.evidence(&cue, &one, first).expect("heard evidence");
+        assert_eq!(evidence.position(), Duration::from_secs(10));
+        assert!(evidence.version().is_some());
+        assert_eq!(evidence.version(), evidence.version());
+        assert!(heard.evidence(&cue, &two, first).is_none());
+        assert!(heard.evidence(&cue, &one, second).is_none());
+
+        // a seamless load of the same song, as repeat-one makes, is heard under its new request
+        assert!(heard.adopt(LoadId(1), second));
+        assert!(heard.evidence(&cue, &one, first).is_none());
+        assert!(heard.evidence(&cue, &one, second).is_some());
+
+        cue.clear();
+        assert!(heard.evidence(&cue, &one, second).is_none());
+        cue.arm();
+        assert!(heard.evidence(&cue, &one, second).is_some());
+
+        // evidence keeps no download alive once playback lets go of it
+        heard.set(None);
+        drop(stream);
+        assert!(evidence.version().is_none());
+    }
+
+    /// On repeat-one the gapless follower is the same song under the request of the play that
+    /// just ended. It answers no evidence for that request, nor for any other, until a load of
+    /// its own adopts it, and a read that finds the mark being moved answers nothing at once.
+    #[tokio::test]
+    async fn a_repeated_song_offers_no_evidence_until_its_own_load_adopts_it() {
+        let bytes = bytes::Bytes::from_static(b"encoded audio");
+        let stream = sound::stream::Stream::pulling(
+            Whole(Some(bytes.clone())),
+            Some(bytes.len() as u64),
+            sound::stream::Plain,
+        );
+        stream.finished().await;
+        let one = TrackId::from("one");
+        let (ended, repeat) = (PlayRequest::fresh(), PlayRequest::fresh());
+        let (cue, _written) = Cue::new();
+        cue.arm();
+        let heard = Heard::default();
+        heard.set(Some(Mark {
+            load: LoadId(2),
+            id: one.clone(),
+            request: ended,
+            channels: 1,
+            rate: 1_000,
+            base: Duration::ZERO,
+            offset: 0,
+            audio: Some(EncodedAudio::stream(&stream)),
+            awaiting: true,
+        }));
+        assert!(heard.evidence(&cue, &one, ended).is_none());
+        assert!(heard.evidence(&cue, &one, repeat).is_none());
+
+        // adopting the play that ended leaves the follower borrowing
+        assert!(!heard.adopt(LoadId(1), repeat));
+        assert!(heard.evidence(&cue, &one, ended).is_none());
+
+        assert!(heard.adopt(LoadId(2), repeat));
+        assert!(heard.evidence(&cue, &one, ended).is_none());
+        assert!(heard.evidence(&cue, &one, repeat).is_some());
+
+        // the audio thread moving the mark is never waited on
+        let busy = heard.0.lock().unwrap();
+        assert!(heard.evidence(&cue, &one, repeat).is_none());
+        drop(busy);
+        assert!(heard.evidence(&cue, &one, repeat).is_some());
+    }
+
+    /// Only an adoption of the follower's own load ends its wait. One aimed at the track it
+    /// follows carries the request on to it, as playback always has, but keeps it waiting, and
+    /// a track opened by a load of its own never waits at all.
+    #[test]
+    fn only_the_followers_own_load_ends_its_wait_for_adoption() {
+        let fetch = Clips::default();
+        let (events, _event_rx) = unbounded_channel();
+        let heard = Heard::default();
+        let (ended, carried, adopted) = (
+            PlayRequest::fresh(),
+            PlayRequest::fresh(),
+            PlayRequest::fresh(),
+        );
+        let clip = || Clip {
+            load: 1,
+            spoiled: Arc::new(AtomicBool::new(false)),
+        };
+        let open = |active: &Active| {
+            Playing::open(
+                &fetch,
+                active,
+                clip(),
+                Opening::Provider(Duration::ZERO),
+                0,
+                false,
+                &events,
+            )
+            .unwrap()
+        };
+        assert!(!open(&active(1, "one", ended)).awaiting);
+
+        let follower = open(&active(2, "one", ended)).following();
+        assert!(follower.mark(44_100).awaiting);
+        let mut current = Some(follower);
+        let mut pending_start = None;
+        let mut joining = Some(test_join(
+            active(1, "one", ended),
+            Some((active(2, "one", ended), None)),
+            4096,
+            None,
+        ));
+        let mut queued = None;
+
+        assert!(adopt_request(
+            (LoadId(1), carried),
+            &mut current,
+            &mut pending_start,
+            &mut joining,
+            &mut queued,
+            &heard,
+        ));
+        let held = current.as_ref().unwrap();
+        assert_eq!(held.request, carried);
+        assert!(held.awaiting);
+
+        // the join is heard, and the follower's mark still waits
+        heard.set(current.as_ref().map(|held| held.mark(44_100)));
+        joining = None;
+        assert!(heard.get().unwrap().awaiting);
+
+        assert!(adopt_request(
+            (LoadId(2), adopted),
+            &mut current,
+            &mut pending_start,
+            &mut joining,
+            &mut queued,
+            &heard,
+        ));
+        let held = current.as_ref().unwrap();
+        assert_eq!(held.request, adopted);
+        assert!(!held.awaiting);
+        let mark = heard.get().unwrap();
+        assert_eq!(mark.request, adopted);
+        assert!(!mark.awaiting);
     }
 
     /// An output lost before a seek or a load is heard reloads where it asked to go, not where
@@ -3678,6 +3974,8 @@ mod tests {
             rate: 48_000,
             base,
             offset: 0,
+            audio: None,
+            awaiting: false,
         };
         let (cue, mut written) = Cue::new();
         let heard = Heard::default();
@@ -3784,6 +4082,7 @@ mod tests {
             next,
             at,
             failure,
+            awaiting: false,
         }
     }
 
@@ -3818,6 +4117,8 @@ mod tests {
             rate: 44_100,
             base: Duration::ZERO,
             offset: 0,
+            audio: None,
+            awaiting: false,
         }));
         let (joins, mut join_rx) = unbounded_channel();
         let (events, mut event_rx) = unbounded_channel();
@@ -4022,6 +4323,8 @@ mod tests {
             rate: 44_100,
             base: Duration::ZERO,
             offset: 0,
+            audio: None,
+            awaiting: false,
         }));
         cue.arm();
         let mut joining = Some(test_join(

@@ -639,6 +639,7 @@ mod tests {
             album: None,
             duration: Some(Duration::from_secs(seconds)),
             writers: Vec::new(),
+            candidate: None,
         }
     }
 

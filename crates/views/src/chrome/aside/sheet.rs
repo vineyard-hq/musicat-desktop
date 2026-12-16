@@ -45,6 +45,10 @@ use super::verse::{
 use super::words::{WordViews, Words};
 use super::{PanelFrame, PanelHeader};
 
+mod tuning;
+
+use tuning::Tuning;
+
 pub(super) const FADE: f32 = 96.;
 const REST: f32 = FADE * 0.75;
 pub(super) const BLUR: f32 = 0.13;
@@ -252,7 +256,8 @@ pub(crate) struct LyricsSheet {
     flew: bool,
     slid: Instant,
     drifts: HashMap<usize, SpringState>,
-    pinning: Option<usize>,
+    /// Clicked row and the timing adjustment that made its audio cue reachable.
+    pinning: Option<(usize, i32)>,
     held: Option<Warm>,
     rising: Option<Warm>,
     sank: Instant,
@@ -285,6 +290,8 @@ pub(crate) struct LyricsSheet {
     /// until one has. The sheet tells that view
     /// with [`PerchMoved`] when the button comes or goes.
     perch_drawn: Cell<Option<bool>>,
+    /// The card of timing and report controls under the title row's button.
+    tuning: Tuning,
 }
 
 /// Says that the follow button a view outside the sheet draws for it has come or gone.
@@ -409,6 +416,7 @@ impl LyricsSheet {
             verse_rows: VerseRows::default(),
             row_slots: Vec::new(),
             perch_drawn: Cell::new(None),
+            tuning: Tuning::default(),
         }
     }
 
@@ -730,6 +738,8 @@ impl LyricsSheet {
             ),
         };
         let lyrics = self.lyrics.read(cx);
+        let clock = lyrics.sheet_time(position);
+        let position = clock.unwrap_or_default();
         let state = lyrics.state().clone();
         let shown = lyrics.current().is_some();
         let mirrored = lyrics
@@ -818,9 +828,11 @@ impl LyricsSheet {
 
         // aim before reading
         if let Some(lines) = &lines {
-            let live = active_lyrics_row(lines, position);
+            let live = clock.and_then(|at| active_lyrics_row(lines, at));
             let focus = match self.pinning {
-                Some(row) if Some(row) != live => Some(row),
+                Some((row, ms)) if Some(row) != live && self.lyrics.read(cx).offset_ms() == ms => {
+                    Some(row)
+                }
                 _ => {
                     self.pinning = None;
                     live
@@ -896,8 +908,9 @@ impl LyricsSheet {
             (Some(lines), _) => {
                 let mut placed = Placed::new(phrase_gap, window);
                 let sheet = cx.entity().downgrade();
-                let active_line = sung_line(lines, position);
+                let active_line = clock.and_then(|at| sung_line(lines, at));
                 if singing
+                    && clock.is_some()
                     && karaoke_effects
                     && lines.iter().enumerate().any(|(index, line)| {
                         line.worded()
@@ -921,7 +934,7 @@ impl LyricsSheet {
                 if self.departing_line.is_some() && self.departed.elapsed() >= Motion::Base.span() {
                     self.departing_line = None;
                 }
-                let instrumental_line = active_instrumental(lines, position);
+                let instrumental_line = clock.and_then(|at| active_instrumental(lines, at));
                 let hazing = effects() && self.settings.read(cx).blur_lyrics() && self.pinned;
                 let blur = verse * BLUR;
                 let sharpen = ease_in_out(elapsed(self.since, ui::dim_span(), window));
@@ -971,7 +984,7 @@ impl LyricsSheet {
                             row: notes_row,
                             at: instrumental_start,
                             progress: progress_between(instrumental_start, line.start, position),
-                            past: position >= line.start,
+                            past: clock.is_some_and(|at| at >= line.start),
                             touch: notes_touch,
                             breaking,
                             softness,
@@ -987,7 +1000,8 @@ impl LyricsSheet {
                     let translation = presentation + drift.unwrap_or_default();
                     let active = Some(index) == active_line;
                     let departing = Some(index) == self.departing_line;
-                    let karaoke = karaoke_effects
+                    let karaoke = clock.is_some()
+                        && karaoke_effects
                         && line.worded()
                         && primary_karaoke_visible(line, active, position);
                     let primary_karaoke = karaoke && line.words.is_some();
@@ -1019,7 +1033,7 @@ impl LyricsSheet {
                     }
                     let verse_touch = self.touch(Warm::Verse(index), sharpen, sink);
                     let line_has_ended = active_line.is_some_and(|active| index < active)
-                        || line_has_passed(line, position);
+                        || clock.is_some_and(|at| line_has_passed(line, at));
                     let worded = karaoke_effects && line.worded() && line.words.is_some();
                     let shade = |singing: bool| match (singing, line_has_ended) {
                         (true, _) if worded => quiet(&theme),
@@ -1064,7 +1078,8 @@ impl LyricsSheet {
                         true => 1.,
                         false => (1. - ease_out_cubic(rung_out)).max(leaving),
                     };
-                    let sung_through = own_sung_end(line).is_some_and(|end| position >= end);
+                    let sung_through =
+                        clock.is_some() && own_sung_end(line).is_some_and(|end| position >= end);
                     let rise = match animations && worded && (primary_karaoke || sung_through) {
                         true => letter_rise(verse, window.scale_factor()) * settle,
                         false => px(0.),
@@ -1100,10 +1115,11 @@ impl LyricsSheet {
                         ),
                         false => 0.,
                     };
-                    let row_blur = match background_line_singing(line, active, position) {
-                        true => BACKGROUND_SINGING_BLUR,
-                        false => blur,
-                    };
+                    let row_blur =
+                        match clock.is_some_and(|at| background_line_singing(line, active, at)) {
+                            true => BACKGROUND_SINGING_BLUR,
+                            false => blur,
+                        };
                     let traded = index
                         .checked_sub(1)
                         .is_some_and(|previous| lines[previous].voice != line.voice);
@@ -1665,8 +1681,19 @@ impl LyricsSheet {
 
     /// Seeks to a verse and holds the panel on `row`, since until the clock reports the new
     /// position the old verse is still the one sung and the panel would fly off to it.
-    fn seek_verse(&mut self, row: usize, position: Duration, cx: &mut Context<Self>) {
-        self.pinning = Some(row);
+    fn seek_verse(&mut self, row: usize, cue: Duration, cx: &mut Context<Self>) {
+        let lyrics = self.lyrics.read(cx);
+        let position = lyrics.audio_time(cue);
+        let (_, duration) = self.playback.read(cx).shown_time(cx);
+        let position = if duration.is_zero() {
+            position
+        } else {
+            position.min(duration)
+        };
+        // A clamped seek can land on a later verse or never reach this one. Let
+        // the clock pick the row instead of waiting indefinitely for the click.
+        self.pinning =
+            (lyrics.sheet_time(position) == Some(cue)).then(|| (row, lyrics.offset_ms()));
         self.anchor_verse();
         self.playback
             .update(cx, |playback, cx| playback.seek(position, cx));
@@ -1776,14 +1803,25 @@ impl Render for LyricsSheet {
             self.perch_drawn.set(None);
             cx.emit(PerchMoved);
         }
+        let tune = self.tuning_button(cx);
+        let card = self.tuning_card(window, cx);
+        let titled = self.panel.titled;
+        // The fullscreen sheet has no title row, so its button floats where the row would end
+        // and the verses keep their place.
+        let (titled_tune, floating_tune) = match titled {
+            true => (tune, None),
+            false => (None, tune),
+        };
         div()
             .flex()
             .flex_col()
             .size_full()
             .min_h_0()
             .min_w_0()
-            .when(self.panel.titled, |this| {
-                this.child(PanelHeader::new("lyrics-title"))
+            .when(titled, |this| {
+                this.child(
+                    PanelHeader::new("lyrics-title").when_some(titled_tune, PanelHeader::controls),
+                )
             })
             .child(
                 div()
@@ -1794,7 +1832,17 @@ impl Render for LyricsSheet {
                     .min_h_0()
                     .child(verses)
                     .child(self.witness())
-                    .when(self.panel.titled, |this| this.children(self.follow(cx))),
+                    .when(titled, |this| this.children(self.follow(cx)))
+                    .when_some(floating_tune, |this, tune| {
+                        this.child(
+                            div().absolute().top_0().right_0().child(
+                                PanelHeader::new("lyrics-title")
+                                    .titled(false)
+                                    .controls(tune),
+                            ),
+                        )
+                    })
+                    .children(card),
             )
             .child(self.panel.remeasure.finish())
     }

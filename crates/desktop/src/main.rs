@@ -155,7 +155,7 @@ fn main() -> ExitCode {
         let catalog = youtube.clone();
         let playback = youtube.clone();
         let soundcloud_search = Arc::new(AtomicBool::new(true));
-        let lyrics_api = browser.api.clone();
+        let online_lyrics = browser.api == identity::API;
         let musicat: Arc<dyn music::MusicProvider> = Arc::new(
             musicat::BrowserProvider::new(
                 browser,
@@ -184,11 +184,15 @@ fn main() -> ExitCode {
             database.clone(),
             storage::Cache::standard(),
         ));
-        let lyrics: Vec<Arc<dyn LyricsProvider>> = vec![
+        let mut lyrics: Vec<Arc<dyn LyricsProvider>> = vec![
             Arc::new(local::LocalLyrics),
             Arc::new(musicat::MusicatLyrics::new()),
-            Arc::new(musicat::OnlineLyrics::new(&lyrics_api)),
         ];
+        // A sign-in override neither receives lyrics traffic nor contacts production
+        // on a developer's behalf. Tests inject their loopback service directly.
+        if online_lyrics {
+            lyrics.push(Arc::new(musicat::OnlineLyrics::new(identity::API)));
+        }
         state::init(
             cx,
             io,
