@@ -63,8 +63,8 @@ env_logger = "0.11"
 fastrand = "2.5"
 futures = "0.3"
 fluent-bundle = "0.16"
-gpui = { git = "https://github.com/vineyard-hq/gpui", rev = "6d6045fb36462dcf101db3117ff479cc5491fd6b" }
-gpui_platform = { git = "https://github.com/vineyard-hq/gpui", rev = "6d6045fb36462dcf101db3117ff479cc5491fd6b", features = [
+gpui = { git = "https://github.com/vineyard-hq/gpui", rev = "7086d372183a6967611f44e1ff818f7b90c8f814" }
+gpui_platform = { git = "https://github.com/vineyard-hq/gpui", rev = "7086d372183a6967611f44e1ff818f7b90c8f814", features = [
     "font-kit",
     "wayland",
     "x11",
