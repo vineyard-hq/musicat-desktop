@@ -99,6 +99,13 @@ impl RailScroll {
         self.glide.aim(&self.scroll, point(next, at.y), window);
     }
 
+    /// Glides the rail until it has scrolled `depth` from its leading end, for a key that
+    /// brings an item into view.
+    pub fn glide_to(&self, depth: Pixels, window: &mut Window) {
+        let at = self.glide.goal(&self.scroll);
+        self.glide.aim(&self.scroll, point(-depth, at.y), window);
+    }
+
     /// Configures `base` as a sideways scroller tracked by this rail, with side fades of `fade`
     /// and smooth wheel gliding that yields to touchpads and holds page-turn swipes.
     pub fn surface(&self, base: Div, id: impl Into<ElementId>, fade: Pixels) -> Stateful<Div> {

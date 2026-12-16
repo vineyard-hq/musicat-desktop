@@ -88,7 +88,7 @@ pub use button::{
     Button, Expands, KeyboardStop, LINK_CONTEXT, PRESSABLE_CONTEXT, SMALL_INSET, Stop,
 };
 pub use card::CARD_GROUP;
-pub use card::Card;
+pub use card::{Card, press_marked};
 pub use checkbox::Checkbox;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use controls::WindowFrame;
@@ -169,7 +169,7 @@ pub use table::{
     TableDelegate, TableEvent, TableSource, TableState, Toggle, Viewport, Width, clear_listing,
     rank, show_listing, shown_listing, table,
 };
-pub use tabs::{TabBar, Tabs};
+pub use tabs::{TAB_STRIP_CONTEXT, TabBar, Tabs};
 pub use theme::{
     ActiveTheme, BACKDROP_TRANSPARENCY, COMPOSITOR_OPACITY, CoverFill, Look, MAX_FONT,
     MAX_LYRICS_SCALE, MAX_TRANSPARENCY, MIN_FONT, MIN_LYRICS_SCALE, Theme, ThemeKind,

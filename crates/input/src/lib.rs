@@ -8,7 +8,8 @@ use ui::{
     PageUp, Paste, PreviousField, PreviousRegion, REGION_CONTEXT, RedoEdit, Remove, Right,
     SLIDER_CONTEXT, SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast,
     SelectLeft, SelectNext, SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight,
-    ShowCharacterPalette, Space, Submit, TABLE_CONTEXT, UndoEdit, WordLeft, WordRight,
+    ShowCharacterPalette, Space, Submit, TAB_STRIP_CONTEXT, TABLE_CONTEXT, UndoEdit, WordLeft,
+    WordRight,
 };
 
 mod shortcuts;
@@ -336,6 +337,7 @@ fn regions() -> Vec<KeyBinding> {
     let region = Some(REGION_CONTEXT);
     let slider = Some(SLIDER_CONTEXT);
     let nav = Some(NAV_LIST_CONTEXT);
+    let strip = Some(TAB_STRIP_CONTEXT);
 
     vec![
         KeyBinding::new("tab", NextField, region),
@@ -353,6 +355,11 @@ fn regions() -> Vec<KeyBinding> {
         KeyBinding::new("up", SelectPrevious, nav),
         KeyBinding::new("home", SelectFirst, nav),
         KeyBinding::new("end", SelectLast, nav),
+        // a tab strip is one stop, its tabs walked sideways
+        KeyBinding::new("left", SelectLeft, strip),
+        KeyBinding::new("right", SelectRight, strip),
+        KeyBinding::new("home", SelectFirst, strip),
+        KeyBinding::new("end", SelectLast, strip),
     ]
 }
 

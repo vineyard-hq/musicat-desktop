@@ -1205,6 +1205,9 @@ pub struct TableState<S: TableSource> {
     /// What a screen reader calls the table, given by the page that places it.
     name: Option<SharedString>,
     focus: FocusHandle,
+    /// Whether the table held the focus when it was last drawn, to tell when the keyboard comes
+    /// onto it.
+    held: bool,
     scroll: Option<ScrollHandle>,
     /// The scrolling region the table sits in, which a page key glides instead of cutting to.
     bar: Option<Entity<Scrollbar>>,
@@ -1372,7 +1375,9 @@ impl<S: TableSource> TableState<S> {
             corners: Corners::default(),
             stuck: Corners::default(),
             name: None,
-            focus: cx.focus_handle(),
+            // a stop for Tab on every page, entered on its picked row or the first in view
+            focus: cx.focus_handle().tab_stop(true),
+            held: false,
             scroll: None,
             bar: None,
             context_menu: None,
@@ -1778,6 +1783,24 @@ impl<S: TableSource> TableState<S> {
                     .then_some(display),
                 Slot::Heading(_) => None,
             })
+    }
+
+    /// Picks a row for the keyboard as Tab comes onto a table with none picked: the one playing
+    /// in view, or else the first row in view, so the arrows and Enter start from what the
+    /// reader can see. A table the pointer focused picks nothing.
+    fn enter(&mut self, window: &Window, cx: &App) {
+        let focused = self.focus.is_focused(window);
+        let came = focused && !self.held;
+        self.held = focused;
+        if !came || !window.last_input_was_keyboard() || self.delegate.selected.is_some() {
+            return;
+        }
+        if let Some(display) = self
+            .caret(Pixels::ZERO, window, cx)
+            .or_else(|| self.edge(1, Pixels::ZERO, window, cx))
+        {
+            self.delegate.pick(self.delegate.row(display), false, false);
+        }
     }
 
     /// How many rows a page key walks: the rows seen through the viewport, less one kept as the
@@ -3097,6 +3120,7 @@ impl<S: TableSource> Render for TableState<S> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.delegate.measure(window, cx);
         self.reveal_after_clear(window, cx);
+        self.enter(window, cx);
 
         let metrics = cx.theme().metrics;
         let row = snapped(self.delegate.row_height(metrics), window);

@@ -1118,6 +1118,47 @@ mod tests {
         assert_eq!(first(&keymap, "end", &row), name(&ui::SelectLast));
         assert_eq!(first(&keymap, "space", &row), None);
         assert_eq!(first(&keymap, "enter", &row), None);
+        // a tab of a tab strip walks the strip sideways and is chosen by Enter and Space, while
+        // Up and Down keep what they do on the page
+        let tab = [
+            WORKSPACE_CONTEXT,
+            region,
+            ui::TAB_STRIP_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(first(&keymap, "left", &tab), name(&ui::SelectLeft));
+        assert_eq!(first(&keymap, "right", &tab), name(&ui::SelectRight));
+        assert_eq!(first(&keymap, "home", &tab), name(&ui::SelectFirst));
+        assert_eq!(first(&keymap, "end", &tab), name(&ui::SelectLast));
+        assert_eq!(first(&keymap, "space", &tab), None);
+        assert_eq!(first(&keymap, "enter", &tab), None);
+        assert!(follows(&keymap, "up", &tab, &VolumeUp));
+        // in the search page the strip's tabs take the arrows before the results do
+        let filter = [
+            WORKSPACE_CONTEXT,
+            region,
+            SEARCH_CONTEXT,
+            ui::TAB_STRIP_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(first(&keymap, "left", &filter), name(&ui::SelectLeft));
+        assert_eq!(first(&keymap, "enter", &filter), None);
+        // a rail or deck of cards takes the arrows, Home, End, Enter and Space, as the
+        // library's grid does, and so does the song table Tab now stops on
+        let rail = [WORKSPACE_CONTEXT, region, crate::GRID_CONTEXT];
+        assert_eq!(first(&keymap, "left", &rail), name(&ui::SelectLeft));
+        assert_eq!(first(&keymap, "right", &rail), name(&ui::SelectRight));
+        assert_eq!(first(&keymap, "home", &rail), name(&ui::SelectFirst));
+        assert_eq!(first(&keymap, "enter", &rail), name(&ui::Activate));
+        assert_eq!(first(&keymap, "space", &rail), name(&ui::Space));
+        let table = [WORKSPACE_CONTEXT, region, TABLE_CONTEXT];
+        assert_eq!(first(&keymap, "down", &table), name(&ui::SelectNext));
+        assert_eq!(first(&keymap, "enter", &table), name(&ui::Activate));
+        assert_eq!(first(&keymap, "tab", &table), name(&ui::NextField));
+        // away from all of them the arrows and Space keep playback's meaning
+        let page = [WORKSPACE_CONTEXT, region];
+        assert_eq!(first(&keymap, "left", &page), name(&SeekBack));
+        assert_eq!(first(&keymap, "space", &page), name(&TogglePlayback));
         // a region leaves Escape as it was, and on a toast's button Escape hands the focus back
         assert_eq!(
             first(&keymap, "escape", &[WORKSPACE_CONTEXT, region]),
