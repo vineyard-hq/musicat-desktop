@@ -3770,7 +3770,9 @@ mod tests {
             [("one".to_owned(), false), ("two".to_owned(), true)]
         );
         // accepted while another runs, it waits for that one, saved or not
-        let running = [job(1, "running")];
+        let mut running = job(1, "running");
+        running.id = "running".to_owned();
+        let running = [running];
         assert_eq!(
             behind(&running, &fresh),
             [("running".to_owned(), false), ("fresh".to_owned(), true)]
