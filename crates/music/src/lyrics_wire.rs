@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Lyrics, LyricsHit, LyricsQuery, TrackKey};
 
+mod revision;
+
+pub use revision::{HANDLE, Revision, valid_handle};
+
 /// Cache identity of the lookup itself. Each sheet keeps its original source for credits.
 pub const ONLINE: &str = "Musicat Online";
 /// The public relay caps the entire response, including newlines and the closing event.
@@ -68,6 +72,17 @@ impl From<&LyricsQuery> for Request {
 }
 
 impl Request {
+    /// The SHA-256 digest that binds a revision to this exact bounded recording request. It is
+    /// opaque: no field can be read back from it.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let bytes = serde_json::to_vec(&("lyrics-request-v1", self))
+            .expect("lyrics requests contain only JSON metadata");
+        ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 digests are 32 bytes")
+    }
+
     /// Validate again inside the worker, even when called without the public API.
     pub fn into_query(self) -> Result<LyricsQuery> {
         ensure!(
@@ -269,6 +284,60 @@ mod tests {
         ));
         assert!(serde_json::from_str::<Event>(r#"{"type":"done","stale":"yes"}"#).is_err());
         assert!(Event::Done { stale: true }.into_reply().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_fingerprint_covers_every_bounded_field() {
+        let base = LyricsQuery {
+            title: "Synthetic".to_owned(),
+            artist: "Singer".to_owned(),
+            duration: Duration::from_secs(180),
+            ..LyricsQuery::default()
+        };
+        let print = |query: &LyricsQuery| Request::from(query).fingerprint();
+        let id = |id: &str| {
+            Some(TrackKey {
+                provider: "youtube",
+                kind: "youtube",
+                id: id.to_owned(),
+            })
+        };
+        let variants = [
+            LyricsQuery {
+                artist: "Other".to_owned(),
+                ..base.clone()
+            },
+            LyricsQuery {
+                album: Some(String::new()),
+                ..base.clone()
+            },
+            LyricsQuery {
+                duration: Duration::from_millis(180_001),
+                ..base.clone()
+            },
+            LyricsQuery {
+                track: id("abc"),
+                ..base.clone()
+            },
+        ];
+        for variant in &variants {
+            assert_ne!(print(variant), print(&base));
+        }
+        // a local file id never reaches the request, so it cannot change the digest
+        let local = LyricsQuery {
+            track: Some(TrackKey {
+                provider: "local",
+                kind: "local",
+                id: "file-path".to_owned(),
+            }),
+            ..base.clone()
+        };
+        assert_eq!(print(&local), print(&base));
+        let long = |extra: &str| LyricsQuery {
+            title: "a".repeat(512) + extra,
+            ..base.clone()
+        };
+        assert_eq!(print(&long("b")), print(&long("c")));
     }
 
     #[test]

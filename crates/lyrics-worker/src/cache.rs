@@ -7,16 +7,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::body::Bytes;
 use futures::{Stream, StreamExt as _};
 use music::LyricsQuery;
-use music::lyrics_wire::Request;
+use music::lyrics_wire::{Request, Revision};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use crate::flights::{Flights, Output};
+use crate::handles::{Handles, Target};
 use crate::lookup::Sources;
 use crate::server;
 use crate::snapshot::{SHORTEST, Snapshot};
-use crate::store::{Key, Store};
+use crate::store::{Entry, Key, Store};
 
 /// A busy cache must leave the player's cold lookup budget to the sources.
 const READ_LIMIT: Duration = Duration::from_millis(50);
@@ -37,6 +38,7 @@ pub struct Cache {
     refreshes: Arc<Semaphore>,
     publications: Arc<Semaphore>,
     attempts: Arc<Mutex<VecDeque<(Key, Instant)>>>,
+    handles: Arc<Handles>,
 }
 
 impl Cache {
@@ -48,7 +50,37 @@ impl Cache {
             refreshes: Arc::new(Semaphore::new(REFRESHES)),
             publications: Arc::new(Semaphore::new(PUBLICATIONS)),
             attempts: Arc::default(),
+            handles: Arc::default(),
         }
+    }
+
+    /// The opaque handle a guest may later send to `GET /lyrics` for this exact lookup, or
+    /// `None` when answers are not kept, since there is then nothing a handle could name.
+    pub fn handle(&self, query: &LyricsQuery) -> Option<String> {
+        self.store.as_ref()?;
+        self.handles.issue(Target {
+            key: key(query, &self.sources.names()),
+            recording: Request::from(query).fingerprint(),
+        })
+    }
+
+    /// The current kept answer `handle` names, as a revision, if it is complete and still
+    /// fresh. Never asks a source. An unknown, forgotten or malformed handle, a missing, stale,
+    /// damaged or unreadable entry and a worker without a cache all give `None` alike.
+    pub async fn revision(&self, handle: &str) -> Option<Revision> {
+        let store = self.store.as_ref()?;
+        let target = self.handles.resolve(handle)?;
+        let entry = tokio::time::timeout(READ_LIMIT, store.get(target.key))
+            .await
+            .ok()?
+            .ok()??;
+        if !fresh(&entry) {
+            return None;
+        }
+        let handle = handle.to_owned();
+        tokio::task::spawn_blocking(move || Revision::new(target.recording, &handle, &entry.body))
+            .await
+            .ok()?
     }
 
     pub fn stream(&self, query: LyricsQuery) -> impl Stream<Item = Bytes> + Send + 'static + use<> {
@@ -92,10 +124,7 @@ impl Cache {
         };
         let mut refresh = None;
         if let Some(entry) = &held {
-            let fresh = now().checked_sub(entry.checked as u64).is_some_and(|age| {
-                age < entry.fresh_for.map(u64::from).unwrap_or(SHORTEST.as_secs())
-            });
-            if fresh {
+            if fresh(entry) {
                 out.finish(entry.body.clone());
                 return;
             }
@@ -173,6 +202,13 @@ fn key(query: &LyricsQuery, sources: &[&str]) -> Key {
     Sha256::digest(bytes).into()
 }
 
+/// Whether `entry` may still be served as it is, without a stale close or a new lookup.
+fn fresh(entry: &Entry) -> bool {
+    now()
+        .checked_sub(entry.checked as u64)
+        .is_some_and(|age| age < entry.fresh_for.map(u64::from).unwrap_or(SHORTEST.as_secs()))
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -181,7 +217,7 @@ fn now() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::server::RESPONSE_LIMIT;
@@ -195,7 +231,7 @@ mod tests {
     use crate::lookup::{Schedule, Source};
     use crate::snapshot::{done, replay, stale};
 
-    fn query() -> LyricsQuery {
+    pub(crate) fn query() -> LyricsQuery {
         LyricsQuery {
             title: "Example (Live in London)".into(),
             artist: "Band".into(),
@@ -272,7 +308,7 @@ mod tests {
         }
     }
 
-    fn worker(store: &Store, fail: bool) -> (Cache, Arc<Notify>, Arc<AtomicUsize>) {
+    pub(crate) fn worker(store: &Store, fail: bool) -> (Cache, Arc<Notify>, Arc<AtomicUsize>) {
         let gate = Arc::new(Notify::new());
         let calls = Arc::new(AtomicUsize::new(0));
         let sources = SOURCES
@@ -302,7 +338,7 @@ mod tests {
     }
 
     /// The complete stored body of every core source answering, the first with `text`.
-    fn sheet(text: &str) -> Bytes {
+    pub(crate) fn sheet(text: &str) -> Bytes {
         let lines: Vec<_> = SOURCES
             .iter()
             .map(|&name| {
@@ -323,7 +359,7 @@ mod tests {
     }
 
     /// Await publication without keeping a subscriber alive.
-    async fn settled(cache: &Cache) {
+    pub(crate) async fn settled(cache: &Cache) {
         timeout(Duration::from_secs(5), async {
             while !cache.flights.is_empty() {
                 tokio::task::yield_now().await;
@@ -527,5 +563,152 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
         let still = stale.get(id).await.unwrap().unwrap();
         assert_eq!((still.body, still.checked), (held.body, 1));
+    }
+
+    /// `cache` as a worker started without `MUSICAT_LYRICS_CACHE` would hold it.
+    pub(crate) fn without_store(cache: Cache) -> Cache {
+        Cache {
+            store: None,
+            ..cache
+        }
+    }
+
+    /// The cache key of the test query against the test sources.
+    pub(crate) fn kept_key() -> Key {
+        key(&query(), SOURCES)
+    }
+
+    /// The revision a client would derive from `body` for the test query under `handle`.
+    pub(crate) fn derived(handle: &str, body: &Bytes) -> Revision {
+        Revision::new(Request::from(&query()).fingerprint(), handle, body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_handle_serves_the_kept_answer_without_asking_any_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+        let (cache, gate, calls) = worker(&store, false);
+        let handle = cache.handle(&query()).unwrap();
+        assert_eq!(cache.handle(&query()).unwrap(), handle);
+        // Nothing is kept yet, so the handle names nothing.
+        assert!(cache.revision(&handle).await.is_none());
+        gate.notify_one();
+        cache.stream(query()).collect::<Vec<_>>().await;
+        settled(&cache).await;
+        assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
+
+        let held = store.get(key(&query(), SOURCES)).await.unwrap().unwrap();
+        let revision = cache.revision(&handle).await.unwrap();
+        assert_eq!(revision, derived(&handle, &held.body));
+        assert!(revision.matches(&Request::from(&query())));
+        assert!(revision.valid());
+        assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
+
+        let mut other = query();
+        other.title = "Example (Live in Paris)".into();
+        let elsewhere = cache.handle(&other).unwrap();
+        assert_ne!(elsewhere, handle);
+        assert!(cache.revision(&elsewhere).await.is_none());
+        assert!(cache.revision(&"A".repeat(32)).await.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), SOURCES.len());
+    }
+
+    #[tokio::test]
+    async fn a_stale_or_damaged_answer_is_never_served_by_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+        let id = key(&query(), SOURCES);
+        store
+            .put(id, None, sheet("earlier"), 1, Some(60))
+            .await
+            .unwrap();
+        let (cache, _, calls) = worker(&store, false);
+        let handle = cache.handle(&query()).unwrap();
+        assert!(cache.revision(&handle).await.is_none());
+
+        // A fresh row that is not a complete lookup is not a revision either.
+        let seen = store.get(id).await.unwrap().unwrap();
+        let partial = Bytes::from(sheet("partial")[..20].to_vec());
+        assert!(
+            store
+                .put(
+                    id,
+                    Some((seen.revision, seen.checked)),
+                    partial,
+                    now(),
+                    Some(60)
+                )
+                .await
+                .unwrap()
+        );
+        assert!(cache.revision(&handle).await.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_complete_miss_is_a_revision_until_it_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+        let id = key(&query(), SOURCES);
+        let empty: Vec<_> = SOURCES
+            .iter()
+            .map(|name| server::line(&Event::reply(name, vec![]), RESPONSE_LIMIT).unwrap())
+            .collect();
+        let miss = Snapshot::build(&query(), &empty).unwrap().body;
+        store
+            .put(id, None, miss.clone(), now(), None)
+            .await
+            .unwrap();
+        let (cache, _, _) = worker(&store, false);
+        let handle = cache.handle(&query()).unwrap();
+        assert_eq!(
+            cache.revision(&handle).await.unwrap(),
+            derived(&handle, &miss)
+        );
+
+        let expired = Store::open(&dir.path().join("expired.sqlite")).unwrap();
+        let checked = now() - SHORTEST.as_secs();
+        expired.put(id, None, miss, checked, None).await.unwrap();
+        let (cache, _, _) = worker(&expired, false);
+        let handle = cache.handle(&query()).unwrap();
+        assert!(cache.revision(&handle).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_restart_forgets_every_handle_but_keeps_the_answer_and_its_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite");
+        let store = Store::open(&path).unwrap();
+        let body = sheet("kept");
+        store
+            .put(key(&query(), SOURCES), None, body.clone(), now(), Some(60))
+            .await
+            .unwrap();
+        let (cache, _, _) = worker(&store, false);
+        let old = cache.handle(&query()).unwrap();
+        let before = cache.revision(&old).await.unwrap();
+        drop((cache, store));
+
+        let (cache, _, calls) = worker(&Store::open(&path).unwrap(), false);
+        assert!(cache.revision(&old).await.is_none());
+        let new = cache.handle(&query()).unwrap();
+        assert_ne!(new, old);
+        let after = cache.revision(&new).await.unwrap();
+        assert_eq!(after.etag(), before.etag());
+        assert!(after.same_content(&before));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn without_a_cache_no_handle_is_issued_or_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("cache.sqlite")).unwrap();
+        let (kept, _, _) = worker(&store, false);
+        let handle = kept.handle(&query()).unwrap();
+        let (cache, _, calls) = worker(&store, false);
+        let cache = without_store(cache);
+        assert!(cache.handle(&query()).is_none());
+        assert!(cache.revision(&handle).await.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

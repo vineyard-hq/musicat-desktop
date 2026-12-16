@@ -5,13 +5,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{App, Context, Entity, Task};
-use logic::lyrics::{Gathered, PATIENCE, allowed, gather, ordered_with_romanizer, sole};
+use logic::lyrics::{
+    Gathered, PATIENCE, allowed, gather_with_revision, ordered_with_romanizer, sole,
+};
 use lyrics::romanize::{Romanizer, Scripts};
 use lyrics::{LOCAL, Selection};
-use music::lyrics_wire::{ONLINE, Request, SOURCES};
+use music::lyrics_wire::{ONLINE, Request, Revision, SOURCES};
 use music::{LyricsHit, LyricsProvider, LyricsQuery, Track, TrackId, TrackKey, WritingSystem};
 
-use crate::sheets::{self, Sheets, Unsaved};
+use crate::sheets::{self, Online, Sheets, Unsaved};
 use crate::{AppSettings, Io, Playback, Queue, QueuePosition, Session, SessionEvent, join};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,6 +327,7 @@ impl Lyrics {
             None => self.stored(id, track, cx),
         };
         let io = self.io.clone();
+        let key = self.key(id, track, cx);
 
         let id = id.clone();
         let background = cx.background_executor().clone();
@@ -332,49 +335,120 @@ impl Lyrics {
             let cached = cached.await.unwrap_or_default();
             // Permission can change during the disk read. Choose and start the search
             // on the foreground executor, in the same turn as the settings check.
-            let (enabled, asked) = this
-                .update(cx, |this, cx| this.sources(&id, cx))
+            let ((enabled, asked), available) = this
+                .update(cx, |this, cx| {
+                    (this.sources(&id, cx), this.can_recover(&id, &cached))
+                })
                 .map_err(|_| LyricsState::Idle)?;
-            let providers = cached.pending(asked, &query, &enabled, false, sheets::now());
+            // An explicit request may recover a sheet that a stale replay left without one, once
+            // the replay's cooldown has passed. A lookup ahead never does.
+            let recovering = available && cached.recovers(&query, &enabled);
+            let providers = cached.pending(asked, &query, &enabled, recovering, sheets::now());
+            let prior = cached.prior(&query, &providers);
             let lookup = (!providers.is_empty()).then(|| {
                 let (sender, incoming) = tokio::sync::mpsc::unbounded_channel();
                 let search = query.clone();
-                let worker = io.spawn(async move { gather(providers, search, sender).await });
+                let worker = io.spawn(async move {
+                    gather_with_revision(providers, search, sender, prior).await
+                });
                 (worker, incoming)
             });
-            background
+            let asked_about = query.clone();
+            let (result, cached, recovered) = background
                 .spawn(async move {
                     let mut hits = cached.held(&enabled);
-                    let all_failed = match lookup {
-                        None => false,
-                        Some((worker, mut incoming)) => {
-                            while let Some((_, found)) = incoming.recv().await {
-                                merge(&query, &mut hits, found);
-                            }
-                            let gathered = join(worker)
-                                .await
-                                .map_err(|error| LyricsState::Failed(error.to_string()))?;
-                            // a source still looking has not failed, it has nothing yet
-                            gathered.answered.is_empty() && gathered.pending.is_empty()
+                    let mut gathered = None;
+                    if let Some((worker, mut incoming)) = lookup {
+                        while let Some((_, found)) = incoming.recv().await {
+                            merge(&query, &mut hits, found);
                         }
-                    };
+                        match join(worker).await {
+                            Ok(answer) => gathered = Some(answer),
+                            Err(error) => {
+                                return (Err(LyricsState::Failed(error.to_string())), cached, None);
+                            }
+                        }
+                    }
+                    // a source still looking has not failed, it has nothing yet
+                    let all_failed = gathered.as_ref().is_some_and(|gathered| {
+                        gathered.answered.is_empty() && gathered.pending.is_empty()
+                    });
                     if all_failed {
                         hits = cached.held(&enabled);
                     }
+                    // Only a recovery is kept, so a second request inside the new cooldown asks
+                    // nobody, and a recovered sheet stays for the next play.
+                    let recovered = gathered.filter(|_| recovering).map(|gathered| {
+                        let adoption = gathered.revision.clone().map(|revision| {
+                            weigh(&query, cached.revision.as_ref(), &cached.hits, revision)
+                        });
+                        Recovered {
+                            hits: hits.clone(),
+                            gathered,
+                            adoption,
+                        }
+                    });
 
                     let instrumental = lyrics::instrumental(&query, &hits);
                     let mut romanizer = Romanizer::new(scripts);
                     let ranked = rank(&query, hits, &mut romanizer);
                     let state = state_for(&ranked, instrumental);
-                    if all_failed && state == LyricsState::Missing {
-                        return Err(LyricsState::Failed(
+                    let result = match all_failed && state == LyricsState::Missing {
+                        true => Err(LyricsState::Failed(
                             "all lyrics providers failed".to_owned(),
-                        ));
-                    }
-                    ranked.into_iter().next().map(|hit| hit.lyrics).ok_or(state)
+                        )),
+                        false => ranked.into_iter().next().map(|hit| hit.lyrics).ok_or(state),
+                    };
+                    (result, cached, recovered)
                 })
-                .await
+                .await;
+            if let Some(recovered) = recovered {
+                this.update(cx, |this, cx| {
+                    this.recover(id, key, &asked_about, cached, recovered, cx)
+                })
+                .ok();
+            }
+            result
         })
+    }
+
+    /// Playback owns its lookup and any answer it published after Copy started.
+    fn can_recover(&self, id: &TrackId, cached: &Found) -> bool {
+        let held = self.recent.iter().find(|(held, _)| held == id);
+        let busy = self.following.as_ref() == Some(id) && self.task.is_some();
+        !busy && !self.looking_ahead(id) && cached.stamp == held.map_or(0, |(_, found)| found.stamp)
+    }
+
+    /// Keep a recovered sheet for the next play only if the answer is still current.
+    fn recover(
+        &mut self,
+        id: TrackId,
+        key: String,
+        query: &LyricsQuery,
+        cached: Found,
+        recovered: Recovered,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.read(cx).lyrics_enabled()
+            || self.offline_now(cx)
+            || !self.online(&id, cx)
+            || !self.can_recover(&id, &cached)
+        {
+            return;
+        }
+        let mut saved = cached;
+        let current = self.following.as_ref() == Some(&id);
+        let collected = saved.collect(query, &recovered.hits, recovered.gathered, current);
+        let adopted = recovered
+            .adoption
+            .is_some_and(|adoption| saved.adopt(adoption, sheets::now()));
+        if collected || adopted {
+            self.keep(key, &saved, cx);
+        }
+        self.hold(id.clone(), saved);
+        if !self.reads_file(&id) {
+            self.prepare(&id, query, cx);
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -911,6 +985,8 @@ impl Lyrics {
                 answered: stored.answered,
                 checked: stored.checked,
                 stale: stored.stale,
+                revision: stored.revision,
+                changed: stored.changed,
                 prefetched: None,
                 stamp: 0,
                 shown: None,
@@ -1194,7 +1270,7 @@ impl Lyrics {
             // Holding the answer and choosing the providers happen in one update, so playback
             // adopting this lookup either comes before the choice and makes it a play's
             // recheck, or comes after it and is caught when the lookup completes.
-            let Ok((mut plan, providers, cached)) = this.update(cx, |this, cx| {
+            let Ok((mut plan, providers, mut cached)) = this.update(cx, |this, cx| {
                 let mut cached = cached;
                 if let Some(found) = cached.as_mut() {
                     // the copy shown below has to carry the stamp, so its ranking is kept with it
@@ -1261,7 +1337,10 @@ impl Lyrics {
                     sender.send((None, held)).ok();
                 }
                 let search = query.clone();
-                let worker = io.spawn(async move { gather(providers, search, sender).await });
+                let prior = cached.prior(&query, &providers);
+                let worker = io.spawn(async move {
+                    gather_with_revision(providers, search, sender, prior).await
+                });
 
                 while let Some((from, found)) = incoming.recv().await {
                     // Ranking and romanizing what survives can take milliseconds, so it never
@@ -1314,6 +1393,21 @@ impl Lyrics {
                     }
                     (None, answered) => answered,
                 };
+                // Compare with the sheets held before streaming. The merged ranking may already
+                // favor a new source that lost credits or a vocal part.
+                let mut adoption = None;
+                if let Ok(gathered) = &answered
+                    && let Some(revision) = gathered.revision.clone()
+                {
+                    let order = query.clone();
+                    (cached, adoption) = background
+                        .spawn(async move {
+                            let decision =
+                                weigh(&order, cached.revision.as_ref(), &cached.hits, revision);
+                            (cached, Some(decision))
+                        })
+                        .await;
+                }
 
                 // The adoption check and the end of the lookup share one update, so playback
                 // cannot adopt it in between and miss its recheck.
@@ -1355,17 +1449,16 @@ impl Lyrics {
                             let looking = !gathered.pending.is_empty();
                             let empty = done.ranked.is_empty() && !done.instrumental;
                             let mut saved = cached.clone();
-                            if this.online(&id, cx)
-                                && saved.collect(&query, &hits, gathered, current)
-                            {
-                                this.unsaved.push(Sheets::unsaved(
-                                    key.clone(),
-                                    &saved.hits,
-                                    &saved.answered,
-                                    saved.checked,
-                                    saved.stale.clone(),
-                                ));
-                                this.schedule_save(cx);
+                            let online = this.online(&id, cx);
+                            let collected =
+                                online && saved.collect(&query, &hits, gathered, current);
+                            // A new revision only changes what the next play holds. This play
+                            // keeps the sheet it locked, ranked from what streamed in.
+                            let adopted = online
+                                && adoption
+                                    .is_some_and(|adoption| saved.adopt(adoption, sheets::now()));
+                            if collected || adopted {
+                                this.keep(key.clone(), &saved, cx);
                             }
                             // Remember even a private file's cache miss to avoid a tag read per tick.
                             this.hold(id.clone(), saved);
@@ -1428,6 +1521,22 @@ impl Lyrics {
         )
     }
 
+    /// Queues `found` to be written under `key` with its clocks and revision.
+    fn keep(&mut self, key: String, found: &Found, cx: &mut Context<Self>) {
+        self.unsaved.push(Sheets::unsaved(
+            key,
+            &found.hits,
+            &found.answered,
+            Online {
+                checked: found.checked,
+                stale: found.stale.clone(),
+                revision: found.revision.clone(),
+                changed: found.changed,
+            },
+        ));
+        self.schedule_save(cx);
+    }
+
     /// Writes the unsaved answers once lookups have gone quiet for `SAVE_DELAY`. A write that
     /// has begun always finishes, even when another answer reschedules the save.
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -1465,6 +1574,12 @@ struct Found {
     checked: u64,
     /// A complete stale reply starts a short cooldown without certifying a new check.
     stale: Option<sheets::Stale>,
+    /// The worker's last validated representation for the recording it names. Its tag is
+    /// offered on the next online check of exactly that recording, and nothing else.
+    revision: Option<Revision>,
+    /// When that representation last differed from the one held before it, apart from
+    /// `checked`, which a check that finds nothing new advances too.
+    changed: u64,
     /// The exact query answered online ahead of playback, held in memory only.
     prefetched: Option<LyricsQuery>,
     /// Given when the answer is held in memory, so a ranking made ahead is only kept with the
@@ -1491,16 +1606,25 @@ impl Found {
             return false;
         }
         let had_retry = self.stale.is_some();
+        // A complete answer from a legacy or cache-disabled worker supersedes the old handle.
+        if answered.contains(&ONLINE) && !gathered.stale && gathered.revision.is_none() {
+            self.revision = None;
+        }
         self.prefetched =
             (!current && !gathered.stale && answered.contains(&ONLINE)).then(|| query.clone());
         self.record_delivery(&answered, gathered.stale.then_some(query), sheets::now());
         self.shown = None;
-        self.hits.retain(|hit| !answered.contains(&hit.source));
-        self.hits.extend(
-            hits.iter()
-                .filter(|hit| answered.contains(&hit.source))
-                .cloned(),
-        );
+        // Only adoption can replace a revision's sheets. A stale or partial replay can
+        // otherwise undo a correction that the next 304 will confirm without replacing.
+        let protected = gathered.revision.is_some()
+            || (self.revision.is_some() && usable_online(query, &self.hits));
+        let merge_source = |hit: &LyricsHit| {
+            answered.contains(&hit.source)
+                && (!protected || music::lyrics_wire::source(hit.source).is_none())
+        };
+        self.hits.retain(|hit| !merge_source(hit));
+        self.hits
+            .extend(hits.iter().filter(|hit| merge_source(hit)).cloned());
         for name in answered {
             if !self.answered.contains(&name) {
                 self.answered.push(name);
@@ -1547,8 +1671,9 @@ impl Found {
         now: u64,
     ) -> Vec<Arc<dyn LyricsProvider>> {
         // A catalog can correct the take or its length without changing the track id.
+        let recording = Request::from(query);
         if let Some(last) = &self.stale
-            && last.recording != Request::from(query)
+            && last.recording != recording
         {
             return asked;
         }
@@ -1595,6 +1720,67 @@ impl Found {
         asked
     }
 
+    /// The revision a lookup may offer for revalidation: only to Musicat Online when the lookup
+    /// asks it, and only for exactly the recording the revision was published for.
+    fn prior(
+        &self,
+        query: &LyricsQuery,
+        providers: &[Arc<dyn LyricsProvider>],
+    ) -> Option<Revision> {
+        let revision = self.revision.as_ref()?;
+        (providers.iter().any(|provider| provider.name() == ONLINE)
+            && revision.matches(&Request::from(query))
+            && usable_online(query, &self.hits))
+        .then(|| revision.clone())
+    }
+
+    /// Whether a stale replay of this recording left nothing to show, which an explicit request
+    /// may recover once the replay's cooldown has passed.
+    fn recovers(&self, query: &LyricsQuery, enabled: &[&str]) -> bool {
+        self.stale
+            .as_ref()
+            .is_some_and(|stale| stale.recording == Request::from(query))
+            && !self.usable(query, enabled)
+    }
+
+    /// Takes what [`weigh`] decided about a newly published revision into the held answer, for
+    /// the next play. Says whether anything changed that needs saving.
+    fn adopt(&mut self, adoption: Adoption, now: u64) -> bool {
+        match adoption {
+            Adoption::Reject => false,
+            Adoption::Missing => {
+                let removed = self.revision.take().is_some();
+                if removed {
+                    self.changed = now;
+                }
+                removed
+            }
+            Adoption::Same(revision) => {
+                let renewed = self
+                    .revision
+                    .as_ref()
+                    .is_none_or(|prior| prior.handle() != revision.handle());
+                self.revision = Some(revision);
+                renewed
+            }
+            Adoption::Keep(revision) => {
+                self.revision = Some(revision);
+                self.changed = now;
+                true
+            }
+            Adoption::Replace(revision, unit) => {
+                // The published set stands as a whole, so a source it no longer has retires.
+                self.hits
+                    .retain(|hit| music::lyrics_wire::source(hit.source).is_none());
+                self.hits.extend(unit);
+                self.revision = Some(revision);
+                self.changed = now;
+                self.shown = None;
+                true
+            }
+        }
+    }
+
     /// The held sheets of the sources that may be shown.
     fn held(&self, enabled: &[&str]) -> Vec<LyricsHit> {
         self.hits
@@ -1618,6 +1804,72 @@ impl Found {
     /// on every play.
     fn covers(&self, provider: &Arc<dyn LyricsProvider>) -> bool {
         provider.name() != LOCAL && self.answered.contains(&provider.name())
+    }
+}
+
+/// What an explicit request that recovered a missing sheet brings back to be kept: the merged
+/// sheets, what the lookup gathered and what to make of any revision it published.
+struct Recovered {
+    hits: Vec<LyricsHit>,
+    gathered: Gathered,
+    adoption: Option<Adoption>,
+}
+
+/// What a revision the worker published means for the held answer.
+#[derive(Debug, PartialEq)]
+enum Adoption {
+    /// The representation already held, perhaps under a new handle. Only the revision is kept.
+    Same(Revision),
+    /// New content that takes the place of every held online sheet, as one set.
+    Replace(Revision, Vec<LyricsHit>),
+    /// New content short of the held sheets' quality. The sheets stay, and the revision is kept
+    /// so the next check can be answered without a body.
+    Keep(Revision),
+    /// A complete miss has no sheet worth checking. Keep the held sheets without a validator.
+    Missing,
+    /// A body that cannot be read. Nothing changes, the earlier revision included.
+    Reject,
+}
+
+/// A retained tag alone cannot substitute for a playable online answer.
+fn usable_online(query: &LyricsQuery, hits: &[LyricsHit]) -> bool {
+    hits.iter().any(|hit| {
+        music::lyrics_wire::source(hit.source).is_some()
+            && (lyrics::eligible(query, hit) || (hit.instrumental && lyrics::matched(query, hit)))
+    })
+}
+
+/// Weighs `published` against the online sheets in `held`. The published set replaces them as a
+/// unit when it keeps their quality. A learned duration may change the exact validator key
+/// without changing the take. Parse and rank off the main thread.
+fn weigh(
+    query: &LyricsQuery,
+    prior: Option<&Revision>,
+    held: &[LyricsHit],
+    published: Revision,
+) -> Adoption {
+    if prior.is_some_and(|prior| prior.same_content(&published)) && usable_online(query, held) {
+        return Adoption::Same(published);
+    }
+    let Some(mut unit) = published.hits() else {
+        log::warn!("lyrics: cannot read a published lyrics revision, keeping the held sheets");
+        return Adoption::Reject;
+    };
+    unit.retain(|hit| {
+        music::lyrics_wire::source(hit.source).is_some() && lyrics::matched(query, hit)
+    });
+    let fresh = Selection::of(query, unit.clone());
+    if fresh == Selection::Missing {
+        return Adoption::Missing;
+    }
+    let online = held
+        .iter()
+        .filter(|hit| music::lyrics_wire::source(hit.source).is_some())
+        .cloned()
+        .collect();
+    match fresh.replaces(Selection::of(query, online)) {
+        true => Adoption::Replace(published, unit),
+        false => Adoption::Keep(published),
     }
 }
 
@@ -1873,6 +2125,9 @@ fn absorb(gathered: &mut Gathered, more: Gathered) {
     gathered.answered.extend(more.answered);
     gathered.pending.extend(more.pending);
     gathered.stale |= more.stale;
+    if more.revision.is_some() {
+        gathered.revision = more.revision;
+    }
 }
 
 fn query_for(track: &Track, key: Option<TrackKey>) -> LyricsQuery {
@@ -1898,8 +2153,11 @@ mod tests {
         Lyrics as Sheet, LyricsHit, LyricsLane, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord,
     };
 
+    use music::lyrics_wire::{Event, Request, Revision};
+
     use super::{
-        Ahead, Found, Offer, PATIENCE, Plan, Verdict, absorb, adopted, merge, reuses, same_song,
+        Adoption, Ahead, Found, Offer, PATIENCE, Plan, Verdict, absorb, adopted, merge, reuses,
+        same_song, weigh,
     };
 
     const NOW: u64 = 2_000_000_000;
@@ -2540,6 +2798,327 @@ mod tests {
             names(plan.more(true, &stale, asked(), &query, &enabled, NOW)),
             [ONLINE]
         );
+    }
+
+    const HANDLE: &str = "0123456789abcdef0123456789abcdef";
+    const RENEWED: &str = "fedcba9876543210fedcba9876543210";
+
+    /// What the worker publishes for `query` after every core source replied, each with the
+    /// sheets in `hits` that came from it.
+    fn publication(query: &LyricsQuery, handle: &str, hits: &[LyricsHit]) -> Revision {
+        let mut body = String::new();
+        for source in SOURCES {
+            let found = hits
+                .iter()
+                .filter(|hit| hit.source == *source)
+                .cloned()
+                .collect();
+            body += &(serde_json::to_string(&Event::reply(source, found)).unwrap() + "\n");
+        }
+        body += "{\"type\":\"done\"}\n";
+        Revision::new(Request::from(query).fingerprint(), handle, body.as_bytes()).unwrap()
+    }
+
+    /// A worded sheet sung by two voices, with backing vocals and writer credits.
+    fn layered() -> LyricsHit {
+        let Sheet::Synced { lines } = worded() else {
+            unreachable!()
+        };
+        let mut lines = lines.to_vec();
+        lines[1].voice = music::Voice::Counter;
+        let start = lines[0].start;
+        lines[0].secondary.push(LyricsLane {
+            start,
+            text: "echo".to_owned(),
+            ..Default::default()
+        });
+        LyricsHit {
+            writers: vec!["Writer".to_owned()],
+            ..timed_hit(
+                "Apple Music",
+                Sheet::Synced {
+                    lines: lines.into(),
+                },
+            )
+        }
+    }
+
+    fn fresh(revision: &Revision) -> logic::lyrics::Gathered {
+        let mut answered = vec![ONLINE];
+        answered.extend(SOURCES.iter().copied());
+        logic::lyrics::Gathered {
+            answered,
+            revision: Some(revision.clone()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_revision_is_offered_only_to_musicat_online_for_its_own_recording() {
+        let query = timed_query();
+        let best = timed_hit("Apple Music", worded());
+        let mut found = Found {
+            revision: Some(publication(&query, HANDLE, std::slice::from_ref(&best))),
+            ..complete(Vec::new(), NOW)
+        };
+        assert!(found.prior(&query, &asked()).is_none());
+        found.hits.push(best);
+        assert!(found.prior(&query, &asked()).is_some());
+        let without_online: Vec<Arc<dyn LyricsProvider>> = vec![Arc::new(Named(LOCAL))];
+        assert!(found.prior(&query, &without_online).is_none());
+        // another take under the same id, or a length the catalog corrected
+        let other = LyricsQuery {
+            duration: query.duration + Duration::from_secs(1),
+            ..query.clone()
+        };
+        assert!(found.prior(&other, &asked()).is_none());
+        assert!(Found::default().prior(&query, &asked()).is_none());
+    }
+
+    #[test]
+    fn learning_the_duration_does_not_bypass_the_recheck_interval() {
+        let query = timed_query();
+        let best = timed_hit("Apple Music", worded());
+        let found = Found {
+            revision: Some(publication(&query, HANDLE, std::slice::from_ref(&best))),
+            ..complete(vec![best], NOW - HOUR)
+        };
+        let pending = |query: &LyricsQuery, refresh| {
+            names(found.pending(asked(), query, &enabled(), refresh, NOW))
+        };
+        assert_eq!(pending(&query, true), [LOCAL]);
+        let learned = LyricsQuery {
+            duration: query.duration + Duration::from_millis(50),
+            ..query
+        };
+        assert_eq!(pending(&learned, true), [LOCAL]);
+        assert!(found.prior(&learned, &asked()).is_none());
+    }
+
+    #[test]
+    fn an_unchanged_revision_keeps_the_held_sheets_and_their_change_time() {
+        let query = timed_query();
+        let held = vec![layered()];
+        let prior = publication(&query, HANDLE, &held);
+        let renewed = publication(&query, RENEWED, &held);
+        let adoption = weigh(&query, Some(&prior), &held, renewed.clone());
+        assert_eq!(adoption, Adoption::Same(renewed.clone()));
+        let mut found = Found {
+            revision: Some(prior),
+            changed: 3,
+            ..complete(held.clone(), NOW)
+        };
+        assert!(found.adopt(adoption, NOW + 1));
+        assert_eq!(found.revision, Some(renewed.clone()));
+        assert_eq!((found.changed, found.checked), (3, NOW));
+        assert_eq!(found.hits, held);
+        // the same revision again needs no write
+        assert!(!found.adopt(Adoption::Same(renewed), NOW + 2));
+    }
+
+    #[test]
+    fn a_new_revision_replaces_the_online_sheets_as_one_set_for_the_next_play() {
+        let query = timed_query();
+        let file = timed_hit(LOCAL, lined());
+        let retired = timed_hit("Kugou", lined());
+        let held = vec![timed_hit("Apple Music", worded()), retired, file.clone()];
+        let prior = publication(&query, HANDLE, &held[..2]);
+        // a correction of the same quality, with its voices and credits, from fewer sources
+        let corrected = layered();
+        let revision = publication(&query, RENEWED, std::slice::from_ref(&corrected));
+        let adoption = weigh(&query, Some(&prior), &held, revision.clone());
+        assert_eq!(
+            adoption,
+            Adoption::Replace(revision.clone(), vec![corrected.clone()])
+        );
+        let mut found = Found {
+            revision: Some(prior),
+            ..complete(held, NOW - HOUR)
+        };
+        assert!(found.adopt(adoption, NOW));
+        assert_eq!(found.revision, Some(revision));
+        assert_eq!(found.changed, NOW);
+        assert_eq!(found.checked, NOW - HOUR);
+        // the source the worker no longer has retires, the file's own sheet stays
+        assert_eq!(found.hits.len(), 2);
+        assert!(found.hits.contains(&file));
+        let kept = found.hits.iter().find(|hit| hit.source != LOCAL).unwrap();
+        // native timing, voices and credits arrive exactly as published
+        assert_eq!(*kept, corrected);
+    }
+
+    #[test]
+    fn a_higher_scoring_source_without_vocal_parts_cannot_replace_them_even_on_a_304() {
+        let query = timed_query();
+        let best = layered();
+        let candidate = LyricsHit {
+            trust: best.trust + 1,
+            ..timed_hit("Kugou", worded())
+        };
+        let mut found = complete(vec![best.clone()], NOW - HOUR);
+        found.revision = Some(publication(&query, HANDLE, &found.hits));
+        let lower = publication(&query, RENEWED, std::slice::from_ref(&candidate));
+        let mut merged = found.hits.clone();
+        merge(&query, &mut merged, vec![candidate]);
+        assert_eq!(
+            weigh(&query, None, &merged, lower.clone()),
+            Adoption::Replace(lower.clone(), lower.hits().unwrap())
+        );
+        for expected in [Adoption::Keep(lower.clone()), Adoption::Same(lower.clone())] {
+            let decision = weigh(&query, found.revision.as_ref(), &found.hits, lower.clone());
+            assert_eq!(decision, expected);
+            found.collect(&query, &merged, fresh(&lower), true);
+            found.adopt(decision, NOW);
+            assert_eq!(found.hits.as_slice(), std::slice::from_ref(&best));
+            assert_eq!(found.revision.as_ref(), Some(&lower));
+        }
+        // A missing local sheet must be restored even when rediscovery returns the same tag.
+        assert!(matches!(
+            weigh(&query, Some(&lower), &[], lower.clone()),
+            Adoption::Replace(..)
+        ));
+    }
+
+    #[test]
+    fn a_new_exact_duration_does_not_authorize_a_downgrade() {
+        let old = timed_query();
+        let take = LyricsQuery {
+            duration: Duration::from_secs(264),
+            ..old.clone()
+        };
+        let held = vec![timed_hit("Apple Music", worded())];
+        let prior = publication(&old, HANDLE, &held);
+        let sheet = timed_hit("Kugou", lined());
+        let revision = publication(&take, RENEWED, std::slice::from_ref(&sheet));
+        assert_eq!(
+            weigh(&take, Some(&prior), &held, revision.clone()),
+            Adoption::Keep(revision)
+        );
+        // A complete miss cannot authorize another conditional check.
+        let empty = publication(&take, RENEWED, &[]);
+        assert_eq!(weigh(&take, Some(&prior), &held, empty), Adoption::Missing);
+    }
+
+    #[test]
+    fn a_first_revision_never_lowers_sheets_kept_without_one() {
+        let query = timed_query();
+        let best = timed_hit("Apple Music", worded());
+        let lower = publication(&query, HANDLE, &[timed_hit("Apple Music", lined())]);
+        assert_eq!(
+            weigh(&query, None, std::slice::from_ref(&best), lower.clone()),
+            Adoption::Keep(lower)
+        );
+        let same = publication(&query, HANDLE, std::slice::from_ref(&best));
+        assert_eq!(
+            weigh(&query, None, std::slice::from_ref(&best), same.clone()),
+            Adoption::Replace(same, vec![best])
+        );
+    }
+
+    #[test]
+    fn stale_and_partial_answers_keep_the_revision_and_sheets() {
+        let query = timed_query();
+        let best = timed_hit("Apple Music", worded());
+        let revision = publication(&query, HANDLE, std::slice::from_ref(&best));
+        let mut found = Found {
+            revision: Some(revision.clone()),
+            changed: 9,
+            ..complete(vec![best.clone()], NOW - 7 * HOUR)
+        };
+        // The old timing still ranks equally and can win a per-source merge.
+        let mut earlier = best.clone();
+        let Sheet::Synced { lines } = &mut earlier.lyrics else {
+            unreachable!()
+        };
+        Arc::make_mut(lines)[0].words.as_mut().unwrap()[1].start -= Duration::from_millis(25);
+        let mut merged = found.hits.clone();
+        merge(&query, &mut merged, vec![earlier.clone()]);
+        assert!(merged == [earlier]);
+
+        let stale = logic::lyrics::Gathered {
+            answered: vec![ONLINE, best.source],
+            stale: true,
+            ..Default::default()
+        };
+        let partial = logic::lyrics::Gathered {
+            answered: vec![best.source],
+            ..Default::default()
+        };
+        for response in [stale, partial] {
+            found.collect(&query, &merged, response, true);
+            assert_eq!(found.revision.as_ref(), Some(&revision));
+            assert_eq!(found.checked, NOW - 7 * HOUR);
+            assert!(found.hits.contains(&best));
+        }
+        assert!(!found.answered.contains(&ONLINE));
+
+        let same = weigh(
+            &query,
+            found.revision.as_ref(),
+            &found.hits,
+            revision.clone(),
+        );
+        assert!(matches!(same, Adoption::Same(_)));
+        found.collect(&query, std::slice::from_ref(&best), fresh(&revision), true);
+        found.adopt(same, NOW);
+        assert!(found.hits.contains(&best));
+        assert_eq!(found.changed, 9);
+        assert!(found.answered.contains(&ONLINE));
+    }
+
+    #[test]
+    fn a_later_pass_carries_the_revision_it_received() {
+        let revision = publication(&timed_query(), HANDLE, &[]);
+        let mut first = logic::lyrics::Gathered::default();
+        absorb(&mut first, fresh(&revision));
+        assert_eq!(first.revision, Some(revision.clone()));
+        absorb(&mut first, logic::lyrics::Gathered::default());
+        assert_eq!(first.revision, Some(revision));
+    }
+
+    #[test]
+    fn an_explicit_copy_recovers_a_missing_sheet_only_after_the_stale_cooldown() {
+        let query = timed_query();
+        let trial = logic::lyrics::Gathered {
+            answered: vec![ONLINE],
+            stale: true,
+            ..Default::default()
+        };
+        // an unknown trial supplied the only sheet, so nothing usable was kept
+        let mut found = Found::default();
+        assert!(found.collect(&query, &[], trial, true));
+        let at = found.stale.as_ref().unwrap().at;
+        let enabled = enabled();
+        assert!(found.recovers(&query, &enabled));
+        let copy = |found: &Found, now| {
+            let recovering = found.recovers(&query, &enabled);
+            names(found.pending(asked(), &query, &enabled, recovering, now)).contains(&ONLINE)
+        };
+        assert!(!copy(&found, at + 74));
+        assert!(copy(&found, at + 75));
+        // a lookup ahead never recovers
+        assert!(!names(found.pending(asked(), &query, &enabled, false, at + 75)).contains(&ONLINE));
+        // a stale replay again backs off, so a copy inside the longer cooldown asks nobody
+        let again = logic::lyrics::Gathered {
+            answered: vec![ONLINE],
+            stale: true,
+            ..Default::default()
+        };
+        found.collect(&query, &[], again, false);
+        let at = found.stale.as_ref().unwrap().at;
+        assert!(!copy(&found, at + 75));
+        assert!(copy(&found, at + 15 * 60));
+        // a held sheet, or a stale replay of another take, is not a recovery
+        let sheet = Found {
+            hits: vec![timed_hit("Kugou", lined())],
+            ..found.clone()
+        };
+        assert!(!sheet.recovers(&query, &enabled));
+        let other = LyricsQuery {
+            title: "other take".into(),
+            ..query.clone()
+        };
+        assert!(!found.recovers(&other, &enabled));
     }
 
     #[test]

@@ -7504,6 +7504,7 @@ dependencies = [
  "discord-rich-presence",
  "embed",
  "fastrand",
+ "flate2",
  "futures",
  "gpui",
  "i18n",

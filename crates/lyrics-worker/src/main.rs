@@ -3,7 +3,9 @@
 //! `POST /lyrics` to it.
 
 mod cache;
+mod conditional;
 mod flights;
+mod handles;
 mod lookup;
 mod server;
 mod snapshot;
