@@ -2596,18 +2596,17 @@ struct SavedQueue {
 }
 
 impl SavedQueue {
-    /// What the toast says. Anything short of every song stays up until it is closed.
+    /// What the toast says. Anything short of every song is a warning or a failure, which closes
+    /// by itself like any finished result.
     fn toast(&self) -> Toast {
         let name = self.playlist.name.clone();
         let toast = match self.held {
             Some(held) if held >= self.sent => {
                 Toast::new(Outcome::Done, "toast-queue-saved").count(held)
             }
-            Some(0) => Toast::new(Outcome::Failed, "toast-queue-saved-none").lasting(),
-            Some(held) => Toast::new(Outcome::Warning, "toast-queue-saved-partly")
-                .count(held)
-                .lasting(),
-            None => Toast::new(Outcome::Warning, "toast-queue-saved-unread").lasting(),
+            Some(0) => Toast::new(Outcome::Failed, "toast-queue-saved-none"),
+            Some(held) => Toast::new(Outcome::Warning, "toast-queue-saved-partly").count(held),
+            None => Toast::new(Outcome::Warning, "toast-queue-saved-unread"),
         };
         let toast = toast.name(name);
         match self.folded {
@@ -5272,8 +5271,7 @@ impl Library {
                 match short {
                     true => {
                         let toast = Toast::new(Outcome::Warning, "toast-playlist-created-partly")
-                            .name(playlist.name.clone())
-                            .lasting();
+                            .name(playlist.name.clone());
                         Toasts::post(toast, cx);
                     }
                     false => Toasts::show(Outcome::Done, "toast-playlist-created", cx),
@@ -9406,7 +9404,7 @@ fn partial_cover_toast(removing_cover: bool, error: &anyhow::Error) -> Toast {
         true => "toast-playlist-cover-remove-partly",
         false => "toast-playlist-cover-update-partly",
     };
-    let toast = Toast::new(Outcome::Warning, key).lasting();
+    let toast = Toast::new(Outcome::Warning, key);
     if music::Conflict::of(error) {
         toast.note("toast-playlist-changed-elsewhere")
     } else if let Some(unusable) = music::cover::unusable(error) {

@@ -1186,9 +1186,8 @@ impl Session {
                     "session: {} refused its stored sign-in, falling back",
                     provider.name()
                 );
-                let toast = Toast::new(Outcome::Failed, "toast-session-invalidated")
-                    .name(provider.name())
-                    .lasting();
+                let toast =
+                    Toast::new(Outcome::Failed, "toast-session-invalidated").name(provider.name());
                 Toasts::post(toast, cx);
             }
             None => log::debug!(

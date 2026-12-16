@@ -11,6 +11,7 @@ mod server;
 mod slots;
 mod snapshot;
 mod store;
+mod studio;
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
