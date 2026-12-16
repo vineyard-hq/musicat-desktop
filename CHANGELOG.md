@@ -169,6 +169,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Screen readers no longer read a song table's column headers, or the headings in a table, the queue, the library grid or a song's credits, as an item of the list around them.
+- Moving back through an import review with Shift+Tab no longer scrolls the page when the control is already in view.
+- Continuing a stopped import says "Importing songs" at once rather than first saying it is reading the list.
+- Opening a dialog from an import review keeps the keyboard in the dialog when the review closes behind it.
+- Closing the window with the tray icon turned off now quits Musicat rather than leaving it running with no way back.
 - Notifications with buttons, such as a finished playlist import's Review, now close by themselves, and those and any saying something went wrong stay long enough to read. A notification stays while you point at it or move to its buttons with Tab.
 - Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
 - Screen readers hear the names of playlists, albums and artists in the library's lists.
