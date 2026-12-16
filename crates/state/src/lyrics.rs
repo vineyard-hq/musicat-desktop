@@ -649,7 +649,7 @@ impl Lyrics {
                 // changes cancel it separately, before a change of permission can reach here.
                 if self.task.is_some()
                     && !self.approvals.authoritative
-                    && !self.approvals.waiting
+                    && !self.approvals.waiting()
                     && !query
                         .id_for(music::YOUTUBE)
                         .is_some_and(|video| self.approvals.known(report::asset(video)))
@@ -930,7 +930,7 @@ impl Lyrics {
         romanized: Scripts,
         cx: &mut Context<Self>,
     ) {
-        if self.approvals.waiting {
+        if self.approvals.waiting() {
             self.approvals.fallback = Some((ranked, instrumental, romanized));
             self.hits.clear();
             self.state = LyricsState::Loading;
@@ -989,7 +989,7 @@ impl Lyrics {
                 self.lock(ranked, instrumental, scripts, cx);
                 self.prefetch(cx);
             }
-            Verdict::Nothing if self.approvals.waiting => {
+            Verdict::Nothing if self.approvals.waiting() => {
                 if self.approvals.fallback.is_none() {
                     self.lock(Vec::new(), false, Scripts::NONE, cx);
                 }
@@ -1318,7 +1318,7 @@ impl Lyrics {
         }
         self.task = None;
         self.following = None;
-        self.approvals.reset();
+        self.approvals.restart(None);
         self.timing = timing::Timing::default();
         self.close_report(cx);
         self.following_query = None;

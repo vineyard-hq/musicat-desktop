@@ -284,7 +284,7 @@ impl LyricsProvider for OnlineLyrics {
         let bytes = read_body(index)
             .await
             .ok_or_else(|| anyhow::anyhow!("incomplete approval index"))?;
-        if !request.listed(&bytes) {
+        if !request.listed(&bytes)? {
             return Ok(Vec::new());
         }
         let response = client
@@ -798,6 +798,16 @@ mod tests {
             assert!(old.approvals(ApprovalRequest::new([1; 32])).await.is_err());
             assert_eq!(old.search(&query()).await.unwrap().len(), 1);
             assert!(seen.lock().unwrap()[0].body.is_empty());
+
+            let (base, seen) = serve(|_| http("200 OK", &[], b"<html>unavailable</html>")).await;
+            let broken = OnlineLyrics::new(&base);
+            assert!(
+                broken
+                    .approvals(ApprovalRequest::new([1; 32]))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(seen.lock().unwrap().len(), 1);
 
             let (base, seen) = serve(|request| match request.method.as_str() {
                 "GET" => http("200 OK", &[], "01".repeat(32).as_bytes()),

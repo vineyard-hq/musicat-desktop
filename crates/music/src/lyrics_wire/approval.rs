@@ -33,9 +33,19 @@ struct Authority {
 }
 
 impl ApprovalRequest {
-    pub fn listed(&self, body: &[u8]) -> bool {
-        body.split(|&b| b == b'\n')
-            .any(|line| line == self.asset.as_bytes())
+    /// Validate the entire index before sending an asset, even after a match.
+    pub fn listed(&self, body: &[u8]) -> Result<bool> {
+        let index = std::str::from_utf8(body)
+            .map_err(|_| anyhow::anyhow!("invalid approval index encoding"))?;
+        let mut listed = false;
+        for line in index.lines() {
+            ensure!(
+                line.len() == 64 && line.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "invalid approval index entry"
+            );
+            listed |= line == self.asset;
+        }
+        Ok(listed)
     }
 
     pub fn new(asset: [u8; 32]) -> Self {
@@ -121,6 +131,15 @@ impl Approval {
 mod tests {
     use super::*;
     use crate::lyrics_wire::Candidate;
+
+    #[test]
+    fn an_empty_index_is_valid_but_a_partial_match_is_not() {
+        let request = ApprovalRequest::new([1; 32]);
+        assert!(!request.listed(b"").unwrap());
+        let line = format!("{}\n", request.asset);
+        assert!(request.listed(line.as_bytes()).unwrap());
+        assert!(request.listed(format!("{line}abc").as_bytes()).is_err());
+    }
 
     #[test]
     fn the_scope_binds_both_hashes_and_the_report_binds_the_approval() {

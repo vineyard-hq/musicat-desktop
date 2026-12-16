@@ -96,7 +96,7 @@ fn validate(query: &LyricsQuery, hit: &LyricsHit) -> Result<(), &'static str> {
     if let Lyrics::Synced { lines } = &hit.lyrics {
         let mut ends = [Duration::ZERO; 2];
         let mut last = Duration::ZERO;
-        for line in lines.iter() {
+        for (index, line) in lines.iter().enumerate() {
             let end = &mut ends[usize::from(!line.voice.lead())];
             if line.start < last || line.start.saturating_add(ROUNDING) < *end {
                 return Err("overlap");
@@ -104,7 +104,7 @@ fn validate(query: &LyricsQuery, hit: &LyricsHit) -> Result<(), &'static str> {
             last = line.start;
             *end = span(
                 line.start,
-                line.end,
+                lyrics::line_end(lines, index),
                 &line.text,
                 line.words.as_deref(),
                 query.duration,
@@ -151,9 +151,9 @@ fn span(
         {
             return Err("word");
         }
-        previous = word.end;
+        previous = previous.max(word.end);
     }
-    Ok(end.unwrap_or(previous))
+    Ok(end.unwrap_or(start).max(previous))
 }
 
 #[cfg(test)]
@@ -175,6 +175,50 @@ mod tests {
         for invalid in [encode(0), encode(2), b"[".to_vec()] {
             assert_eq!(decode(&invalid).err(), Some(StatusCode::BAD_REQUEST));
         }
+    }
+
+    #[test]
+    fn another_voice_can_start_before_the_last_word_finishes() {
+        use music::{LyricsLine, Voice};
+        let at = Duration::from_secs;
+        let query = LyricsQuery {
+            title: "Example".into(),
+            artist: "Sample".into(),
+            duration: at(18),
+            ..Default::default()
+        };
+        let check = |voice| {
+            let lead = LyricsLine {
+                start: at(10),
+                end: Some(at(12)),
+                text: "first".into(),
+                words: Some(vec![LyricsWord {
+                    start: at(10),
+                    end: at(15),
+                    text: "first".into(),
+                }]),
+                ..Default::default()
+            };
+            let next = LyricsLine {
+                start: at(12),
+                end: Some(at(17)),
+                text: "second".into(),
+                voice,
+                ..Default::default()
+            };
+            let hit = LyricsHit {
+                title: query.title.clone(),
+                artist: query.artist.clone(),
+                duration: Some(query.duration),
+                lyrics: Lyrics::Synced {
+                    lines: vec![lead, next].into(),
+                },
+                ..Default::default()
+            };
+            validate(&query, &hit)
+        };
+        assert_eq!(check(Voice::Counter), Ok(()));
+        assert_eq!(check(Voice::Lead), Err("overlap"));
     }
 
     #[test]

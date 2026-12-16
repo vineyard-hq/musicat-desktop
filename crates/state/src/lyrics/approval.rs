@@ -19,20 +19,45 @@ const KEEP: usize = 8;
 type Asset = [u8; 32];
 type Selection = (Vec<LyricsHit>, bool, Scripts);
 
+/// A late network reply may update the cache but cannot start a second wait.
+#[derive(Default, PartialEq, Eq)]
+enum Proof {
+    #[default]
+    Unused,
+    Waiting,
+    Finished,
+}
+
 #[derive(Default)]
 pub(super) struct Checks {
     recent: VecDeque<(Asset, Arc<Vec<Approval>>)>,
     check: Option<Task<()>>,
     deadline: Option<Task<()>>,
-    pub(super) waiting: bool,
+    play: Option<u64>,
+    proof: Proof,
     pub(super) fallback: Option<Selection>,
     pub(super) authoritative: bool,
 }
 
 impl Checks {
+    pub(super) fn waiting(&self) -> bool {
+        self.proof == Proof::Waiting
+    }
+
+    fn begin_proof(&mut self) -> bool {
+        if self.proof != Proof::Unused {
+            return false;
+        }
+        self.proof = Proof::Waiting;
+        true
+    }
+
     /// A reply can stage a later play even when the current play has locked.
     fn resolve(&mut self, locked: bool, approved: Option<LyricsHit>) -> Option<Selection> {
-        self.waiting = false;
+        if self.proof == Proof::Finished {
+            return None;
+        }
+        self.proof = Proof::Finished;
         self.deadline = None;
         let fallback = self.fallback.take();
         if locked {
@@ -45,12 +70,21 @@ impl Checks {
         fallback
     }
 
-    pub(super) fn reset(&mut self) {
+    /// Replace the query and its fallback, but let a corrected duration use only
+    /// the time left on the original play. Cancellation cannot renew that budget.
+    pub(super) fn restart(&mut self, play: Option<u64>) {
         self.check = None;
-        self.deadline = None;
         self.fallback = None;
-        self.waiting = false;
         self.authoritative = false;
+        match play {
+            Some(id) if self.play == Some(id) => return,
+            Some(id) => {
+                self.play = Some(id);
+                self.proof = Proof::Unused;
+            }
+            None => self.proof = Proof::Finished,
+        }
+        self.deadline = None;
     }
 
     /// Only a fresh, complete response can authorize this play. Retain previous
@@ -102,10 +136,9 @@ impl Lyrics {
     }
 
     fn await_proof(&mut self, cx: &mut Context<Self>) {
-        if self.approvals.waiting {
+        if !self.approvals.begin_proof() {
             return;
         }
-        self.approvals.waiting = true;
         self.approvals.deadline = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PROOF_TIME).await;
             this.update(cx, |this, cx| this.finish_approval(None, cx))
@@ -117,8 +150,10 @@ impl Lyrics {
     /// The engine can take up a play after its listing changes. Wait for that exact
     /// request and recheck it after hashing, including a seek that opened another range.
     pub(super) fn check_approval(&mut self, cx: &mut Context<Self>) {
-        self.approvals.reset();
-        let Some(asset) = self.public_asset(cx) else {
+        let asset = self.public_asset(cx);
+        self.approvals
+            .restart(asset.map(|_| self.playback.read(cx).lyrics_play_id()));
+        let Some(asset) = asset else {
             return;
         };
         let Some(duration) = self.following_query.as_ref().map(|query| query.duration) else {
@@ -162,7 +197,7 @@ impl Lyrics {
                 let Ok(Some(heard)) = this.update(cx, |this, cx| {
                     if this.public_asset(cx) != Some(asset)
                         || this.locked
-                        || !this.approvals.waiting
+                        || !this.approvals.waiting()
                     {
                         return None;
                     }
@@ -216,6 +251,27 @@ mod tests {
     }
 
     #[test]
+    fn expiry_without_a_fallback_still_spends_the_only_wait_for_this_play() {
+        let mut checks = Checks::default();
+        checks.restart(Some(7));
+        assert!(checks.begin_proof());
+        checks.restart(Some(7)); // The decoder corrected the duration.
+        assert!(checks.waiting());
+        assert!(!checks.begin_proof());
+        assert!(checks.resolve(false, None).is_none());
+        assert!(checks.remember([1; 32], fixture(1, false)).is_some());
+        assert!(!checks.begin_proof());
+        assert!(!checks.waiting());
+        checks.restart(Some(7));
+        assert!(!checks.begin_proof());
+        checks.restart(Some(8));
+        assert!(checks.begin_proof());
+        checks.restart(None);
+        checks.restart(Some(8));
+        assert!(!checks.begin_proof());
+    }
+
+    #[test]
     fn a_late_approval_waits_for_a_verified_replay_and_a_withdrawal_fences_old_replies() {
         let mut checks = Checks::default();
         let asset = [1; 32];
@@ -229,11 +285,11 @@ mod tests {
         let approved = pick(&checks, [2; 32]).unwrap();
         assert!(checks.resolve(true, Some(approved.clone())).is_none());
         assert!(!checks.authoritative);
-        checks.reset();
+        checks.restart(Some(2));
         checks.fallback = Some((vec![], true, Scripts::NONE));
         let (_, instrumental, _) = checks.resolve(false, pick(&checks, [3; 32])).unwrap();
         assert!(instrumental);
-        checks.reset();
+        checks.restart(Some(3));
         checks.fallback = Some((vec![], true, Scripts::NONE));
         let (hits, instrumental, _) = checks.resolve(false, pick(&checks, [2; 32])).unwrap();
         assert!(!instrumental && checks.authoritative);

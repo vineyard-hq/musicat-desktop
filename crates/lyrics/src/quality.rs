@@ -123,8 +123,9 @@ fn overruns(lines: &[LyricsLine], duration: Duration) -> bool {
 
 /// LRC fills missing ends from the next start, which can overlap a different voice.
 /// Such a boundary cannot prove that the preceding voice has stopped.
-fn line_end(lines: &[LyricsLine], i: usize) -> Option<Duration> {
-    lines[i]
+pub fn line_end(lines: &[LyricsLine], i: usize) -> Option<Duration> {
+    lines
+        .get(i)?
         .end
         .filter(|end| lines.get(i + 1).is_none_or(|next| next.start != *end))
 }

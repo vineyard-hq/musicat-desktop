@@ -9,6 +9,7 @@ pub mod lrc;
 mod quality;
 mod recording;
 mod selection;
+pub use quality::line_end;
 pub use selection::Selection;
 pub mod romanize;
 mod shape;
