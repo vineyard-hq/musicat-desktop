@@ -173,6 +173,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Screen readers no longer give table cells, column headers, buttons on tiles or a menu's search field a count meant for the list around them.
 - After Accept or Skip in an import review, the next song's buttons stay in view above the player bar, also when songs are added to the list above.
 - Screen readers no longer announce an import's progress again when you switch the library between Grid and List or open the playlist.
+- After you choose a playlist file with the mouse in New playlist, the keyboard stays in the dialog on Choose file.
 - Screen readers can read the message of a confirmation dialog.
 - Tab reaches every button of the New playlist and playlist details dialogs, in the order they stand.
 - Lyrics prepare for the next playable song, including when the queue repeats, and check for improvements after a quick skip.
