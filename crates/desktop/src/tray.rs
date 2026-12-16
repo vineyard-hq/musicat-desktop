@@ -105,11 +105,51 @@ pub fn install(
     true
 }
 
-/// Whether the icon is in the tray now. With the tray icon setting off, or an icon that could
-/// not be placed, there is nothing to bring a closed window back from.
-pub fn placed(cx: &App) -> bool {
-    cx.try_global::<Installed>()
-        .is_some_and(|installed| installed.tray.read(cx).placed)
+/// Whether Musicat's icon is in the tray, for a window about to close into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// The shell holds the icon, so a closed window comes back from it.
+    Shown,
+    /// The tray icon setting is off, or there is no icon at all.
+    Off,
+    /// The icon is meant to be there but the shell does not hold it now: it refused the icon,
+    /// or Explorer is restarting.
+    Unsure,
+}
+
+/// Where Musicat's tray icon stands now, asking the shell itself.
+pub fn presence(cx: &App) -> Presence {
+    let Some(installed) = cx.try_global::<Installed>() else {
+        return Presence::Off;
+    };
+    let tray = installed.tray.read(cx);
+    match (tray.placed, tray.icon.shown()) {
+        (false, _) => Presence::Off,
+        (true, true) => Presence::Shown,
+        (true, false) => Presence::Unsure,
+    }
+}
+
+/// Puts the icon in the tray again when the setting wants it there, for a shell that dropped
+/// or refused it.
+pub fn renew(cx: &mut App) {
+    let Some(tray) = cx
+        .try_global::<Installed>()
+        .map(|installed| installed.tray.clone())
+    else {
+        return;
+    };
+    tray.update(cx, |tray, cx| {
+        if !tray.placed {
+            return;
+        }
+        if let Err(error) = tray.icon.renew() {
+            log::warn!("tray: cannot put the tray icon back: {error:#}");
+            return;
+        }
+        tray.shown = shown(tray.art.clone(), cx);
+        tray.icon.show(&tray.shown);
+    });
 }
 
 /// Whether the desktop has a tray to bring Musicat back from. On Linux the session bus is asked

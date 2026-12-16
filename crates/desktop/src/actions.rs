@@ -360,6 +360,26 @@ fn should_close_window(cx: &mut App) -> bool {
         <= 1;
     let hiding = cx.has_global::<HidingToTray>();
     let close_to_tray = Musicat::global(cx).settings.read(cx).close_to_tray();
+    // The icon is meant to be in the tray but the shell does not hold it, as while Explorer
+    // restarts: closing would either quit what is playing or leave nothing to come back from,
+    // so the window goes down to the taskbar instead and the icon is put back for the next
+    // close.
+    if minimizes(
+        last_window,
+        close_to_tray,
+        hiding,
+        crate::tray::presence(cx),
+    ) {
+        crate::tray::renew(cx);
+        cx.defer(|cx| {
+            if let Some(window) = crate::main_window(cx) {
+                window
+                    .update(cx, |_, window, _| window.minimize_window())
+                    .ok();
+            }
+        });
+        return false;
+    }
     let check = CloseCheck {
         last_window,
         // only a last window that is to hide asks, so no other close waits on the tray
@@ -378,10 +398,10 @@ fn should_close_window(cx: &mut App) -> bool {
 }
 
 /// Whether Musicat may keep running once its last window closes, which it only does when the
-/// desktop has a tray to bring it back from and Musicat's icon is in it. A close from a tray
-/// click (`hiding`) proves there is one. Otherwise an icon the tray icon setting took out, or one
-/// that could not be placed, means no, and then the tray is asked, a pending answer counts as
-/// no for this close, and only a finished answer is kept.
+/// desktop has a tray to bring it back from and the shell holds Musicat's icon in it. A close
+/// from a tray click (`hiding`) proves there is one. Otherwise an icon the tray icon setting
+/// took out, or one the shell does not hold, means no, and then the tray is asked, a pending
+/// answer counts as no for this close, and only a finished answer is kept.
 fn lingers(hiding: bool, cx: &mut App) -> bool {
     let Some(TrayHosted(hosted)) = cx.try_global::<TrayHosted>() else {
         return false;
@@ -389,7 +409,7 @@ fn lingers(hiding: bool, cx: &mut App) -> bool {
     if hiding {
         return true;
     }
-    if !crate::tray::placed(cx) {
+    if crate::tray::presence(cx) != crate::tray::Presence::Shown {
         return false;
     }
     if let Some(hosted) = *hosted {
@@ -400,6 +420,18 @@ fn lingers(hiding: bool, cx: &mut App) -> bool {
     };
     cx.set_global(TrayHosted(Some(hosted)));
     hosted
+}
+
+/// Whether a close request turns into a minimize: the last window closing into a tray whose
+/// icon the shell does not hold just now (`Unsure`). A held icon lets it hide into the tray, and
+/// an icon turned off lets it quit.
+fn minimizes(
+    last_window: bool,
+    close_to_tray: bool,
+    hiding: bool,
+    presence: crate::tray::Presence,
+) -> bool {
+    last_window && close_to_tray && !hiding && presence == crate::tray::Presence::Unsure
 }
 
 /// Decides what runs once the last window has closed.
@@ -413,6 +445,21 @@ fn last_window_action(lingers: bool, hiding: bool, close_to_tray: bool) -> LastW
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tray::Presence;
+
+    #[test]
+    fn a_close_into_a_tray_that_lost_the_icon_minimizes_instead() {
+        // Explorer restarting, or the icon refused at launch: neither quit nor vanish
+        assert!(minimizes(true, true, false, Presence::Unsure));
+        // the icon is there: hide into the tray as always
+        assert!(!minimizes(true, true, false, Presence::Shown));
+        // the icon or the background option is off: the close quits
+        assert!(!minimizes(true, true, false, Presence::Off));
+        assert!(!minimizes(true, false, false, Presence::Unsure));
+        // another window stays, or a tray click hid the window
+        assert!(!minimizes(false, true, false, Presence::Unsure));
+        assert!(!minimizes(true, true, true, Presence::Unsure));
+    }
 
     #[test]
     fn closing_last_window_without_tray_keeps_window_while_draining_quit() {
