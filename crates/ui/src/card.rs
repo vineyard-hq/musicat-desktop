@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, Interactivity, MouseButton,
-    MouseDownEvent, Pixels, SharedString, Stateful, StyleRefinement, Window, div, px, relative,
-    rems, svg,
+    AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, Global, Hsla, Interactivity,
+    Modifiers, MouseButton, MouseDownEvent, Pixels, SharedString, Stateful, StyleRefinement,
+    WeakEntity, Window, div, px, relative, rems, svg,
 };
 use i18n::t;
 
@@ -14,10 +14,12 @@ use crate::artwork::{Artwork, Avatar};
 use crate::button::{Button, FOCUS_RING};
 use crate::glass::{Glass, blurring};
 use crate::label::{TAILS, Tails as _};
+use crate::menu::ShowContextMenu;
 use crate::metrics::{Text, snapped};
 use crate::motion::{
     Glowing as _, PRESS_SCALE, PRESS_SCALE_CARD, Pressing as _, glow_fill, solid_fill,
 };
+use crate::popup::MenuAnchor;
 use crate::skeleton::Skeleton;
 use crate::table::STACKED_LEADING;
 use crate::theme::ActiveTheme as _;
@@ -45,7 +47,19 @@ pub const CARD_GROUP: &str = "card";
 type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 /// The play handler, shared by the pointer's click and a screen reader's.
 type SharedPress = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
-type Summon = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+type Summon = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+/// Opens the context menu of the card the keyboard is on, beside it.
+type Show = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
+
+/// The context menu of the card the keyboard rests on in a grid that holds the focus, which the
+/// grid opens for the Menu key or Shift-F10. It counts only while that card is still drawn.
+#[derive(Default)]
+struct CaretMenu(Option<(Show, WeakEntity<Caret>)>);
+
+impl Global for CaretMenu {}
+
+/// Lives in the element state of the card the keyboard rests on for as long as it is drawn.
+struct Caret;
 type DragStart = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 type Warm = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 type Ahead = Box<dyn Fn(bool, &mut App) + 'static>;
@@ -405,8 +419,24 @@ impl Card {
         mut self,
         handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.menu = Some(Box::new(handler));
+        self.menu = Some(Rc::new(handler));
         self
+    }
+
+    /// Opens the context menu of the card the keyboard rests on, beside that card, for a grid
+    /// that holds the focus and answers the Menu key or Shift-F10. Answers whether a drawn card
+    /// had one to open.
+    pub fn show_caret_menu(window: &mut Window, cx: &mut App) -> bool {
+        let Some(show) = cx
+            .try_global::<CaretMenu>()
+            .and_then(|caret| caret.0.as_ref())
+            .filter(|(_, drawn)| drawn.upgrade().is_some())
+            .map(|(show, _)| show.clone())
+        else {
+            return false;
+        };
+        show(window, cx);
+        true
     }
 
     /// Draws only the cover, with the title in a tooltip beside it. The cover takes no play
@@ -849,6 +879,29 @@ impl RenderOnce for Card {
                 .child(meta),
         });
 
+        let shown: Option<(Show, MenuAnchor)> = menu.clone().map(|menu| {
+            let anchor = MenuAnchor::default();
+            let below = anchor.clone();
+            let show: Show = Rc::new(move |window, cx| {
+                let Some(position) = below.below() else {
+                    return;
+                };
+                let event = MouseDownEvent {
+                    button: MouseButton::Right,
+                    position,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                menu(&event, window, cx);
+            });
+            (show, anchor)
+        });
+        if let Some((show, _)) = shown.as_ref().filter(|_| caret) {
+            let key = ElementId::NamedChild(Arc::new(id.clone()), "caret-menu".into());
+            let drawn: Entity<Caret> = window.use_keyed_state(key, cx, |_, _| Caret);
+            cx.set_global(CaretMenu(Some((show.clone(), drawn.downgrade()))));
+        }
         let pressable = press.is_some();
         let card = base
             // A card that opens something reads as one button named for its
@@ -901,12 +954,19 @@ impl RenderOnce for Card {
                 this.cursor_pointer()
                     .on_click(move |event, window, cx| press(event, window, cx))
             })
-            .when_some(menu, |this, menu| {
+            .when_some(menu.clone(), |this, menu| {
                 this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
                     menu(event, window, cx);
                 })
+            })
+            // A key opens the menu beside the card, from the card when it holds the keyboard
+            // itself and from its grid when the keyboard rests on it there.
+            .when_some(shown.clone(), |this, (show, anchor)| {
+                this.relative()
+                    .child(anchor.mark())
+                    .on_action(move |_: &ShowContextMenu, window, cx| show(window, cx))
             })
             .child(match drag_start.clone() {
                 Some(drag_start) => div()
