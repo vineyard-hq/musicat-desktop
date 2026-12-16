@@ -483,8 +483,13 @@ pub struct Imports {
     /// The cards' covers of the playlists imports made this session, kept once their import
     /// ended, by playlist, for [`Imports::cover`].
     lent: HashMap<ItemId, String>,
-    /// The jobs of an import being saved, shown to the library before they are taken on.
+    /// The jobs of an import being saved, shown to the library before they are taken on, in the
+    /// order the imports were accepted.
     starting: Vec<Job>,
+    /// The jobs of imports saved, by batch, as the save gave them back, until every import
+    /// accepted before them is taken on too, so imports join the queue in the order they were
+    /// accepted whichever save finishes first.
+    saved: HashMap<String, Vec<Job>>,
 }
 
 impl Imports {
@@ -563,6 +568,7 @@ impl Imports {
             queued_toasts: HashSet::new(),
             lent: HashMap::new(),
             starting: Vec::new(),
+            saved: HashMap::new(),
         };
         imports.load(cx);
         imports
@@ -964,19 +970,19 @@ impl Imports {
                 let written = join(write).await;
                 this.update(cx, |this, cx| {
                     this.start_tasks.retain(|(held, _)| *held != batch);
-                    this.starting.retain(|job| job.batch != batch);
                     match written {
+                        // it joins the queue once every import accepted before it has
                         Ok(jobs) => {
-                            // a read of the saved jobs that finished first may hold them already
-                            for job in jobs {
-                                if !this.jobs.iter().any(|held| held.id == job.id) {
-                                    this.jobs.push(job);
-                                }
-                            }
+                            this.saved.insert(batch.clone(), jobs);
+                            admit(&mut this.starting, &mut this.saved, &mut this.jobs);
                             this.run(cx);
                         }
                         Err(error) => {
                             log::warn!("imports: cannot keep a new import: {error:#}");
+                            // the imports accepted after it no longer wait for it
+                            this.starting.retain(|job| job.batch != batch);
+                            admit(&mut this.starting, &mut this.saved, &mut this.jobs);
+                            this.run(cx);
                             this.queued_toasts.remove(&batch);
                             let failed = Toast::new(Outcome::Failed, "toast-import-not-started");
                             match this.toasts.remove(&batch) {
@@ -1280,6 +1286,7 @@ impl Imports {
         self.queued_toasts.clear();
         self.lent.clear();
         self.starting.clear();
+        self.saved.clear();
         cx.notify();
     }
 
@@ -2693,6 +2700,25 @@ fn in_line<'a>(
         .map(|(index, job)| (index, job, index > 0))
 }
 
+/// Takes the saved imports at the front of `starting` off it and on to the back of `jobs`, in
+/// the order they were accepted, each with its jobs as its save in `saved` gave them back. One
+/// still being saved holds every import accepted after it, so imports run in the order the
+/// listener accepted them whichever save finishes first. A job a read of the saved jobs took on
+/// already keeps its place.
+fn admit(starting: &mut Vec<Job>, saved: &mut HashMap<String, Vec<Job>>, jobs: &mut Vec<Job>) {
+    while let Some(batch) = starting.first().map(|job| job.batch.clone()) {
+        let Some(admitted) = saved.remove(&batch) else {
+            return;
+        };
+        starting.retain(|job| job.batch != batch);
+        for job in admitted {
+            if jobs.iter().all(|held| held.id != job.id) {
+                jobs.push(job);
+            }
+        }
+    }
+}
+
 /// Leaves `entry` for the listener with `pick`, a song that looks like one an earlier import put
 /// in the playlist but is not that song, so it may be another recording with the same name.
 fn lookalike(entry: &mut Entry, pick: Candidate) {
@@ -3749,6 +3775,48 @@ mod tests {
             behind(&running, &fresh),
             [("running".to_owned(), false), ("fresh".to_owned(), true)]
         );
+    }
+
+    #[test]
+    fn imports_join_the_queue_in_the_order_they_were_accepted_whichever_save_ends_first() {
+        let accepted = |batch: &str, playlist: &str| {
+            let mut job = job(1, playlist);
+            job.id = format!("{batch}-1");
+            job.batch = batch.to_owned();
+            job
+        };
+        let (first, second) = (accepted("a", "first"), accepted("b", "second"));
+        let mut starting = vec![first.clone(), second.clone()];
+        let mut saved = HashMap::new();
+        let mut jobs = Vec::new();
+        let ids = |jobs: &[Job]| -> Vec<String> { jobs.iter().map(|job| job.id.clone()).collect() };
+        // the later import's save ends first: it still waits, as its line said
+        saved.insert("b".to_owned(), vec![second.clone()]);
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert!(jobs.is_empty());
+        assert_eq!(ids(&starting), ["a-1", "b-1"]);
+        // the earlier one's save ends: both join, the earlier one first
+        saved.insert("a".to_owned(), vec![first.clone()]);
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert_eq!(ids(&jobs), ["a-1", "b-1"]);
+        assert!(starting.is_empty() && saved.is_empty());
+
+        // an earlier import whose save failed no longer holds the one after it
+        let mut starting = vec![first.clone(), second.clone()];
+        let mut saved = HashMap::from([("b".to_owned(), vec![second.clone()])]);
+        let mut jobs = Vec::new();
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert!(jobs.is_empty());
+        starting.retain(|job| job.batch != "a");
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert_eq!(ids(&jobs), ["b-1"]);
+
+        // a job a read of the saved jobs took on already keeps its place and is not added twice
+        let mut starting = vec![first.clone()];
+        let mut saved = HashMap::from([("a".to_owned(), vec![first.clone()])]);
+        let mut jobs = vec![first];
+        admit(&mut starting, &mut saved, &mut jobs);
+        assert_eq!(ids(&jobs), ["a-1"]);
     }
 
     #[test]
