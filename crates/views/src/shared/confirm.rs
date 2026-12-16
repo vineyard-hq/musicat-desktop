@@ -440,6 +440,7 @@ fn show_reconcile_failed(
                 .detach();
             })
             .device_retry()
+            // the retry is the only way back to these rows, the saved queue's included
             .lasting(),
         cx,
     );

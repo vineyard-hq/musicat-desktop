@@ -12,7 +12,7 @@ use gpui::{
 };
 use router::{Destination, SettingsPage, navigate};
 use state::{Outcome, Target, ToastAction, Toasts};
-use ui::{ActiveTheme as _, Springs, Sprung, Toast};
+use ui::{ActiveTheme as _, Springs, Sprung, Toast, ToastFocus};
 
 /// The toast width in multiples of the font size.
 const WIDTH: f32 = 26.;
@@ -92,12 +92,18 @@ pub struct ToastStack {
     slots: Vec<Slot>,
     measured: Rc<RefCell<HashMap<usize, Pixels>>>,
     hovered: bool,
+    /// The toasts whose clocks the stack last stopped: the ones in sight while the pointer is
+    /// over the stack or swiping, and any with keyboard focus on one of its buttons.
+    held: Vec<usize>,
     swipe: Option<Swipe>,
 }
 
 /// One toast on screen, kept after the toast is dismissed for as long as it takes to fade out.
 struct Slot {
     toast: state::Toast,
+    /// The focus handles of the toast's buttons, which tell the stack when keyboard focus is on
+    /// one of them.
+    focus: ToastFocus,
     height: Option<Pixels>,
     index: usize,
     /// Whether the toast is fully shown and so takes presses. A toast piled behind the front one
@@ -234,6 +240,7 @@ impl ToastStack {
             slots: Vec::new(),
             measured: Rc::new(RefCell::new(HashMap::new())),
             hovered: false,
+            held: Vec::new(),
             swipe: None,
         }
     }
@@ -265,15 +272,27 @@ impl ToastStack {
             return;
         }
         self.hovered = hovered;
-        self.hold(cx);
+        cx.notify();
     }
 
-    /// Stops the clocks while the stack is spread out and starts them again once it piles up.
-    fn hold(&mut self, cx: &mut Context<Self>) {
+    /// Stops the clocks of the toasts the listener holds and runs every other one, read every
+    /// frame once the slots are arranged, since moving focus redraws the window. While the
+    /// pointer is over the stack or swiping, the toasts in sight are held, and those waiting out
+    /// of sight keep running so they never pile up; a toast with keyboard focus on one of its
+    /// buttons is held on its own.
+    fn hold(&mut self, window: &Window, cx: &mut Context<Self>) {
         let expanded = self.expanded();
-        self.toasts
-            .update(cx, |toasts, cx| toasts.pause(expanded, cx));
-        cx.notify();
+        let held: Vec<usize> = self
+            .slots
+            .iter()
+            .filter(|slot| !slot.leaving)
+            .filter(|slot| (expanded && slot.index < VISIBLE) || slot.focus.holds(window))
+            .map(|slot| slot.toast.id)
+            .collect();
+        if self.held != held {
+            self.toasts.update(cx, |toasts, cx| toasts.hold(&held, cx));
+            self.held = held;
+        }
     }
 
     fn grab(&mut self, id: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -286,7 +305,7 @@ impl ToastStack {
             offset: Point::default(),
             trail: vec![(now, Point::default())],
         });
-        self.hold(cx);
+        cx.notify();
     }
 
     /// Follows the pointer. Right is the way out, so a drag right moves the toast one to one while
@@ -352,7 +371,7 @@ impl ToastStack {
         if flung {
             Toasts::discard(swipe.id, cx);
         }
-        self.hold(cx);
+        cx.notify();
     }
 
     /// Brings the slots in line with the toasts that are up: new ones get a slot, and the
@@ -390,7 +409,7 @@ impl ToastStack {
         for toast in shown {
             match self.slots.iter_mut().find(|slot| slot.toast.id == toast.id) {
                 Some(slot) => slot.toast = toast,
-                None => self.slots.push(Slot::new(toast)),
+                None => self.slots.push(Slot::new(toast, cx)),
             }
         }
         // the toast shown or settled last is in front
@@ -526,6 +545,7 @@ impl ToastStack {
         let theme = *cx.theme();
 
         let card = Toast::new(("toast", id), message)
+            .focus(&slot.focus)
             .when(leads_on, Toast::outlined_cancel)
             .absolute()
             .left_0()
@@ -692,11 +712,9 @@ impl Render for ToastStack {
         let theme = *cx.theme();
         self.sync(cx);
         if self.slots.is_empty() {
-            if self.hovered || self.swipe.is_some() {
-                self.hovered = false;
-                self.swipe = None;
-                self.hold(cx);
-            }
+            self.hovered = false;
+            self.swipe = None;
+            self.held.clear();
             self.stand = None;
             return div();
         }
@@ -729,6 +747,7 @@ impl Render for ToastStack {
             px(stand.width.now()),
         );
         let height = self.arrange(cx);
+        self.hold(window, cx);
         // every spring asks for the next frame while it moves; a toast waiting to be measured or
         // to be dropped once it has faded asks here, since under reduced motion nothing moves,
         // and so does a stand just put in place, which the next frame settles
@@ -792,9 +811,10 @@ impl Render for ToastStack {
 }
 
 impl Slot {
-    fn new(toast: state::Toast) -> Self {
+    fn new(toast: state::Toast, cx: &App) -> Self {
         Self {
             toast,
+            focus: ToastFocus::new(cx),
             height: None,
             index: 0,
             active: false,
