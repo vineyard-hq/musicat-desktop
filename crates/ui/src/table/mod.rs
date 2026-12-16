@@ -3,6 +3,7 @@ mod layout;
 use std::cell::{Cell as StdCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
@@ -743,6 +744,13 @@ impl<S: TableSource> TableDelegate<S> {
     /// The displayed row at or right after `slot`, so a run of slots maps onto the rows in it.
     fn display_at(&self, slot: usize) -> usize {
         slot - self.headings.partition_point(|heading| heading.slot < slot)
+    }
+
+    /// Which run of rows `slot` falls in: 0 before the first heading, then one more after
+    /// each heading, so the rows under one heading share a number.
+    fn section_at(&self, slot: usize) -> usize {
+        self.headings
+            .partition_point(|heading| heading.slot <= slot)
     }
 
     fn at_slot(&self, slot: usize) -> Slot {
@@ -2483,10 +2491,14 @@ impl<S: TableSource> TableState<S> {
         let mut fading = false;
 
         let mut rows = Vec::with_capacity(last.saturating_sub(first) + 1);
+        // The rows of each section sit in a group of their own that carries the table's row
+        // count, and the headings between them sit outside every group, so only rows read it.
+        let mut run = Vec::new();
         for slot in first..last {
             let display = match self.delegate.at_slot(slot) {
                 Slot::Row(display) => display,
                 Slot::Heading(ix) => {
+                    rows.extend(self.row_group(ix, mem::take(&mut run)));
                     rows.push(self.heading(ix, slot, head, row_height, cx));
                     continue;
                 }
@@ -2563,9 +2575,11 @@ impl<S: TableSource> TableState<S> {
                 }
                 false => view.cached(place).movable().into_any_element(),
             };
-            rows.extend(ground);
-            rows.push(row);
+            run.extend(ground);
+            run.push(row);
         }
+        let section = self.delegate.section_at(last.saturating_sub(1));
+        rows.extend(self.row_group(section, run));
         rows.extend(
             self.upcoming(
                 self.delegate.display_at(first)..self.delegate.display_at(last),
@@ -2581,6 +2595,26 @@ impl<S: TableSource> TableState<S> {
             window.on_next_frame(move |_, cx| pulse.update(cx, |_, cx| cx.notify()));
         }
         rows
+    }
+
+    /// The rows of section `section` drawn this frame, as a group that tells each row how many
+    /// the table holds. The group covers the whole table, so the rows keep their places in it.
+    /// None when the section has no row on screen.
+    fn row_group(&self, section: usize, rows: Vec<AnyElement>) -> Option<AnyElement> {
+        if rows.is_empty() {
+            return None;
+        }
+        let group = div()
+            .id(("table-rows", section))
+            .role(gpui::accesskit::Role::RowGroup)
+            .set_size(self.delegate.row_count())
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .children(rows);
+        Some(group.into_any_element())
     }
 
     /// What the row `view` stands on at `place`: its fill, the light the pointer leaves on it,
@@ -3172,7 +3206,6 @@ impl<S: TableSource> Render for TableState<S> {
             .role(gpui::accesskit::Role::Table)
             .aria_label(self.name.clone().unwrap_or_else(|| t!("table-songs")))
             .aria_row_count(self.delegate.row_count())
-            .set_size(self.delegate.row_count())
             .aria_column_count(self.delegate.columns.len())
             .key_context(TABLE_CONTEXT)
             .track_focus(&self.focus)
@@ -4444,6 +4477,123 @@ mod tests {
             moved,
             vec![(vec![0, 2], 4)],
             "the rows the drag captured move, not the rows picked since"
+        );
+    }
+
+    /// Ten named rows on three discs of four, four and two rows.
+    struct Discs;
+
+    impl TableSource for Discs {
+        type Field = Name;
+
+        fn columns(&self) -> &'static [ColumnSpec<Self::Field>] {
+            COLUMNS
+        }
+
+        fn rows(&self, _cx: &App) -> usize {
+            10
+        }
+
+        fn cell(&self, _cell: Cell<Self::Field>, _cx: &mut App) -> AnyElement {
+            div().into_any_element()
+        }
+
+        fn compare(&self, _field: Self::Field, a: usize, b: usize, _cx: &App) -> Ordering {
+            a.cmp(&b)
+        }
+
+        fn name(&self, row: usize, _cx: &App) -> Option<SharedString> {
+            Some(format!("Row {row}").into())
+        }
+
+        fn section(&self, row: usize, _cx: &App) -> Option<u32> {
+            Some(row as u32 / 4)
+        }
+
+        fn heading(&self, section: u32, _cx: &App) -> SharedString {
+            format!("Disc {section}").into()
+        }
+    }
+
+    /// The place and the set size each named node reports on Windows and Linux: the size is
+    /// AccessKit's `size_of_set_from_container`, the first size met above the node, generic
+    /// containers skipped, with 0 read as none.
+    fn reported_sizes(cx: &mut VisualTestContext) -> Vec<(String, Option<u64>, Option<u64>)> {
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a frame drawn with a screen reader connected sends its tree");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+        let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+        let mut parents = HashMap::new();
+        for (key, node) in nodes {
+            for child in node["children"].as_array().into_iter().flatten() {
+                if let Some(child) = child.as_str() {
+                    parents.insert(child.to_owned(), key.clone());
+                }
+            }
+        }
+        nodes
+            .iter()
+            .filter_map(|(key, node)| {
+                let label = node["aria"]["label"].as_str()?.to_owned();
+                let mut size = None;
+                let mut at = parents.get(key);
+                while let Some(parent) = at {
+                    let above = &nodes[parent.as_str()]["aria"];
+                    if above["role"] != "GenericContainer"
+                        && let Some(found) = above["size_of_set"].as_u64()
+                    {
+                        size = Some(found);
+                        break;
+                    }
+                    at = parents.get(parent);
+                }
+                let place = node["aria"]["position_in_set"].as_u64();
+                Some((label, place, size.filter(|size| *size > 0)))
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    async fn only_the_rows_read_the_row_count(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (_view, cx) = cx.add_window_view(|_, cx| {
+            let mut table = TableState::new(TableDelegate::new(Discs, px(800.), cx), cx);
+            // tall enough to draw every row and heading
+            table.set_viewport(Viewport {
+                height: px(2000.),
+                ..seen_from(px(0.))
+            });
+            table
+        });
+        cx.update(|window, _| {
+            window.set_a11y_active_for_test(true);
+            window.refresh();
+        });
+        cx.run_until_parked();
+        let sizes = reported_sizes(cx);
+        let of = |label: &str| {
+            sizes
+                .iter()
+                .find(|(name, _, _)| name == label)
+                .map(|(_, place, size)| (*place, *size))
+                .unwrap_or_else(|| panic!("no node named {label}: {sizes:?}"))
+        };
+        // the rows run on across the discs, 1 to 10 of 10
+        assert_eq!(of("Row 0"), (Some(0), Some(10)), "{sizes:?}");
+        assert_eq!(of("Row 4"), (Some(4), Some(10)), "{sizes:?}");
+        assert_eq!(of("Row 9"), (Some(9), Some(10)), "{sizes:?}");
+        // the head, the column headers and the disc headings are not rows
+        assert_eq!(of("Disc 1"), (None, None), "{sizes:?}");
+        assert_eq!(of(&t!("table-columns")), (None, None), "{sizes:?}");
+        // whatever is not a row reads no count at all
+        let stray: Vec<_> = sizes
+            .iter()
+            .filter(|(_, place, size)| place.is_none() && size.is_some())
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "nodes that are not rows read a count: {stray:?}"
         );
     }
 
