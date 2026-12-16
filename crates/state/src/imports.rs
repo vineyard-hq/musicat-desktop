@@ -118,6 +118,21 @@ pub struct Found {
 }
 
 impl Found {
+    /// A list of one playlist read from `source`, with no earlier import of it, none under way and
+    /// no file behind it. The public fields fill in the rest.
+    pub fn new(source: SourceRef, preview: Preview) -> Self {
+        Self {
+            source,
+            preview,
+            parts: 1,
+            earlier: None,
+            earlier_name: None,
+            earlier_playlists: Vec::new(),
+            running: None,
+            file: None,
+        }
+    }
+
     /// The playlist Update would bring up to date, the first part still there when the list
     /// was split, so the dialog can tell it from other playlists of the same name by the
     /// library's own count and cover for it. Set with `earlier`.
