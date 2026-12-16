@@ -48,9 +48,9 @@ use gpui::{
     prelude::FluentBuilder as _,
 };
 use ui::{
-    Announcement, Button, Card, Checkbox, DraggedPin, Field, Form, Glowing as _, Hint, Input,
-    Label, OptionCard, OtpInput, Pin, PinKind, Pinnable as _, Radio, RangeScrubber, RangeState,
-    Scrubber, ScrubberState, Spot, Theme, Toast,
+    AnnouncedArea, Announcement, Button, Card, Checkbox, DraggedPin, Field, Form, Glowing as _,
+    Hint, Input, Label, OptionCard, OtpInput, Pin, PinKind, Pinnable as _, Radio, RangeScrubber,
+    RangeState, Scrubber, ScrubberState, Spot, Theme, Toast,
 };
 
 /// Formats what the frame builder would put in the tree for `element`.
@@ -1593,4 +1593,67 @@ async fn a_section_changing_what_it_says_keeps_one_announcing_node(cx: &mut Test
         again.is_empty() || again == found,
         "a redraw changed what is announced: {again:?}"
     );
+}
+
+/// A card whose words an announcement laid over the whole card speaks for, beside a button.
+struct CoveredWords;
+
+impl Render for CoveredWords {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let words = AnnouncedArea::new();
+        div().size_full().child(
+            div()
+                .relative()
+                .flex()
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .child("Road trip, 3 songs")
+                        .child(words.mark()),
+                )
+                .child(Button::new("clear").label("Remove file"))
+                .child(
+                    Announcement::new("said", "Road trip, 3 songs")
+                        .over(words)
+                        .absolute()
+                        .inset_0(),
+                ),
+        )
+    }
+}
+
+#[gpui::test]
+async fn announcement_over_a_card_stands_where_its_words_are(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_view, cx) = cx.add_window_view(|_, _| CoveredWords);
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a frame drawn with a screen reader connected sends its tree");
+    let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+    let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+    let rect = |role: &str| -> Vec<f64> {
+        let node = nodes
+            .values()
+            .find(|node| node["aria"]["role"] == role)
+            .unwrap_or_else(|| panic!("no {role}: {json}"));
+        node["bounds"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{role} has no bounds: {json}"))
+            .iter()
+            .filter_map(serde_json::Value::as_f64)
+            .collect()
+    };
+    let (said, button) = (rect("Label"), rect("Button"));
+    // a screen reader pointing at the button finds the button, not the words laid over it
+    assert!(
+        said[2] <= button[0] || button[2] <= said[0],
+        "the announcement {said:?} covers the button {button:?}"
+    );
+    assert!(said[2] > said[0] && said[3] > said[1], "{said:?}");
 }
