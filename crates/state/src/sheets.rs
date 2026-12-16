@@ -14,14 +14,15 @@ const CAPACITY: usize = 500;
 
 /// Everything the services said about one track. A service in `answered` replied, even if it had
 /// nothing, so a lookup asks it again only while nothing usable is stored. One that failed is
-/// left out and gets asked next time. `checked` is when Musicat Online last replied for every
-/// core source, which only such a complete reply moves, and zero for a sheet stored before it
-/// was kept.
+/// left out and gets asked next time. A stale delivery has its own retry clock, so saving it
+/// never advances the last complete, fresh online check.
 #[derive(Serialize, Deserialize)]
 struct Kept {
     stored: u64,
     #[serde(default)]
     checked: u64,
+    #[serde(default)]
+    stale: Option<Stale>,
     #[serde(default)]
     answered: Vec<String>,
     #[serde(default)]
@@ -48,12 +49,21 @@ struct Held {
     writers: Vec<String>,
 }
 
-/// One track's answer read back from the database: the hits, the services that answered and
-/// when Musicat Online last answered in full, in seconds since the epoch.
+/// When the worker last replayed an overdue answer, in epoch seconds. Repeated stale
+/// responses back off even across app restarts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Stale {
+    pub(crate) recording: music::lyrics_wire::Request,
+    pub(crate) at: u64,
+    pub(crate) repeated: bool,
+}
+
+/// One track's answer read back from the database with its online check and retry clocks.
 pub(crate) struct Stored {
     pub(crate) hits: Vec<LyricsHit>,
     pub(crate) answered: Vec<&'static str>,
     pub(crate) checked: u64,
+    pub(crate) stale: Option<Stale>,
 }
 
 /// One track's answer on its way to the database.
@@ -88,19 +98,20 @@ impl Sheets {
         read(&value, known)
     }
 
-    /// An answer to store under `key`, stamped with the time it was found and the time Musicat
-    /// Online last answered for every core source.
+    /// Saving a sheet does not by itself change either of its online clocks.
     pub(crate) fn unsaved(
         key: String,
         hits: &[LyricsHit],
         answered: &[&'static str],
         checked: u64,
+        stale: Option<Stale>,
     ) -> Unsaved {
         Unsaved {
             key,
             kept: Kept {
                 stored: now(),
                 checked,
+                stale,
                 answered: answered.iter().map(|name| (*name).to_owned()).collect(),
                 hits: hits.iter().map(Held::of).collect(),
             },
@@ -192,6 +203,7 @@ fn read(value: &str, known: &[&'static str]) -> Option<Stored> {
         hits,
         answered,
         checked: kept.checked,
+        stale: kept.stale,
     })
 }
 
@@ -230,23 +242,30 @@ pub(crate) fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Sheets, read};
+    use super::{Sheets, Stale, read};
 
     #[test]
     fn a_sheet_stored_before_online_checks_were_kept_reads_as_never_checked() {
         let value = r#"{"stored":42,"answered":["Musicat Online"],"hits":[]}"#;
         let stored = read(value, &["Musicat Online"]).unwrap();
         assert_eq!(stored.checked, 0);
+        assert_eq!(stored.stale, None);
         assert_eq!(stored.answered, ["Musicat Online"]);
     }
 
     #[test]
     fn the_online_check_is_kept_apart_from_the_store_time() {
-        let unsaved = Sheets::unsaved("key".to_owned(), &[], &["Musicat Online"], 7);
+        let stale = Some(Stale {
+            recording: music::lyrics_wire::Request::from(&music::LyricsQuery::default()),
+            at: 45,
+            repeated: true,
+        });
+        let unsaved = Sheets::unsaved("key".to_owned(), &[], &["Musicat Online"], 7, stale.clone());
         assert_eq!(unsaved.kept.checked, 7);
         assert!(unsaved.kept.stored > 7);
         let value = serde_json::to_string(&unsaved.kept).unwrap();
         let stored = read(&value, &["Musicat Online"]).unwrap();
         assert_eq!(stored.checked, 7);
+        assert_eq!(stored.stale, stale);
     }
 }
