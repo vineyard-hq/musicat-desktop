@@ -436,6 +436,24 @@ struct Heading {
     section: u32,
 }
 
+/// Where a run of slots stands in the table's body: its top below the table's top and its
+/// height, the head's room included in the top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RunPlace {
+    top: Pixels,
+    height: Pixels,
+}
+
+impl RunPlace {
+    /// The place of `slots`, each a row's height, under a head `head` tall.
+    fn new(slots: Range<usize>, head: Pixels, row_height: Pixels) -> Self {
+        Self {
+            top: head + row_height * slots.start as f32,
+            height: row_height * slots.len() as f32,
+        }
+    }
+}
+
 /// What one slot of the table holds.
 enum Slot {
     /// The heading at this index of the delegate's headings.
@@ -2494,12 +2512,15 @@ impl<S: TableSource> TableState<S> {
         // The rows of each section sit in a group of their own that carries the table's row
         // count, and the headings between them sit outside every group, so only rows read it.
         let mut run = Vec::new();
+        let mut run_from = first;
         for slot in first..last {
             let display = match self.delegate.at_slot(slot) {
                 Slot::Row(display) => display,
                 Slot::Heading(ix) => {
-                    rows.extend(self.row_group(ix, mem::take(&mut run)));
+                    let place = RunPlace::new(run_from..slot, head, row_height);
+                    rows.extend(self.row_group(ix, place, mem::take(&mut run)));
                     rows.push(self.heading(ix, slot, head, row_height, cx));
+                    run_from = slot + 1;
                     continue;
                 }
             };
@@ -2579,7 +2600,8 @@ impl<S: TableSource> TableState<S> {
             run.push(row);
         }
         let section = self.delegate.section_at(last.saturating_sub(1));
-        rows.extend(self.row_group(section, run));
+        let place = RunPlace::new(run_from..last, head, row_height);
+        rows.extend(self.row_group(section, place, run));
         rows.extend(
             self.upcoming(
                 self.delegate.display_at(first)..self.delegate.display_at(last),
@@ -2598,9 +2620,17 @@ impl<S: TableSource> TableState<S> {
     }
 
     /// The rows of section `section` drawn this frame, as a group that tells each row how many
-    /// the table holds. The group covers the whole table, so the rows keep their places in it.
-    /// None when the section has no row on screen.
-    fn row_group(&self, section: usize, rows: Vec<AnyElement>) -> Option<AnyElement> {
+    /// the table holds. The group covers only the slots of its own rows, at `place`, since a
+    /// screen reader pointing at the table asks the later groups first and a group's own bounds
+    /// answer once its rows miss: one reaching over another section would take its points. The
+    /// rows inside keep the places the table gives them. None when the section has no row on
+    /// screen.
+    fn row_group(
+        &self,
+        section: usize,
+        place: RunPlace,
+        rows: Vec<AnyElement>,
+    ) -> Option<AnyElement> {
         if rows.is_empty() {
             return None;
         }
@@ -2609,11 +2639,19 @@ impl<S: TableSource> TableState<S> {
             .role(gpui::accesskit::Role::RowGroup)
             .set_size(self.delegate.row_count())
             .absolute()
-            .top_0()
+            .top(place.top)
             .left_0()
             .right_0()
-            .bottom_0()
-            .children(rows);
+            .h(place.height)
+            .child(
+                div()
+                    .absolute()
+                    .top(-place.top)
+                    .left_0()
+                    .right_0()
+                    .h(place.top + place.height)
+                    .children(rows),
+            );
         Some(group.into_any_element())
     }
 
@@ -4595,6 +4633,98 @@ mod tests {
             stray.is_empty(),
             "nodes that are not rows read a count: {stray:?}"
         );
+
+        // a screen reader pointing at a row or a heading finds it, not a group over it
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a tree");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+        let groups: Vec<[f64; 4]> = nodes_with(&tree, "RowGroup")
+            .into_iter()
+            .map(|node| bounds(node).expect("a group has bounds"))
+            .collect();
+        assert_eq!(groups.len(), 3, "a group for each disc: {groups:?}");
+        for (ix, a) in groups.iter().enumerate() {
+            for b in &groups[ix + 1..] {
+                assert!(
+                    a[3] <= b[1] || b[3] <= a[1],
+                    "two groups overlap: {a:?} and {b:?}"
+                );
+            }
+        }
+        for label in ["Row 1", "Disc 1", "Row 5", "Disc 2"] {
+            let node = labelled(&tree, label);
+            let at = bounds(node).expect("a labelled node has bounds");
+            let point = ((at[0] + at[2]) / 2., (at[1] + at[3]) / 2.);
+            assert_eq!(
+                hit(&tree, point).and_then(|node| node["aria"]["label"].as_str()),
+                Some(label),
+                "a point on {label} finds another node"
+            );
+        }
+    }
+
+    /// The nodes of `tree` whose role is `role`.
+    fn nodes_with<'a>(tree: &'a serde_json::Value, role: &str) -> Vec<&'a serde_json::Value> {
+        tree["nodes"]
+            .as_object()
+            .expect("the tree lists its nodes")
+            .values()
+            .filter(|node| node["aria"]["role"] == role)
+            .collect()
+    }
+
+    /// The node of `tree` named `label`.
+    fn labelled<'a>(tree: &'a serde_json::Value, label: &str) -> &'a serde_json::Value {
+        tree["nodes"]
+            .as_object()
+            .expect("the tree lists its nodes")
+            .values()
+            .find(|node| node["aria"]["label"] == label)
+            .unwrap_or_else(|| panic!("no node named {label}"))
+    }
+
+    /// A node's bounds as left, top, right and bottom.
+    fn bounds(node: &serde_json::Value) -> Option<[f64; 4]> {
+        let edges: Vec<f64> = node["bounds"]
+            .as_array()?
+            .iter()
+            .filter_map(serde_json::Value::as_f64)
+            .collect();
+        edges.try_into().ok()
+    }
+
+    /// The node a screen reader finds at `point`, as AccessKit's `hit_test` searches: from the
+    /// top, the children last to first, and a node's own bounds only once all of its
+    /// descendants missed.
+    fn hit(tree: &serde_json::Value, point: (f64, f64)) -> Option<&serde_json::Value> {
+        fn visit<'a>(
+            nodes: &'a serde_json::Map<String, serde_json::Value>,
+            key: &str,
+            point: (f64, f64),
+        ) -> Option<&'a serde_json::Value> {
+            let node = &nodes[key];
+            for child in node["children"].as_array().into_iter().flatten().rev() {
+                if let Some(found) = child.as_str().and_then(|child| visit(nodes, child, point)) {
+                    return Some(found);
+                }
+            }
+            bounds(node)
+                .filter(|at| {
+                    at[0] <= point.0 && point.0 < at[2] && at[1] <= point.1 && point.1 < at[3]
+                })
+                .map(|_| node)
+        }
+        let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+        let children: HashSet<&str> = nodes
+            .values()
+            .flat_map(|node| node["children"].as_array().into_iter().flatten())
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        nodes
+            .keys()
+            .filter(|key| !children.contains(key.as_str()))
+            .find_map(|root| visit(nodes, root, point))
     }
 
     fn seen_from(top: Pixels) -> Viewport {
