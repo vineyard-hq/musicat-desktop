@@ -4,8 +4,8 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use music::lyrics_wire::{
-    BACKGROUND_HEADER, Background, BackgroundRequest, CHECK_TIME, Event, HANDLE, ONLINE,
-    RESPONSE_LIMIT, Report, Request, Revision, SOURCES, answers, valid_handle,
+    Approval, ApprovalRequest, BACKGROUND_HEADER, Background, BackgroundRequest, CHECK_TIME, Event,
+    HANDLE, ONLINE, RESPONSE_LIMIT, Report, Request, Revision, SOURCES, answers, valid_handle,
 };
 use music::{LyricsHit, LyricsProvider, LyricsQuery, Streamed, TrackKey};
 use reqwest::header::{
@@ -262,6 +262,54 @@ impl LyricsProvider for OnlineLyrics {
             // Drain the bounded reply so all complete lines reach the relay. Never adopt it.
             let _ = read_body(response).await;
         }
+    }
+
+    async fn approvals(&self, request: ApprovalRequest) -> Result<Vec<Approval>> {
+        let client = self
+            .check
+            .as_ref()
+            .map_err(|_| anyhow::anyhow!("cannot build approval client"))?;
+        let endpoint = format!("{}/approved", self.endpoint);
+        // A warm play of an ordinary song never sends its identity to check for corrections.
+        let index = client
+            .get(&endpoint)
+            .timeout(Duration::from_secs(1))
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await?;
+        ensure!(
+            index.status() == StatusCode::OK,
+            "cannot read approval index"
+        );
+        let bytes = read_body(index)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("incomplete approval index"))?;
+        if !request.listed(&bytes) {
+            return Ok(Vec::new());
+        }
+        let response = client
+            .post(&endpoint)
+            .json(&request)
+            // Leave time for audio verification inside the three-second display budget.
+            .timeout(Duration::from_millis(1400))
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await?;
+        if response.status() == StatusCode::NO_CONTENT {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            response.status() == StatusCode::OK
+                && single(response.headers(), CONTENT_TYPE)
+                    .is_some_and(|s| s.split(';').next().is_some_and(|mime| mime
+                        .trim()
+                        .eq_ignore_ascii_case("application/x-ndjson"))),
+            "cannot read approved lyrics"
+        );
+        let body = read_body(response)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("incomplete approved lyrics"))?;
+        Approval::read(&body)
     }
 
     /// Sends one voluntary lyrics report, once. Only a 204 counts as delivered: anything else,
@@ -733,6 +781,48 @@ mod tests {
             }
             out.push_str("\r\n");
             [out.into_bytes(), body.to_vec()].concat()
+        }
+
+        #[tokio::test]
+        async fn only_a_listed_approval_sends_the_public_asset_and_legacy_lookups_still_work() {
+            let (base, seen) =
+                serve(
+                    |request| match (request.method.as_str(), request.path.as_str()) {
+                        ("GET", "/lyrics/approved") => http("404 Not Found", &[], b""),
+                        ("POST", "/lyrics") => discovery(None, Some("synthetic")),
+                        _ => panic!("unexpected request"),
+                    },
+                )
+                .await;
+            let old = OnlineLyrics::new(&base);
+            assert!(old.approvals(ApprovalRequest::new([1; 32])).await.is_err());
+            assert_eq!(old.search(&query()).await.unwrap().len(), 1);
+            assert!(seen.lock().unwrap()[0].body.is_empty());
+
+            let (base, seen) = serve(|request| match request.method.as_str() {
+                "GET" => http("200 OK", &[], "01".repeat(32).as_bytes()),
+                _ => http("204 No Content", &[], b""),
+            })
+            .await;
+            let current = OnlineLyrics::new(&base);
+            for asset in [[2; 32], [1; 32]] {
+                assert!(
+                    current
+                        .approvals(ApprovalRequest::new(asset))
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests.iter().all(|r| r.header("authorization").is_none()
+                && r.header("cookie").is_none()
+                && r.path == "/lyrics/approved"));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap(),
+                serde_json::json!({"asset":"01".repeat(32)})
+            );
         }
 
         fn query() -> LyricsQuery {

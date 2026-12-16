@@ -123,6 +123,7 @@ impl Maintenance {
         cx.observe(network, |this, network, cx| {
             if network.read(cx).cut_off() {
                 this.close_report(cx);
+                this.cancel_approval(cx);
                 this.preempt(cx);
                 this.retry_missing(false, cx);
             }

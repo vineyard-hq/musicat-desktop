@@ -644,6 +644,14 @@ pub trait LyricsProvider: Send + Sync {
         anyhow::bail!("lyrics source has no background check")
     }
 
+    /// Read approved snapshots for a public asset. The player matches encoded bytes locally.
+    async fn approvals(
+        &self,
+        _request: lyrics_wire::ApprovalRequest,
+    ) -> Result<Vec<lyrics_wire::Approval>> {
+        anyhow::bail!("lyrics source has no approved sheets")
+    }
+
     /// On explicit Send only, give the relay a chance to see a cached candidate again.
     /// This best-effort read cannot change the chosen sheet or the report.
     async fn replay_for_report(

@@ -20,6 +20,7 @@ use crate::{
     SessionEvent, join,
 };
 
+mod approval;
 mod refresh;
 mod report;
 mod sync;
@@ -133,6 +134,7 @@ pub struct Lyrics {
     following: Option<TrackId>,
     timing: timing::Timing,
     report: Option<report::Submission>,
+    approvals: approval::Checks,
     following_query: Option<LyricsQuery>,
     /// The query the followed track's lookup was started with. Unlike `following_query`, it
     /// stays put when playback learns the length, so a repeat only reuses a lookup that searched
@@ -229,6 +231,7 @@ impl Lyrics {
         cx.observe(&session, |this, session, cx| {
             if session.read(cx).signing_out() {
                 this.close_report(cx);
+                this.cancel_approval(cx);
             }
         })
         .detach();
@@ -246,13 +249,15 @@ impl Lyrics {
                 SessionEvent::SignedOut => {
                     // Nothing held for the account outlives it, and no lookup it started
                     // lands afterwards.
+                    this.approvals = approval::Checks::default();
                     this.recent.clear();
                     this.task = None;
                     this.ahead = None;
                     this.preparing.clear();
                     this.forget(cx);
                 }
-                SessionEvent::SignedIn | SessionEvent::Reconnected | SessionEvent::WentOffline => {}
+                SessionEvent::WentOffline => this.cancel_approval(cx),
+                SessionEvent::SignedIn | SessionEvent::Reconnected => {}
             }
             let reconnect = match event {
                 SessionEvent::Reconnected => Some(true),
@@ -295,6 +300,7 @@ impl Lyrics {
             }
             this.local_online = local_online;
             this.offline = offline;
+            this.cancel_approval(cx);
             this.close_report(cx);
             this.task = None;
             this.ahead = None;
@@ -330,6 +336,7 @@ impl Lyrics {
             following: None,
             timing: timing::Timing::default(),
             report: None,
+            approvals: approval::Checks::default(),
             following_query: None,
             searched: None,
             waiting: None,
@@ -641,10 +648,16 @@ impl Lyrics {
                 // Repeating the same recording can reuse the unfinished search. Settings
                 // changes cancel it separately, before a change of permission can reach here.
                 if self.task.is_some()
+                    && !self.approvals.authoritative
+                    && !self.approvals.waiting
+                    && !query
+                        .id_for(music::YOUTUBE)
+                        .is_some_and(|video| self.approvals.known(report::asset(video)))
                     && reuses(self.searched.as_ref(), &query, self.reads_file(id))
                 {
                     self.close_report(cx);
                     self.play = play;
+                    self.check_approval(cx);
                     if self.locked
                         && self
                             .offer
@@ -680,6 +693,7 @@ impl Lyrics {
         self.due = false;
         self.deadline = None;
         self.offer = None;
+        self.check_approval(cx);
 
         let query = self.query(&track, &id, cx);
         self.waiting = None;
@@ -843,6 +857,10 @@ impl Lyrics {
         awaiting_owner: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.approvals.authoritative {
+            self.prefetch(cx);
+            return;
+        }
         let ranking = self.ranking(query.clone());
         if let Some(shown) = found.shown.as_ref().filter(|shown| {
             shown.ranking.query.asks_same(&ranking.query)
@@ -912,6 +930,13 @@ impl Lyrics {
         romanized: Scripts,
         cx: &mut Context<Self>,
     ) {
+        if self.approvals.waiting {
+            self.approvals.fallback = Some((ranked, instrumental, romanized));
+            self.hits.clear();
+            self.state = LyricsState::Loading;
+            cx.notify();
+            return;
+        }
         // A miss can be retried after restore or reconnect. Only a sheet or a confirmed
         // instrumental belongs to the play.
         self.locked = !ranked.is_empty() || instrumental;
@@ -963,6 +988,11 @@ impl Lyrics {
                     (offer.ranked.clone(), offer.instrumental, offer.scripts);
                 self.lock(ranked, instrumental, scripts, cx);
                 self.prefetch(cx);
+            }
+            Verdict::Nothing if self.approvals.waiting => {
+                if self.approvals.fallback.is_none() {
+                    self.lock(Vec::new(), false, Scripts::NONE, cx);
+                }
             }
             Verdict::Nothing => {
                 self.deadline = None;
@@ -1288,6 +1318,7 @@ impl Lyrics {
         }
         self.task = None;
         self.following = None;
+        self.approvals.reset();
         self.timing = timing::Timing::default();
         self.close_report(cx);
         self.following_query = None;
