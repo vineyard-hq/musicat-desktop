@@ -167,7 +167,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Notifications with buttons, such as a finished playlist import's Review, now close by themselves after a few seconds, and stay while you point at them or move to their buttons with Tab.
+- Notifications with buttons, such as a finished playlist import's Review, now close by themselves, and those and any saying something went wrong stay long enough to read. A notification stays while you point at it or move to its buttons with Tab.
 - Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
 - Screen readers hear the names of playlists, albums and artists in the library's lists.
 - Screen readers can read the message of a confirmation dialog.
