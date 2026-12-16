@@ -550,11 +550,8 @@ impl Imports {
     /// Whether the import into `playlist` waits for another import to finish before it starts,
     /// rather than for a connection or a retry of its own.
     pub fn queued(&self, playlist: &ItemId) -> bool {
-        let fills = |job: &Job| ItemId::provider(&job.playlist) == *playlist;
-        match self.jobs.iter().position(fills) {
-            Some(index) => index > 0,
-            None => self.starting.iter().any(fills) && !self.jobs.is_empty(),
-        }
+        in_line(&self.jobs, &self.starting)
+            .any(|(_, job, behind)| behind && ItemId::provider(&job.playlist) == *playlist)
     }
 
     /// The playlists imports are filling that the library does not list yet, oldest first, for
@@ -564,22 +561,18 @@ impl Imports {
     /// second looks at songs left for review are left out, since their playlist is listed.
     pub fn arriving(&self, cx: &App) -> Vec<Arriving> {
         let library = self.library.read(cx);
-        let starting = self.starting.iter().map(|job| (job, true));
-        let queued = self
-            .jobs
-            .iter()
-            .enumerate()
-            .map(|(index, job)| (job, index > 0, self.stopping(index)));
-        starting
-            .map(|(job, waiting)| (job, waiting, false))
-            .chain(queued)
+        in_line(&self.jobs, &self.starting)
+            .map(|(index, job, behind)| {
+                let stopping = index < self.jobs.len() && self.stopping(index);
+                (job, behind, stopping)
+            })
             .filter(|(job, ..)| !job.refresh && !job.revisit)
             .filter(|(job, ..)| library.playlist(&ItemId::provider(&job.playlist)).is_none())
-            .map(|(job, waiting, stopping)| Arriving {
+            .map(|(job, behind, stopping)| Arriving {
                 playlist: ItemId::provider(&job.playlist),
                 name: job.name.clone(),
                 artwork: job.artwork.clone(),
-                progress: job.progress(waiting || self.waiting, stopping),
+                progress: job.progress(behind || self.waiting, stopping),
             })
             .collect()
     }
@@ -814,7 +807,8 @@ impl Imports {
         if name.is_empty() {
             return false;
         }
-        let queued = self.busy();
+        // an import accepted while another is still being saved goes after it as well
+        let queued = self.busy() || !self.starting.is_empty();
         let started_at = now();
         let file = self.file.clone();
         let batch = fresh_id();
@@ -2446,6 +2440,20 @@ fn settle(
     }
 }
 
+/// Every job under way in the order they run, with its index and whether another goes before it:
+/// the jobs taken on, oldest first, then those of an import still being saved, which join the
+/// queue after them. The first of an import saved while nothing else is under way goes next, so
+/// it is about to start rather than waiting.
+fn in_line<'a>(
+    jobs: &'a [Job],
+    starting: &'a [Job],
+) -> impl Iterator<Item = (usize, &'a Job, bool)> {
+    jobs.iter()
+        .chain(starting)
+        .enumerate()
+        .map(|(index, job)| (index, job, index > 0))
+}
+
 /// Leaves `entry` for the listener with `pick`, a song that looks like one an earlier import put
 /// in the playlist but is not that song, so it may be another recording with the same name.
 fn lookalike(entry: &mut Entry, pick: Candidate) {
@@ -3366,6 +3374,32 @@ mod tests {
         assert!(made_on_stop(Err(Halt::Wait)));
         assert!(made_on_stop(Err(Halt::Retry)));
         assert!(!made_on_stop(Err(Halt::Fail(Failure::Gone))));
+    }
+
+    #[test]
+    fn an_import_being_saved_waits_only_behind_one_under_way() {
+        let behind = |jobs: &[Job], starting: &[Job]| -> Vec<(String, bool)> {
+            in_line(jobs, starting)
+                .map(|(_, job, behind)| (job.playlist.clone(), behind))
+                .collect()
+        };
+        // accepted with nothing under way, it is about to start, so it neither waits nor pauses
+        let fresh = [job(1, "fresh")];
+        assert_eq!(behind(&[], &fresh), [("fresh".to_owned(), false)]);
+        let (_, first, waits) = in_line(&[], &fresh).next().unwrap();
+        assert!(!first.progress(waits, false).waiting);
+        // its later parts wait for the first
+        let parts = [job(1, "one"), job(2, "two")];
+        assert_eq!(
+            behind(&[], &parts),
+            [("one".to_owned(), false), ("two".to_owned(), true)]
+        );
+        // accepted while another runs, it waits for that one, saved or not
+        let running = [job(1, "running")];
+        assert_eq!(
+            behind(&running, &fresh),
+            [("running".to_owned(), false), ("fresh".to_owned(), true)]
+        );
     }
 
     #[test]

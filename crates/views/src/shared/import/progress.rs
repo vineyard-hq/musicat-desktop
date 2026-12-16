@@ -269,6 +269,46 @@ mod tests {
         assert!(!Stage::Stopping.running());
     }
 
+    /// What a quiet stand-in announces as its import goes through `frames`, each the progress
+    /// and queue place `Imports::arriving` gives: the stages it is not quiet about, each once
+    /// as it changes to it.
+    fn stand_in_announces(frames: &[(ImportProgress, bool)]) -> Vec<SharedString> {
+        let mut said = Vec::new();
+        let mut last = None;
+        for &(progress, queued) in frames {
+            let stage = Stage::of(progress, queued);
+            let words = stage.announced();
+            if !stage.running() && last.as_ref() != Some(&words) {
+                said.push(words.clone());
+            }
+            last = Some(words);
+        }
+        said
+    }
+
+    #[test]
+    fn a_stand_in_says_nothing_of_an_import_starting_at_once_and_once_that_one_waits() {
+        // being saved with nothing under way, then taken on and run, then reading and adding
+        let fresh = [
+            (progress(0, 0, false), false),
+            (progress(0, 0, false), false),
+            (progress(0, 120, false), false),
+            (progress(4, 120, false), false),
+        ];
+        assert!(stand_in_announces(&fresh).is_empty());
+        // being saved behind a running import, then taken on behind it, then run
+        let behind = [
+            (progress(0, 0, true), true),
+            (progress(0, 0, true), true),
+            (progress(0, 0, false), false),
+            (progress(2, 120, false), false),
+        ];
+        assert_eq!(
+            stand_in_announces(&behind),
+            [t!("playlist-importing-queued")]
+        );
+    }
+
     #[test]
     fn a_song_added_announces_nothing_new_while_a_change_of_stage_does() {
         let adding = |added| Stage::Adding { added, total: 150 };
