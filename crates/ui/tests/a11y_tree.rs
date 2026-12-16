@@ -1925,19 +1925,23 @@ struct ThemeRail;
 
 impl Render for ThemeRail {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .child(
-                ui::Rail::new("themes")
-                    .choices("Theme", Some(2))
-                    .children((0..2).map(|index| {
-                        div()
-                            .id(("theme", index))
-                            .role(Role::RadioButton)
-                            .aria_label(format!("Theme {index}"))
-                            .set_index(index)
-                    })),
-            )
+        div().size_full().child(
+            ui::Rail::new("themes")
+                .choices("Theme", Some(2))
+                .children((0..2).map(|index| {
+                    div()
+                        .id(("theme", index))
+                        .role(Role::RadioButton)
+                        .aria_label(format!("Theme {index}"))
+                        .set_index(index)
+                }))
+                .beside(
+                    div()
+                        .id("open-folder")
+                        .role(Role::Button)
+                        .aria_label("Open folder"),
+                ),
+        )
     }
 }
 
@@ -1963,4 +1967,9 @@ async fn a_rail_of_choices_is_a_named_radio_group_counting_them(cx: &mut TestApp
         .find(|(name, _, _)| name == "Theme 1")
         .unwrap_or_else(|| panic!("no second theme: {sizes:?}"));
     assert_eq!((theme.1, theme.2), (Some(1), Some(2)), "{sizes:?}");
+    let open = sizes
+        .iter()
+        .find(|(name, _, _)| name == "Open folder")
+        .unwrap_or_else(|| panic!("no button beside the themes: {sizes:?}"));
+    assert_eq!((open.1, open.2), (None, None), "{sizes:?}");
 }

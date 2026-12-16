@@ -50,6 +50,8 @@ pub struct Rail {
     arrows_at: Option<Pixels>,
     contained: bool,
     set: Option<Set>,
+    /// What follows the items on the rail without being one of them, kept out of the set.
+    beside: Vec<AnyElement>,
 }
 
 /// What a rail tells screen readers about the items on it: the role of the set, its name and
@@ -129,6 +131,7 @@ impl Rail {
             arrows_at: None,
             contained: false,
             set: None,
+            beside: Vec::new(),
         }
     }
 
@@ -150,6 +153,13 @@ impl Rail {
             name: name.into(),
             count,
         });
+        self
+    }
+
+    /// Adds `child` after the items, scrolling with them but outside the list or radio group
+    /// they form, for a control such as a card that opens a folder rather than a choice.
+    pub fn beside(mut self, child: impl IntoElement) -> Self {
+        self.beside.push(child.into_any_element());
         self
     }
 
@@ -189,6 +199,7 @@ impl RenderOnce for Rail {
             arrows_at,
             contained,
             set,
+            beside,
         } = self;
 
         let rail = RailScroll::open((id.clone(), "rail"), window, cx);
@@ -231,12 +242,30 @@ impl RenderOnce for Rail {
                 }
                 false => row.mx(-FADE).px(FADE),
             })
+            .map(|row| {
+                let items = children
+                    .into_iter()
+                    .map(|child| div().flex_none().child(child));
+                match set {
+                    // The set is a node of its own, so what stands beside it reads no count.
+                    Some(set) => row.child(
+                        div()
+                            .id((id.clone(), "set"))
+                            .list(set.name, set.count)
+                            .role(set.role)
+                            .flex()
+                            .flex_none()
+                            .gap_3()
+                            .children(items),
+                    ),
+                    None => row.children(items),
+                }
+            })
             .children(
-                children
+                beside
                     .into_iter()
                     .map(|child| div().flex_none().child(child)),
-            )
-            .when_some(set, |row, set| row.list(set.name, set.count).role(set.role));
+            );
         row.style().refine(&overrides);
 
         let arrows = [false, true]
