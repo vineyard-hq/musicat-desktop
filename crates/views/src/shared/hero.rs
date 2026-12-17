@@ -1213,7 +1213,9 @@ impl Folding {
         let title_line = lerp(self.title_line.0, self.title_line.1, eased);
         let (resting, middle) = self.title_tops();
         let title_top = lerp(resting, middle, eased);
-        let described = self.described() * (1. - eased);
+        let fade = smoothstep(linear / EYEBROW_FADE);
+        // The description gives its room up as it fades, so no gap is left where it stood.
+        let described = self.described() * (1. - fade);
         let meta_top =
             title_top + title_line + described + lerp(self.spacing, self.meta_gap(), eased);
         let text_bottom = match self.lines.meta {
@@ -1222,7 +1224,6 @@ impl Folding {
         };
         let leaving = smoothstep(linear / ACTIONS_OUT);
         let coming = smoothstep((linear - ACTIONS_IN) / ACTIONS_IN_SPAN);
-        let fade = smoothstep(linear / EYEBROW_FADE);
         Pose {
             height: pad_top + art + pad_bottom,
             pad_top,
@@ -1768,6 +1769,12 @@ mod tests {
         // the meta and the actions keep their places on the foot
         assert_eq!(rest.below_top, plain.at(0., plain.pad).below_top);
         assert!(near(rest.meta_top, plain.at(0., plain.pad).meta_top));
+        // its room is gone once it has faded out, well before the hero stands compact
+        let faded = described.at(EYEBROW_FADE, described.pad);
+        let without = plain.at(EYEBROW_FADE, plain.pad);
+        assert_eq!(faded.eyebrow, 0.);
+        let gap = |pose: Pose| pose.meta_top - pose.title_top - pose.title_line;
+        assert!(near(gap(faded), gap(without)));
         // compact, it is gone and the title and the meta stand as they would without it
         let folded = described.at(1., described.pad);
         let bare = plain.at(1., plain.pad);
