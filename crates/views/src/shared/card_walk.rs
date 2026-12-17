@@ -35,6 +35,9 @@ pub(crate) struct Lay {
     rows: Vec<DeckRow>,
     shown: Shown,
     reveal: Reveal,
+    /// Whether the set stands on the page, which scrolls it into view as the keyboard comes
+    /// onto it, see [`Lay::off_page`].
+    paged: bool,
 }
 
 impl Lay {
@@ -49,7 +52,15 @@ impl Lay {
             rows,
             shown: Box::new(shown),
             reveal: Box::new(reveal),
+            paged: true,
         }
+    }
+
+    /// A set outside the page, in the sidebar or the side panel, which scrolls its cards into
+    /// view through `reveal` alone and never moves the page.
+    pub(crate) fn off_page(mut self) -> Self {
+        self.paged = false;
+        self
     }
 
     /// A set whose cards are all in view, such as one page of a deck, that needs no scroll of
@@ -154,6 +165,7 @@ impl CardWalk {
         };
         let (enter, space) = (pressed(self.state.clone()), pressed(self.state.clone()));
         let measured = self.state.clone();
+        let paged = lay.paged;
 
         set.key_context(input::GRID_CONTEXT)
             .track_focus(&focus)
@@ -183,7 +195,7 @@ impl CardWalk {
                             came
                         });
                         // the keyboard came onto the set, which scrolls into the page
-                        if came && window.last_input_was_keyboard() {
+                        if came && paged && window.last_input_was_keyboard() {
                             window
                                 .on_next_frame(move |window, cx| Page::reveal(bounds, window, cx));
                         }
@@ -214,7 +226,9 @@ fn step(
     };
     state.update(cx, |state, _| state.keys.mark(place, place, 0));
     (lay.reveal)(place, window, cx);
-    if let Some(bounds) = state.read(cx).bounds {
+    if lay.paged
+        && let Some(bounds) = state.read(cx).bounds
+    {
         Page::reveal(bounds, window, cx);
     }
     true

@@ -957,6 +957,7 @@ impl QueuePanel {
             },
             move |place, _, _| reveal.scroll_to_item(place, ScrollStrategy::Nearest),
         )
+        .off_page()
     }
 
     fn rows(

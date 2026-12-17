@@ -16,7 +16,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, DragMoveEvent, Entity, FocusHandle, FontWeight, MouseButton,
     MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, svg,
 };
-use gpui::{Window, div, px};
+use gpui::{Window, canvas, div, px};
 use input::NAV_LIST_CONTEXT;
 use music::features::OutsideInPlaylists;
 use music::{ItemId, Shape, Track, TrackId};
@@ -27,6 +27,8 @@ use state::{
 };
 
 use crate::chrome::panels;
+use crate::shared::card_walk::{CardWalk, Lay};
+use crate::shared::grid_walk::DeckRow;
 use crate::shared::menus::{ItemMenu, item_menu};
 use crate::shared::nav::nav_icon;
 use crate::shared::pins::{carried_track, leaving};
@@ -83,6 +85,9 @@ pub(crate) struct SidebarLeft {
     /// The navigation rows and the pinned section's toggle, one stop for Tab that the arrow keys
     /// walk.
     rows: Roving<Row>,
+    /// Where the pinned entries started, in window coordinates, when they were last drawn, so
+    /// the keyboard knows which of them are in view.
+    pins_top: Rc<Cell<Option<Pixels>>>,
 }
 
 /// One row of the sidebar's list for the keyboard.
@@ -160,6 +165,7 @@ impl SidebarLeft {
             scrollbar,
             popovers: ui::Popovers::default(),
             rows: Roving::default(),
+            pins_top: Rc::new(Cell::new(None)),
         }
     }
 
@@ -442,20 +448,32 @@ impl SidebarLeft {
     }
 
     /// The pinned section: its header, and its entries once it is expanded.
-    fn pins(&self, focus: FocusHandle, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn pins(
+        &self,
+        focus: FocusHandle,
+        walk: &CardWalk,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let header = self.pins_header(focus, cx);
         if !self.pinned_open {
             return vec![header];
         }
 
         std::iter::once(header)
-            .chain(self.pin_entries(window, cx))
+            .chain(self.pin_entries(walk, window, cx))
             .collect()
     }
 
     /// The pinned entries, as a `Deck` so only the ones on screen are ever built, or what stands
-    /// in for them while there are none.
-    fn pin_entries(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// in for them while there are none. They are one stop for Tab, after the sidebar's own rows,
+    /// walked with the arrows; the one the keys reach scrolls into view and Enter opens it.
+    fn pin_entries(
+        &self,
+        walk: &CardWalk,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let pins = self.pins.read(cx);
         let pinned = pins.entries(cx);
         let rest = match self.settings.read(cx).sidebar_full_library() {
@@ -475,6 +493,8 @@ impl SidebarLeft {
             true => ui::Card::glance_size(window, cx),
             false => ui::snapped(cx.theme().metrics.list_row, window),
         };
+        let lay = self.pins_lay(count, row, window, cx);
+        let caret = walk.caret(&lay, window, cx);
         // the pins and the library under them are one list, each entry placed across both
         let deck = Deck::new("sidebar-pins-deck")
             .rows((0..count).map(|_| row))
@@ -485,19 +505,83 @@ impl SidebarLeft {
                     false => rest.get(index - held),
                 };
                 match pin {
-                    Some(pin) => this.pin_row(index, pin.clone(), held, cx),
+                    Some(pin) => this.pin_row(index, pin.clone(), held, caret == Some(index), cx),
                     None => div().into_any_element(),
                 }
             }));
+        let top = self.pins_top.clone();
         Some(
-            div()
-                .id("sidebar-pins-list")
-                .list(i18n::lookup("nav-pinned", None), Some(count))
-                .w_full()
-                .flex_none()
-                .child(deck)
-                .into_any_element(),
+            walk.walked(
+                div()
+                    .id("sidebar-pins-list")
+                    .list(i18n::lookup("nav-pinned", None), Some(count)),
+                lay,
+                window,
+                cx,
+            )
+            .w_full()
+            .flex_none()
+            .child(deck)
+            .child(
+                canvas(
+                    move |bounds, _, _| top.set(Some(bounds.top())),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element(),
         )
+    }
+
+    /// The pinned entries as the keyboard walks them, `count` of them one `row` tall: an entry
+    /// is in view while any of it shows between the sidebar's ends, and one the keys reach is
+    /// scrolled clear of them.
+    fn pins_lay(&self, count: usize, row: Pixels, window: &Window, cx: &App) -> Lay {
+        let pitch = row + ui::snapped(ROW_GAP, window);
+        let (top, scrollbar) = (self.pins_top.clone(), self.scrollbar.clone());
+        let (seen, bar) = (top.clone(), scrollbar.clone());
+        let foot = super::Chrome::bottom(cx);
+        let inset = cx.theme().metrics.inset;
+        // where the entry at `place` stands, in window coordinates, and the room the rows show in
+        let place_of =
+            move |place: usize, top: Pixels, scrollbar: &Entity<ui::Scrollbar>, cx: &App| {
+                let view = scrollbar.read(cx).scroll().bounds();
+                let start = top + pitch * place as f32;
+                (start, view.top(), view.bottom() - foot)
+            };
+        Lay::new(
+            (0..count)
+                .map(|place| DeckRow::Cards(vec![(place, place)]))
+                .collect(),
+            move |place, _, cx| {
+                let Some(top) = seen.get() else {
+                    return false;
+                };
+                let (start, above, below) = place_of(place, top, &scrollbar, cx);
+                start + row > above && start < below
+            },
+            move |place, window, cx| {
+                let Some(top) = top.get() else {
+                    return;
+                };
+                let (start, above, below) = place_of(place, top, &bar, cx);
+                let shift = match (start < above + inset, start + row > below - inset) {
+                    (true, _) => start - (above + inset),
+                    (false, true) => start + row - (below - inset),
+                    (false, false) => return,
+                };
+                bar.update(cx, |bar, _| {
+                    let scroll = bar.scroll().clone();
+                    let scrolled = -scroll.offset().y;
+                    let goal = (scrolled + shift)
+                        .min(scroll.max_offset().y)
+                        .max(Pixels::ZERO);
+                    bar.aim(-goal, window);
+                });
+            },
+        )
+        .off_page()
     }
 
     fn flip_pins(&mut self, cx: &mut Context<Self>) {
@@ -667,7 +751,14 @@ impl SidebarLeft {
 
     /// One entry. The first `count` of them are the pins, which carry the drop slots. The rest
     /// is the library underneath, which can be dragged up into the pins but holds no slot.
-    fn pin_row(&self, index: usize, pin: Pin, count: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn pin_row(
+        &self,
+        index: usize,
+        pin: Pin,
+        count: usize,
+        caret: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = *cx.theme();
         let accent = theme.sidebar_accent;
         let legacy_station = pin.kind == PinKind::Station;
@@ -730,6 +821,7 @@ impl SidebarLeft {
             .meta(caption(pin.kind.key(), marked, cx))
             .lit(active && !aimed, accent)
             .chosen(aimed)
+            .caret(caret)
             .when_some(destination, |card, destination| {
                 card.press(move |_, _, cx| navigate(destination.clone(), cx))
             })
@@ -969,7 +1061,8 @@ impl Render for SidebarLeft {
         panels::animate(window, cx);
         let mut rows = self.navigation(window, cx);
         let pins = self.rows.focus(&Row::Pins, cx);
-        rows.extend(self.pins(pins, window, cx));
+        let walk = CardWalk::open("sidebar-pins-keys", window, cx);
+        rows.extend(self.pins(pins, &walk, window, cx));
 
         let overlaid = self.overlays();
         let rail = self.folded();
