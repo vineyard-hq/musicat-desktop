@@ -1640,7 +1640,7 @@ impl Render for Root {
             Some(Focus::Workspace) => self
                 .shells
                 .workspace
-                .update(cx, |workspace, cx| workspace.focus(window, cx)),
+                .update(cx, |workspace, cx| workspace.settle(window, cx)),
             Some(Focus::Fullscreen) => self
                 .shells
                 .fullscreen

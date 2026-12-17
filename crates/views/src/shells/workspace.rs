@@ -181,6 +181,16 @@ impl Workspace {
         window.focus(&self.focus, cx);
     }
 
+    /// Hands the keyboard to the page after a move to another page, unless a row of the sidebar
+    /// opened it: the focus stays on that row, as it does on any list of navigation, and Tab or
+    /// F6 go on into the page.
+    pub fn settle(&self, window: &mut Window, cx: &mut App) {
+        if self.sidebar.read(cx).holds_focus(window) {
+            return;
+        }
+        self.focus(window, cx);
+    }
+
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
     }

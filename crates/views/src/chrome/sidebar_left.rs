@@ -82,21 +82,22 @@ pub(crate) struct SidebarLeft {
     context_menu: Option<(Pin, Point<Pixels>)>,
     scrollbar: Entity<ui::Scrollbar>,
     popovers: ui::Popovers,
-    /// The navigation rows and the pinned section's toggle, one stop for Tab that the arrow keys
-    /// walk.
+    /// The navigation rows, one stop for Tab that the arrow keys walk.
     rows: Roving<Row>,
+    /// How many navigation rows the list holds, the count each of them announces.
+    row_count: usize,
+    /// The toggle that opens and closes the pinned section, a stop of its own after the rows.
+    pins_toggle: FocusHandle,
     /// Where the pinned entries started, in window coordinates, when they were last drawn, so
     /// the keyboard knows which of them are in view.
     pins_top: Rc<Cell<Option<Pixels>>>,
 }
 
-/// One row of the sidebar's list for the keyboard.
+/// One row of the sidebar's list of pages for the keyboard: the button of an item in one of
+/// the sidebar's slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Row {
-    /// The button of an item in one of the sidebar's slots.
     Item(Item),
-    /// The toggle that opens and closes the pinned section.
-    Pins,
 }
 
 /// The pinned entry the keyboard marked, by the pin's kind and id, which name it however the
@@ -182,8 +183,16 @@ impl SidebarLeft {
             scrollbar,
             popovers: ui::Popovers::default(),
             rows: Roving::default(),
+            row_count: 0,
+            pins_toggle: cx.focus_handle().tab_stop(true),
             pins_top: Rc::new(Cell::new(None)),
         }
+    }
+
+    /// Whether a row of the sidebar or the pinned section's toggle holds the focus, which a
+    /// page opened from it leaves there.
+    pub(crate) fn holds_focus(&self, window: &Window) -> bool {
+        self.rows.holds_any(window) || self.pins_toggle.is_focused(window)
     }
 
     /// Moves the keyboard `step` along the sidebar's rows.
@@ -388,21 +397,22 @@ impl SidebarLeft {
             .clone()
             .filter(|(_, control)| control.is_some())
             .map(|(item, _)| Row::Item(*item))
-            // The toggle of the pinned section closes the list.
-            .chain([Row::Pins])
             .collect();
+        self.row_count = order.len();
         let home = shown
             .filter(|(_, control)| control.is_some())
             .find(|(item, _)| panels::is_on(*item, cx))
             .map(|(item, _)| Row::Item(*item));
-        self.rows.arrange(order, home, window);
+        self.rows.arrange(order.clone(), home, window);
         let mut draw = |slot: Slot, built: Vec<(Item, Option<ui::Button>)>, cx: &mut App| {
             let drawn = built
                 .into_iter()
                 .map(|(item, control)| {
+                    let place = order.iter().position(|row| *row == Row::Item(item));
                     let control = control.map(|button| {
                         button
                             .focus(&self.rows.focus(&Row::Item(item), cx))
+                            .when_some(place, |button, place| button.set_index(place))
                             .into_any_element()
                     });
                     (item, control)
@@ -640,6 +650,7 @@ impl SidebarLeft {
             .reveals(open)
             .reachable()
             .focus(&focus)
+            .outside_set()
             .on_click(cx.listener(|this, _, _, cx| this.flip_pins(cx)))
             .into_any_element(),
             false => self.pins_toggle(focus, cx),
@@ -700,6 +711,7 @@ impl SidebarLeft {
             .id("sidebar-pins-toggle")
             .role(Role::Button)
             .aria_label(i18n::lookup("nav-pinned", None))
+            .outside_set()
             .track_focus(&focus)
             .keyboard_stop(Stop::Press, cx)
             .expands(open, cx.listener(|this, _, _, cx| this.flip_pins(cx)))
@@ -1087,7 +1099,7 @@ impl Render for SidebarLeft {
 
         panels::animate(window, cx);
         let mut rows = self.navigation(window, cx);
-        let pins = self.rows.focus(&Row::Pins, cx);
+        let pins = self.pins_toggle.clone();
         let walk = CardWalk::open("sidebar-pins-keys", window, cx);
         rows.extend(self.pins(pins, &walk, window, cx));
 
@@ -1194,6 +1206,8 @@ impl Render for SidebarLeft {
                                 div()
                                     .id("sidebar-navigation")
                                     .landmark(Region::Sidebar)
+                                    // the rows announce their place among the pages
+                                    .set_size(self.row_count)
                                     .key_context(NAV_LIST_CONTEXT)
                                     .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
                                         this.step(Step::Next, window, cx)

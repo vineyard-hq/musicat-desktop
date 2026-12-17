@@ -88,6 +88,13 @@ impl<K: Clone + Eq + Hash> Roving<K> {
             .is_some_and(|handle| handle.is_focused(window))
     }
 
+    /// Whether any of the controls holds the focus.
+    pub fn holds_any(&self, window: &Window) -> bool {
+        self.handles
+            .values()
+            .any(|handle| handle.is_focused(window))
+    }
+
     /// Moves the focus to the control `key`, which Tab then stops on, for a control that goes
     /// away under the keyboard and hands it to a neighbour.
     pub fn focus_on(&mut self, key: K, window: &mut Window, cx: &mut App) {
