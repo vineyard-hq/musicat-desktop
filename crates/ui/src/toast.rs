@@ -90,9 +90,10 @@ impl FocusReturn {
     }
 
     /// Hands the focus back to what held it before a toast took it, or to the window's
-    /// fallback when nothing did.
+    /// fallback when nothing did or what did is no longer drawn, such as a transport button
+    /// that went with the song that ended.
     pub fn give_back(&self, window: &mut Window, cx: &mut App) {
-        match &self.0 {
+        match self.0.as_ref().filter(|before| before.is_rendered(window)) {
             Some(before) => window.focus(before, cx),
             None => crate::FocusFallback::release(window, cx),
         }

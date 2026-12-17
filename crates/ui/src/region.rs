@@ -448,6 +448,8 @@ mod tests {
         before: FocusReturn,
         /// Whether the toast still shows.
         toasting: bool,
+        /// Whether the play button is drawn, as it is while a song is on.
+        playing: bool,
         plays: usize,
         toggles: usize,
         opened: usize,
@@ -484,15 +486,15 @@ mod tests {
                         .region(Region::Page)
                         .child(div().track_focus(&self.page)),
                 )
-                .child(
-                    div().region(Region::PlayerBar).child(
+                .child(div().region(Region::PlayerBar).when(self.playing, |bar| {
+                    bar.child(
                         Button::new("play")
                             .label("Play")
                             .reachable()
                             .focus(&self.play)
                             .on_click(cx.listener(|this, _, _, _| this.plays += 1)),
-                    ),
-                )
+                    )
+                }))
                 .when(self.toasting, |this| {
                     this.child(
                         div().region(Region::Toasts).child(
@@ -549,6 +551,7 @@ mod tests {
             toast: ToastFocus::new(cx),
             before: FocusReturn::default(),
             toasting: false,
+            playing: true,
             plays: 0,
             toggles: 0,
             opened: 0,
@@ -709,5 +712,31 @@ mod tests {
         }
         // the left button still presses it
         assert_eq!(view.read_with(cx, |view, _| view.presses), 1);
+    }
+
+    #[gpui::test]
+    fn escape_on_a_toast_goes_to_the_fallback_once_what_held_the_focus_is_gone(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = window2(cx);
+        let (main, play) = view.read_with(cx, |view, _| (view.main.clone(), view.play.clone()));
+        cx.update(|_, cx| crate::FocusFallback::set(Some(main.clone()), cx));
+        view.update(cx, |view, cx| {
+            view.toasting = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.focus(&play, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        assert!(on_toast(&view, cx));
+        // the song ends while the keyboard is on the toast, and its play button goes with it
+        view.update(cx, |view, cx| {
+            view.playing = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        assert!(!cx.update(|window, _| play.is_focused(window)));
+        assert!(cx.update(|window, _| main.is_focused(window)));
     }
 }
