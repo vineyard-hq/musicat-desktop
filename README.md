@@ -19,7 +19,8 @@
 | macOS | Install Xcode and [Rust](https://rustup.rs/). |
 | Linux | Run `nix develop` in the repository root to load Rust and the native dependencies. |
 
-Run Musicat from the repository root.
+Run this command from the repository root to use your usual Musicat profile.
+For a separate development profile, omit `--release`.
 
 ```sh
 cargo run --locked --release --package musicat-desktop
