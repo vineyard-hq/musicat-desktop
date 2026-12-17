@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 use gpui::{App, KeyBinding, NoAction, actions};
 use ui::{
     Activate, Backspace, BackspaceToStart, BackspaceWord, CHOICES_CONTEXT, Copy, Cut, Delete,
-    DeleteToEnd, DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT,
+    DeleteToEnd, DeleteWord, Deselect, Dismiss, Down, End, FORM_CONTEXT, Home, INPUT_CONTEXT,
     LINK_CONTEXT, Left, MENU_CONTEXT, MoveRowDown, MoveRowUp, NextField, NextRegion,
     PRESSABLE_CONTEXT, PageDown, PageUp, Paste, PreviousField, PreviousRegion, REGION_CONTEXT,
     RedoEdit, Remove, Right, SLIDER_CONTEXT, SelectAll, SelectAllRows, SelectEnd, SelectFirst,
     SelectHome, SelectLast, SelectLeft, SelectNext, SelectPrevious, SelectRight, SelectWordLeft,
     SelectWordRight, ShowCharacterPalette, Space, Submit, TAB_STRIP_CONTEXT, TABLE_CONTEXT,
-    UndoEdit, WordLeft, WordRight,
+    UndoEdit, Up, WordLeft, WordRight,
 };
 
 mod shortcuts;
@@ -351,6 +351,9 @@ fn regions() -> Vec<KeyBinding> {
         KeyBinding::new("right", Right, slider),
         KeyBinding::new("home", Home, slider),
         KeyBinding::new("end", End, slider),
+        // a standing slider steps with Up and Down; one lying down leaves them to the window
+        KeyBinding::new("up", Up, slider),
+        KeyBinding::new("down", Down, slider),
         KeyBinding::new("enter", NoAction, Some(LINK_CONTEXT)),
         KeyBinding::new("down", SelectNext, nav),
         KeyBinding::new("up", SelectPrevious, nav),

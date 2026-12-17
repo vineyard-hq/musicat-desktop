@@ -213,7 +213,7 @@ impl PlayerBar {
             timeline,
             volume: ScrubberState::new("volume"),
             over_volume: None,
-            rising: RisingVolume::new("volume-rise"),
+            rising: RisingVolume::new("volume-rise", cx),
             seek_open: Sprung::at(0.),
             opening: false,
             dwell: None,
@@ -311,7 +311,7 @@ impl PlayerBar {
     }
 
     /// The volume control, drawn the way `volume` says.
-    fn sound(&self, volume: Volume, cx: &mut Context<Self>) -> AnyElement {
+    fn sound(&self, volume: Volume, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match volume {
             Volume::Slider(width) => volume_slider(
                 &self.volume,
@@ -323,7 +323,7 @@ impl PlayerBar {
             )
             .into_any_element(),
             Volume::Rising => {
-                rising_volume(&self.rising, &self.playback, false, cx).into_any_element()
+                rising_volume(&self.rising, &self.playback, false, window, cx).into_any_element()
             }
         }
     }
@@ -1191,6 +1191,7 @@ impl Render for PlayerBar {
                         .child(buttons)
                         .child(self.sound(
                             island_volume.unwrap_or(Volume::Slider(px(VOLUME_WIDTH))),
+                            window,
                             cx,
                         ))
                         .child(self.fullscreen_button(cx)),
@@ -1241,7 +1242,7 @@ impl Render for PlayerBar {
                             .items_center()
                             .gap_2()
                             .child(buttons)
-                            .child(self.sound(Volume::Rising, cx))
+                            .child(self.sound(Volume::Rising, window, cx))
                             .child(self.fullscreen_button(cx)),
                     )
             }
@@ -1261,6 +1262,7 @@ impl Render for PlayerBar {
                     tools: Some(buttons.into_any_element()),
                     sound: self.sound(
                         island_volume.unwrap_or_else(|| Self::volume_in(row, window, cx)),
+                        window,
                         cx,
                     ),
                     corner: self.fullscreen_button(cx),

@@ -291,7 +291,7 @@ impl FullscreenView {
             seek: ScrubberState::new("fullscreen-seek"),
             pending: None,
             over_seek: None,
-            volume: RisingVolume::new("fullscreen-volume-slider"),
+            volume: RisingVolume::new("fullscreen-volume-slider", cx),
             over_pill: false,
             over_transport: false,
             over_leave: false,
@@ -1065,8 +1065,11 @@ impl FullscreenView {
                 hide,
             )
             .into_any_element(),
-            Volume::Rising => dozing(rising_volume(&self.volume, &self.playback, false, cx), hide)
-                .into_any_element(),
+            Volume::Rising => dozing(
+                rising_volume(&self.volume, &self.playback, false, window, cx),
+                hide,
+            )
+            .into_any_element(),
         };
         let parts = BarParts {
             now_playing: div()
@@ -1249,7 +1252,7 @@ impl FullscreenView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(self.sound(cx)),
+                            .child(self.sound(window, cx)),
                     ),
             );
 
@@ -1405,8 +1408,8 @@ impl FullscreenView {
             )
     }
 
-    fn sound(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        rising_volume(&self.volume, &self.playback, ambient::shown(cx), cx)
+    fn sound(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        rising_volume(&self.volume, &self.playback, ambient::shown(cx), window, cx)
     }
 
     /// Covers the whole view while the controls sleep and the cursor is hidden, so nothing under

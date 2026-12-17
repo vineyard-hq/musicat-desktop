@@ -25,6 +25,8 @@ actions!(
         DeleteToEnd,
         Left,
         Right,
+        Up,
+        Down,
         WordLeft,
         WordRight,
         SelectLeft,

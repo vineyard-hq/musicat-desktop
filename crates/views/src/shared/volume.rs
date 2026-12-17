@@ -1,12 +1,15 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, MouseUpEvent, Pixels, ScrollEvent, SharedString, Window, deferred, div, px,
-    relative,
+    App, Context, Entity, FocusHandle, MouseUpEvent, Pixels, ScrollEvent, SharedString, Window,
+    deferred, div, px, relative,
 };
 use i18n::t;
 use state::Playback;
-use ui::{ActiveTheme as _, Button, GLASS_FILL, Glass as _, Rising as _, Scrubber, ScrubberState};
+use ui::{
+    ActiveTheme as _, Button, GLASS_FILL, Glass as _, NextField, PreviousField, Rising as _,
+    Scrubber, ScrubberState,
+};
 
 use crate::shared::format::percent;
 
@@ -30,17 +33,28 @@ pub(crate) struct RisingVolume {
     /// Whether the slider is being dragged, which keeps it up wherever the pointer goes.
     pub(crate) held: bool,
     slider: ScrubberState,
+    /// The mute button's focus and the risen slider's, which keep the slider up while the
+    /// keyboard holds either.
+    button: FocusHandle,
+    knob: FocusHandle,
 }
 
 impl RisingVolume {
-    pub(crate) fn new(id: &'static str) -> Self {
+    pub(crate) fn new(id: &'static str, cx: &mut App) -> Self {
         Self {
             over_button: false,
             over_zone: false,
             over_panel: false,
             held: false,
             slider: ScrubberState::new(id),
+            button: cx.focus_handle(),
+            knob: cx.focus_handle(),
         }
+    }
+
+    /// Whether the keyboard holds the mute button or the slider, which keeps the slider up.
+    fn keyed(&self, window: &Window) -> bool {
+        self.button.is_focused(window) || self.knob.is_focused(window)
     }
 
     /// Whether the slider is up.
@@ -134,11 +148,14 @@ pub(crate) fn volume_slider<V: VolumeHost>(
 
 /// The mute button with a vertical slider that rises over it on hover, for a place with no room
 /// for a slider beside the button. `volume` and `playback` are the host's own. A `frosted` button and
-/// panel float over artwork and blur what is under them.
+/// panel float over artwork and blur what is under them. The slider also rises while the
+/// keyboard holds the button, and Tab goes from the button into it, where Up, Down, Home and
+/// End turn the volume, and on out of it.
 pub(crate) fn rising_volume<V: VolumeHost>(
     volume: &RisingVolume,
     playback: &Entity<Playback>,
     frosted: bool,
+    window: &Window,
     cx: &mut Context<V>,
 ) -> gpui::Div {
     let theme = *cx.theme();
@@ -146,18 +163,38 @@ pub(crate) fn rising_volume<V: VolumeHost>(
     let zone = px(ZONE);
     let level = playback.read(cx).shown_volume(cx);
     let muted = playback.read(cx).muted(cx);
-    let open = volume.open();
+    let open = volume.open() || volume.keyed(window);
     let span = theme.metrics.control_small + zone * 2.;
     let reach = Scrubber::bubble_reach(VOLUME_BUBBLE_LIFT, cx);
     // The level shows for as long as the pointer is anywhere over the control, not only on
     // the track, and goes with it.
     let bubble = open.then(|| (level, percent(level)));
 
+    // The slider rises in a layer drawn after the rest of the window, so Tab is led into it
+    // from the button and back out of it by hand.
+    let (button, knob) = (volume.button.clone(), volume.knob.clone());
+    let (back, out) = (button.clone(), knob.clone());
     div()
         .relative()
         .flex()
         .flex_none()
         .on_scroll(cx.listener(turn_volume))
+        .capture_action(move |_: &NextField, window, cx| {
+            if button.is_focused(window) {
+                window.focus(&knob, cx);
+            } else if knob.is_focused(window) {
+                window.focus(&button, cx);
+                window.focus_next(cx);
+            } else {
+                cx.propagate();
+            }
+        })
+        .capture_action(
+            move |_: &PreviousField, window, cx| match out.is_focused(window) {
+                true => window.focus(&back, cx),
+                false => cx.propagate(),
+            },
+        )
         .child(
             div()
                 .id("volume-hover")
@@ -167,6 +204,7 @@ pub(crate) fn rising_volume<V: VolumeHost>(
                 }))
                 .child(
                     mute_button(level, cx)
+                        .focus(&volume.button)
                         .when(frosted, Button::frosted)
                         // No tooltip: it would sit over the slider rising from the same spot,
                         // so the button carries its name for screen readers alone.
@@ -206,10 +244,12 @@ pub(crate) fn rising_volume<V: VolumeHost>(
                     cx.notify();
                 }))
                 .child(
-                    div()
-                        .h(px(VOLUME_RISE))
-                        .flex()
-                        .child(volume_scrubber(&volume.slider, level, bubble, cx).vertical()),
+                    div().h(px(VOLUME_RISE)).flex().child(
+                        volume_scrubber(&volume.slider, level, bubble, cx)
+                            .vertical()
+                            .reachable()
+                            .focus(&volume.knob),
+                    ),
                 );
 
             this.child(deferred(

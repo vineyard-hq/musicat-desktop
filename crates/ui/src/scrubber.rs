@@ -1,5 +1,5 @@
 use crate::button::{KeyboardStop as _, Stop};
-use crate::input::{End, Home, Left, Right};
+use crate::input::{Down, End, Home, Left, Right, Up};
 use crate::metrics::Text;
 use crate::theme::ActiveTheme as _;
 use std::cell::Cell;
@@ -21,7 +21,7 @@ const LIFT: Pixels = px(12.);
 /// How far one screen reader step moves the slider, as a share of its length.
 const STEP: f32 = 0.05;
 /// The key context of a slider the keyboard holds, where Home and End take it to either end and,
-/// unless it leaves them to the window, Left and Right step it.
+/// unless it leaves them to the window, Left and Right step it, and Up and Down a standing one.
 pub const SLIDER_CONTEXT: &str = "Slider";
 
 type Slide = Box<dyn Fn(&f32, &mut Window, &mut App) + 'static>;
@@ -126,6 +126,8 @@ pub struct Scrubber {
     reachable: bool,
     /// Whether Left and Right step the slider while the keyboard holds it.
     arrows: bool,
+    /// The focus handle a reachable slider holds, see [`Scrubber::focus`].
+    focus: Option<gpui::FocusHandle>,
 }
 
 impl Scrubber {
@@ -152,14 +154,22 @@ impl Scrubber {
             on_release: None,
             reachable: false,
             arrows: true,
+            focus: None,
         }
     }
 
     /// Makes the slider a stop for Tab, ringed while the keyboard holds it. Home and End then
     /// take it to either end and Left and Right step it, as a screen reader's steps do. Up and
-    /// Down are left to the window. A press of the pointer still leaves the focus where it was.
+    /// Down step a standing slider and are left to the window by one lying down. A press of the pointer still leaves the focus where it was.
     pub fn reachable(mut self) -> Self {
         self.reachable = true;
+        self
+    }
+
+    /// Makes a reachable slider hold `handle`, so its owner can tell when the keyboard holds it
+    /// and hand the focus to it.
+    pub fn focus(mut self, handle: &gpui::FocusHandle) -> Self {
+        self.focus = Some(handle.clone());
         self
     }
 
@@ -308,6 +318,7 @@ impl RenderOnce for Scrubber {
             on_release,
             reachable,
             arrows,
+            focus,
         } = self;
         let line = track(pad) * thickness;
         let dot = pin * thumb_scale;
@@ -555,13 +566,19 @@ impl RenderOnce for Scrubber {
             .when(enabled && steps && reachable, |this| {
                 let (first, last) = (stepped.clone(), stepped.clone());
                 let (back, on) = (stepped.clone(), stepped.clone());
-                this.keyboard_stop(Stop::Keys, cx)
+                let (rise, sink) = (stepped.clone(), stepped.clone());
+                this.when_some(focus, |this, focus| this.track_focus(&focus))
+                    .keyboard_stop(Stop::Keys, cx)
                     .key_context(SLIDER_CONTEXT)
                     .on_action(move |_: &Home, window, cx| first(-fraction, window, cx))
                     .on_action(move |_: &End, window, cx| last(1. - fraction, window, cx))
                     .when(arrows, |this| {
                         this.on_action(move |_: &Left, window, cx| back(-STEP, window, cx))
                             .on_action(move |_: &Right, window, cx| on(STEP, window, cx))
+                    })
+                    .when(vertical, |this| {
+                        this.on_action(move |_: &Up, window, cx| rise(STEP, window, cx))
+                            .on_action(move |_: &Down, window, cx| sink(-STEP, window, cx))
                     })
             })
             .when(enabled && steps, |this| {
@@ -605,9 +622,76 @@ impl RenderOnce for Scrubber {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Bounds, point, px, size};
+    use std::cell::Cell;
+    use std::rc::Rc;
 
-    use super::{ScrubberState, hit, thumb, track};
+    use gpui::prelude::*;
+    use gpui::{
+        Bounds, Context, FocusHandle, KeyBinding, TestAppContext, Window, div, point, px, size,
+    };
+
+    use super::{SLIDER_CONTEXT, STEP, Scrubber, ScrubberState, hit, thumb, track};
+    use crate::input::{Down, Up};
+
+    /// A slider at half way that the keyboard holds, standing when `vertical`.
+    struct Volume {
+        state: ScrubberState,
+        focus: FocusHandle,
+        vertical: bool,
+        level: Rc<Cell<f32>>,
+    }
+
+    impl Render for Volume {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let level = self.level.clone();
+            div().size_full().child(
+                Scrubber::new(&self.state, 0.5)
+                    .reachable()
+                    .focus(&self.focus)
+                    .when(self.vertical, Scrubber::vertical)
+                    .on_move(move |fraction, _, _| level.set(*fraction)),
+            )
+        }
+    }
+
+    /// Where the slider went after `keys`, standing when `vertical`.
+    fn pressed(vertical: bool, keys: &str, cx: &mut TestAppContext) -> f32 {
+        cx.update(|cx| {
+            cx.set_global(crate::Theme::dark());
+            cx.bind_keys([
+                KeyBinding::new("up", Up, Some(SLIDER_CONTEXT)),
+                KeyBinding::new("down", Down, Some(SLIDER_CONTEXT)),
+            ])
+        });
+        let level = Rc::new(Cell::new(0.5));
+        let held = level.clone();
+        let (volume, cx) = cx.add_window_view(|_, cx| Volume {
+            state: ScrubberState::new("volume"),
+            focus: cx.focus_handle(),
+            vertical,
+            level: held,
+        });
+        let focus = volume.read_with(cx, |volume, _| volume.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(keys);
+        level.get()
+    }
+
+    #[gpui::test]
+    fn a_standing_slider_steps_up_with_up(cx: &mut TestAppContext) {
+        assert_eq!(pressed(true, "up", cx), 0.5 + STEP);
+    }
+
+    #[gpui::test]
+    fn a_standing_slider_steps_down_with_down(cx: &mut TestAppContext) {
+        assert_eq!(pressed(true, "down", cx), 0.5 - STEP);
+    }
+
+    #[gpui::test]
+    fn a_slider_lying_down_leaves_up_and_down_to_the_window(cx: &mut TestAppContext) {
+        assert_eq!(pressed(false, "up down", cx), 0.5);
+    }
 
     const PAD: gpui::Pixels = px(8.);
     const ORIGIN: f32 = 20.;
