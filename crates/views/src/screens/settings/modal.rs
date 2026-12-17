@@ -93,6 +93,12 @@ impl SettingsModal {
         self.rows.focus(&index, cx)
     }
 
+    /// Whether one of the categories holds the keyboard, as it does after Enter or Space opened
+    /// it, so a move to its page leaves the keyboard on the categories, as the sidebar does.
+    pub(crate) fn holds_category(&self, window: &Window) -> bool {
+        self.rows.holds_any(window)
+    }
+
     /// Returns the category list to its first row each time Settings opens.
     pub(crate) fn reset_scroll(&mut self, cx: &mut Context<Self>) {
         self.calm = None;
