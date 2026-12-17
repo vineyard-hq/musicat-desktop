@@ -69,6 +69,52 @@ play-resume = ادامه پخش
 signal-path-codec-alac = ALAC
 signal-path-codec-pcm = PCM
 signal-path-codec-other = کدک دیگر
+comments-title = نظرها
+comments-nothing = چیزی پخش کنید تا نظر شنوندگان دربارهٔ آن را بخوانید
+comments-unsupported = سرویس این آهنگ از نظرها پشتیبانی نمی‌کند
+comments-failed = نظرها بارگذاری نشد
+comments-empty = هنوز کسی برای این آهنگ نظر نداده است
+comments-loading = در حال بارگذاری نظرهای بیشتر…
+comments-row = ⁨{ $name }⁩: ⁨{ $text }⁩
+comments-row-at = ⁨{ $name }⁩ در { $time }: ⁨{ $text }⁩
+comments-play-from = پخش از { $time }
+comments-artist = هنرمند
+comments-replies = { $count ->
+    [one] { $count } پاسخ
+   *[other] { $count } پاسخ
+}
+comments-replies-hide = پنهان کردن پاسخ‌ها
+comments-replies-more = پاسخ‌های بیشتر
+comments-read-more = بیشتر بخوانید
+comments-loading-replies = در حال بارگذاری پاسخ‌ها…
+comments-likes = { $count ->
+    [one] { $count } پسند
+   *[other] { $count } پسند
+}
+comments-age-minutes = { $count ->
+    [one] یک دقیقه پیش
+   *[other] { $count } دقیقه پیش
+}
+comments-age-hours = { $count ->
+    [one] یک ساعت پیش
+   *[other] { $count } ساعت پیش
+}
+comments-age-days = { $count ->
+    [one] یک روز پیش
+   *[other] { $count } روز پیش
+}
+comments-age-weeks = { $count ->
+    [one] یک هفته پیش
+   *[other] { $count } هفته پیش
+}
+comments-age-months = { $count ->
+    [one] یک ماه پیش
+   *[other] { $count } ماه پیش
+}
+comments-age-years = { $count ->
+    [one] یک سال پیش
+   *[other] { $count } سال پیش
+}
 
 # lyrics
 lyrics-title = متن ترانه

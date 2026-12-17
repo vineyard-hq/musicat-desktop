@@ -210,6 +210,7 @@ settings-discord-name-artist-title = Interpret - Název
 settings-discord-show-paused = Zobrazit i při pauze
 settings-discord-show-paused-detail = Nechat stav zůstat na tvém profilu Discord, i když je přehrávání pozastavené
 settings-discord-badge = Odznak
+settings-discord-badge-detail = Malý obrázek na obálce: interpret nebo Musicat
 settings-discord-badge-artist = Obrázek interpreta
 settings-discord-badge-off = Žádný
 settings-discord-anonymous = Skrýt podrobnosti

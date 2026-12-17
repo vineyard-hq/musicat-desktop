@@ -172,8 +172,24 @@ search-saved =
 # song page
 song-eyebrow = آهنگ
 song-view-album = مشاهده آلبوم
+song-on-album = در آلبوم ⁨{ $album }⁩
+song-similar = آهنگ‌های مشابه
+song-yours = مال شما
+song-yours-plays = { $count ->
+    [one] { $count } بار پخشش کرده‌اید
+   *[other] { $count } بار پخشش کرده‌اید
+}
+song-yours-liked = در { $date } پسندیده‌اید
+song-yours-playlists = { $count ->
+    [one] در لیست پخش شما
+   *[other] در لیست‌های پخش شما
+}
 song-show-in-folder = نمایش در پوشه
 song-album-artist = هنرمند آلبوم
+song-streams-count = { $count ->
+    [one] { $shown } پخش
+   *[other] { $shown } پخش
+}
 song-position = جایگاه
 song-label = ناشر
 song-disc-track = دیسک { $disc }، قطعه { $track }
@@ -192,6 +208,7 @@ song-role-actor = بازیگر
 song-role-conductor = رهبر ارکستر
 song-role-orchestra = ارکستر
 song-role-composer = آهنگساز
+song-role-lyricist = ترانه‌سرا
 song-role-writer = نویسنده
 song-role-arranger = تنظیم‌کننده
 song-role-producer = تهیه‌کننده
