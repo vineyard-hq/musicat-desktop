@@ -94,17 +94,13 @@ impl Tracks for DetailTracks {
     }
 
     /// As many rows as the header says the album or playlist holds, or a screenful when the
-    /// page opened without a header or with a provider that reports no count.
+    /// page opened without a header or with a provider that reports no count. See [`skeletons`].
     fn pending(&self, cx: &App) -> Option<Pending> {
         let detail = self.0.read(cx);
-        if !detail.is_loading() {
-            return None;
-        }
-        Some(
-            match detail.header().map_or(0, |header| header.track_count) {
-                0 => Pending::Screen,
-                count => Pending::Rows(count as usize),
-            },
+        skeletons(
+            detail.is_loading(),
+            detail.is_reloading(),
+            detail.header().map_or(0, |header| header.track_count),
         )
     }
 
@@ -1416,6 +1412,21 @@ fn leave_playlist(id: &ItemId, cx: &mut App) {
     }
 }
 
+/// The skeleton rows the song list draws while the page is `loading` and holds no rows yet:
+/// as many as the header's `count`, or a screenful when it reports none. A page fetched again
+/// after it showed its rows (`reloading`) draws none, an empty playlist included, since a
+/// screenful standing in for a moment as its first song is added would push everything below
+/// the list down the page and back.
+fn skeletons(loading: bool, reloading: bool, count: u32) -> Option<Pending> {
+    if !loading || reloading {
+        return None;
+    }
+    Some(match count {
+        0 => Pending::Screen,
+        count => Pending::Rows(count as usize),
+    })
+}
+
 /// Shows the focused part of the import review again, whose top is `top` in window
 /// coordinates this frame, when what stands above it changed height while the focus is in it.
 /// Accepting a song adds it to the list above after the next row's control took the focus, and
@@ -1551,6 +1562,37 @@ mod tests {
             ),
             px(16.)
         );
+    }
+
+    #[test]
+    fn an_empty_playlist_fetched_again_draws_no_skeletons() {
+        // the first song added sets the playlist loading again with no rows yet, and the list
+        // stays as it was rather than growing by a screenful until the load lands
+        assert_eq!(skeletons(true, true, 0), None);
+        assert_eq!(skeletons(true, true, 12), None);
+        // a page opening for the first time still stands its rows in
+        assert_eq!(skeletons(true, false, 0), Some(Pending::Screen));
+        assert_eq!(skeletons(true, false, 12), Some(Pending::Rows(12)));
+        assert_eq!(skeletons(false, false, 0), None);
+    }
+
+    #[test]
+    fn the_first_song_added_to_an_empty_playlist_leaves_the_review_control_in_place() {
+        // the page at its top, Find a match at 577 to 603 in a room from 133 to 680
+        let room = (px(133.), px(680.));
+        let before = Bounds::new(point(px(0.), px(577.)), size(px(120.), px(26.)));
+        assert_eq!(into_view(before, room.0, room.1), Pixels::ZERO);
+        // the table takes its first row of 67, and the control, carried down as far, still
+        // stands in the room, so showing it again scrolls nothing
+        let one_row = Bounds::new(point(px(0.), px(644.)), size(px(120.), px(26.)));
+        assert_eq!(
+            into_view(since(one_row, Pixels::ZERO, Pixels::ZERO), room.0, room.1),
+            Pixels::ZERO
+        );
+        // a screenful of skeletons standing in as the playlist loaded again carried it 400
+        // down, and showing it there scrolled the page 323 just before they went
+        let skeletons = Bounds::new(point(px(0.), px(977.)), size(px(120.), px(26.)));
+        assert_eq!(into_view(skeletons, room.0, room.1), px(323.));
     }
 
     #[test]

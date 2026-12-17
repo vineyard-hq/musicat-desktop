@@ -173,6 +173,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Lyrics distinguish piano, orchestral and other arrangements, and re-recordings labeled with different years.
 - Screen readers no longer read a song table's column headers, or the headings in a table, the queue, the library grid or a song's credits, as an item of the list around them.
 - Moving back through an import review with Shift+Tab no longer scrolls the page when the control is already in view.
+- Accepting the first song of an import review into an empty playlist no longer jumps the page.
 - Continuing a stopped import says "Importing songs" at once rather than first saying it is reading the list.
 - Opening a dialog from an import review keeps the keyboard in the dialog when the review closes behind it.
 - Closing the window with the tray icon turned off now quits Musicat rather than leaving it running with no way back, and Settings says background running needs the tray icon.
