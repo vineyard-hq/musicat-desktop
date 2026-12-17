@@ -241,7 +241,7 @@ impl Shelves {
             .px(cx.theme().metrics.inset)
             .gap_3()
             .child(
-                PagedHead::new(self.id, title.clone())
+                PagedHead::new(self.id, title)
                     .place(place)
                     .more(section.more.as_ref().map(destination))
                     .h(head(window, cx)),
