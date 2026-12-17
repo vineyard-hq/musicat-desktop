@@ -13,7 +13,7 @@ use state::{AppSettings, Musicat, Playback};
 use ui::{Label, Scrubber, ScrubberState, clock, tabular};
 
 use crate::chrome::player_bar::LINE_DROP;
-use crate::shared::seek::{SeekTime, clock_ems, fraction, moved};
+use crate::shared::seek::{SeekDrag, SeekTime, clock_ems, fraction, moved};
 
 /// How thick the slim seek line draws at rest and wide open, as multiples of the usual track.
 const ISLAND_THIN: f32 = 0.6;
@@ -44,8 +44,8 @@ pub(crate) struct Timeline {
     playback: Entity<Playback>,
     settings: Entity<AppSettings>,
     seek: ScrubberState,
-    /// Where a drag on the seek bar has the thumb, until it lets go and seeks there.
-    pending: Option<f32>,
+    /// The drag on the seek bar, which seeks where it lets go.
+    pending: SeekDrag,
     /// Where the pointer rests over the seek bar, for the bubble.
     over: Option<f32>,
     /// The window's scale factor at the last render, for telling whether a report moves the bar
@@ -100,7 +100,7 @@ impl Timeline {
             playback,
             settings,
             seek: ScrubberState::new("seek"),
-            pending: None,
+            pending: SeekDrag::default(),
             over: None,
             scale: 1.,
             drawn: None,
@@ -143,7 +143,7 @@ impl Timeline {
 
     /// Whether a drag on the seek bar is going on.
     pub fn dragging(&self) -> bool {
-        self.pending.is_some()
+        self.pending.at().is_some()
     }
 
     /// Follows the pointer over the player bar, which shows the bubble while it is over the
@@ -165,9 +165,10 @@ impl Timeline {
     /// Redraws when what the timeline shows has changed since the last render.
     fn follow(&mut self, cx: &mut Context<Self>) {
         // a drag going on when seeking stops, as a listen together session holding playback
-        // here, is let go without seeking, so its place never stands in for where playback is
-        if self.pending.is_some() && !seekable(self.playback.read(cx), cx) {
-            self.pending = None;
+        // here, or when the song changes, is let go without seeking, so its place never stands
+        // in for where playback is
+        let playback = self.playback.read(cx);
+        if self.pending.at().is_some() && self.pending.check(seekable(playback, cx), playback, cx) {
             cx.notify();
         }
         if self.drawn != Some(self.shown(cx)) {
@@ -185,7 +186,7 @@ impl Timeline {
             true => Duration::from_secs(elapsed.as_secs()),
             false => elapsed,
         };
-        let at = self.pending.unwrap_or_else(|| fraction(paced, total));
+        let at = self.pending.at().unwrap_or_else(|| fraction(paced, total));
         let time_left = self.settings.read(cx).player_bar_time_left();
         Drawn {
             elapsed: elapsed.as_secs(),
@@ -203,11 +204,15 @@ impl Timeline {
     /// Seeks to where the drag let go and takes the hover from the release point, since no move
     /// reached the timeline during the drag and the last one may lie far from it.
     fn commit_seek(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(fraction) = self.pending.take() else {
+        let dragging = self.pending.at().is_some();
+        let to = self.pending.release(self.playback.read(cx), cx);
+        if !dragging {
             return;
-        };
+        }
         self.over = self.seek.hovered(at, cx.theme().metrics.pad);
-        if seekable(self.playback.read(cx), cx) {
+        if let Some(fraction) = to
+            && seekable(self.playback.read(cx), cx)
+        {
             self.playback
                 .update(cx, |playback, cx| playback.seek_fraction(fraction, cx));
         }
@@ -242,13 +247,14 @@ impl Render for Timeline {
         let seekable = seekable(playback, cx);
         let (elapsed, total) = playback.shown_time(cx);
         let time_left = self.settings.read(cx).player_bar_time_left();
-        let time = SeekTime::of(elapsed, total, self.pending, streaming, time_left);
+        let time = SeekTime::of(elapsed, total, self.pending.at(), streaming, time_left);
         let clock_width = clock_text * clock_ems(total, time_left);
 
         // A drag outranks the last hover, since hover is suspended during a drag and would leave
         // the bubble behind once the pointer slips off the bar or out of the window.
         let bubble = self
             .pending
+            .at()
             .or(self.over)
             .filter(|_| !streaming)
             .map(|at| (at, clock(total.mul_f32(at))));
@@ -352,8 +358,9 @@ impl Render for Timeline {
                         .when_some(lift, |this, lift| this.lift(lift))
                         .when_some(above, |this, above| this.reach_above(above))
                         .on_move(cx.listener(|this, fraction: &f32, _, cx| {
-                            this.pending = Some(*fraction);
-                            cx.notify();
+                            if this.pending.moved(*fraction, this.playback.read(cx), cx) {
+                                cx.notify();
+                            }
                         }))
                         .on_release(cx.listener(|this, event: &MouseUpEvent, _, cx| {
                             this.commit_seek(event.position, cx)
