@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 
 use gpui::{App, KeyBinding, NoAction, actions};
 use ui::{
-    Activate, Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd,
-    DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, Left, MENU_CONTEXT,
-    MENU_HEADER_CONTEXT, MoveRowDown, MoveRowUp, NextField, PRESSABLE_CONTEXT, PageDown, PageUp,
-    Paste, PreviousField, RedoEdit, Remove, Right, SelectAll, SelectAllRows, SelectEnd,
+    Activate, Backspace, BackspaceToStart, BackspaceWord, CHOICES_CONTEXT, Copy, Cut, Delete,
+    DeleteToEnd, DeleteWord, Deselect, Dismiss, Down, End, FORM_CONTEXT, Home, INPUT_CONTEXT,
+    LINK_CONTEXT, Left, MENU_CONTEXT, MENU_HEADER_CONTEXT, MoveRowDown, MoveRowUp, NextField,
+    NextRegion, PRESSABLE_CONTEXT, PageDown, PageUp, Paste, PreviousField, PreviousRegion,
+    REGION_CONTEXT, RedoEdit, Remove, Right, SLIDER_CONTEXT, SelectAll, SelectAllRows, SelectEnd,
     SelectFirst, SelectHome, SelectLast, SelectLeft, SelectNext, SelectPrevious, SelectRight,
     SelectWordLeft, SelectWordRight, ShowCharacterPalette, ShowContextMenu, Space, Submit,
-    TABLE_CONTEXT, UndoEdit, WordLeft, WordRight,
+    TAB_STRIP_CONTEXT, TABLE_CONTEXT, UndoEdit, Up, WordLeft, WordRight,
 };
 
 mod shortcuts;
@@ -110,6 +111,15 @@ pub const REVIEW_ROW_CONTEXT: &str = "ImportReviewRow";
 /// focused can hand it on to play and pause.
 pub const GRID_CONTEXT: &str = "CardGrid";
 
+/// The context of a list of navigation rows that is one stop for Tab, such as the sidebar's.
+/// Up and Down walk its rows, Home and End go to either end, and Enter and Space press the row
+/// the keys reached, as they press any button.
+pub const NAV_LIST_CONTEXT: &str = "NavList";
+
+/// The context of the toasts, where Escape hands the focus back from a toast's button to where
+/// it was before the keyboard came onto it.
+pub const TOASTS_CONTEXT: &str = "Toasts";
+
 /// The floating player owns its close and restore shortcuts only while focused.
 pub const MINI_PLAYER_CONTEXT: &str = "MiniPlayer";
 
@@ -123,6 +133,8 @@ pub const MINI_PLAYER_CONTEXT: &str = "MiniPlayer";
 pub fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyBinding> {
     let mut bindings = shortcuts::bindings(overrides, cx);
     bindings.extend(shared());
+    bindings.extend(regions());
+    bindings.extend(choices());
     if cfg!(target_os = "macos") {
         bindings.extend(macos());
     }
@@ -130,11 +142,23 @@ pub fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyB
 }
 
 /// Where the keys walk the list a page shows: on the page itself, away from any text field,
-/// menu, form, table or search of its own, each of which answers them first.
+/// menu, form, table or search of its own, each of which answers them first, and away from the
+/// player bar and the toasts, whose controls never send the keyboard into the page.
 fn browsing() -> String {
+    let player_bar = ui::Region::PlayerBar.predicate();
+    let toasts = ui::Region::Toasts.predicate();
     format!(
-        "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT} && !{FORM_CONTEXT} && !{TABLE_CONTEXT} && !{SEARCH_CONTEXT}"
+        "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT} && !{FORM_CONTEXT} && !{TABLE_CONTEXT} && !{SEARCH_CONTEXT} && !({player_bar}) && !({toasts})"
     )
+}
+
+/// Where the keys that walk a page's list apply: as [`browsing`], and away from the sidebar and
+/// the panel beside the page too, whose lists keep their own walk, so a key pressed in either
+/// never moves through the page's list behind it.
+fn walking() -> String {
+    let sidebar = ui::Region::Sidebar.predicate();
+    let panel = ui::Region::Panel.predicate();
+    format!("{} && !({sidebar}) && !({panel})", browsing())
 }
 
 /// Where a review row's own keys apply: in the row, but not in a text field or on a button
@@ -159,9 +183,14 @@ fn shared() -> Vec<KeyBinding> {
     let search = Some(SEARCH_CONTEXT);
     let filter = Some(FILTER_CONTEXT);
     let browsing = browsing();
+    let walking = walking();
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
     let settings = format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT}");
     let review_row = review_row();
+    let bar_control = format!(
+        "({}) > ({PRESSABLE_CONTEXT} || {LINK_CONTEXT})",
+        ui::Region::PlayerBar.predicate()
+    );
 
     vec![
         KeyBinding::new("down", SelectNext, table),
@@ -183,20 +212,20 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("escape", Deselect, table),
         KeyBinding::new("alt-up", MoveRowUp, table),
         KeyBinding::new("alt-down", MoveRowDown, table),
-        KeyBinding::new("down", SelectNext, Some(&browsing)),
-        KeyBinding::new("up", SelectPrevious, Some(&browsing)),
-        KeyBinding::new("shift-down", SelectNext, Some(&browsing)),
-        KeyBinding::new("shift-up", SelectPrevious, Some(&browsing)),
-        KeyBinding::new("pagedown", PageDown, Some(&browsing)),
-        KeyBinding::new("pageup", PageUp, Some(&browsing)),
-        KeyBinding::new("shift-pagedown", PageDown, Some(&browsing)),
-        KeyBinding::new("shift-pageup", PageUp, Some(&browsing)),
-        KeyBinding::new("home", SelectFirst, Some(&browsing)),
-        KeyBinding::new("end", SelectLast, Some(&browsing)),
-        KeyBinding::new("shift-home", SelectFirst, Some(&browsing)),
-        KeyBinding::new("shift-end", SelectLast, Some(&browsing)),
-        KeyBinding::new("cmd-a", SelectAllRows, Some(&browsing)),
-        KeyBinding::new("ctrl-a", SelectAllRows, Some(&browsing)),
+        KeyBinding::new("down", SelectNext, Some(&walking)),
+        KeyBinding::new("up", SelectPrevious, Some(&walking)),
+        KeyBinding::new("shift-down", SelectNext, Some(&walking)),
+        KeyBinding::new("shift-up", SelectPrevious, Some(&walking)),
+        KeyBinding::new("pagedown", PageDown, Some(&walking)),
+        KeyBinding::new("pageup", PageUp, Some(&walking)),
+        KeyBinding::new("shift-pagedown", PageDown, Some(&walking)),
+        KeyBinding::new("shift-pageup", PageUp, Some(&walking)),
+        KeyBinding::new("home", SelectFirst, Some(&walking)),
+        KeyBinding::new("end", SelectLast, Some(&walking)),
+        KeyBinding::new("shift-home", SelectFirst, Some(&walking)),
+        KeyBinding::new("shift-end", SelectLast, Some(&walking)),
+        KeyBinding::new("cmd-a", SelectAllRows, Some(&walking)),
+        KeyBinding::new("ctrl-a", SelectAllRows, Some(&walking)),
         KeyBinding::new("enter", Activate, Some(&browsing)),
         KeyBinding::new("delete", Remove, Some(&browsing)),
         KeyBinding::new("escape", Deselect, Some(&browsing)),
@@ -294,6 +323,10 @@ fn shared() -> Vec<KeyBinding> {
         // Submit of a form round it
         KeyBinding::new("enter", NoAction, Some(PRESSABLE_CONTEXT)),
         KeyBinding::new("space", NoAction, Some(PRESSABLE_CONTEXT)),
+        // a button or link of the player bar leaves Up and Down alone rather than letting them
+        // through to the volume, which the volume slider and the page still change
+        KeyBinding::new("up", NoAction, Some(&bar_control)),
+        KeyBinding::new("down", NoAction, Some(&bar_control)),
         KeyBinding::new("enter", Submit, form),
         KeyBinding::new("escape", Dismiss, form),
         KeyBinding::new("tab", NextField, form),
@@ -366,13 +399,100 @@ fn menus() -> Vec<KeyBinding> {
     bindings
 }
 
+/// How the keyboard moves round the window's regions and the controls in them: Tab and Shift-Tab
+/// walk every stop in the title bar and the toasts as they do on the page, F6 and Shift-F6 jump
+/// to the next or the previous region, a slider takes Home, End, Left and Right, a link takes
+/// Enter, and a list of navigation rows walks its rows with the arrows. A form, a menu or a
+/// review nearer the focus still answers Tab first, and a slider that leaves Left and Right to
+/// the window lets them go on to seeking.
+fn regions() -> Vec<KeyBinding> {
+    let region = Some(REGION_CONTEXT);
+    // a text field inside keeps its own arrows, Home and End
+    let slider = format!("{SLIDER_CONTEXT} && !{INPUT_CONTEXT}");
+    let nav = format!("{NAV_LIST_CONTEXT} && !{INPUT_CONTEXT}");
+    let strip = format!("{TAB_STRIP_CONTEXT} && !{INPUT_CONTEXT}");
+    let (slider, nav, strip) = (
+        Some(slider.as_str()),
+        Some(nav.as_str()),
+        Some(strip.as_str()),
+    );
+    // a lone button or link has no use for Home, End or the page keys, which would otherwise
+    // walk the page's list behind it and take the keyboard there; a group of them that is one
+    // stop, a list, a menu or settings keep theirs
+    let lone = format!(
+        "({PRESSABLE_CONTEXT} || {LINK_CONTEXT}) && !{NAV_LIST_CONTEXT} && !{TAB_STRIP_CONTEXT} && !{CHOICES_CONTEXT} && !{TABLE_CONTEXT} && !{GRID_CONTEXT} && !{MENU_CONTEXT} && !{SETTINGS_CONTEXT} && !{INPUT_CONTEXT}"
+    );
+    let lone_keys = [
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "shift-home",
+        "shift-end",
+        "shift-pageup",
+        "shift-pagedown",
+    ]
+    .map(|key| KeyBinding::new(key, NoAction, Some(lone.as_str())));
+
+    vec![
+        KeyBinding::new("tab", NextField, region),
+        KeyBinding::new("shift-tab", PreviousField, region),
+        // Escape on a toast's button hands the focus back to where it was
+        KeyBinding::new("escape", Dismiss, Some(TOASTS_CONTEXT)),
+        KeyBinding::new("f6", NextRegion, None),
+        KeyBinding::new("shift-f6", PreviousRegion, None),
+        KeyBinding::new("left", Left, slider),
+        KeyBinding::new("right", Right, slider),
+        KeyBinding::new("home", Home, slider),
+        KeyBinding::new("end", End, slider),
+        // a standing slider steps with Up and Down; one lying down leaves them to the window
+        KeyBinding::new("up", Up, slider),
+        KeyBinding::new("down", Down, slider),
+        KeyBinding::new("enter", NoAction, Some(LINK_CONTEXT)),
+        KeyBinding::new("down", SelectNext, nav),
+        KeyBinding::new("up", SelectPrevious, nav),
+        KeyBinding::new("home", SelectFirst, nav),
+        KeyBinding::new("end", SelectLast, nav),
+        // a tab strip is one stop, its tabs walked sideways
+        KeyBinding::new("left", SelectLeft, strip),
+        KeyBinding::new("right", SelectRight, strip),
+        KeyBinding::new("home", SelectFirst, strip),
+        KeyBinding::new("end", SelectLast, strip),
+    ]
+    .into_iter()
+    .chain(lone_keys)
+    .collect()
+}
+
+/// How the keyboard walks a group of choices that is one stop, such as a rail of option cards:
+/// every arrow moves between them, Home and End go to either end, and Tab inside settings and
+/// the mini player walks their own controls.
+fn choices() -> Vec<KeyBinding> {
+    // a text field inside keeps its own arrows, Home and End
+    let choices = format!("{CHOICES_CONTEXT} && !{INPUT_CONTEXT}");
+    let choices = Some(choices.as_str());
+
+    vec![
+        KeyBinding::new("right", SelectNext, choices),
+        KeyBinding::new("down", SelectNext, choices),
+        KeyBinding::new("left", SelectPrevious, choices),
+        KeyBinding::new("up", SelectPrevious, choices),
+        KeyBinding::new("home", SelectFirst, choices),
+        KeyBinding::new("end", SelectLast, choices),
+        KeyBinding::new("tab", NextField, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousField, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("tab", NextField, Some(MINI_PLAYER_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousField, Some(MINI_PLAYER_CONTEXT)),
+    ]
+}
+
 /// What a Mac user expects on top of the shared set: the standard window and application
 /// shortcuts, and the Cocoa text-field conventions, `alt` for words, `cmd` for the line and the
 /// Emacs control keys.
 fn macos() -> Vec<KeyBinding> {
     let editing = Some(INPUT_CONTEXT);
     let table = Some(TABLE_CONTEXT);
-    let browsing = browsing();
+    let walking = walking();
 
     vec![
         KeyBinding::new("cmd-w", CloseWindow, None),
@@ -395,10 +515,10 @@ fn macos() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-down", SelectLast, table),
         KeyBinding::new("shift-cmd-up", SelectFirst, table),
         KeyBinding::new("shift-cmd-down", SelectLast, table),
-        KeyBinding::new("cmd-up", SelectFirst, Some(&browsing)),
-        KeyBinding::new("cmd-down", SelectLast, Some(&browsing)),
-        KeyBinding::new("shift-cmd-up", SelectFirst, Some(&browsing)),
-        KeyBinding::new("shift-cmd-down", SelectLast, Some(&browsing)),
+        KeyBinding::new("cmd-up", SelectFirst, Some(&walking)),
+        KeyBinding::new("cmd-down", SelectLast, Some(&walking)),
+        KeyBinding::new("shift-cmd-up", SelectFirst, Some(&walking)),
+        KeyBinding::new("shift-cmd-down", SelectLast, Some(&walking)),
         KeyBinding::new("ctrl-a", Home, editing),
         KeyBinding::new("ctrl-e", End, editing),
         KeyBinding::new("ctrl-b", Left, editing),
@@ -510,6 +630,83 @@ mod tests {
             true => runs("shift-tab", contexts),
             false => runs("tab", contexts),
         }
+    }
+
+    #[test]
+    fn no_key_on_a_player_bar_control_walks_the_page() {
+        let bar = "Region region=player-bar";
+        for control in [PRESSABLE_CONTEXT, SLIDER_CONTEXT] {
+            let held = [WORKSPACE_CONTEXT, bar, control];
+            for key in [
+                "up", "down", "home", "end", "pageup", "pagedown", "enter", "escape",
+            ] {
+                let walked = runs(key, &held).is_some_and(|action| {
+                    [
+                        gpui::Action::name(&SelectNext),
+                        gpui::Action::name(&SelectPrevious),
+                        gpui::Action::name(&SelectFirst),
+                        gpui::Action::name(&SelectLast),
+                        gpui::Action::name(&PageUp),
+                        gpui::Action::name(&PageDown),
+                        gpui::Action::name(&Activate),
+                        gpui::Action::name(&Deselect),
+                    ]
+                    .contains(&action)
+                });
+                assert!(
+                    !walked,
+                    "{key} on a {control} in the player bar walks the page"
+                );
+            }
+        }
+        // the page itself still walks its list
+        let page = [WORKSPACE_CONTEXT, "Region region=page"];
+        assert_eq!(runs("down", &page), Some(gpui::Action::name(&SelectNext)));
+        assert_eq!(
+            runs("down", &[WORKSPACE_CONTEXT]),
+            Some(gpui::Action::name(&SelectNext))
+        );
+    }
+
+    #[test]
+    fn a_text_field_inside_a_walked_group_keeps_its_own_arrows_home_and_end() {
+        let mut bindings = shared();
+        bindings.extend(regions());
+        bindings.extend(choices());
+        let keymap = gpui::Keymap::new(bindings);
+        let runs = |typed: &'static str, contexts: &[&str]| -> Option<&'static str> {
+            let (found, _) = keymap
+                .bindings_for_input(&[gpui::Keystroke::parse(typed).unwrap()], &stack(contexts));
+            found.first().map(|binding| binding.action().name())
+        };
+        for group in [
+            NAV_LIST_CONTEXT,
+            TAB_STRIP_CONTEXT,
+            CHOICES_CONTEXT,
+            SLIDER_CONTEXT,
+        ] {
+            let field = [WORKSPACE_CONTEXT, group, INPUT_CONTEXT];
+            for key in ["up", "down"] {
+                assert_eq!(runs(key, &field), None, "{key} in {group}");
+            }
+            for (key, action) in [
+                ("left", gpui::Action::name(&Left)),
+                ("right", gpui::Action::name(&Right)),
+                ("home", gpui::Action::name(&Home)),
+                ("end", gpui::Action::name(&End)),
+            ] {
+                assert_eq!(runs(key, &field), Some(action), "{key} in {group}");
+            }
+        }
+        // the group itself still walks
+        assert_eq!(
+            runs("down", &[WORKSPACE_CONTEXT, NAV_LIST_CONTEXT]),
+            Some(gpui::Action::name(&SelectNext))
+        );
+        assert_eq!(
+            runs("right", &[WORKSPACE_CONTEXT, CHOICES_CONTEXT]),
+            Some(gpui::Action::name(&SelectNext))
+        );
     }
 
     #[test]

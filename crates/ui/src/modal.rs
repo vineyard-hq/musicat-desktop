@@ -38,6 +38,10 @@ const ROUNDING: f32 = 2.;
 /// that room's height.
 const GROWING_TOP: f32 = 0.15;
 
+/// The key context every dialog stands in, so the window's own shortcuts keep their keys off
+/// the controls inside it: a key a dialog's control has no use for reaches nothing behind it.
+pub const DIALOG_CONTEXT: &str = "Dialog";
+
 type Dismiss = Rc<dyn Fn(&(), &mut Window, &mut App)>;
 
 /// Holds a dialog's own focus handle and the handle focused before it opened, restoring focus
@@ -391,9 +395,12 @@ impl Modal {
             return false;
         };
         let drawn = drawn.read(cx);
+        // a dialog that closed in the frame just drawn is still listed until another opens, and
+        // its controls, drawn no more, would leave the keyboard on nothing
         let next = heir(drawn.held, drawn.order.len())
             .and_then(|place| drawn.order.get(place))
             .or(drawn.focus.as_ref())
+            .filter(|next| next.is_rendered(window))
             .cloned();
         match next {
             Some(next) => {
@@ -709,11 +716,11 @@ impl RenderOnce for Modal {
                 Linger::new(leaving, panel.rising("modal-rise"))
             });
 
-        let popup = deferred(
+        let popup = div().key_context(DIALOG_CONTEXT).child(deferred(
             anchored()
                 .position(point(Pixels::ZERO, Pixels::ZERO))
                 .child(frame),
-        );
+        ));
         match focus {
             Some(focus) => div()
                 .absolute()
@@ -935,5 +942,98 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| Modal::any_open(window, cx)));
+    }
+
+    /// A page with a button behind a dialog that lays out its own pane, as settings do, which
+    /// walks Tab within the pane alone.
+    struct Paned {
+        main: FocusHandle,
+        behind: FocusHandle,
+        pane: FocusHandle,
+        first: FocusHandle,
+        second: FocusHandle,
+        open: bool,
+    }
+
+    impl Render for Paned {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{TabThroughWindow as _, TabsWithin as _};
+            div()
+                .size_full()
+                .track_focus(&self.main)
+                .key_context("Paned")
+                .tabs_through_window()
+                .child(
+                    Button::new("behind")
+                        .label("Behind")
+                        .reachable()
+                        .focus(&self.behind),
+                )
+                .when(self.open, |this| {
+                    this.child(
+                        Modal::new("paned", "Paned").pane(
+                            div()
+                                .size_full()
+                                .track_focus(&self.pane)
+                                .tabs_within(&self.pane)
+                                .child(
+                                    Button::new("first")
+                                        .label("First")
+                                        .reachable()
+                                        .focus(&self.first),
+                                )
+                                .child(
+                                    Button::new("second")
+                                        .label("Second")
+                                        .reachable()
+                                        .focus(&self.second),
+                                ),
+                        ),
+                    )
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn tab_from_the_stop_a_dialog_opens_on_stays_inside_it(cx: &mut TestAppContext) {
+        use crate::{FocusAfterFrame as _, NextField, PreviousField};
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            cx.bind_keys([
+                gpui::KeyBinding::new("tab", NextField, Some("Paned")),
+                gpui::KeyBinding::new("shift-tab", PreviousField, Some("Paned")),
+            ]);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Paned {
+            main: cx.focus_handle(),
+            behind: cx.focus_handle().tab_stop(true),
+            pane: cx.focus_handle(),
+            first: cx.focus_handle().tab_stop(true),
+            second: cx.focus_handle().tab_stop(true),
+            open: false,
+        });
+        let (behind, first, second) = view.read_with(cx, |view, _| {
+            (view.behind.clone(), view.first.clone(), view.second.clone())
+        });
+        cx.update(|window, cx| window.focus(&behind, cx));
+        cx.run_until_parked();
+        // the dialog opens and takes the keyboard on its first stop once it is drawn
+        view.update_in(cx, |view, window, cx| {
+            view.open = true;
+            view.first.focus_after_frame(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| first.is_focused(window)));
+        for _ in 0..3 {
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            let inside =
+                cx.update(|window, _| first.is_focused(window) || second.is_focused(window));
+            assert!(inside, "tab left the dialog");
+        }
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| first.is_focused(window) || second.is_focused(window)));
     }
 }

@@ -39,6 +39,8 @@ pub struct Form {
     leading: Vec<FocusHandle>,
     submit: Option<Handler>,
     dismiss: Option<Handler>,
+    /// Whether Tab leaves the form at either end rather than wrapping, see [`Form::flows`].
+    flows: bool,
 }
 
 /// One line of a form.
@@ -59,6 +61,7 @@ impl Form {
             leading: Vec::new(),
             submit: None,
             dismiss: None,
+            flows: false,
         }
     }
 
@@ -114,6 +117,13 @@ impl Form {
     }
 
     /// Runs `handler` when Escape is pressed in one of the form's fields.
+    /// Lets Tab go on past the form's last field and Shift-Tab back past its first, for a form
+    /// that stands among a page's other controls rather than in a dialog of its own.
+    pub fn flows(mut self) -> Self {
+        self.flows = true;
+        self
+    }
+
     pub fn on_dismiss(mut self, handler: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
         self.dismiss = Some(Rc::new(handler));
         self
@@ -137,6 +147,7 @@ impl RenderOnce for Form {
             leading,
             submit,
             dismiss,
+            flows,
         } = self;
         let theme = cx.theme();
         let overrides = std::mem::take(base.style());
@@ -179,8 +190,14 @@ impl RenderOnce for Form {
             .flex()
             .flex_col()
             .gap(gap)
-            .on_action(move |_: &NextField, window, cx| step_focus(&forward, 1, window, cx))
-            .on_action(move |_: &PreviousField, window, cx| step_focus(&order, -1, window, cx))
+            .on_action(move |_: &NextField, window, cx| match flows {
+                true => step_or_leave(&forward, 1, window, cx),
+                false => step_focus(&forward, 1, window, cx),
+            })
+            .on_action(move |_: &PreviousField, window, cx| match flows {
+                true => step_or_leave(&order, -1, window, cx),
+                false => step_focus(&order, -1, window, cx),
+            })
             .on_action(move |_: &Submit, window, cx| match &submit {
                 Some(submit) => {
                     cx.stop_propagation();
@@ -372,8 +389,47 @@ pub trait TabThroughWindow: InteractiveElement + Sized {
 
 impl<E: InteractiveElement> TabThroughWindow for E {}
 
-/// Moves the focus `by` fields along `order` from the one that holds it, wrapping round at either
-/// end. With none of them focused it goes to the first, or the last going backwards.
+/// Lets Tab and Shift-Tab walk the tab stops inside the element tracking `focus` and nothing else,
+/// in the order they are drawn and wrapping round at either end, for a dialog that lays out its
+/// own controls, such as settings. A form, a menu or a dialog nearer the focus answers Tab first.
+pub trait TabsWithin: InteractiveElement + Sized {
+    fn tabs_within(self, focus: &FocusHandle) -> Self {
+        let (ahead, back) = (focus.clone(), focus.clone());
+        self.on_action(move |_: &NextField, window, cx| walk_within(&ahead, true, window, cx))
+            .on_action(move |_: &PreviousField, window, cx| walk_within(&back, false, window, cx))
+    }
+}
+
+impl<E: InteractiveElement> TabsWithin for E {}
+
+/// Moves the focus to the next or previous tab stop of the window that lies inside the element
+/// tracking `within`, passing over every stop outside it. With none inside, the focus stays.
+fn walk_within(within: &FocusHandle, forward: bool, window: &mut Window, cx: &mut App) {
+    let held = window.focused(cx);
+    let mut seen: Vec<FocusHandle> = Vec::new();
+    loop {
+        match forward {
+            true => window.focus_next(cx),
+            false => window.focus_prev(cx),
+        }
+        let Some(focused) = window.focused(cx) else {
+            break;
+        };
+        if within.contains_focused(window, cx) && Some(&focused) != held.as_ref() {
+            return;
+        }
+        // round the whole order without finding another stop inside
+        if seen.contains(&focused) || Some(&focused) == held.as_ref() {
+            break;
+        }
+        seen.push(focused);
+    }
+    match held {
+        Some(held) => window.focus(&held, cx),
+        None => window.focus(within, cx),
+    }
+}
+
 /// Moves the focus `by` places along `order`, wrapping round at either end, for a form that
 /// answers Tab itself. With nothing in `order` focused it starts at the first or the last field,
 /// and an empty `order` lets the key go on.
@@ -392,6 +448,20 @@ pub fn step_focus(order: &[FocusHandle], by: isize, window: &mut Window, cx: &mu
         None => 0,
     };
     window.focus(&order[next as usize], cx);
+}
+
+/// Moves the focus `by` places along `order` as [`step_focus`] does, but lets the key go on to
+/// whatever walks round the form once it would step past either end.
+fn step_or_leave(order: &[FocusHandle], by: isize, window: &mut Window, cx: &mut App) {
+    let at = order
+        .iter()
+        .position(|focus| focus.contains_focused(window, cx));
+    match at.map(|at| at as isize + by) {
+        Some(next) if (0..order.len() as isize).contains(&next) => {
+            window.focus(&order[next as usize], cx)
+        }
+        _ => cx.propagate(),
+    }
 }
 
 /// Moves the focus to the window's next or previous tab stop, unless a dialog, a menu or a
@@ -513,5 +583,61 @@ mod tests {
         cx.simulate_keystrokes("tab");
         let button = page.read_with(cx, |page, _| page.button.clone());
         assert!(cx.update(|window, _| button.is_focused(window)));
+    }
+
+    /// A page button outside a dialog that holds two stops and walks Tab within itself.
+    struct Dialog {
+        main: FocusHandle,
+        outside: FocusHandle,
+        area: FocusHandle,
+        first: FocusHandle,
+        second: FocusHandle,
+    }
+
+    impl Render for Dialog {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context("Page")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .child(div().track_focus(&self.outside))
+                .child(
+                    div()
+                        .track_focus(&self.area)
+                        .tabs_within(&self.area)
+                        .child(div().track_focus(&self.first))
+                        .child(div().track_focus(&self.second)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn tab_inside_a_dialog_wraps_round_its_own_stops(cx: &mut TestAppContext) {
+        bind_tab(cx);
+        let (dialog, cx) = cx.add_window_view(|_, cx| Dialog {
+            main: cx.focus_handle(),
+            outside: cx.focus_handle().tab_stop(true),
+            area: cx.focus_handle(),
+            first: cx.focus_handle().tab_stop(true),
+            second: cx.focus_handle().tab_stop(true),
+        });
+        let (area, first, second) = dialog.read_with(cx, |dialog, _| {
+            (
+                dialog.area.clone(),
+                dialog.first.clone(),
+                dialog.second.clone(),
+            )
+        });
+        cx.update(|window, cx| window.focus(&area, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        assert!(cx.update(|window, _| first.is_focused(window)));
+        cx.simulate_keystrokes("tab");
+        assert!(cx.update(|window, _| second.is_focused(window)));
+        // round the end, past the page's own stop
+        cx.simulate_keystrokes("tab");
+        assert!(cx.update(|window, _| first.is_focused(window)));
+        cx.simulate_keystrokes("shift-tab");
+        assert!(cx.update(|window, _| second.is_focused(window)));
     }
 }

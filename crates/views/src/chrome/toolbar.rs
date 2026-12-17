@@ -71,6 +71,10 @@ pub(crate) struct Toolbar {
     open: bool,
     /// Where focus was before the field took it, handed back when the field closes.
     restore: Option<FocusHandle>,
+    /// The focus of the button that opens and closes the field. The tools move into a row of
+    /// their own as the field opens, so the button keeps one focus wherever it stands, and the
+    /// field closing hands the keyboard to it.
+    toggle_focus: FocusHandle,
     /// The places of the tools and the search field, which grow and fold as they come and go.
     slots: Slots,
 }
@@ -103,6 +107,7 @@ impl Toolbar {
             tools: None,
             open: false,
             restore: None,
+            toggle_focus: cx.focus_handle().tab_stop(true),
             slots: Slots::new(rems(GAP)),
         }
     }
@@ -197,15 +202,28 @@ impl Toolbar {
         }
     }
 
-    /// Empties and hides the field, and hands focus back to where it was before the field took
-    /// it. Focus left on a field that is no longer drawn reaches no handler, shortcuts included.
+    /// Empties and hides the field, and hands focus back to the stop it came from while that is
+    /// still drawn, and otherwise to the button that opens the field, never to the window's
+    /// fallback, which shows no ring. Focus left on a field that is no longer drawn reaches no
+    /// handler, shortcuts included.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;
         self.input.update(cx, |input, cx| input.set_text("", cx));
-        let restore = self.restore.take();
+        let fallback = ui::FocusFallback::get(cx);
+        let restore = self
+            .restore
+            .take()
+            .filter(|focus| focus.is_rendered(window) && Some(focus) != fallback.as_ref());
         if self.input.read(cx).focus_handle(cx).is_focused(window) {
-            match restore {
+            let to = match (restore, self.apply.is_some()) {
+                (Some(focus), _) => Some(focus),
+                (None, true) => Some(self.toggle_focus.clone()),
+                (None, false) => None,
+            };
+            log::debug!(target: "focus", "focus: the page filter closes onto {to:?}");
+            match to {
                 Some(focus) => window.focus(&focus, cx),
+                None if ui::enter_region(ui::Region::Page, false, window, cx) => {}
                 None => ui::FocusFallback::release(window, cx),
             }
         }
@@ -245,9 +263,8 @@ impl Render for Toolbar {
         div()
             .id("toolbar")
             .role(Role::Toolbar)
-            .when(self.apply.is_some(), |this| {
-                this.aria_label(i18n::lookup("common-search", None))
-            })
+            // the page's own tools, named apart from the page they work on
+            .aria_label(i18n::lookup("region-page-tools", None))
             .flex()
             .min_w_0()
             .items_center()
@@ -290,6 +307,8 @@ impl Render for Toolbar {
                         })
                         .small()
                         .ghost()
+                        .reachable()
+                        .focus(&self.toggle_focus)
                         .reveals(self.open)
                         .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
                 )

@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, HoverListenerMode, Hsla,
-    Interactivity, MouseButton, Pixels, SharedString, Stateful, StyleRefinement, Svg,
-    TextStyleRefinement, Transformation, Window, canvas, div, point, px, radians, relative, size,
-    svg,
+    AnyElement, App, BoxShadow, ClickEvent, Div, ElementId, FocusHandle, FontWeight,
+    HoverListenerMode, Hsla, Interactivity, MouseButton, Pixels, SharedString, Stateful,
+    StyleRefinement, Svg, TextStyleRefinement, Transformation, Window, canvas, div, point, px,
+    radians, relative, size, svg,
 };
 
 use crate::glass::{GLASS_BLUR, Glass as _, blurring};
@@ -667,6 +667,34 @@ impl RenderOnce for Button {
         // A button that sizes itself to an icon, a label and a trailing icon springs to its new
         // width as the label changes. One the caller sizes, or with parts of its own, keeps to
         // plain layout.
+        // A reachable button hidden until hover is a stop on the wrapper that carries its node,
+        // since the focus on a node with no role reads as the bare window, and it shows while
+        // the keyboard holds it.
+        let wrapped_stop =
+            (!disabled && reachable && hidden_until_hover.is_some()).then(|| match &focus {
+                Some(handle) => handle.clone(),
+                None => window
+                    .use_keyed_state(
+                        ElementId::NamedChild(Arc::new(id.clone()), "stop".into()),
+                        cx,
+                        |_, cx| cx.focus_handle().tab_stop(true),
+                    )
+                    .read(cx)
+                    .clone(),
+            });
+        // A reachable button keeps its focus between frames, so the keyboard reaching it can
+        // bring it into view, see `reveal::reached`.
+        let stop_focus = (reachable && wrapped_stop.is_none()).then(|| match &focus {
+            Some(handle) => handle.clone(),
+            None => window
+                .use_keyed_state(
+                    ElementId::NamedChild(Arc::new(id.clone()), "focus".into()),
+                    cx,
+                    |_, cx| cx.focus_handle().tab_stop(true),
+                )
+                .read(cx)
+                .clone(),
+        });
         let fits = label.is_some()
             && reserve.is_empty()
             && leading.is_none()
@@ -963,6 +991,8 @@ impl RenderOnce for Button {
             ) as SharedClick
         });
         let spoken_click = on_click.clone().filter(|_| interactive);
+        let keyed_click = spoken_click.clone().filter(|_| wrapped_stop.is_some());
+        let ring_color = theme.primary;
         // A screen reader's click runs the handler itself rather than a pointer press at the
         // node's middle, which lands on whatever covers a button scrolled under the player bar
         // or out of view. A hidden button hears it on the wrapper below instead.
@@ -1231,31 +1261,30 @@ impl RenderOnce for Button {
                     .inset_0(),
                 )
             })
-            .when(interactive && reachable, |this| {
-                let ring = |color, spread| BoxShadow {
-                    color,
-                    offset: point(Pixels::ZERO, Pixels::ZERO),
-                    blur_radius: Pixels::ZERO,
-                    spread_radius: spread,
-                    inset: false,
-                };
+            .when_some(stop_focus.filter(|_| interactive), |this, handle| {
                 // A button filled with the ring's colour gets a band of the page's colour
                 // between its edge and the ring, the later shadow drawn over the earlier, so the
                 // ring reads as a ring rather than as the button grown wider.
                 let rings = match ring_gap {
                     true => vec![
-                        ring(theme.primary, FOCUS_RING * 2.),
-                        ring(theme.background, FOCUS_RING),
+                        ring(theme.primary, FOCUS_RING * 2., false),
+                        ring(theme.background, FOCUS_RING, false),
                     ],
-                    false => vec![ring(theme.primary, FOCUS_RING)],
+                    false => vec![ring(theme.primary, FOCUS_RING, false)],
                 };
-                match focus {
-                    Some(handle) => this.track_focus(&handle),
-                    None => this.focusable(),
-                }
-                .key_context(PRESSABLE_CONTEXT)
-                .tab_stop(true)
-                .focus_visible(move |style| style.shadow(rings))
+                this.child(crate::reveal::reached(&handle))
+                    .track_focus(&handle)
+                    .key_context(PRESSABLE_CONTEXT)
+                    .tab_stop(true)
+                    .focus_visible(move |style| style.shadow(rings))
+                    // gpui hands the focus to a pressed element whatever the button, so a press of
+                    // the pointer's other buttons is kept from doing so here, as the left one's is
+                    // by the click below, and Space after a right-click still plays and pauses
+                    .on_any_mouse_down(|event, window, _| {
+                        if event.button != MouseButton::Left {
+                            window.prevent_default();
+                        }
+                    })
             })
             .when(interactive, |this| {
                 this.when_some(on_click.filter(|_| !pointerless), |this, handler| {
@@ -1310,8 +1339,35 @@ impl RenderOnce for Button {
             .when_some(spoken_click, |this, handler| {
                 spoken_press(this, handler, expanded)
             })
+            .when_some(wrapped_stop.clone(), |this, handle| {
+                let rings = vec![ring(ring_color, FOCUS_RING, false)];
+                this.child(crate::reveal::reached(&handle))
+                    .track_focus(&handle)
+                    .key_context(PRESSABLE_CONTEXT)
+                    .tab_stop(true)
+                    .rounded(radius)
+                    .focus_visible(move |style| style.shadow(rings))
+                    .on_any_mouse_down(|event, window, _| {
+                        if event.button != MouseButton::Left {
+                            window.prevent_default();
+                        }
+                    })
+                    // Enter and Space press the stop itself; the pointer's click lands on the
+                    // button inside
+                    .when_some(keyed_click, |this, handler| {
+                        this.on_click(move |event, window, cx| {
+                            if event.is_keyboard() {
+                                handler(event, window, cx)
+                            }
+                        })
+                    })
+            })
             .child(button.when(hidden, |this| {
-                this.invisible().group_hover(group, |style| style.visible())
+                let shown = wrapped_stop.is_some_and(|handle| handle.is_focused(window));
+                match shown {
+                    true => this,
+                    false => this.invisible().group_hover(group, |style| style.visible()),
+                }
             }))
     }
 }
@@ -1363,6 +1419,67 @@ pub trait Expands: StatefulInteractiveElement + Sized {
 }
 
 impl<E: StatefulInteractiveElement> Expands for E {}
+
+/// The key context of a link the keyboard holds. Enter follows it, as a click does, and Space
+/// goes on to play and pause, as it does on any link.
+pub const LINK_CONTEXT: &str = "Link";
+
+/// What a control drawn by hand does with the keys once the keyboard holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// Enter and Space press it, as they press a reachable [`Button`].
+    Press,
+    /// Enter follows it and Space is left to the window, as on a link.
+    Link,
+    /// Neither: its owner binds the keys it answers in a context of its own.
+    Keys,
+}
+
+/// Makes a control drawn by hand a stop for Tab, ringed as a reachable [`Button`] is while the
+/// keyboard holds it. Only the keyboard gives it the focus: a press of the pointer leaves the
+/// focus where it was, so Space still plays and pauses after a click, and nothing above the
+/// control takes the focus or a pressed look from that press either. The control needs an id,
+/// a role and a name of its own, and a click handler for Enter or Space to press. It holds
+/// `focus`, kept by its owner between frames, and comes into view in every scroller around it
+/// when the keyboard reaches it.
+pub trait KeyboardStop: StatefulInteractiveElement + ParentElement + Sized {
+    fn keyboard_stop(self, stop: Stop, focus: &FocusHandle, cx: &App) -> Self {
+        self.keyboard_stop_ringed(stop, focus, cx.theme().primary)
+    }
+
+    /// [`KeyboardStop::keyboard_stop`] with the ring drawn in `color`, for an element that
+    /// reads the theme before it is drawn.
+    fn keyboard_stop_ringed(self, stop: Stop, focus: &FocusHandle, color: Hsla) -> Self {
+        // A link runs on in a line that clips at its edges, so its ring stays inside it.
+        let inset = stop == Stop::Link;
+        let rings = vec![ring(color, FOCUS_RING, inset)];
+        let this = self
+            .child(crate::reveal::reached(focus))
+            .track_focus(focus)
+            .tab_stop(true)
+            .focus_visible(move |style| style.shadow(rings))
+            .on_any_mouse_down(|_, window, _| window.prevent_default());
+        match stop {
+            Stop::Press => this.key_context(PRESSABLE_CONTEXT),
+            Stop::Link => this.key_context(LINK_CONTEXT),
+            Stop::Keys => this,
+        }
+    }
+}
+
+impl<E: StatefulInteractiveElement + ParentElement> KeyboardStop for E {}
+
+/// The accent ring a control the keyboard holds draws, `spread` wide, outside its edge or, when
+/// `inset`, just inside it.
+pub(crate) fn ring(color: Hsla, spread: Pixels, inset: bool) -> BoxShadow {
+    BoxShadow {
+        color,
+        offset: point(Pixels::ZERO, Pixels::ZERO),
+        blur_radius: Pixels::ZERO,
+        spread_radius: spread,
+        inset,
+    }
+}
 
 /// The button's icon in `color`, turned by `turn` of a full turn, drawn at `scale` of its size
 /// and moved `shift` sideways from its place.

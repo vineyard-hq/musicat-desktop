@@ -30,6 +30,7 @@ use crate::screens::artist_link::ArtistLinkDialog;
 use crate::shared::about::{AboutArtist, about_modal, credit_line};
 use crate::shared::album_grid::CardGrid;
 use crate::shared::banner::Banner;
+use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::cards::{self, ReleaseFilter};
 use crate::shared::countdown;
 use crate::shared::cover_viewer::CoverViewer;
@@ -475,6 +476,7 @@ impl ArtistView {
         let saved = library.read(cx).saved_artist(&target.id);
 
         let heart = Button::new("artist-toggle-library")
+            .reachable()
             .outline()
             .icon(match saved {
                 true => "icons/heart-filled.svg",
@@ -696,7 +698,7 @@ impl ArtistView {
     /// builds only the rows on screen once the list is expanded, and the section still takes
     /// the height `release_height` reports, which is what the collapse padding is measured
     /// against.
-    fn releases(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn releases(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = *cx.theme();
         let detail = self.detail.read(cx);
         let albums = detail.albums();
@@ -745,6 +747,11 @@ impl ArtistView {
                 let opened = cx.entity().downgrade();
                 let lead = self.release_lead.clone();
                 let count = shown.len();
+                // the grid is one stop for Tab, its releases walked with the arrows
+                let walk = CardWalk::open("artist-releases-keys", window, cx);
+                let top = walk.top(cx);
+                let lay = Lay::grid(count, columns, height, gap, &top);
+                let caret = walk.caret(&lay, window, cx);
 
                 let deck = Deck::new("artist-releases-deck")
                     .rows(std::iter::repeat_n(height, rows))
@@ -771,19 +778,26 @@ impl ArtistView {
                                     .tile(card)
                                     .flat()
                                     .set_index(seat)
+                                    .caret(caret == Some(seat))
                                     .into_any_element(),
                             )
                         });
 
                         CardGrid::new(grid).children(cards).into_any_element()
                     });
-                div()
-                    .id("artist-releases-list")
-                    .list(t!("artist-releases"), Some(count))
-                    .w_full()
-                    .flex_none()
-                    .child(deck)
-                    .into_any_element()
+                walk.walked(
+                    div()
+                        .id("artist-releases-list")
+                        .list(t!("artist-releases"), Some(count)),
+                    lay,
+                    window,
+                    cx,
+                )
+                .w_full()
+                .flex_none()
+                .child(deck)
+                .child(top.measure())
+                .into_any_element()
             }
         };
 
@@ -813,6 +827,8 @@ impl ArtistView {
                         }),
                     )
                     .name(t!("artist-releases"))
+                    // one stop for Tab, its filters walked with the arrows
+                    .reachable()
                     .max_w_full();
                     // The column would stretch the bar to its full width.
                     this.child(div().flex().child(bar))
@@ -993,6 +1009,7 @@ impl ArtistView {
                 .pb_3()
                 .child(
                     Button::new("artist-favorites")
+                        .reachable()
                         .icon("icons/heart.svg")
                         .label(t!("artist-favorite-songs-count", count = count))
                         .trailing("icons/chevron-right.svg")
@@ -1230,6 +1247,7 @@ impl ArtistView {
             .when(detail.can_link(cx) && !detail.is_linking(), |modal| {
                 modal.action(
                     Button::new("artist-about-link")
+                        .reachable()
                         .label(t!("artist-link-open"))
                         .outline()
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1241,6 +1259,7 @@ impl ArtistView {
             })
             .action(
                 Button::new("artist-about-close")
+                    .reachable()
                     .label(t!("common-dismiss"))
                     .primary()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1319,6 +1338,8 @@ impl Render for ArtistView {
 
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
+        // the artist draws its own scroller, so it says it is the page on show
+        Page::show(&self.scrollbar, cx);
         let span = Page::framed_span(window, cx);
         let width = span.now();
         let resized = self.width.glide(width, span.sliding());
@@ -1594,6 +1615,7 @@ fn profile_details(
                             .set_index(at)
                             .child(
                                 Button::new(SharedString::from(format!("artist-about-link-{url}")))
+                                    .reachable()
                                     .label(link_label(&link.kind, &link.url))
                                     .ghost()
                                     .small()
@@ -1648,6 +1670,7 @@ fn credits(
             .child(
                 div().child(
                     Button::new("artist-about-credits")
+                        .reachable()
                         .label(t!("artist-about-credits"))
                         .trailing(chevron(open))
                         .small()
@@ -1684,6 +1707,7 @@ fn credits(
                                         Button::new(SharedString::from(format!(
                                             "artist-about-{kind}-page"
                                         )))
+                                        .reachable()
                                         .label(t!("artist-about-credit-page"))
                                         .ghost()
                                         .small()
@@ -1695,6 +1719,7 @@ fn credits(
                                         Button::new(SharedString::from(format!(
                                             "artist-about-{kind}-license"
                                         )))
+                                        .reachable()
                                         .label(t!("artist-about-credit-license-link"))
                                         .ghost()
                                         .small()

@@ -1,6 +1,5 @@
 mod albums;
 mod artists;
-mod grid_walk;
 mod playlists;
 
 use std::cell::{Cell, RefCell};
@@ -38,6 +37,7 @@ use ui::{
 
 use crate::shared::album_grid::{AlbumTiles, CardGrid, TileLook};
 use crate::shared::blend::{self, Joined};
+use crate::shared::grid_walk::{self, DeckRow, Press, Reach, Walk};
 use crate::shared::hero::{HeroMetaStrip, HeroPlayButton, PageHero};
 use crate::shared::page::Page;
 use crate::shared::pins::Pinned as _;
@@ -50,7 +50,6 @@ use crate::shared::tracks::{
 use crate::shared::{cards, local, text, trouble};
 use albums::{AlbumField, AlbumSource};
 use artists::{ArtistField, ArtistSource};
-use grid_walk::{Press, Reach, Walk};
 use playlists::{Awaited, PlaylistField, PlaylistSource};
 
 impl From<LibraryTab> for Section {
@@ -84,12 +83,6 @@ enum LibraryMenu {
     /// The hero of the songs page while it lists only the liked songs.
     Liked,
     Track(Box<Track>),
-}
-
-#[derive(Clone)]
-enum DeckRow {
-    Heading(usize),
-    Cards(Vec<(usize, usize)>),
 }
 
 /// A playlist pressed while it was still arriving from an import, opened once the library
@@ -295,6 +288,9 @@ pub struct LibraryView {
     grid_focus: FocusHandle,
     /// The tile the keys reached in the grid, by the item it stands for.
     grid_keys: grid_walk::Keys<ItemId>,
+    /// Whether the grid held the focus when it was last drawn, to tell when the keyboard comes
+    /// onto it.
+    grid_held: bool,
     /// Where each row of the deck stands, kept with the deck so a frame does not work it out.
     card_layout: grid_walk::Layout,
     card_scrollbar: Entity<Scrollbar>,
@@ -630,6 +626,7 @@ impl LibraryView {
             unqueried: [false; 4],
             album_tiles: Rc::new(RefCell::new(AlbumTiles::new("library-album"))),
             grid_focus: cx.focus_handle().tab_stop(true),
+            grid_held: false,
             grid_keys: grid_walk::Keys::default(),
             card_layout: grid_walk::Layout::default(),
             card_scrollbar,
@@ -1216,7 +1213,7 @@ impl LibraryView {
             .into_any_element()
     }
 
-    fn cards(&mut self, window: &Window, cx: &App) -> AnyElement {
+    fn cards(&mut self, window: &mut Window, cx: &mut App) -> AnyElement {
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
         let layout = CardGrid::layout(Page::framed_span(window, cx), window);
@@ -1279,6 +1276,17 @@ impl LibraryView {
             scroll.set_offset(point(Pixels::ZERO, -(top + height * share + lead)));
         }
         let caret = self.mark_grid(rebuilt, lead, window, cx);
+        // the keyboard came onto the grid, whichever way Tab came, so the tile it marks is
+        // brought wholly into view, as it would be had an arrow reached it
+        let held = self.grid_focus.is_focused(window);
+        if held
+            && !self.grid_held
+            && window.last_input_was_keyboard()
+            && let Some(display) = self.grid_keys.marked()
+        {
+            self.reveal_tile(display, false, window, cx);
+        }
+        self.grid_held = held;
 
         let rows = self.card_rows.clone();
         let section = self.section;
@@ -1937,6 +1945,7 @@ impl Tooled for LibraryView {
                 .tooltip("menu-new-playlist")
                 .small()
                 .ghost()
+                .reachable()
                 .on_click(move |_, window, cx| {
                     created
                         .update(cx, |view, cx| view.create_playlist(window, cx))

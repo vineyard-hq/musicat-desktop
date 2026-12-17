@@ -28,6 +28,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
 - Move through the library's albums, playlists and artists with the arrow keys, Home, End and the page keys, and open the marked tile with Enter or Space.
+- Move through the title bar, sidebar, page, side panel, player bar and notifications with Tab and Shift+Tab, or jump between them with F6 and Shift+F6.
+- Walk the sidebar's pages with the arrow keys, Home and End, and seek or change the volume from the keyboard on the player bar's sliders.
+- Reach a notification's buttons from the keyboard and press Escape to go back to where you were.
+- Tab onto Home's Quick picks and each shelf, an artist's or album's rails and other rows of cards, then walk them with the arrow keys and open one with Enter or Space.
+- Tab onto the song list of any page, starting from the selected song or the first one in view.
+- Reach the play, shuffle, save and download buttons at the top of album, playlist, artist, song and folder pages with Tab.
+- Tab through search's back button, its filters, walked with the arrow keys, and its results.
+- Use Settings from the keyboard: Tab walks the search, the categories, every switch, slider, button and field of the open page and the close button, and the arrow keys walk the categories, option cards and shortcuts.
+- Tab onto the queue in the side panel, walk its songs with the arrow keys, Home and End, play the marked one with Enter and remove it with Delete.
+- Tab onto the sidebar's pinned list after its pages, walk the pins with the arrow keys and open one with Enter.
+- Tab onto a folder's contents, a profile's playlists and albums, each release period, the genre and category grids, a song's credits and its album list, and walk them with the arrow keys; Tab onto search results marks the first one.
+- Tab walks on through Home's shelves below the fold, scrolling each into view as it is reached.
+- Tab walks the full-screen player's and the mini player's own controls and wraps round within them.
+- Turn the volume from the keyboard where it rises over its button: Tab from the button into the slider, then Up, Down, Home and End.
 - Move through any menu with the arrow keys, Home, End and the first letter of a row, open submenus with Right and leave them with Left or Escape.
 - Open the menu of the focused song, tile or playing song with the Menu key or Shift+F10.
 - Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.
@@ -344,6 +358,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The heart on an album no longer shows its old tooltip after you favorite or un-favorite the album.
 - Local releases sort by their full tagged date, not only the year.
 - Editing the tags of the playing song no longer makes it skip or blip, except for a file with several hard links or one another account owns.
+- Leaving Customize panels no longer flashes a remove badge under the pointer.
+- In the fullscreen player, a closing queue or lyrics panel stays blurred under the visualizer instead of flashing sharp over it.
 
 ## [0.52.0] - 2026-12-05
 

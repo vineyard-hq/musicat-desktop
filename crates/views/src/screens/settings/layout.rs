@@ -159,6 +159,7 @@ fn title(destination: &Destination, named: Option<SharedString>, cx: &App) -> Di
         .h(theme.metrics.field)
         .children(parent.map(|parent| {
             Button::new("settings-back")
+                .reachable()
                 .ghost()
                 .small()
                 .icon("icons/chevron-left.svg")

@@ -168,6 +168,7 @@ pub(crate) fn views(
             .tooltip(next.key())
             .small()
             .ghost()
+            .reachable()
             .on_click(move |_, _, cx| {
                 group.close();
                 shift(next, cx);

@@ -4,10 +4,13 @@ use gpui::{
     Pixels, ScrollEvent, StyleRefinement, Window, div, px,
 };
 
+use std::rc::Rc;
+
 use crate::button::Button;
 use crate::glass::{Glass as _, blurring};
 use crate::glide::mark_scrolling;
 use crate::hold::{Hold, held};
+use crate::reveal;
 use crate::scrollbar::{MiddleScroll, Scrollbar};
 use crate::theme::ActiveTheme as _;
 use crate::veil::effects;
@@ -342,10 +345,35 @@ impl RenderOnce for Scroller {
             None => surface.into_any_element(),
         };
 
+        // A stop the keyboard reaches inside the content is brought clear of whatever stands or
+        // fades over either end, by the theme's inset. A listing scrolls itself by its rows.
+        let reveal = owns_scroll.then(|| {
+            let inset = cx.theme().metrics.inset;
+            let head = top_inset
+                .unwrap_or_default()
+                .max(fade_top)
+                .max(fade_ends)
+                .max(fade_scrolled)
+                + inset;
+            let foot = bottom_inset
+                .max(bar_bottom)
+                .max(fade_ends)
+                .max(fade_remaining)
+                .max(fade_bottom)
+                + inset;
+            let bar = bar.clone();
+            let bring: reveal::Bring = Rc::new(move |area, window, cx| {
+                reveal::bring_into_view(&bar, area, head, foot, window, cx)
+            });
+            bring
+        });
+        let entered = reveal.map(reveal::entered);
+
         div()
             .relative()
             .size_full()
             .min_h_0()
+            .children(entered)
             .child(
                 div()
                     .size_full()
@@ -359,6 +387,7 @@ impl RenderOnce for Scroller {
                     )
                     .child(surface),
             )
+            .when(owns_scroll, |this| this.child(reveal::left()))
             .child(bar)
     }
 }

@@ -1,12 +1,15 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, MouseUpEvent, Pixels, ScrollEvent, SharedString, Window, deferred, div, px,
-    relative,
+    App, Context, Entity, FocusHandle, MouseUpEvent, Pixels, ScrollEvent, SharedString, Window,
+    deferred, div, px, relative,
 };
 use i18n::t;
 use state::Playback;
-use ui::{ActiveTheme as _, Button, GLASS_FILL, Glass as _, Rising as _, Scrubber, ScrubberState};
+use ui::{
+    ActiveTheme as _, Button, GLASS_FILL, Glass as _, NextField, PreviousField, Rising as _,
+    Scrubber, ScrubberState,
+};
 
 use crate::shared::format::percent;
 
@@ -30,17 +33,29 @@ pub(crate) struct RisingVolume {
     /// Whether the slider is being dragged, which keeps it up wherever the pointer goes.
     pub(crate) held: bool,
     slider: ScrubberState,
+    /// The mute button's focus and the risen slider's, which keep the slider up while the
+    /// keyboard holds either.
+    button: FocusHandle,
+    knob: FocusHandle,
 }
 
 impl RisingVolume {
-    pub(crate) fn new(id: &'static str) -> Self {
+    pub(crate) fn new(id: &'static str, cx: &mut App) -> Self {
         Self {
             over_button: false,
             over_zone: false,
             over_panel: false,
             held: false,
             slider: ScrubberState::new(id),
+            // the button is a stop for Tab, which leads on from it into the risen slider
+            button: cx.focus_handle().tab_stop(true),
+            knob: cx.focus_handle(),
         }
+    }
+
+    /// Whether the keyboard holds the mute button or the slider, which keeps the slider up.
+    fn keyed(&self, window: &Window) -> bool {
+        self.button.is_focused(window) || self.knob.is_focused(window)
     }
 
     /// Whether the slider is up.
@@ -128,17 +143,20 @@ pub(crate) fn volume_slider<V: VolumeHost>(
             div()
                 .w(width)
                 .flex_none()
-                .child(volume_scrubber(slider, level, bubble, cx)),
+                .child(volume_scrubber(slider, level, bubble, cx).reachable()),
         )
 }
 
 /// The mute button with a vertical slider that rises over it on hover, for a place with no room
 /// for a slider beside the button. `volume` and `playback` are the host's own. A `frosted` button and
-/// panel float over artwork and blur what is under them.
+/// panel float over artwork and blur what is under them. The slider also rises while the
+/// keyboard holds the button, and Tab goes from the button into it, where Up, Down, Home and
+/// End turn the volume, and on out of it.
 pub(crate) fn rising_volume<V: VolumeHost>(
     volume: &RisingVolume,
     playback: &Entity<Playback>,
     frosted: bool,
+    window: &Window,
     cx: &mut Context<V>,
 ) -> gpui::Div {
     let theme = *cx.theme();
@@ -146,14 +164,14 @@ pub(crate) fn rising_volume<V: VolumeHost>(
     let zone = px(ZONE);
     let level = playback.read(cx).shown_volume(cx);
     let muted = playback.read(cx).muted(cx);
-    let open = volume.open();
+    let open = volume.open() || volume.keyed(window);
     let span = theme.metrics.control_small + zone * 2.;
     let reach = Scrubber::bubble_reach(VOLUME_BUBBLE_LIFT, cx);
     // The level shows for as long as the pointer is anywhere over the control, not only on
     // the track, and goes with it.
     let bubble = open.then(|| (level, percent(level)));
 
-    div()
+    leads_into_rise(div(), &volume.button, &volume.knob)
         .relative()
         .flex()
         .flex_none()
@@ -167,6 +185,7 @@ pub(crate) fn rising_volume<V: VolumeHost>(
                 }))
                 .child(
                     mute_button(level, cx)
+                        .focus(&volume.button)
                         .when(frosted, Button::frosted)
                         // No tooltip: it would sit over the slider rising from the same spot,
                         // so the button carries its name for screen readers alone.
@@ -206,10 +225,12 @@ pub(crate) fn rising_volume<V: VolumeHost>(
                     cx.notify();
                 }))
                 .child(
-                    div()
-                        .h(px(VOLUME_RISE))
-                        .flex()
-                        .child(volume_scrubber(&volume.slider, level, bubble, cx).vertical()),
+                    div().h(px(VOLUME_RISE)).flex().child(
+                        volume_scrubber(&volume.slider, level, bubble, cx)
+                            .vertical()
+                            .reachable()
+                            .focus(&volume.knob),
+                    ),
                 );
 
             this.child(deferred(
@@ -248,12 +269,40 @@ pub(crate) fn rising_volume<V: VolumeHost>(
         })
 }
 
+/// Leads Tab from the mute button `button` into the risen slider `knob` and on out of it to the
+/// stop after the button, and Shift-Tab from the slider back to the button, since the slider
+/// rises in a layer drawn after the rest of the window. Each step it takes is the key's whole
+/// effect: the window's own walk never runs on top of it.
+fn leads_into_rise(control: gpui::Div, button: &FocusHandle, knob: &FocusHandle) -> gpui::Div {
+    let (button, knob) = (button.clone(), knob.clone());
+    let (back, out) = (button.clone(), knob.clone());
+    control
+        .capture_action(move |_: &NextField, window, cx| {
+            if button.is_focused(window) {
+                window.focus(&knob, cx);
+            } else if knob.is_focused(window) {
+                window.focus(&button, cx);
+                window.focus_next(cx);
+            } else {
+                return;
+            }
+            cx.stop_propagation();
+        })
+        .capture_action(move |_: &PreviousField, window, cx| {
+            if out.is_focused(window) {
+                window.focus(&back, cx);
+                cx.stop_propagation();
+            }
+        })
+}
+
 fn mute_button<V: VolumeHost>(level: f32, cx: &mut Context<V>) -> Button {
     Button::new("volume")
         .ghost()
         .small()
         .icon(volume_icon(level))
         .snapping()
+        .reachable()
         .on_click(cx.listener(|this: &mut V, _, _, cx| {
             this.playback()
                 .update(cx, |playback, cx| playback.toggle_muted(cx));
@@ -296,5 +345,89 @@ fn volume_icon(level: f32) -> &'static str {
         level if level < 0.25 => "icons/volume.svg",
         level if level < 0.5 => "icons/volume-1.svg",
         _ => "icons/volume-2.svg",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{KeyBinding, TestAppContext, VisualTestContext};
+    use ui::TabThroughWindow as _;
+
+    use super::*;
+
+    /// A stop, the mute button with its slider risen in a deferred layer, and a stop after.
+    struct Bar {
+        main: FocusHandle,
+        before: FocusHandle,
+        button: FocusHandle,
+        knob: FocusHandle,
+        after: FocusHandle,
+    }
+
+    impl Render for Bar {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context("Bar")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .child(div().id("before").track_focus(&self.before))
+                .child(
+                    leads_into_rise(div(), &self.button, &self.knob)
+                        .child(div().id("mute").track_focus(&self.button))
+                        .child(deferred(div().id("knob").track_focus(&self.knob))),
+                )
+                .child(div().id("after").track_focus(&self.after))
+        }
+    }
+
+    #[gpui::test]
+    fn tab_goes_from_the_mute_button_through_the_risen_slider_and_on_in_one_step(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(ui::Theme::dark());
+            cx.bind_keys([
+                KeyBinding::new("tab", NextField, Some("Bar")),
+                KeyBinding::new("shift-tab", PreviousField, Some("Bar")),
+            ]);
+        });
+        let (bar, cx) = cx.add_window_view(|_, cx| Bar {
+            main: cx.focus_handle(),
+            before: cx.focus_handle().tab_stop(true),
+            button: cx.focus_handle().tab_stop(true),
+            knob: cx.focus_handle().tab_stop(true),
+            after: cx.focus_handle().tab_stop(true),
+        });
+        let before = bar.read_with(cx, |bar, _| bar.before.clone());
+        cx.update(|window, cx| window.focus(&before, cx));
+        cx.run_until_parked();
+        let on = |cx: &mut VisualTestContext, pick: fn(&Bar) -> &FocusHandle| {
+            let handle = bar.read_with(cx, |bar, _| pick(bar).clone());
+            cx.update(|window, _| handle.is_focused(window))
+        };
+        cx.simulate_keystrokes("tab");
+        assert!(
+            on(cx, |bar| &bar.button),
+            "the mute button after the stop before"
+        );
+        cx.simulate_keystrokes("tab");
+        assert!(on(cx, |bar| &bar.knob), "the slider after the mute button");
+        cx.simulate_keystrokes("tab");
+        assert!(
+            on(cx, |bar| &bar.after),
+            "and out to the stop after the control"
+        );
+        cx.simulate_keystrokes("shift-tab");
+        assert!(
+            on(cx, |bar| &bar.button),
+            "Shift-Tab comes back onto the mute button"
+        );
+        cx.simulate_keystrokes("tab shift-tab");
+        assert!(
+            on(cx, |bar| &bar.button),
+            "and from the slider back to the mute button"
+        );
+        cx.simulate_keystrokes("shift-tab");
+        assert!(on(cx, |bar| &bar.before), "and on back to the stop before");
     }
 }

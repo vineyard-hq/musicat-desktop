@@ -15,7 +15,10 @@ use gpui::{
 };
 use i18n::t;
 use state::{Musicat, Playback};
-use ui::{ActiveTheme as _, Artwork, Button, Sprung, WindowDrag as _, clock, motion::spring};
+use ui::{
+    ActiveTheme as _, Artwork, Button, Sprung, TabsWithin as _, WindowDrag as _, clock,
+    motion::spring,
+};
 
 use crate::mini_lyrics::MiniLyrics;
 use crate::shared::seek::fraction;
@@ -426,6 +429,7 @@ impl MiniPlayer {
                     .small()
                     .icon("icons/maximize.svg")
                     .name(t!("mini-player-restore"))
+                    .reachable()
                     .hidden_until_hover("mini-player", !shown)
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(input::RestorePlayer), cx)
@@ -438,6 +442,7 @@ impl MiniPlayer {
                     .small()
                     .icon("icons/x.svg")
                     .name(t!("mini-player-close"))
+                    .reachable()
                     .hidden_until_hover("mini-player", !shown)
                     .on_click(|_, window, _| window.remove_window()),
             )
@@ -608,6 +613,8 @@ impl Render for MiniPlayer {
             .group("mini-player")
             .track_focus(&self.focus)
             .key_context(input::MINI_PLAYER_CONTEXT)
+            // Tab walks the window's own controls and wraps round
+            .tabs_within(&self.focus)
             .on_action(|_: &input::CloseWindow, window, _| window.remove_window())
             .role(Role::Group)
             .aria_label(t!("mini-player-title"))

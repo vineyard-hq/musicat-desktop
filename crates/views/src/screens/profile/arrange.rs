@@ -111,7 +111,7 @@ impl Render for Lifted {
         let width = self.width;
         let card = self
             .page
-            .update(cx, |page, cx| page.own_card(kind, width, cx))
+            .update(cx, |page, cx| page.own_card(kind, width, window, cx))
             .ok();
         let scale = self.scale.follow(LIFT, SETTLE, 1e-4, window, cx);
         Flight::new(
@@ -164,7 +164,12 @@ impl ProfileView {
 
     /// The owner's cards in their columns, which they drag to a new place while the cards are
     /// being arranged. A profile with every card hidden says so, and how to bring one back.
-    pub(super) fn arrangement(&mut self, frame: Frame, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn arrangement(
+        &mut self,
+        frame: Frame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = *cx.theme();
         let gap = theme.metrics.pad * 2.;
         let layout = self.arranged(cx);
@@ -187,7 +192,14 @@ impl ProfileView {
 
         let shown = match layout.nothing_shown() {
             true => self.nothing_shown(cx),
-            false => self.grid(split(&layout, frame.columns), editable, glides, width, cx),
+            false => self.grid(
+                split(&layout, frame.columns),
+                editable,
+                glides,
+                width,
+                window,
+                cx,
+            ),
         };
 
         div()
@@ -333,6 +345,7 @@ impl ProfileView {
         editable: bool,
         glides: bool,
         width: Pixels,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = *cx.theme();
@@ -341,7 +354,7 @@ impl ProfileView {
         for (column, kinds) in columns {
             let slots: Vec<AnyElement> = kinds
                 .into_iter()
-                .map(|kind| self.slot(kind, editable, glides, width, cx))
+                .map(|kind| self.slot(kind, editable, glides, width, window, cx))
                 .collect();
             let tail = editable.then(|| {
                 div()
@@ -380,6 +393,7 @@ impl ProfileView {
         editable: bool,
         glides: bool,
         width: Pixels,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = *cx.theme();
@@ -388,7 +402,7 @@ impl ProfileView {
             .dragging
             .as_ref()
             .is_some_and(|dragging| dragging.drag.card == kind);
-        let card = self.own_card(kind, width, cx);
+        let card = self.own_card(kind, width, window, cx);
         let me = cx.entity().downgrade();
         let seen = SharedString::from(format!("{key}-seen"));
         // the place and the card are told apart, so the card drawn after a drop starts afresh

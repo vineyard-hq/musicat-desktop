@@ -767,9 +767,12 @@ impl Render for Powerbar {
             .on_action(cx.listener(Self::activate))
             .on_action(cx.listener(Self::queue))
             .on_action(cx.listener(Self::details))
+            // Escape closes the suggestions and leaves the keyboard in the title bar's field, and
+            // once they are closed it hands the keyboard back to the page
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                let open = this.open;
                 this.close(window, cx);
-                if matches!(this.placement, Placement::Page { .. }) {
+                if !open && matches!(this.placement, Placement::Page { .. }) {
                     cx.emit(PowerbarEvent::LeaveField);
                 }
             }))
