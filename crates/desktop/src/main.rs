@@ -407,6 +407,12 @@ struct MainWindow(gpui::AnyWindowHandle);
 
 impl gpui::Global for MainWindow {}
 
+/// Set while the workspace window is being opened, which gpui does on the app's next turn, so
+/// a second request in the same turn does not open another.
+struct OpeningMainWindow;
+
+impl gpui::Global for OpeningMainWindow {}
+
 /// Answers `musicat --check-settings <file>`, a hidden argument for the Nix settings helper, or
 /// `None` for any other launch. It prints [`SETTINGS_READ`] and succeeds only when Musicat reads
 /// the whole file, so a package that predates the argument can never pass for one that checked.
@@ -508,6 +514,10 @@ fn window_action(visible: Option<bool>) -> WindowAction {
 }
 
 fn open_window(cx: &mut App) {
+    if cx.has_global::<OpeningMainWindow>() {
+        return;
+    }
+    cx.set_global(OpeningMainWindow);
     let Musicat {
         session,
         library,
@@ -544,7 +554,7 @@ fn open_window(cx: &mut App) {
     let backed = settings.background_image().is_some();
     let background = ui::backdrop(look.blur_window, look.transparent && !backed);
 
-    cx.open_window(
+    let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(placement),
             display_id,
@@ -590,8 +600,14 @@ fn open_window(cx: &mut App) {
             actions::guard_window_close(window, cx);
             cx.new(|cx| Root::new(session, library, playback, queue, window, cx))
         },
-    )
-    .expect("failed to open window");
+    );
+    // gpui opens the window on the app's next turn, and Musicat cannot run without it.
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        cx.update(|cx| cx.remove_global::<OpeningMainWindow>());
+        opened.expect("failed to open window");
+    })
+    .detach();
 }
 
 // DWM only offers two rounded presets (no arbitrary radius), so the four `Rounding` choices

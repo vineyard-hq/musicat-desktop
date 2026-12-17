@@ -353,10 +353,11 @@ impl WordViews {
         let (view, changed) = match self.views.get_mut(&key) {
             Some((view, drawn)) if *drawn != turn => {
                 *drawn = turn;
-                let changed = view.read(cx).look != look;
-                if changed {
-                    view.update(cx, |view, _| view.look = look);
-                }
+                let changed = view.update(cx, |view, _| {
+                    let changed = view.look != look;
+                    view.look = look;
+                    changed
+                });
                 (view.clone(), changed)
             }
             _ => {
@@ -367,13 +368,10 @@ impl WordViews {
         };
         // The word covers the whole row, as its letters are placed against the row's edges. It
         // is laid out on its own, so a word built again leaves the sheet's layout be.
-        match changed {
-            true => div().absolute().inset_0().child(view).into_any_element(),
-            false => view
-                .cached(StyleRefinement::default().absolute().inset_0())
-                .movable()
-                .into_any_element(),
-        }
+        view.cached(StyleRefinement::default().absolute().inset_0())
+            .movable()
+            .stale(changed)
+            .into_any_element()
     }
 
     /// Places the sweep across row `row` of the line starting at `line`, over the letters
@@ -397,10 +395,11 @@ impl WordViews {
         let (view, changed) = match self.sweeps.get_mut(&key) {
             Some((view, drawn)) if *drawn != turn => {
                 *drawn = turn;
-                let changed = view.read(cx).look != look;
-                if changed {
-                    view.update(cx, |view, _| view.look = look);
-                }
+                let changed = view.update(cx, |view, _| {
+                    let changed = view.look != look;
+                    view.look = look;
+                    changed
+                });
                 (view.clone(), changed)
             }
             _ => {
@@ -409,13 +408,10 @@ impl WordViews {
                 (view, true)
             }
         };
-        match changed {
-            true => div().absolute().inset_0().child(view).into_any_element(),
-            false => view
-                .cached(StyleRefinement::default().absolute().inset_0())
-                .movable()
-                .into_any_element(),
-        }
+        view.cached(StyleRefinement::default().absolute().inset_0())
+            .movable()
+            .stale(changed)
+            .into_any_element()
     }
 
     /// Ends a frame of the sheet, dropping the views of words and sweeps it no longer drew.

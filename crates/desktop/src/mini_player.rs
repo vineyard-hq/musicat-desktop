@@ -8,6 +8,12 @@ use gpui::{
 use ui::ActiveTheme as _;
 use views::MiniPlayer;
 
+/// Set while the mini player is being opened, which gpui does on the app's next turn, so a
+/// second toggle in the same turn does not open another.
+struct Opening;
+
+impl gpui::Global for Opening {}
+
 /// Dismiss only the companion, leaving the workspace and playback untouched.
 pub(crate) fn close(cx: &mut App) -> bool {
     let Some(handle) = cx
@@ -31,9 +37,10 @@ pub(crate) fn restore(cx: &mut App) {
 /// Open without activating the window. On Windows only PopUp carries the
 /// topmost tool-window styles. On other platforms use a managed floating panel.
 pub(crate) fn toggle(cx: &mut App) {
-    if close(cx) {
+    if close(cx) || cx.has_global::<Opening>() {
         return;
     }
+    cx.set_global(Opening);
     let display = crate::main_window(cx)
         .and_then(|main| {
             main.update(cx, |_, window, cx| window.display(cx))
@@ -73,14 +80,20 @@ pub(crate) fn toggle(cx: &mut App) {
         app_id: Some(crate::assets::app_id().into()),
         ..Default::default()
     };
-    if let Err(error) = cx.open_window(options, |window, cx| {
+    let opening = cx.open_window(options, |window, cx| {
         #[cfg(target_os = "macos")]
         keep_panel_visible(window);
         window.set_rem_size(cx.theme().font_size);
         cx.new(|cx| MiniPlayer::new(resize, cx))
-    }) {
-        log::warn!("mini player: cannot open window: {error:#}");
-    }
+    });
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        cx.update(|cx| cx.remove_global::<Opening>());
+        if let Err(error) = opened {
+            log::warn!("mini player: cannot open window: {error:#}");
+        }
+    })
+    .detach();
 }
 
 /// Change the tray height without raising or activating the player over another app.
