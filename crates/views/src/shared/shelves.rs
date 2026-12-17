@@ -37,7 +37,10 @@ const HEADING: Pixels = px(140.);
 const RAIL_STATE: SharedString = SharedString::new_static("rail-state");
 /// The hover group of a shelf heading that opens a page, which lights its chevron.
 const MORE: &str = "shelf-more";
+/// The name under which a shelf laid out in lanes or rows keeps its keyboard walk.
+const SHELF_KEYS: SharedString = SharedString::new_static("shelf-keys");
 
+#[derive(Clone)]
 pub(crate) struct Shelves {
     id: &'static str,
     playback: Entity<Playback>,
@@ -133,7 +136,7 @@ impl Shelves {
                     return div().into_any_element();
                 };
                 let holder = view.downgrade();
-                let shelves = view.read(cx);
+                let shelves = view.read(cx).clone();
 
                 match mode {
                     Mode::Grid if shelves.whole => shelves.rows(place, section, width, window, cx),
@@ -190,17 +193,30 @@ impl Shelves {
         }
     }
 
-    /// Lays out a section as inset columns without horizontal scrolling.
+    /// The keyboard's walk of the shelf at `place` laid out in lanes or rows, started over with
+    /// a new set of sections as a rail's is.
+    fn walk(&self, place: usize, window: &mut Window, cx: &mut App) -> CardWalk {
+        let key = ElementId::NamedInteger(SHELF_KEYS, keyed(self.id, place, self.generation));
+        CardWalk::open(key, window, cx)
+    }
+
+    /// Lays out a section as inset columns without horizontal scrolling. Its cards are one stop
+    /// for Tab, walked with the arrows in reading order across the lanes.
     fn lane(
         &self,
         place: usize,
         section: &GenreSection,
         width: Span,
-        window: &Window,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut App,
     ) -> AnyElement {
         let lanes = lanes(width.now());
         let total = self.listed(section, lanes);
+        let row = snapped(cx.theme().metrics.list_row, window);
+        let walk = self.walk(place, window, cx);
+        let top = walk.top(cx);
+        let lay = Lay::grid(total, lanes, row, LANE_GAP, &top);
+        let caret = walk.caret(&lay, window, cx);
         let cards = section
             .items
             .iter()
@@ -210,10 +226,14 @@ impl Shelves {
                 self.card(place * 100 + index, item, cx)
                     .bg(cx.theme().secondary)
                     .set_index(index)
+                    .caret(caret == Some(index))
                     .into_any_element()
             })
             .collect();
         let title = i18n::translate(&section.title);
+        let list = spread(cards, lanes)
+            .id(part(self.id, "list", Some(place)))
+            .list(title.clone(), Some(total));
 
         div()
             .flex()
@@ -227,23 +247,30 @@ impl Shelves {
                     .h(head(window, cx)),
             )
             .child(
-                spread(cards, lanes)
-                    .id(part(self.id, "list", Some(place)))
-                    .list(title, Some(total)),
+                walk.walked(list, lay, window, cx)
+                    .relative()
+                    .child(top.measure()),
             )
             .into_any_element()
     }
 
-    /// A section's heading over all of its cards, in as many rows of the card grid as they take.
+    /// A section's heading over all of its cards, in as many rows of the card grid as they take,
+    /// one stop for Tab walked with the arrows.
     fn rows(
         &self,
         place: usize,
         section: &GenreSection,
         width: Span,
-        window: &Window,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut App,
     ) -> AnyElement {
         let layout = CardGrid::layout(width, window);
+        let tile = Card::tile_height(layout.card, window, cx);
+        let count = section.items.len();
+        let walk = self.walk(place, window, cx);
+        let top = walk.top(cx);
+        let lay = Lay::grid(count, layout.columns, tile, RAIL_GAP, &top);
+        let caret = walk.caret(&lay, window, cx);
         let rows = section
             .items
             .chunks(layout.columns)
@@ -255,6 +282,7 @@ impl Shelves {
                         .tile(layout.card)
                         .flat()
                         .set_index(index)
+                        .caret(caret == Some(index))
                         .into_any_element()
                 }))
             });
@@ -272,13 +300,20 @@ impl Shelves {
                     .h(head(window, cx)),
             )
             .child(
-                div()
-                    .id(part(self.id, "list", Some(place)))
-                    .list(title, Some(section.items.len()))
-                    .flex()
-                    .flex_col()
-                    .gap(RAIL_GAP)
-                    .children(rows),
+                walk.walked(
+                    div()
+                        .id(part(self.id, "list", Some(place)))
+                        .list(title, Some(count)),
+                    lay,
+                    window,
+                    cx,
+                )
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(RAIL_GAP)
+                .children(rows)
+                .child(top.measure()),
             )
             .into_any_element()
     }
@@ -510,12 +545,13 @@ fn spread(cards: Vec<AnyElement>, lanes: usize) -> Div {
         .w_full()
         .gap_2()
         .children(columns.into_iter().map(|column| {
+            // the rows stand LANE_GAP apart, as the shelf's height and its keyboard walk count
             div()
                 .flex()
                 .flex_1()
                 .min_w_0()
                 .flex_col()
-                .gap_2()
+                .gap(LANE_GAP)
                 .children(column)
         }))
 }
