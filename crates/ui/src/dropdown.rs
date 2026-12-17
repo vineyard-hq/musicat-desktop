@@ -30,6 +30,7 @@ pub struct Dropdown {
     anchor: AnyElement,
     open: bool,
     panel_min_width: Option<Pixels>,
+    centered_width: Option<Pixels>,
     children: Vec<AnyElement>,
     close: Option<Close>,
 }
@@ -42,6 +43,7 @@ impl Dropdown {
             anchor: anchor.into_any_element(),
             open: false,
             panel_min_width: None,
+            centered_width: None,
             children: Vec::new(),
             close: None,
         }
@@ -55,6 +57,12 @@ impl Dropdown {
     /// Lets the panel extend to the right of a narrow anchor. The caller reserves that space.
     pub fn panel_min_width(mut self, width: Pixels) -> Self {
         self.panel_min_width = Some(width);
+        self
+    }
+
+    /// Centers a wider panel under a narrow field. The caller reserves space on both sides.
+    pub fn centered_panel(mut self, width: Pixels) -> Self {
+        self.centered_width = Some(width);
         self
     }
 
@@ -84,6 +92,7 @@ impl RenderOnce for Dropdown {
             anchor,
             open,
             panel_min_width,
+            centered_width,
             children,
             close,
         } = self;
@@ -127,9 +136,15 @@ impl RenderOnce for Dropdown {
                         div()
                             .absolute()
                             .top_full()
-                            .left_0()
-                            .right_0()
-                            .when_some(panel_min_width, |this, width| this.min_w(width))
+                            .map(|this| match centered_width {
+                                Some(width) => {
+                                    this.left(gpui::relative(0.5)).ml(-width / 2.).w(width)
+                                }
+                                None => this
+                                    .left_0()
+                                    .right_0()
+                                    .when_some(panel_min_width, |this, width| this.min_w(width)),
+                            })
                             .mt(GAP)
                             .on_children_prepainted(move |bounds, _, _| {
                                 measured.set(bounds.first().copied());

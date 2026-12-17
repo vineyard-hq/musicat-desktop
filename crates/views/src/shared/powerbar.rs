@@ -28,7 +28,7 @@ const REACH: f32 = 0.56;
 /// How tall the band grows along the top of the results where rows fade out as they scroll away.
 const FADE: Pixels = px(24.);
 
-/// Quick search floats above the current page or supplies suggestions for the Search page field.
+/// Quick search floats above the current page or supplies suggestions for the title bar field.
 enum Placement {
     Overlay,
     Page { query: String },
@@ -57,6 +57,8 @@ pub(crate) struct Powerbar {
 pub(crate) enum PowerbarEvent {
     /// Hand a query from outside the quick search (such as a toast) to the search page.
     Search(String),
+    /// Escape returns the keyboard to the page below the title bar.
+    LeaveField,
     /// Hand an explicit quick-search submission to the search page, with the quick search entity
     /// so its completed results can be adopted directly.
     Submit {
@@ -82,7 +84,7 @@ impl Powerbar {
         bar
     }
 
-    /// Builds the Search tab field and follows submitted queries, including from quick search.
+    /// Builds the title bar field and follows submitted queries, including from quick search.
     pub(crate) fn page(
         search: Entity<Search>,
         submitted: &Entity<Search>,
@@ -118,13 +120,16 @@ impl Powerbar {
             let current_status = playback_status(&playback, cx);
             let (hint, name, draft) = match &placement {
                 Placement::Overlay => ("powerbar-label", "powerbar-title", String::new()),
-                Placement::Page { query } => ("search-placeholder", "search-submit", query.clone()),
+                Placement::Page { query } => ("common-search", "search-submit", query.clone()),
             };
             let input = cx.new(|cx| {
                 let mut input = Input::new(hint, cx)
                     .name(name)
                     .icon("icons/search.svg")
                     .clearable();
+                if matches!(placement, Placement::Page { .. }) {
+                    input = input.compact().tab_stop();
+                }
                 input.set_text(draft.clone(), cx);
                 input
             });
@@ -147,7 +152,7 @@ impl Powerbar {
             })
             .detach();
 
-            // The view survives sign-out even when nothing was submitted to the Search tab.
+            // The view survives sign-out even when nothing was submitted to the results page.
             let session = Musicat::global(cx).session.clone();
             cx.subscribe(&session, |this: &mut Powerbar, _, event, cx| {
                 if matches!(event, SessionEvent::SignedOut) {
@@ -176,7 +181,9 @@ impl Powerbar {
             })
             .detach();
             let field = input.read(cx).focus_handle(cx);
-            cx.on_blur(&field, window, |this: &mut Powerbar, _, cx| {
+            // The field's own context menu holds the keyboard inside the field, so only focus
+            // leaving the field and that menu puts quick search away.
+            cx.on_focus_out(&field, window, |this: &mut Powerbar, _, _, cx| {
                 if this.open {
                     this.open = false;
                     this.restore = None;
@@ -240,7 +247,7 @@ impl Powerbar {
             .is_some_and(|i| i.0.read(cx).open)
     }
 
-    /// Focuses the Search tab field. Suggestions open on typing or a click.
+    /// Focuses the title bar field. Suggestions open on typing or a click.
     pub(crate) fn focus_field(&self, window: &mut Window, cx: &mut App) {
         let focus = self.input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -636,8 +643,11 @@ impl Powerbar {
         let results = self.results(window, cx);
         let quiet = self.quiet(cx);
         let query = self.input.read(cx).text().trim();
-        let action = match Musicat::global(cx).links.read(cx).recognizes(query, cx) {
-            true => t!("search-open-link"),
+        let action = match query.is_empty() {
+            true => t!("search-browse"),
+            false if Musicat::global(cx).links.read(cx).recognizes(query, cx) => {
+                t!("search-open-link")
+            }
             false => t!("powerbar-all", query = query.to_owned()),
         };
 
@@ -679,6 +689,7 @@ impl Powerbar {
                 Some(quiet) => this.child(quiet),
                 // The results stand as tall as their rows up to the reach, a definite height the
                 // scroller can fill, and scroll from there.
+                None if self.hits.is_empty() => this,
                 None => this.child(
                     div()
                         .id("powerbar-results")
@@ -703,15 +714,18 @@ impl Powerbar {
                 ),
             })
             .when(self.cursor.is_some(), |this| this.child(self.hints(cx)))
-            .when(!query.is_empty(), |this| {
-                this.child(
-                    Button::new("powerbar-all")
-                        .ghost()
-                        .w_full()
-                        .label(action)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                )
-            })
+            .when(
+                !query.is_empty() || matches!(self.placement, Placement::Page { .. }),
+                |this| {
+                    this.child(
+                        Button::new("powerbar-all")
+                            .ghost()
+                            .w_full()
+                            .label(action)
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    )
+                },
+            )
             .into_any_element()
     }
 }
@@ -724,6 +738,9 @@ impl Render for Powerbar {
             return div().into_any_element();
         }
 
+        let width = (Chrome::window_width(window) - theme.metrics.inset * 2.)
+            .max(Pixels::ZERO)
+            .min(theme.metrics.cover * WIDTH);
         let input = div()
             .flex_1()
             .min_w_0()
@@ -735,7 +752,7 @@ impl Render for Powerbar {
                 }))
             })
             .child(self.input.clone());
-        let open = self.open && !(self.hits.is_empty() && self.recalling(cx));
+        let open = self.open && !(overlay && self.hits.is_empty() && self.recalling(cx));
         let panel = open.then(|| self.panel(window, cx));
         let field = div()
             .id("powerbar-field")
@@ -751,39 +768,23 @@ impl Render for Powerbar {
             .on_action(cx.listener(Self::queue))
             .on_action(cx.listener(Self::details))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if this.open {
-                    cx.stop_propagation();
-                    this.close(window, cx);
-                } else {
-                    cx.propagate();
+                this.close(window, cx);
+                if matches!(this.placement, Placement::Page { .. }) {
+                    cx.emit(PowerbarEvent::LeaveField);
                 }
             }))
             .child(
                 Dropdown::new("powerbar-dropdown", input)
                     .flex_1()
                     .min_w_0()
+                    .when(!overlay, |menu| menu.centered_panel(width))
                     .open(open)
                     .children(panel),
-            )
-            .when(!overlay, |this| {
-                this.child(
-                    Button::new("search-submit")
-                        .secondary()
-                        .icon("icons/search.svg")
-                        .label(t!("search-submit"))
-                        .h(theme.metrics.field)
-                        .disabled(self.draft.trim().is_empty())
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                )
-            });
-
+            );
         if !overlay {
             return field.into_any_element();
         }
 
-        let width = (Chrome::window_width(window) - theme.metrics.inset * 2.)
-            .max(Pixels::ZERO)
-            .min(theme.metrics.cover * WIDTH);
         deferred(
             div()
                 .id("powerbar-overlay")

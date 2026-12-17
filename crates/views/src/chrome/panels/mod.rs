@@ -1125,6 +1125,10 @@ fn lit(item: Item, slot: Slot, button: Button, cx: &App) -> Button {
             false => theme.muted_foreground,
         })
         .when(on, |button| button.aria_selected(true))
+        // A selected state alone takes away a screen reader's Invoke once the panel shows, so a
+        // second press could not close it. A panel's button reports it shown or hidden instead,
+        // and its collapse closes the panel as a click does.
+        .when(tool.reveals(), |button| button.reveals(on))
 }
 
 /// The rule a separator draws: upright along a bar, level down the sidebar.

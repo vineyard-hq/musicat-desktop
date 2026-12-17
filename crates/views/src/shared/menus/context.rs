@@ -778,6 +778,8 @@ impl RenderOnce for Tiles {
                 } = tile;
                 Button::new(id)
                     .ghost()
+                    // Up from the menu's first row reaches the tiles, Left and Right walk them
+                    .reachable()
                     .flex_1()
                     .min_w_0()
                     .rounded(tucked)

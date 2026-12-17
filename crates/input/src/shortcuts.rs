@@ -128,18 +128,25 @@ impl Shortcut {
     }
 
     /// The context `keystroke` is bound in. A key with no command modifier only works away from
-    /// text whatever the shortcut's scope, so binding a letter never stops it from typing.
+    /// text whatever the shortcut's scope, so binding a letter never stops it from typing, and
+    /// away from an open menu, where a letter moves to the row it starts.
     fn context(&self, keystroke: &str) -> Option<String> {
         let plain = !keystroke
             .split('-')
             .any(|part| COMMAND_MODIFIERS.contains(&part));
         match (self.scope, plain) {
             (Scope::Anywhere, false) => None,
-            (Scope::PlayerWindows, _) => Some(format!(
+            (Scope::PlayerWindows, false) => Some(format!(
                 "({WORKSPACE_CONTEXT} || {MINI_PLAYER_CONTEXT}) && !{INPUT_CONTEXT}"
             )),
+            (Scope::PlayerWindows, true) => Some(format!(
+                "({WORKSPACE_CONTEXT} || {MINI_PLAYER_CONTEXT}) && !{INPUT_CONTEXT} && !{MENU_CONTEXT}"
+            )),
             (Scope::Browsing, _) => Some(browsing_context()),
-            _ => Some(format!("{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT}")),
+            (_, false) => Some(format!("{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT}")),
+            (_, true) => Some(format!(
+                "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT}"
+            )),
         }
     }
 }

@@ -35,7 +35,6 @@ pub enum NavEntry {
     /// The provider's page of what its editors picked as new, labelled Editors' Picks and shown
     /// only where the provider has one.
     New,
-    Search,
     Songs,
     Albums,
     Artists,
@@ -47,9 +46,8 @@ pub enum NavEntry {
 }
 
 impl NavEntry {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Home,
-        Self::Search,
         Self::New,
         Self::Releases,
         Self::History,
@@ -65,7 +63,6 @@ impl NavEntry {
         match self {
             Self::Home => "home",
             Self::New => "new",
-            Self::Search => "search",
             Self::Songs => "songs",
             Self::Albums => "albums",
             Self::Artists => "artists",
@@ -81,7 +78,6 @@ impl NavEntry {
         match self {
             Self::Home => "nav-home",
             Self::New => "nav-new",
-            Self::Search => "nav-search",
             Self::Songs => "nav-songs",
             Self::Albums => "nav-albums",
             Self::Artists => "nav-artists",

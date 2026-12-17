@@ -4,8 +4,7 @@
 
 use gpui::{App, Window};
 use input::{
-    OpenSearch, ShowMembers, ToggleComments, ToggleFullscreen, ToggleLyrics, TogglePowerbar,
-    ToggleQueue,
+    ToggleComments, ToggleFullscreen, ToggleLyrics, ToggleMembers, TogglePowerbar, ToggleQueue,
 };
 use router::{Destination, LibraryTab, NavEntry, SettingsPage, navigate, open_settings};
 use state::{Item, Musicat, SideTab};
@@ -45,6 +44,12 @@ pub(crate) trait Tool {
         true
     }
 
+    /// Whether the item shows and hides a panel beside its button, which screen readers then
+    /// hear as expanded or collapsed and can close again as they opened it.
+    fn reveals(&self) -> bool {
+        false
+    }
+
     /// Whether a press does anything now.
     fn enabled(&self, _cx: &App) -> bool {
         true
@@ -68,7 +73,6 @@ pub(crate) trait Tool {
 pub(crate) fn tool(item: Item) -> &'static dyn Tool {
     match item {
         Item::Home => &Home,
-        Item::Search => &Search,
         Item::Picks => &Picks,
         Item::Releases => &Releases,
         Item::History => &History,
@@ -105,27 +109,6 @@ impl Tool for Home {
 
     fn route(&self) -> Option<Destination> {
         Some(Destination::Home)
-    }
-}
-
-/// The search page, which opens with its field focused.
-struct Search;
-
-impl Tool for Search {
-    fn label(&self) -> &'static str {
-        NavEntry::Search.key()
-    }
-
-    fn icon(&self) -> &'static str {
-        "icons/search.svg"
-    }
-
-    fn route(&self) -> Option<Destination> {
-        Some(Destination::Search)
-    }
-
-    fn press(&self, window: &mut Window, cx: &mut App) {
-        window.dispatch_action(Box::new(OpenSearch), cx);
     }
 }
 
@@ -361,11 +344,15 @@ impl Tool for Side {
         Some(settings.sidebar_right_open() && settings.sidebar_right_tab() == self.0)
     }
 
+    fn reveals(&self) -> bool {
+        true
+    }
+
     fn press(&self, window: &mut Window, cx: &mut App) {
         match self.0 {
             SideTab::Lyrics => window.dispatch_action(Box::new(ToggleLyrics), cx),
             SideTab::Queue => window.dispatch_action(Box::new(ToggleQueue), cx),
-            SideTab::Members => window.dispatch_action(Box::new(ShowMembers), cx),
+            SideTab::Members => window.dispatch_action(Box::new(ToggleMembers), cx),
             SideTab::Comments => window.dispatch_action(Box::new(ToggleComments), cx),
         }
     }
