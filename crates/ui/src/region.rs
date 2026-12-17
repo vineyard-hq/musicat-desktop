@@ -253,6 +253,11 @@ impl KeyboardSpot {
         Some(Self { held, region, near })
     }
 
+    /// The region the stop lay in.
+    pub fn region(&self) -> Option<Region> {
+        self.region
+    }
+
     /// The stop that held the focus.
     pub fn held(&self) -> &FocusHandle {
         &self.held

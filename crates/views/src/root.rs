@@ -10,7 +10,7 @@ use input::{
 };
 use music::TrackId;
 use music::features::Playcounts;
-use router::{Destination, LibraryTab, NavigationEvent, SettingsPage, back, forward, navigate};
+use router::{Destination, LibraryTab, NavigationEvent, SettingsPage, back, navigate};
 use state::{
     ArtistDetail, BrowsePage, Detail, FolderShuffle, GenreDetails, Genres, HistoryState, Home, Io,
     Library, LibraryPart, LibraryState, Musicat, Network, Playback, Profile, Queue, Reconnected,
@@ -50,6 +50,8 @@ use crate::{
     UserView, WelcomeView,
 };
 
+/// How many pages left from the page region keep where the keyboard stood on them.
+const LEFT_SPOTS: usize = 8;
 /// How much smaller than its size the fullscreen player starts as it opens, zooming up to fill
 /// the window.
 const SHELL_ZOOM: f32 = 0.03;
@@ -168,6 +170,9 @@ enum Focus {
     /// The search page reached through history: its results with the mark where it was, or the
     /// page's first stop while it browses.
     Returned,
+    /// Another page reached through history: the stop the keyboard left it from, or the page's
+    /// first stop once that is gone.
+    Recall,
     /// Whatever held focus before settings opened, for settings closing onto the page they
     /// stood over.
     Restore,
@@ -216,6 +221,14 @@ pub struct Root {
     held_outside: Option<FocusHandle>,
     /// What held the focus as the fullscreen player opened, given back as it closes.
     before_fullscreen: Option<FocusHandle>,
+    /// Whether the move being shown is one back or forward through history.
+    history_move: bool,
+    /// The page a move just left, whose stop the next frame notes before anything else moves
+    /// the keyboard.
+    leaving: Option<Destination>,
+    /// Where the keyboard stood on the pages last left from the page region, newest last, given
+    /// back when history comes back to one of them.
+    left_spots: Vec<(Destination, ui::KeyboardSpot)>,
     navigation_transition: Option<Task<()>>,
     /// The entrance the shell plays as the window moves from one shell to another.
     shell_entrance: Option<Entrance>,
@@ -506,6 +519,9 @@ impl Root {
             pending: None,
             before_settings: None,
             before_fullscreen: None,
+            history_move: false,
+            leaving: None,
+            left_spots: Vec::new(),
             held_outside: None,
             navigation_transition: None,
             shell_entrance: None,
@@ -707,6 +723,18 @@ impl Root {
 
     /// Empty title bar submissions open Browse. Empty quick searches from other pages
     /// return to the last results.
+    /// Moves back, or forward when `forward`, through history, noting the move so the page it
+    /// comes to gives the keyboard back to the stop it was left from.
+    fn through_history(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.history_move = true;
+        match forward {
+            true => router::forward(cx),
+            false => router::back(cx),
+        }
+        // a move that went nowhere leaves the next one to say what it is
+        self.history_move = false;
+    }
+
     fn search_for(
         &mut self,
         query: &str,
@@ -1404,6 +1432,8 @@ impl Root {
                 .update(cx, |detail, cx| detail.set_shown(false, cx));
         }
         let kept = (settings || closing) && self.screens.beneath.as_ref() == Some(&page);
+        let history = std::mem::take(&mut self.history_move);
+        let recalled = history && self.left_spots.iter().any(|(left, _)| *left == page);
         // Only explicit search actions focus the field, so coming back to the page from
         // fullscreen or through history leaves the field alone.
         self.pending = Some(match (&destination, self.pending.take()) {
@@ -1413,6 +1443,7 @@ impl Root {
             (_, None | Some(Focus::Workspace)) if shell => Focus::Unfold,
             (Destination::Search, Some(Focus::Results)) => Focus::Results,
             (Destination::Search, _) => Focus::Returned,
+            (_, None | Some(Focus::Workspace)) if recalled => Focus::Recall,
             _ => Focus::Workspace,
         });
         if !settings && !(closing && kept) {
@@ -1435,9 +1466,12 @@ impl Root {
         // A reconnect refreshes the current page without making it a new visit.
         let arrived = self.screens.beneath.as_ref() != Some(&page);
         // search reached again through history keeps its place and the result marked there
-        let returning = matches!(self.pending, Some(Focus::Returned));
+        let returning = matches!(self.pending, Some(Focus::Returned | Focus::Recall));
         if reset_scroll && arrived && !returning {
             self.reset_page_scroll(&page, cx);
+        }
+        if arrived {
+            self.leaving = self.screens.beneath.clone();
         }
         self.screens.beneath = Some(page.clone());
 
@@ -1721,6 +1755,22 @@ impl Render for Root {
         }
         self.follow_focus_fallback(cx);
 
+        // the page just left was drawn in the last frame, so the stop the keyboard left it from,
+        // and the stops beside it, are noted before anything moves the keyboard
+        if let Some(left) = self.leaving.take()
+            && matches!(
+                self.pending,
+                Some(Focus::Workspace | Focus::Recall | Focus::Returned)
+            )
+            && let Some(spot) = ui::KeyboardSpot::note(window, cx)
+            && spot.region() == Some(ui::Region::Page)
+        {
+            self.left_spots.retain(|(page, _)| *page != left);
+            self.left_spots.push((left, spot));
+            if self.left_spots.len() > LEFT_SPOTS {
+                self.left_spots.remove(0);
+            }
+        }
         let focused = window.focused(cx);
         match self.pending.take() {
             Some(Focus::Search | Focus::Results | Focus::Returned) if show_sign_in => {}
@@ -1757,6 +1807,29 @@ impl Render for Root {
                     .workspace
                     .update(cx, |workspace, cx| workspace.settle(window, cx)),
             },
+            Some(Focus::Recall) => {
+                let page = router::trail(cx).read(cx).current();
+                let at = self.left_spots.iter().position(|(left, _)| *left == page);
+                let spot = at.map(|at| self.left_spots.remove(at).1);
+                log::debug!(
+                    target: "focus",
+                    "focus: back on {page:?}, giving back {:?}",
+                    spot.as_ref().map(ui::KeyboardSpot::held)
+                );
+                let workspace = self.shells.workspace.clone();
+                let otherwise = move |window: &mut Window, cx: &mut App| {
+                    if !ui::enter_region(ui::Region::Page, false, window, cx) {
+                        workspace.update(cx, |workspace, cx| workspace.focus(window, cx))
+                    }
+                };
+                match spot {
+                    Some(spot) => spot.give_back_once_drawn(otherwise, window, cx),
+                    None => self
+                        .shells
+                        .workspace
+                        .update(cx, |workspace, cx| workspace.settle(window, cx)),
+                }
+            }
             Some(Focus::Returned) => self
                 .screens
                 .search
@@ -2188,11 +2261,11 @@ impl Render for Root {
             })
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
-                |_, _, cx| back(cx),
+                cx.listener(|this, _, _, cx| this.through_history(false, cx)),
             )
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Forward),
-                |_, _, cx| forward(cx),
+                cx.listener(|this, _, _, cx| this.through_history(true, cx)),
             )
             // Tab walks the window's stops and F6 its regions from the title bar and the toasts
             // too, which lie outside the shells.
@@ -2200,8 +2273,10 @@ impl Render for Root {
             .jumps_regions()
             // A held toggle key would open and close its screen on every repeat.
             .throttle_toggles()
-            .on_action(cx.listener(|_, _: &NavigateBack, _, cx| back(cx)))
-            .on_action(cx.listener(|_, _: &NavigateForward, _, cx| forward(cx)))
+            .on_action(cx.listener(|this, _: &NavigateBack, _, cx| this.through_history(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &NavigateForward, _, cx| this.through_history(true, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenFilter, window, cx| this.open_filter(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSearch, _, cx| this.open_search(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
