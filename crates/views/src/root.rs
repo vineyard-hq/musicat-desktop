@@ -202,6 +202,9 @@ pub struct Root {
     pending: Option<Focus>,
     /// What held focus when settings opened, handed back when they close onto the same page.
     before_settings: Option<FocusHandle>,
+    /// What last held focus while no menu or dialog stood over the window, such as the button a
+    /// menu opened from, handed back when what settings opened from went with its menu.
+    held_outside: Option<FocusHandle>,
     navigation_transition: Option<Task<()>>,
     /// The entrance the shell plays as the window moves from one shell to another.
     shell_entrance: Option<Entrance>,
@@ -454,6 +457,7 @@ impl Root {
             toolbar: None,
             pending: None,
             before_settings: None,
+            held_outside: None,
             navigation_transition: None,
             shell_entrance: None,
             shell_zoom: None,
@@ -1617,6 +1621,9 @@ fn parting(
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !ui::Menu::any_open(cx) && !Modal::any_open(window, cx) && !self.screens.settings_open {
+            self.held_outside = window.focused(cx);
+        }
         // An account that could not be reached is still an account, so nothing about a lost
         // network puts the sign-in page up: the workspace stays, on what the library kept and
         // on the local files.
@@ -1674,7 +1681,13 @@ impl Render for Root {
                 };
                 focus.focus_after_frame(window, cx);
             }
-            Some(Focus::Restore) => match self.before_settings.take() {
+            // what settings opened from, or the control its menu opened from when the menu went
+            // with it, and the workspace only when neither is drawn any more
+            Some(Focus::Restore) => match [self.before_settings.take(), self.held_outside.clone()]
+                .into_iter()
+                .flatten()
+                .find(|focus| focus.is_rendered(window))
+            {
                 Some(focus) => window.focus(&focus, cx),
                 None => self
                     .shells
