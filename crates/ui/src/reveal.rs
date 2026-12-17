@@ -75,14 +75,13 @@ pub fn reached(focus: &FocusHandle) -> AnyElement {
             if !window.last_input_was_keyboard() || reach.around.is_empty() {
                 return;
             }
+            // each scroller around the stop has measured itself for this frame before its
+            // content is prepainted, so the glides are aimed now, innermost first
             let around = reach.around.clone();
-            window.on_next_frame(move |window, cx| {
-                let mut area = bounds;
-                for bring in around.iter().rev() {
-                    let moved = bring(area, window, cx);
-                    area.origin += moved;
-                }
-            });
+            let mut area = bounds;
+            for bring in around.iter().rev() {
+                area.origin += bring(area, window, cx);
+            }
         },
         |_, _, _, _| {},
     )
@@ -131,9 +130,108 @@ pub fn into_view(area: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Pixels {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{px, size};
+    use gpui::{
+        Context, KeyBinding, ScrollHandle, TestAppContext, VisualTestContext, div, px, size,
+    };
 
     use super::*;
+    use crate::theme::ActiveTheme as _;
+    use crate::{Button, NextField, PreviousField, Scroller, TabThroughWindow as _};
+
+    /// A short scroller with a button at its top and another far below its fold.
+    struct Tall {
+        main: FocusHandle,
+        above: FocusHandle,
+        below: FocusHandle,
+        bar: Entity<Scrollbar>,
+    }
+
+    impl Render for Tall {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .track_focus(&self.main)
+                .key_context("Tall")
+                .tabs_through_window()
+                .child(
+                    div().w(px(300.)).h(px(200.)).child(
+                        Scroller::new("tall", &self.bar)
+                            .child(
+                                Button::new("above")
+                                    .label("Above")
+                                    .reachable()
+                                    .focus(&self.above),
+                            )
+                            .child(div().h(px(1000.)))
+                            .child(
+                                Button::new("below")
+                                    .label("Below")
+                                    .reachable()
+                                    .focus(&self.below),
+                            ),
+                    ),
+                )
+        }
+    }
+
+    fn tall(cx: &mut TestAppContext) -> (Entity<Tall>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::Theme::dark());
+            cx.bind_keys([
+                KeyBinding::new("tab", NextField, Some("Tall")),
+                KeyBinding::new("shift-tab", PreviousField, Some("Tall")),
+            ]);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Tall {
+            main: cx.focus_handle(),
+            above: cx.focus_handle().tab_stop(true),
+            below: cx.focus_handle().tab_stop(true),
+            bar: cx.new(|_| Scrollbar::new(ScrollHandle::new())),
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    /// How far down the scroller is headed, once any glide lands.
+    fn headed(view: &Entity<Tall>, cx: &mut VisualTestContext) -> Pixels {
+        let bar = view.read_with(cx, |view, _| view.bar.clone());
+        -bar.read_with(cx, |bar, _| bar.goal())
+    }
+
+    #[gpui::test]
+    fn tab_onto_a_stop_below_the_fold_scrolls_it_into_view(cx: &mut TestAppContext) {
+        let (view, cx) = tall(cx);
+        let above = view.read_with(cx, |view, _| view.above.clone());
+        cx.update(|window, cx| window.focus(&above, cx));
+        cx.run_until_parked();
+        assert_eq!(headed(&view, cx), px(0.));
+
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        let below = view.read_with(cx, |view, _| view.below.clone());
+        assert!(cx.update(|window, _| below.is_focused(window)));
+        // the button stands 1000px and a button down, so the scroller heads far enough down
+        // that it shows inside the 200px room, clear of the foot by the inset
+        let inset = cx.update(|_, cx| cx.theme().metrics.inset);
+        let headed_to = headed(&view, cx);
+        assert!(headed_to > px(1000.) - px(200.) + inset, "{headed_to:?}");
+        assert!(headed_to < px(1000.) + inset * 2., "{headed_to:?}");
+
+        // and Shift-Tab back to the button at the top heads back up to it
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| above.is_focused(window)));
+        assert_eq!(headed(&view, cx), px(0.));
+    }
+
+    #[gpui::test]
+    fn a_stop_the_pointer_focuses_stays_where_it_is(cx: &mut TestAppContext) {
+        let (view, cx) = tall(cx);
+        let below = view.read_with(cx, |view, _| view.below.clone());
+        cx.update(|window, cx| window.focus(&below, cx));
+        cx.run_until_parked();
+        assert_eq!(headed(&view, cx), px(0.));
+    }
 
     fn area(top: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(0.), px(top)), size(px(10.), px(height)))
