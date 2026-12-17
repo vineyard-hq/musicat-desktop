@@ -1772,6 +1772,18 @@ impl Listening {
             self.unplayable.insert(id.clone());
             return self.stay_on(id, cx);
         }
+        // a copy that already ended early here stays held through a queue edit or a read of the
+        // room, rather than be loaded again only to end at once; a seek back into it lets go
+        let held = self.held.as_ref().map(|held| &held.song);
+        if still_over(
+            held,
+            &id,
+            state.playing,
+            self.unclamped(&state),
+            track.duration,
+        ) {
+            return self.stay_on(id, cx);
+        }
         self.release(cx);
         if state.playing && self.finishing(&id, cx) {
             self.waiting = Some(state);
@@ -2979,6 +2991,18 @@ fn ends_early(at: Duration, total: Duration) -> bool {
     !total.is_zero() && at + LATE < total
 }
 
+/// Whether playback held for `held` stays held as the room plays `song` from `at`: it is the
+/// same song, the session still plays it, and the copy here, `total` long, would be over.
+fn still_over(
+    held: Option<&TrackId>,
+    song: &TrackId,
+    playing: bool,
+    at: Duration,
+    total: Duration,
+) -> bool {
+    held == Some(song) && playing && !total.is_zero() && at >= total
+}
+
 fn apart(a: Duration, b: Duration) -> Duration {
     a.abs_diff(b)
 }
@@ -2996,7 +3020,7 @@ mod tests {
         Overdue, PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING,
         Waits, apply_track_switch, capped, end_due, end_spent, ends_early, give_up, held_for,
         moves_on, on_hold, overdue, overflow, own_echo, passed, plays_out, resumed, seat_request,
-        signed, switches, taken_over, waits_at_end,
+        signed, still_over, switches, taken_over, waits_at_end,
     };
     use crate::listening::mirror::{Local, Mirror, Now};
     use crate::listening::wire::{Op, State, WireEntry, WireTrack};
@@ -3980,5 +4004,24 @@ mod tests {
         assert!(!ends_early(Duration::from_secs(238), total));
         assert!(!ends_early(total, total));
         assert!(!ends_early(Duration::from_secs(10), Duration::ZERO));
+    }
+
+    /// A copy held after it ended early stays held while the room still plays the song past
+    /// its end here, and lets go for another song, a pause or a seek back into the copy.
+    #[test]
+    fn a_copy_that_ended_early_stays_held_until_the_room_moves() {
+        let (a, b) = (song("a"), song("b"));
+        let (at, total) = (Duration::from_secs(225), Duration::from_secs(220));
+        assert!(still_over(Some(&a), &a, true, at, total));
+        assert!(!still_over(Some(&a), &b, true, at, total));
+        assert!(!still_over(None, &a, true, at, total));
+        assert!(!still_over(Some(&a), &a, false, at, total));
+        assert!(!still_over(
+            Some(&a),
+            &a,
+            true,
+            Duration::from_secs(100),
+            total
+        ));
     }
 }
