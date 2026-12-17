@@ -445,4 +445,150 @@ mod tests {
         cx.simulate_keystrokes("home left enter");
         assert_eq!(*pressed.borrow(), [0, 1, 2, 2, 0]);
     }
+    /// Binds the grid's keys as the app does.
+    fn bind(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ui::Theme::dark());
+            let grid = Some(input::GRID_CONTEXT);
+            cx.bind_keys([
+                KeyBinding::new("right", SelectRight, grid),
+                KeyBinding::new("left", SelectLeft, grid),
+                KeyBinding::new("down", SelectNext, grid),
+                KeyBinding::new("end", SelectLast, grid),
+                KeyBinding::new("home", SelectFirst, grid),
+                KeyBinding::new("enter", Activate, grid),
+            ]);
+        });
+    }
+
+    /// A grid of four cards two to a row in a scrolling box, whose top it measures as it is
+    /// drawn, recording which card a press reached.
+    struct Grid {
+        pressed: Rc<RefCell<Vec<usize>>>,
+        scroll: gpui::ScrollHandle,
+        bar: Entity<Scrollbar>,
+    }
+
+    impl Render for Grid {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let walk = CardWalk::open("grid-keys", window, cx);
+            let top = walk.top(cx);
+            let lay = Lay::grid_in(
+                4,
+                2,
+                gpui::px(20.),
+                gpui::px(0.),
+                &top,
+                Some(self.bar.clone()),
+            );
+            let caret = walk.caret(&lay, window, cx);
+            let cards = (0..4).map(|place| {
+                let pressed = self.pressed.clone();
+                Card::new(("tile", place), format!("Tile {place}"))
+                    .press(move |_, _, _| pressed.borrow_mut().push(place))
+                    .caret(caret == Some(place))
+            });
+            let set = div()
+                .id("grid")
+                .relative()
+                .children(cards)
+                .child(top.measure());
+            div()
+                .id("scroller")
+                .h(gpui::px(200.))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(walk.walked(set, lay, window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn the_keys_press_the_card_they_marked_in_a_grid_measured_as_it_is_drawn(
+        cx: &mut TestAppContext,
+    ) {
+        bind(cx);
+        let pressed = Rc::new(RefCell::new(Vec::new()));
+        let shown = pressed.clone();
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let scroll = gpui::ScrollHandle::new();
+            Grid {
+                pressed: shown,
+                bar: cx.new(|_| Scrollbar::new(scroll.clone())),
+                scroll,
+            }
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        // the grid's top was measured in the frame before, so its first card is in view
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*pressed.borrow(), [0]);
+        cx.simulate_keystrokes("right enter down enter");
+        assert_eq!(*pressed.borrow(), [0, 1, 3]);
+        cx.simulate_keystrokes("home enter");
+        assert_eq!(*pressed.borrow(), [0, 1, 3, 0]);
+    }
+
+    /// A rail of named cards whose order can change under the keyboard's mark, as the queue's
+    /// does while playback moves on.
+    struct Named {
+        names: Rc<RefCell<Vec<&'static str>>>,
+        pressed: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for Named {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let names = self.names.borrow().clone();
+            let walk = CardWalk::open("named-keys", window, cx);
+            let held = names.clone();
+            let lay = Lay::still(DeckRow::rail(names.len()))
+                .keyed(move |place, _| held.get(place).copied());
+            let caret = walk.caret(&lay, window, cx);
+            let cards = names.into_iter().enumerate().map(|(place, name)| {
+                let pressed = self.pressed.clone();
+                Card::new(("named", place), name)
+                    .press(move |_, _, _| pressed.borrow_mut().push(name))
+                    .caret(caret == Some(place))
+            });
+            div().child(walk.walked(div().id("named").children(cards), lay, window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn the_mark_stays_on_what_it_reached_as_the_rail_changes_and_goes_with_it(
+        cx: &mut TestAppContext,
+    ) {
+        bind(cx);
+        let names = Rc::new(RefCell::new(vec!["a", "b", "c"]));
+        let pressed = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| Named {
+            names: names.clone(),
+            pressed: pressed.clone(),
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("right");
+        // "b" moves to the end while marked, as an upcoming song does when the queue is reordered
+        *names.borrow_mut() = vec!["a", "c", "b"];
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*pressed.borrow(), ["b"]);
+        // "b" leaves: nothing is marked and Enter presses nothing that came to stand in its place
+        *names.borrow_mut() = vec!["a", "c"];
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*pressed.borrow(), ["b"]);
+        // the next key marks the first card in view again
+        cx.simulate_keystrokes("left enter");
+        assert_eq!(*pressed.borrow(), ["b", "a"]);
+    }
 }
