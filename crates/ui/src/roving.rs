@@ -81,6 +81,21 @@ impl<K: Clone + Eq + Hash> Roving<K> {
             .tab_stop(stop)
     }
 
+    /// Whether the control `key` holds the focus.
+    pub fn holds(&self, key: &K, window: &Window) -> bool {
+        self.handles
+            .get(key)
+            .is_some_and(|handle| handle.is_focused(window))
+    }
+
+    /// Moves the focus to the control `key`, which Tab then stops on, for a control that goes
+    /// away under the keyboard and hands it to a neighbour.
+    pub fn focus_on(&mut self, key: K, window: &mut Window, cx: &mut App) {
+        self.held = Some(key.clone());
+        let handle = self.focus(&key, cx);
+        window.focus(&handle, cx);
+    }
+
     /// Moves the focus `step` along the set from the control that holds it, and answers whether
     /// one of the set's controls held it. With the focus elsewhere the keys are not the set's.
     pub fn step(&mut self, step: Step, window: &mut Window, cx: &mut App) -> bool {
@@ -317,6 +332,26 @@ mod tests {
         assert!(cx.update(|window, _| after.is_focused(window)));
         // and coming back, the list is entered on the page on show again
         cx.simulate_keystrokes("shift-tab");
+        assert_eq!(row(&page, cx), Some(2));
+    }
+
+    #[gpui::test]
+    fn a_control_handed_the_focus_is_where_the_arrows_and_tab_go_on_from(cx: &mut TestAppContext) {
+        let (page, cx) = page(cx);
+        cx.simulate_keystrokes("tab tab");
+        assert_eq!(row(&page, cx), Some(2));
+        // the row holding the focus goes, handing it to the last row first
+        page.update_in(cx, |page, window, cx| {
+            assert!(page.rows.holds(&2, window));
+            page.rows.focus_on(3, window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(row(&page, cx), Some(3));
+        cx.simulate_keystrokes("up");
+        assert_eq!(row(&page, cx), Some(2));
+        // and Tab out and back in comes to the page on show, as before
+        cx.simulate_keystrokes("tab shift-tab");
         assert_eq!(row(&page, cx), Some(2));
     }
 

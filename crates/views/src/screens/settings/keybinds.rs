@@ -117,7 +117,20 @@ impl SettingsView {
                 .ghost()
                 .icon("icons/undo-2.svg")
                 .tooltip("keybinds-reset")
-                .on_click(cx.listener(move |this, _, _, cx| this.reset_keybind(id, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // the button goes with the change, so the keyboard on it moves to the row's
+                    // own key first and the arrows go on from there
+                    let held = this
+                        .keybind_rows
+                        .read(cx)
+                        .holds(&KeyStop::Reset(index), window);
+                    if held {
+                        this.keybind_rows.update(cx, |rows, cx| {
+                            rows.focus_on(KeyStop::Key(index), window, cx)
+                        });
+                    }
+                    this.reset_keybind(id, cx)
+                }))
         });
 
         Row::new(
@@ -169,8 +182,10 @@ impl SettingsView {
 
     /// Starts listening for the next key pressed anywhere in the app, which becomes the key of
     /// the shortcut `id`. The press goes nowhere else, so it never fires what it was bound to.
-    /// Tab and Shift-Tab stop the recording without a change and move on as they always do, so
-    /// the keyboard can leave a row it started recording on.
+    /// A recording the keyboard started on the shortcut's own button, which keeps the focus,
+    /// stops without a change on Tab or Shift-Tab, which then move on as they always do, so the
+    /// keyboard can always leave the row. One the pointer started records Tab like any other
+    /// key. Escape stops either without a change.
     fn record(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         // no field may keep the focus, or the press would type into it as well; a shortcut's own
         // button the keyboard pressed keeps it, so the keys stay on the row
@@ -184,17 +199,12 @@ impl SettingsView {
         if !on_row {
             window.focus(&self.focus, cx);
         }
+        let keyed = on_row && window.last_input_was_keyboard();
         self.recording = Some(id);
         let view = cx.entity().downgrade();
         self.recorder = Some(cx.intercept_keystrokes(move |event, _, cx| {
             let keystroke = event.keystroke.clone();
-            let modifiers = keystroke.modifiers;
-            let tab = keystroke.key == "tab"
-                && !(modifiers.control
-                    || modifiers.alt
-                    || modifiers.platform
-                    || modifiers.function);
-            if tab {
+            if keyed && leaves_recording(&keystroke) {
                 view.update(cx, |this, cx| this.stop_recording(cx)).ok();
                 return;
             }
@@ -277,5 +287,29 @@ impl SettingsView {
         let shown =
             input::shown(shortcut.id, self.settings.read(cx).keybinds()).unwrap_or_default();
         Some((i18n::lookup(shortcut.key, None), SharedString::from(shown)))
+    }
+}
+
+/// Whether `keystroke` is Tab or Shift-Tab, which leave a recording the keyboard started rather
+/// than becoming the shortcut's key.
+fn leaves_recording(keystroke: &Keystroke) -> bool {
+    let modifiers = keystroke.modifiers;
+    keystroke.key == "tab"
+        && !(modifiers.control || modifiers.alt || modifiers.platform || modifiers.function)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_and_shift_tab_leave_a_recording_while_other_tabs_are_keys() {
+        let key = |spelled: &'static str| Keystroke::parse(spelled).expect("a keystroke");
+        assert!(leaves_recording(&key("tab")));
+        assert!(leaves_recording(&key("shift-tab")));
+        assert!(!leaves_recording(&key("ctrl-tab")));
+        assert!(!leaves_recording(&key("alt-tab")));
+        assert!(!leaves_recording(&key("escape")));
+        assert!(!leaves_recording(&key("t")));
     }
 }
