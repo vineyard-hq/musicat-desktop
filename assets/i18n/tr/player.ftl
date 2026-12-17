@@ -67,6 +67,54 @@ signal-path-codec-alac = ALAC
 signal-path-codec-pcm = PCM
 signal-path-codec-other = Diğer kodek
 
+# comments
+comments-title = Yorumlar
+comments-nothing = Dinleyicilerin ne dediğini okumak için bir şey çal
+comments-unsupported = Bu şarkının servisi yorum tutmuyor
+comments-failed = Yorumlar yüklenemedi
+comments-empty = Bu şarkıya henüz kimse yorum yapmadı
+comments-loading = Daha fazla yorum yükleniyor…
+comments-row = { $name }: { $text }
+comments-row-at = { $name }, { $time }: { $text }
+comments-play-from = { $time } anından çal
+comments-artist = Sanatçı
+comments-replies = { $count ->
+    [one] { $count } yanıt
+   *[other] { $count } yanıt
+}
+comments-replies-hide = Yanıtları gizle
+comments-replies-more = Daha fazla yanıt
+comments-read-more = Devamını oku
+comments-loading-replies = Yanıtlar yükleniyor…
+comments-likes = { $count ->
+    [one] { $count } beğeni
+   *[other] { $count } beğeni
+}
+comments-age-minutes = { $count ->
+    [one] Bir dakika önce
+   *[other] { $count } dakika önce
+}
+comments-age-hours = { $count ->
+    [one] Bir saat önce
+   *[other] { $count } saat önce
+}
+comments-age-days = { $count ->
+    [one] Bir gün önce
+   *[other] { $count } gün önce
+}
+comments-age-weeks = { $count ->
+    [one] Bir hafta önce
+   *[other] { $count } hafta önce
+}
+comments-age-months = { $count ->
+    [one] Bir ay önce
+   *[other] { $count } ay önce
+}
+comments-age-years = { $count ->
+    [one] Bir yıl önce
+   *[other] { $count } yıl önce
+}
+
 # lyrics
 lyrics-title = Şarkı sözleri
 lyrics-idle = Sözlerini görmek için bir şey çal

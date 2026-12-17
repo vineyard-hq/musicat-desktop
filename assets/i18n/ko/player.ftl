@@ -67,6 +67,54 @@ signal-path-codec-alac = ALAC
 signal-path-codec-pcm = PCM
 signal-path-codec-other = 기타 코덱
 
+# comments
+comments-title = 댓글
+comments-nothing = 리스너들의 반응을 보려면 음악을 재생하세요.
+comments-unsupported = 이 곡의 서비스는 댓글을 지원하지 않습니다.
+comments-failed = 댓글을 불러올 수 없습니다.
+comments-empty = 이 곡에는 아직 댓글이 없습니다.
+comments-loading = 댓글 더 불러오는 중…
+comments-row = { $name }: { $text }
+comments-row-at = { $time }에서 { $name }: { $text }
+comments-play-from = { $time }부터 재생
+comments-artist = 아티스트
+comments-replies = { $count ->
+    [one] 답글 { $count }개
+   *[other] 답글 { $count }개
+}
+comments-replies-hide = 답글 숨기기
+comments-replies-more = 답글 더보기
+comments-read-more = 더보기
+comments-loading-replies = 답글 불러오는 중…
+comments-likes = { $count ->
+    [one] 좋아요 { $count }개
+   *[other] 좋아요 { $count }개
+}
+comments-age-minutes = { $count ->
+    [one] 1분 전
+   *[other] { $count }분 전
+}
+comments-age-hours = { $count ->
+    [one] 1시간 전
+   *[other] { $count }시간 전
+}
+comments-age-days = { $count ->
+    [one] 1일 전
+   *[other] { $count }일 전
+}
+comments-age-weeks = { $count ->
+    [one] 1주 전
+   *[other] { $count }주 전
+}
+comments-age-months = { $count ->
+    [one] 1개월 전
+   *[other] { $count }개월 전
+}
+comments-age-years = { $count ->
+    [one] 1년 전
+   *[other] { $count }년 전
+}
+
 # lyrics
 lyrics-title = 가사
 lyrics-idle = 가사를 보려면 음악을 재생하세요.

@@ -33,6 +33,7 @@ toast-playlist-import-empty = { $name }의 곡 중 라이브러리에 있는 곡
 toast-playlist-folder-unscanned = { $name }은(는) 등록된 음악 폴더가 아닙니다.
 toast-playlist-exported = 플레이리스트를 내보냈습니다.
 toast-file-dialog-failed = 파일 대화 상자를 열 수 없습니다.
+toast-background-image-failed = 해당 이미지를 배경으로 표시하지 못했습니다.
 toast-queued-track = 재생 목록에 { $name } 추가됨
 toast-next-track = 바로 다음에 { $name } 재생
 toast-last-track = 맨 마지막에 { $name } 재생
@@ -124,6 +125,7 @@ toast-output-direct-failed = 장치에서 직접 재생할 수 없습니다.
 toast-output-rate-failed = 장치의 샘플 레이트를 전환할 수 없습니다.
 toast-library-pin-failed = 고정 상태를 업데이트하지 못했습니다.
 toast-session-needs-provider = 세션을 시작하려면 스트리밍 서비스에 로그인하세요.
+toast-session-join-needs-provider = 세션에 참여하려면 스트리밍 서비스에 로그인하세요.
 toast-session-not-found = 해당 코드와 일치하는 세션이 없습니다.
 toast-session-provider = 이 세션은 { $name }에서 재생 중입니다. 참여하려면 { $name }에 로그인하세요.
 toast-session-full = 해당 세션의 정원이 가득 찼습니다.
@@ -165,6 +167,7 @@ toast-downloads-cancelled = { $count ->
    *[other] { $count }트랙 다운로드 취소됨
 }
 toast-settings-broken = 변경 사항을 저장하려면 settings.toml의 { $name }번째 줄을 수정하세요.
+toast-settings-unmoved = 설정을 유지하려면 { $name }을(를) 수정하고 Musicat을 다시 시작하세요.
 toast-tray-unavailable = 아이콘을 표시할 시스템 트레이가 없습니다.
 toast-autostart-failed = 로그인 시 Musicat 실행 설정을 변경하지 못했습니다.
 toast-link-copied = 링크가 복사되었습니다.

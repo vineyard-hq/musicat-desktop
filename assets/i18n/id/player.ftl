@@ -63,6 +63,54 @@ signal-path-codec-alac = ALAC
 signal-path-codec-pcm = PCM
 signal-path-codec-other = Codec lain
 
+# comments
+comments-title = Komentar
+comments-nothing = Putar sesuatu untuk membaca pendapat pendengar tentangnya
+comments-unsupported = Layanan lagu ini tidak menyediakan komentar
+comments-failed = Tidak dapat memuat komentar
+comments-empty = Belum ada yang mengomentari lagu ini
+comments-loading = Memuat lebih banyak komentar…
+comments-row = { $name }: { $text }
+comments-row-at = { $name } pada { $time }: { $text }
+comments-play-from = Putar dari { $time }
+comments-artist = Artis
+comments-replies = { $count ->
+    [one] { $count } balasan
+   *[other] { $count } balasan
+}
+comments-replies-hide = Sembunyikan balasan
+comments-replies-more = Balasan lainnya
+comments-read-more = Baca selengkapnya
+comments-loading-replies = Memuat balasan…
+comments-likes = { $count ->
+    [one] { $count } suka
+   *[other] { $count } suka
+}
+comments-age-minutes = { $count ->
+    [one] Semenit yang lalu
+   *[other] { $count } menit yang lalu
+}
+comments-age-hours = { $count ->
+    [one] Sejam yang lalu
+   *[other] { $count } jam yang lalu
+}
+comments-age-days = { $count ->
+    [one] Sehari yang lalu
+   *[other] { $count } hari yang lalu
+}
+comments-age-weeks = { $count ->
+    [one] Seminggu yang lalu
+   *[other] { $count } minggu yang lalu
+}
+comments-age-months = { $count ->
+    [one] Sebulan yang lalu
+   *[other] { $count } bulan yang lalu
+}
+comments-age-years = { $count ->
+    [one] Setahun yang lalu
+   *[other] { $count } tahun yang lalu
+}
+
 # lyrics
 lyrics-title = Lirik
 lyrics-idle = Putar lagu untuk melihat liriknya

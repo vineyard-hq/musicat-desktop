@@ -170,7 +170,24 @@ search-saved =
 # song page
 song-eyebrow = Şarkı
 song-view-album = Albümü gör
+song-on-album = { $album } albümünde
+song-similar = Benzer şarkılar
+song-yours = Sana özel
+song-yours-plays = { $count ->
+    [one] Bir kez çalındı
+   *[other] { $count } kez çalındı
+}
+song-yours-liked = Beğenme tarihi: { $date }
+song-yours-playlists = { $count ->
+    [one] Çalma listende
+   *[other] Çalma listelerinde
+}
+song-show-in-folder = Klasörde göster
 song-album-artist = Albüm sanatçısı
+song-streams-count = { $count ->
+    [one] { $shown } dinlenme
+   *[other] { $shown } dinlenme
+}
 song-position = Sıra
 song-label = Etiket
 song-disc-track = Disk { $disc }, parça { $track }
@@ -189,6 +206,7 @@ song-role-actor = Oyuncu
 song-role-conductor = Şef
 song-role-orchestra = Orkestra
 song-role-composer = Besteci
+song-role-lyricist = Söz yazarı
 song-role-writer = Yazar
 song-role-arranger = Düzenleyen
 song-role-producer = Yapımcı
