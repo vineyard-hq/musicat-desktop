@@ -1208,6 +1208,10 @@ pub struct TableState<S: TableSource> {
     /// Whether the table held the focus when it was last drawn, to tell when the keyboard comes
     /// onto it.
     held: bool,
+    /// The row, by its place in the source, the keyboard came onto while nothing was picked:
+    /// ringed, and where the arrows and Enter start from, without being picked itself. It goes
+    /// as the focus leaves or anything is picked, so passing through picks nothing.
+    entry: Option<usize>,
     scroll: Option<ScrollHandle>,
     /// The scrolling region the table sits in, which a page key glides instead of cutting to.
     bar: Option<Entity<Scrollbar>>,
@@ -1331,6 +1335,8 @@ struct RowLook {
     row_height: Pixels,
     selected: bool,
     caret: bool,
+    /// Whether the row wears the keyboard's ring, as the one the keyboard came onto.
+    ringed: bool,
     playing: bool,
     tail: bool,
     /// The table's bottom corners, which round the last row.
@@ -1378,6 +1384,7 @@ impl<S: TableSource> TableState<S> {
             // a stop for Tab on every page, entered on its picked row or the first in view
             focus: cx.focus_handle().tab_stop(true),
             held: false,
+            entry: None,
             scroll: None,
             bar: None,
             context_menu: None,
@@ -1637,6 +1644,9 @@ impl<S: TableSource> TableState<S> {
             cx.notify();
             return;
         }
+        if self.entry.take().is_some() {
+            cx.notify();
+        }
         if self.delegate.selected.is_none() && self.delegate.marked.is_empty() {
             return;
         }
@@ -1645,6 +1655,13 @@ impl<S: TableSource> TableState<S> {
     }
 
     fn activate(&mut self, _: &Activate, _: &mut Window, cx: &mut Context<Self>) {
+        // Enter on the row the keyboard came onto picks it and opens it, as it would once picked
+        if self.delegate.selected.is_none()
+            && let Some(row) = self.entry.take()
+        {
+            self.delegate.pick(row, false, false);
+            cx.notify();
+        }
         self.fire_activate(cx);
     }
 
@@ -1761,7 +1778,8 @@ impl<S: TableSource> TableState<S> {
     }
 
     /// The displayed row a keyboard walk starts from: the one picked, or, while nothing is
-    /// picked, the row that is playing, since that row already stands marked and a walk from
+    /// picked, the row the keyboard came onto, or else the row that is playing, since that row
+    /// already stands marked and a walk from
     /// anywhere else reads as a jump. Only a playing row in view counts, both because a walk
     /// from one the reader cannot see is a jump of its own, and because asking every row of a
     /// long list what it plays costs as much as drawing one.
@@ -1771,6 +1789,9 @@ impl<S: TableSource> TableState<S> {
             .selected
             .and_then(|row| self.delegate.display_of(row))
         {
+            return Some(display);
+        }
+        if let Some(display) = self.entry.and_then(|row| self.delegate.display_of(row)) {
             return Some(display);
         }
 
@@ -1785,22 +1806,25 @@ impl<S: TableSource> TableState<S> {
             })
     }
 
-    /// Picks a row for the keyboard as Tab comes onto a table with none picked: the one playing
+    /// Rings a row for the keyboard as Tab comes onto a table with none picked: the one playing
     /// in view, or else the first row in view, so the arrows and Enter start from what the
-    /// reader can see. A table the pointer focused picks nothing.
+    /// reader can see. The row is not picked: only a key that walks or opens picks, so Tab on
+    /// through the table leaves the pick as it was. A table the pointer focused rings nothing,
+    /// and the ring goes once the focus leaves or anything is picked.
     fn enter(&mut self, window: &Window, cx: &App) {
         let focused = self.focus.is_focused(window);
         let came = focused && !self.held;
         self.held = focused;
+        if !focused || self.delegate.selected.is_some() {
+            self.entry = None;
+        }
         if !came || !window.last_input_was_keyboard() || self.delegate.selected.is_some() {
             return;
         }
-        if let Some(display) = self
+        self.entry = self
             .caret(Pixels::ZERO, window, cx)
             .or_else(|| self.edge(1, Pixels::ZERO, window, cx))
-        {
-            self.delegate.pick(self.delegate.row(display), false, false);
-        }
+            .map(|display| self.delegate.row(display));
     }
 
     /// How many rows a page key walks: the rows seen through the viewport, less one kept as the
@@ -1880,6 +1904,7 @@ impl<S: TableSource> TableState<S> {
     /// Picks displayed row `display` and brings it into view, as a keyboard walk does. `shift`
     /// held extends the pick, the way a shift-click would.
     fn walk(&mut self, display: usize, glided: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.entry = None;
         self.delegate
             .pick(self.delegate.row(display), window.modifiers().shift, false);
         self.reveal(display, glided, window, cx);
@@ -2489,8 +2514,12 @@ impl<S: TableSource> TableState<S> {
         let last = (first + self.viewport.rows(row_height)).min(self.delegate.slots());
         let bottom = self.corners.bottom_left.max(self.corners.bottom_right);
         // Focus stays on the table while the arrow keys walk its rows, so the row they reached
-        // claims the focus a screen reader reports.
-        let caret = self.delegate.selected;
+        // claims the focus a screen reader reports, as does the row the keyboard came onto
+        let caret = self.delegate.selected.or(self.entry);
+        // that row wears the keyboard's ring until a key picks it
+        let ringed = self
+            .entry
+            .filter(|_| self.focus.is_focused(window) && window.last_input_was_keyboard());
         let moves = self.row_moves(cx);
         let gap = self
             .drop_gap
@@ -2530,6 +2559,7 @@ impl<S: TableSource> TableState<S> {
                 row_height,
                 selected,
                 caret: caret == Some(row),
+                ringed: ringed == Some(row),
                 playing: playing.has(row, &self.delegate.source, cx),
                 tail,
                 corners: (self.corners.bottom_left, self.corners.bottom_right),
@@ -2676,11 +2706,13 @@ impl<S: TableSource> TableState<S> {
             row_height,
             selected,
             caret,
+            ringed,
             ruled,
             marker,
             moves,
             ..
         } = look.clone();
+        let keyed = crate::button::ring(cx.theme().primary, crate::button::FOCUS_RING, true);
         if selected {
             glow.update(cx, |glow, _| glow.cancel_fade());
         }
@@ -2723,6 +2755,7 @@ impl<S: TableSource> TableState<S> {
                 this.aria_label(name)
             })
             .when(caret, |this| this.aria_active_descendant())
+            .when(ringed, |this| this.shadow(vec![keyed]))
             .aria_selected(selected)
             .aria_row_index(display)
             .set_index(display)
@@ -4570,11 +4603,27 @@ mod tests {
         cx.simulate_keystrokes("tab");
         assert!(on_table(cx));
         cx.run_until_parked();
-        // coming on from the keyboard picks the first row in view, and the arrows go on from it
-        assert_eq!(
-            table.read_with(cx, |table, _| table.delegate.selected),
-            Some(0)
-        );
+        // coming on from the keyboard rings the first row in view without picking it
+        let picks = |cx: &mut VisualTestContext| {
+            table.read_with(cx, |table, _| {
+                (
+                    table.delegate.selected,
+                    table.delegate.marked.len(),
+                    table.entry,
+                )
+            })
+        };
+        assert_eq!(picks(cx), (None, 0, Some(0)));
+        // and passing on through the table leaves nothing picked behind
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |shell| shell.play.clone()));
+        cx.run_until_parked();
+        assert_eq!(picks(cx), (None, 0, None));
+        cx.simulate_keystrokes("shift-tab");
+        assert!(on_table(cx));
+        cx.run_until_parked();
+        assert_eq!(picks(cx), (None, 0, Some(0)));
+        // the arrows go on from the ringed row and pick as they always have
         cx.simulate_keystrokes("down");
         assert_eq!(
             table.read_with(cx, |table, _| table.delegate.selected),
