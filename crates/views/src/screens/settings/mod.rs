@@ -1679,6 +1679,7 @@ impl SettingsView {
             .into_iter()
             .enumerate()
             .map(|(index, group)| {
+                let key = ElementId::from((page.id(), index + 3));
                 // A search target must lay out even off screen so its reveal marker
                 // can position the scroll. The other groups keep their cached heights.
                 match self.walking
@@ -1686,9 +1687,16 @@ impl SettingsView {
                         .reveal
                         .is_some_and(|reveal| group.slots().any(|slot| reveal == slot))
                 {
-                    true => self.group(group, level, window, cx),
+                    // built in place under the id its lazy block has, so every control inside
+                    // keeps its focus as Tab starts the walk that builds them all
+                    true => div()
+                        .id(key)
+                        .w_full()
+                        .flex_none()
+                        .child(self.group(group, level, window, cx))
+                        .into_any_element(),
                     false => self
-                        .lazy((page.id(), index + 3), cx, move |this, window, cx| {
+                        .lazy(key, cx, move |this, window, cx| {
                             this.group(group, level, window, cx)
                         })
                         .into_any_element(),

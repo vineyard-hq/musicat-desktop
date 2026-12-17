@@ -936,4 +936,97 @@ mod tests {
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| Modal::any_open(window, cx)));
     }
+
+    /// A page with a button behind a dialog that lays out its own pane, as settings do, which
+    /// walks Tab within the pane alone.
+    struct Paned {
+        main: FocusHandle,
+        behind: FocusHandle,
+        pane: FocusHandle,
+        first: FocusHandle,
+        second: FocusHandle,
+        open: bool,
+    }
+
+    impl Render for Paned {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{TabThroughWindow as _, TabsWithin as _};
+            div()
+                .size_full()
+                .track_focus(&self.main)
+                .key_context("Paned")
+                .tabs_through_window()
+                .child(
+                    Button::new("behind")
+                        .label("Behind")
+                        .reachable()
+                        .focus(&self.behind),
+                )
+                .when(self.open, |this| {
+                    this.child(
+                        Modal::new("paned", "Paned").pane(
+                            div()
+                                .size_full()
+                                .track_focus(&self.pane)
+                                .tabs_within(&self.pane)
+                                .child(
+                                    Button::new("first")
+                                        .label("First")
+                                        .reachable()
+                                        .focus(&self.first),
+                                )
+                                .child(
+                                    Button::new("second")
+                                        .label("Second")
+                                        .reachable()
+                                        .focus(&self.second),
+                                ),
+                        ),
+                    )
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn tab_from_the_stop_a_dialog_opens_on_stays_inside_it(cx: &mut TestAppContext) {
+        use crate::{FocusAfterFrame as _, NextField, PreviousField};
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            cx.bind_keys([
+                gpui::KeyBinding::new("tab", NextField, Some("Paned")),
+                gpui::KeyBinding::new("shift-tab", PreviousField, Some("Paned")),
+            ]);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Paned {
+            main: cx.focus_handle(),
+            behind: cx.focus_handle().tab_stop(true),
+            pane: cx.focus_handle(),
+            first: cx.focus_handle().tab_stop(true),
+            second: cx.focus_handle().tab_stop(true),
+            open: false,
+        });
+        let (behind, first, second) = view.read_with(cx, |view, _| {
+            (view.behind.clone(), view.first.clone(), view.second.clone())
+        });
+        cx.update(|window, cx| window.focus(&behind, cx));
+        cx.run_until_parked();
+        // the dialog opens and takes the keyboard on its first stop once it is drawn
+        view.update_in(cx, |view, window, cx| {
+            view.open = true;
+            view.first.focus_after_frame(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| first.is_focused(window)));
+        for _ in 0..3 {
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            let inside =
+                cx.update(|window, _| first.is_focused(window) || second.is_focused(window));
+            assert!(inside, "tab left the dialog");
+        }
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| first.is_focused(window) || second.is_focused(window)));
+    }
 }

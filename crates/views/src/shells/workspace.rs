@@ -515,9 +515,10 @@ impl Render for Workspace {
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
             // from the page's background, as a click there leaves it, Tab goes into the page
-            // and Shift-Tab back to the sidebar
+            // and Shift-Tab back to the sidebar, unless a dialog stands over them
             .capture_action(cx.listener(|this, _: &ui::NextField, window, cx| {
                 if this.focus.is_focused(window)
+                    && !ui::Modal::any_open(window, cx)
                     && ui::enter_region(Region::Page, false, window, cx)
                 {
                     cx.stop_propagation();
@@ -525,6 +526,7 @@ impl Render for Workspace {
             }))
             .capture_action(cx.listener(|this, _: &ui::PreviousField, window, cx| {
                 if this.focus.is_focused(window)
+                    && !ui::Modal::any_open(window, cx)
                     && ui::enter_region(Region::Sidebar, true, window, cx)
                 {
                     cx.stop_propagation();
