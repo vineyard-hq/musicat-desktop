@@ -16,6 +16,7 @@ use ui::{ActiveTheme as _, Button, Card, Deck, Label, Scrollbar, Steady, Text, V
 
 use crate::chrome::Chrome;
 use crate::shared::album_grid::CardGrid;
+use crate::shared::card_walk::{CardWalk, Lay, Top};
 use crate::shared::cards;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
 use crate::shared::page::{Page, Span};
@@ -228,8 +229,8 @@ impl ReleasesView {
         &self,
         releases: Rc<Vec<NewRelease>>,
         groups: Rc<Vec<ReleaseGroup>>,
-        window: &Window,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut App,
     ) -> AnyElement {
         let grid = CardGrid::layout(self.span(window, cx), window);
         let columns = grid.columns.max(1);
@@ -237,56 +238,72 @@ impl ReleasesView {
         let heading = snapped(window.rem_size() * 3., window);
         let gap = snapped(window.rem_size() * 1.5, window);
 
+        let mut parts = Vec::with_capacity(groups.len() * 2);
+        for group in 0..groups.len() {
+            let period = groups[group].period;
+            let total = groups[group].releases.len();
+            let (id, name) = period_name(period);
+            let releases = releases.clone();
+            let seats_of = groups.clone();
+            let playback = self.playback.clone();
+            // each period's grid is one stop for Tab, its releases walked with the arrows
+            let walk = CardWalk::open(SharedString::from(format!("{id}-keys")), window, cx);
+            let top = Top::default();
+            let lay = Lay::grid(total, columns, tile, gap, &top);
+            let caret = walk.caret(&lay, window, cx);
+            // A deck of its own per period, so the period's list holds every row of it.
+            let deck = Deck::new(("releases-deck", group))
+                .rows((0..total.div_ceil(columns)).map(|_| tile))
+                .gap(gap)
+                .draw(move |row, _, cx| {
+                    let seats = &seats_of[group].releases;
+                    let start = row * columns;
+                    let end = (start + columns).min(seats.len());
+                    let cards = (start..end).filter_map(|seat| {
+                        let release = releases.get(seats[seat])?;
+                        let id = SharedString::from(format!(
+                            "release-{}-{}",
+                            release.day, release.album.id
+                        ));
+                        Some(
+                            cards::album_card(id, &release.album, &playback, cx)
+                                .tile(grid.card)
+                                .flat()
+                                .set_index(seat)
+                                .caret(caret == Some(seat))
+                                .into_any_element(),
+                        )
+                    });
+                    CardGrid::new(grid).children(cards).into_any_element()
+                });
+            parts.push(
+                div()
+                    .h(heading)
+                    .flex_none()
+                    .child(period_heading(period, cx))
+                    .into_any_element(),
+            );
+            parts.push(
+                walk.walked(
+                    div()
+                        .id(SharedString::from(format!("{id}-list")))
+                        .list(name, Some(total)),
+                    lay,
+                    window,
+                    cx,
+                )
+                .w_full()
+                .flex_none()
+                .child(deck)
+                .child(top.measure())
+                .into_any_element(),
+            );
+        }
         div()
             .flex()
             .flex_col()
             .gap(gap)
-            .children((0..groups.len()).flat_map(|group| {
-                let period = groups[group].period;
-                let total = groups[group].releases.len();
-                let (id, name) = period_name(period);
-                let releases = releases.clone();
-                let groups = groups.clone();
-                let playback = self.playback.clone();
-                // A deck of its own per period, so the period's list holds every row of it.
-                let deck = Deck::new(("releases-deck", group))
-                    .rows((0..total.div_ceil(columns)).map(|_| tile))
-                    .gap(gap)
-                    .draw(move |row, _, cx| {
-                        let seats = &groups[group].releases;
-                        let start = row * columns;
-                        let end = (start + columns).min(seats.len());
-                        let cards = (start..end).filter_map(|seat| {
-                            let release = releases.get(seats[seat])?;
-                            let id = SharedString::from(format!(
-                                "release-{}-{}",
-                                release.day, release.album.id
-                            ));
-                            Some(
-                                cards::album_card(id, &release.album, &playback, cx)
-                                    .tile(grid.card)
-                                    .flat()
-                                    .set_index(seat)
-                                    .into_any_element(),
-                            )
-                        });
-                        CardGrid::new(grid).children(cards).into_any_element()
-                    });
-                [
-                    div()
-                        .h(heading)
-                        .flex_none()
-                        .child(period_heading(period, cx))
-                        .into_any_element(),
-                    div()
-                        .id(SharedString::from(format!("{id}-list")))
-                        .list(name, Some(total))
-                        .w_full()
-                        .flex_none()
-                        .child(deck)
-                        .into_any_element(),
-                ]
-            }))
+            .children(parts)
             .into_any_element()
     }
 }

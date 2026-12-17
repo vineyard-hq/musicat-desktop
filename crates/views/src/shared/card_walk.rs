@@ -3,14 +3,22 @@
 //! its cover and is the active descendant a screen reader hears, only while it is in view, and
 //! Enter or Space press it as a click does.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, Bounds, Div, ElementId, Entity, FocusHandle, Pixels, Stateful, Window, canvas};
-use ui::{Activate, SelectFirst, SelectLast, SelectLeft, SelectNext, SelectPrevious, SelectRight};
+use gpui::{
+    AnyElement, App, Bounds, Div, ElementId, Entity, FocusHandle, Pixels, Stateful, Window, canvas,
+    point, size,
+};
+use ui::ActiveTheme as _;
+use ui::{
+    Activate, Scrollbar, SelectFirst, SelectLast, SelectLeft, SelectNext, SelectPrevious,
+    SelectRight,
+};
 
 use crate::shared::grid_walk::{DeckRow, Keys, Press, Reach, Walk, tiles};
-use crate::shared::page::Page;
+use crate::shared::page::{Page, keep_in_view, view_of};
 
 /// Whether the card at a place stands in view.
 type Shown = Box<dyn Fn(usize, &Window, &App) -> bool>;
@@ -56,8 +64,9 @@ impl Lay {
         }
     }
 
-    /// A set outside the page, in the sidebar or the side panel, which scrolls its cards into
-    /// view through `reveal` alone and never moves the page.
+    /// A set that scrolls its cards into view through `reveal` alone, never by its own bounds:
+    /// one outside the page, in the sidebar or the side panel, or a grid on the page taller than
+    /// the room it shows in.
     pub(crate) fn off_page(mut self) -> Self {
         self.paged = false;
         self
@@ -70,12 +79,88 @@ impl Lay {
         Self::new(rows, move |place, _, _| held.contains(&place), |_, _, _| {})
     }
 
+    /// The `count` cards of a grid on the page, `columns` to a row of `tile` tall rows `gap`
+    /// apart, whose top `top` measures as it is drawn. A card is in view while any of its row
+    /// shows on the page above the player bar, and one the keys reach scrolls the page to it.
+    pub(crate) fn grid(count: usize, columns: usize, tile: Pixels, gap: Pixels, top: &Top) -> Self {
+        Self::grid_in(count, columns, tile, gap, top, None)
+    }
+
+    /// [`Lay::grid`] for a grid that scrolls in `bar` rather than with the page, or with the
+    /// page when there is none.
+    pub(crate) fn grid_in(
+        count: usize,
+        columns: usize,
+        tile: Pixels,
+        gap: Pixels,
+        top: &Top,
+        bar: Option<Entity<Scrollbar>>,
+    ) -> Self {
+        let columns = columns.max(1);
+        let rows = (0..count.div_ceil(columns))
+            .map(|row| {
+                DeckRow::Cards(
+                    (row * columns..((row + 1) * columns).min(count))
+                        .map(|place| (place, place))
+                        .collect(),
+                )
+            })
+            .collect();
+        let (seen, aimed) = (top.clone(), top.clone());
+        let area = move |place: usize, top: Bounds<Pixels>| {
+            let start = top.top() + (tile + gap) * (place / columns) as f32;
+            Bounds::new(point(top.left(), start), size(top.size.width, tile))
+        };
+        let held = bar.clone();
+        Self::new(
+            rows,
+            move |place, _, cx| {
+                let view = match &held {
+                    Some(bar) => Some(view_of(bar, cx)),
+                    None => Page::view(cx),
+                };
+                let (Some(top), Some(view)) = (seen.0.get(), view) else {
+                    return false;
+                };
+                let area = area(place, top);
+                area.bottom() > view.top() && area.top() < view.bottom()
+            },
+            move |place, window, cx| {
+                let Some(top) = aimed.0.get() else { return };
+                match &bar {
+                    Some(bar) => {
+                        let inset = cx.theme().metrics.inset;
+                        keep_in_view(bar, area(place, top), inset, window, cx);
+                    }
+                    None => Page::reveal(area(place, top), window, cx),
+                }
+            },
+        )
+        .off_page()
+    }
+
     /// The card the keyboard starts from as it comes into the set: the first in view in reading
     /// order, or else the first.
     fn entry(&self, window: &Window, cx: &App) -> Option<usize> {
         tiles(&self.rows)
             .find(|place| (self.shown)(*place, window, cx))
             .or_else(|| tiles(&self.rows).next())
+    }
+}
+
+/// Where a set of cards stood when it was last drawn, in window coordinates, for a [`Lay`] that
+/// works out where each of its cards stands from there.
+#[derive(Clone, Default)]
+pub(crate) struct Top(Rc<Cell<Option<Bounds<Pixels>>>>);
+
+impl Top {
+    /// An element laid over the set that measures it as it is drawn.
+    pub(crate) fn measure(&self) -> AnyElement {
+        let top = self.0.clone();
+        canvas(move |bounds, _, _| top.set(Some(bounds)), |_, _, _, _| {})
+            .absolute()
+            .inset_0()
+            .into_any_element()
     }
 }
 

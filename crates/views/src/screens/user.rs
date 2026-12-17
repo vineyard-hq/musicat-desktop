@@ -8,6 +8,7 @@ use ui::{ActiveTheme as _, Card, Label, Scrollbar, Steady};
 
 use crate::chrome::Chrome;
 use crate::shared::album_grid::CardGrid;
+use crate::shared::card_walk::{CardWalk, Lay, Top};
 use crate::shared::cards;
 use crate::shared::format;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
@@ -103,11 +104,23 @@ impl UserView {
         Page::span(window, cx.theme().metrics.inset * 2., cx).held(self.width.get())
     }
 
-    fn playlists(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    fn playlists(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let layout = CardGrid::layout(self.span(window, cx), window);
+        let gap = ui::snapped(window.rem_size() * 1.5, window);
+        let tile = Card::tile_height(layout.card, window, cx);
+        // the grid is one stop for Tab, its cards walked with the arrows
+        let walk = CardWalk::open("user-playlists-keys", window, cx);
+        let top = Top::default();
+        // skeletons are not cards to walk
+        let total = match self.profile.read(cx) {
+            profile if profile.is_loading() => 0,
+            profile => profile.playlists().len(),
+        };
+        let lay = Lay::grid(total, layout.columns, tile, gap, &top);
+        let caret = walk.caret(&lay, window, cx);
         let profile = self.profile.read(cx);
         let loading = profile.is_loading();
         let listed = profile.playlists();
-        let layout = CardGrid::layout(self.span(window, cx), window);
 
         let cards = match loading {
             true => (0..PENDING)
@@ -125,7 +138,8 @@ impl UserView {
                     let card = cards::playlist_card(id, playlist, &self.playback, cx)
                         .tile(layout.card)
                         .flat()
-                        .set_index(place);
+                        .set_index(place)
+                        .caret(caret == Some(place));
                     ui::held(("user-playlist-card", place), card).into_any_element()
                 })
                 .collect::<Vec<_>>(),
@@ -153,15 +167,22 @@ impl UserView {
             })
             .when(!empty, |this| {
                 this.child(
-                    div()
-                        .id("user-playlists-list")
-                        .list(t!("user-playlists"), count)
-                        .flex()
-                        .flex_wrap()
-                        .w_full()
-                        .gap_x(layout.gap)
-                        .gap_y_6()
-                        .children(cards),
+                    walk.walked(
+                        div()
+                            .id("user-playlists-list")
+                            .list(t!("user-playlists"), count),
+                        lay,
+                        window,
+                        cx,
+                    )
+                    .relative()
+                    .flex()
+                    .flex_wrap()
+                    .w_full()
+                    .gap_x(layout.gap)
+                    .gap_y(gap)
+                    .children(cards)
+                    .child(top.measure()),
                 )
             })
     }

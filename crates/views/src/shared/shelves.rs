@@ -12,12 +12,13 @@ use router::{Destination, Link as _};
 use state::Playback;
 use ui::InSet as _;
 use ui::{
-    ActiveTheme as _, Button, Card, Deck, Hold, Label, Mode, RailScroll, Skeleton, Text, snapped,
+    ActiveTheme as _, Button, Card, Deck, Hold, Label, Mode, RailScroll, Scrollbar, Skeleton, Text,
+    snapped,
 };
 use ui::{KeyboardStop as _, Stop};
 
 use crate::shared::album_grid::CardGrid;
-use crate::shared::card_walk::{CardWalk, Lay};
+use crate::shared::card_walk::{CardWalk, Lay, Top};
 use crate::shared::cards;
 use crate::shared::grid_walk::DeckRow;
 use crate::shared::page::Span;
@@ -320,19 +321,24 @@ pub(crate) fn plate(
 }
 
 /// The genre plates as one list named `name`, a row of them at a time, only the rows in view
-/// built.
+/// built. It scrolls in `bar` and is one stop for Tab, its plates walked with the arrows.
 pub(crate) fn grid(
     id: &'static str,
     name: SharedString,
     genres: Rc<Vec<music::Genre>>,
     width: Pixels,
-    window: &Window,
-    cx: &App,
+    bar: &Entity<Scrollbar>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let lanes = lanes(width);
     let row = snapped(cx.theme().metrics.list_row, window);
     let rows = genres.len().div_ceil(lanes);
     let count = genres.len();
+    let walk = CardWalk::open(part(id, "keys", None), window, cx);
+    let top = Top::default();
+    let lay = Lay::grid_in(count, lanes, row, LANE_GAP, &top, Some(bar.clone()));
+    let caret = walk.caret(&lay, window, cx);
 
     let deck = Deck::new(id)
         .hold_items((0..rows).map(|row| row * lanes))
@@ -340,8 +346,11 @@ pub(crate) fn grid(
         .gap(LANE_GAP)
         .draw(move |place, _, cx| {
             let first = place * lanes;
-            let cells = (first..(first + lanes).min(genres.len()))
-                .map(|index| plate((id, index), &genres[index], None, cx).set_index(index));
+            let cells = (first..(first + lanes).min(genres.len())).map(|index| {
+                plate((id, index), &genres[index], None, cx)
+                    .set_index(index)
+                    .caret(caret == Some(index))
+            });
 
             div()
                 .flex()
@@ -350,13 +359,18 @@ pub(crate) fn grid(
                 .children(cells.map(|cell| div().flex().flex_col().flex_1().min_w_0().child(cell)))
                 .into_any_element()
         });
-    div()
-        .id(part(id, "list", None))
-        .list(name, Some(count))
-        .w_full()
-        .flex_none()
-        .child(deck)
-        .into_any_element()
+    walk.walked(
+        div().id(part(id, "list", None)).list(name, Some(count)),
+        lay,
+        window,
+        cx,
+    )
+    .relative()
+    .w_full()
+    .flex_none()
+    .child(deck)
+    .child(top.measure())
+    .into_any_element()
 }
 
 /// Category tiles keep their height as the grid changes columns.
@@ -366,72 +380,85 @@ pub(crate) fn category_height(cx: &App) -> Pixels {
 }
 
 /// Displays the ordered cards of a Browse shelf or directory in a responsive grid, as one list
-/// named `name`.
+/// named `name`, one stop for Tab with its cards walked by the arrows.
 pub(crate) fn categories(
     id: &str,
     name: SharedString,
     genres: &[music::Genre],
     width: Pixels,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
     let gap = theme.metrics.pad;
     let columns = lanes(width);
     let tile = (width - gap * columns.saturating_sub(1) as f32) / columns as f32;
+    let walk = CardWalk::open(part(id, "keys", None), window, cx);
+    let top = Top::default();
+    let lay = Lay::grid(genres.len(), columns, category_height(cx), gap, &top);
+    let caret = walk.caret(&lay, window, cx);
     let mut covers = std::collections::HashMap::new();
     for cover in genres.iter().filter_map(|genre| genre.cover.as_deref()) {
         *covers.entry(cover).or_insert(0) += 1;
     }
-    div()
-        .id(part(id, "list", None))
-        .list(name, Some(genres.len()))
-        .flex()
-        .flex_col()
-        .gap(gap)
-        .children(
-            genres
-                .chunks(columns)
-                .enumerate()
-                .map(|(row, genres_in_row)| {
-                    div()
-                        .flex()
-                        .gap(gap)
-                        .children(genres_in_row.iter().enumerate().map(|(column, genre)| {
-                            let mut tint = theme.primary;
-                            // Spread tints around the theme's accent while keeping titles on the neutral side.
-                            let index = row * columns + column;
-                            tint.h = (tint.h + (index % 5) as f32 * 0.13).fract();
-                            let tint = theme.accent(tint);
-                            let cover = genre.cover.clone().filter(|url| covers[url.as_str()] == 1);
+    walk.walked(
+        div()
+            .id(part(id, "list", None))
+            .list(name, Some(genres.len())),
+        lay,
+        window,
+        cx,
+    )
+    .relative()
+    .child(top.measure())
+    .flex()
+    .flex_col()
+    .gap(gap)
+    .children(
+        genres
+            .chunks(columns)
+            .enumerate()
+            .map(|(row, genres_in_row)| {
+                div()
+                    .flex()
+                    .gap(gap)
+                    .children(genres_in_row.iter().enumerate().map(|(column, genre)| {
+                        let mut tint = theme.primary;
+                        // Spread tints around the theme's accent while keeping titles on the neutral side.
+                        let index = row * columns + column;
+                        tint.h = (tint.h + (index % 5) as f32 * 0.13).fract();
+                        let tint = theme.accent(tint);
+                        let cover = genre.cover.clone().filter(|url| covers[url.as_str()] == 1);
 
-                            cards::genre_card(
-                                SharedString::from(format!("{id}-category-{}", genre.id)),
-                                genre,
-                            )
-                            .cover(cover)
-                            .accent()
-                            .hint()
-                            .set_index(index)
-                            .art(theme.metrics.row)
-                            .art_radius(theme.radius.min(gap))
-                            .size(Text::Heading)
-                            .h(category_height(cx))
-                            .w(tile)
-                            .min_w_0()
-                            .flex_none()
-                            .px(gap * 1.5)
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(linear_gradient(
-                                115.,
-                                linear_color_stop(theme.secondary.blend(tint.opacity(0.46)), 0.),
-                                linear_color_stop(theme.secondary, 0.75),
-                            ))
-                            .hover(|style| style.border_color(tint))
-                        }))
-                }),
-        )
-        .into_any_element()
+                        cards::genre_card(
+                            SharedString::from(format!("{id}-category-{}", genre.id)),
+                            genre,
+                        )
+                        .cover(cover)
+                        .accent()
+                        .hint()
+                        .set_index(index)
+                        .caret(caret == Some(index))
+                        .art(theme.metrics.row)
+                        .art_radius(theme.radius.min(gap))
+                        .size(Text::Heading)
+                        .h(category_height(cx))
+                        .w(tile)
+                        .min_w_0()
+                        .flex_none()
+                        .px(gap * 1.5)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(linear_gradient(
+                            115.,
+                            linear_color_stop(theme.secondary.blend(tint.opacity(0.46)), 0.),
+                            linear_color_stop(theme.secondary, 0.75),
+                        ))
+                        .hover(|style| style.border_color(tint))
+                    }))
+            }),
+    )
+    .into_any_element()
 }
 
 /// How many columns a grid of genre plates `width` wide lays out.

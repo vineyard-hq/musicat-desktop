@@ -335,6 +335,9 @@ pub(crate) struct SearchView {
     results_focus: FocusHandle,
     cursor: Option<String>,
     columns: usize,
+    /// Whether the results' own stop held the focus when the page last drew, so Tab arriving
+    /// on it marks the first result once.
+    results_held: bool,
 }
 
 impl SearchView {
@@ -392,6 +395,7 @@ impl SearchView {
             results_focus: cx.focus_handle().tab_stop(true),
             cursor: None,
             columns: 1,
+            results_held: false,
         }
     }
 
@@ -1527,7 +1531,15 @@ impl SearchView {
                 .map(|this| gutter.pad(this))
                 .into_any_element();
         }
-        let plates = shelves::grid("genre", t!("search-browse"), found, width, window, cx);
+        let plates = shelves::grid(
+            "genre",
+            t!("search-browse"),
+            found,
+            width,
+            &self.browsing,
+            window,
+            cx,
+        );
 
         div()
             .flex()
@@ -1602,6 +1614,14 @@ impl Render for SearchView {
         } else {
             self.cursor = None;
         }
+        // Tab coming onto the results marks the first of them, as Down from the field does
+        let held = show_filters && self.results_focus.is_focused(window);
+        if held && !self.results_held && self.cursor.is_none() && window.last_input_was_keyboard() {
+            cx.defer_in(window, |this, window, cx| {
+                this.select_next(&SelectNext, window, cx)
+            });
+        }
+        self.results_held = held;
         let body = match failure {
             Some(failure) => failure,
             None if !asked => self.browse(gutter, window, cx),

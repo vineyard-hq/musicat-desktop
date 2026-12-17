@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use gpui::prelude::*;
-use gpui::{App, Entity, FocusHandle, Window};
+use gpui::{App, ElementId, Entity, FocusHandle, Window};
 
 use crate::{SelectFirst, SelectLast, SelectNext, SelectPrevious};
 
@@ -111,6 +111,12 @@ pub struct Choices(Entity<Roving<usize>>);
 impl Choices {
     pub fn new(cx: &mut App) -> Self {
         Self(cx.new(|_| Roving::default()))
+    }
+
+    /// Choices kept in the window under `id`, for an element without a view of its own to keep
+    /// them in.
+    pub fn keyed(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> Self {
+        Self(window.use_keyed_state(id, cx, |_, _| Roving::default()))
     }
 
     /// Sets the choices at `places` that can be chosen this frame, in the order the keys walk

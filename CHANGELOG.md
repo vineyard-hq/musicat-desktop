@@ -38,6 +38,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Use Settings from the keyboard: Tab walks the search, the categories, every switch, slider, button and field of the open page and the close button, and the arrow keys walk the categories, option cards and shortcuts.
 - Tab onto the queue in the side panel, walk its songs with the arrow keys, Home and End, and play the marked one with Enter.
 - Tab onto the sidebar's pinned list after its pages, walk the pins with the arrow keys and open one with Enter.
+- Tab onto a folder's contents, a profile's playlists and albums, each release period, the genre and category grids, a song's credits and its album list, and walk them with the arrow keys; Tab onto search results marks the first one.
 - Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.
 - Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.

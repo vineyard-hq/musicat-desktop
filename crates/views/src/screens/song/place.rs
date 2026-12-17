@@ -12,6 +12,8 @@ use state::{Origin, Playback};
 use ui::ActiveTheme as _;
 use ui::InSet as _;
 
+use crate::shared::card_walk::{CardWalk, Lay};
+use crate::shared::grid_walk::DeckRow;
 use crate::shared::shelves::PagedHead;
 use crate::shared::track_card::{ContextHandler, StartHandler, TrackCard};
 
@@ -62,7 +64,7 @@ impl Place {
 }
 
 impl RenderOnce for Place {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pad = cx.theme().metrics.pad;
         let title = t!("song-on-album", album = self.name.as_ref());
         let start: StartHandler = {
@@ -75,6 +77,14 @@ impl RenderOnce for Place {
                 });
             })
         };
+        // the songs are one stop for Tab, walked down the list with the arrows
+        let walk = CardWalk::open("song-place-keys", window, cx);
+        let lay = Lay::still(
+            shown(self.at, self.tracks.len())
+                .map(|place| DeckRow::Cards(vec![(place, place)]))
+                .collect(),
+        );
+        let caret = walk.caret(&lay, window, cx);
         let rows = shown(self.at, self.tracks.len()).map(|place| {
             let track = &self.tracks[place];
             let number = match track.track_number {
@@ -93,6 +103,7 @@ impl RenderOnce for Place {
             .render(cx)
             .number(SharedString::from(number.to_string()))
             .chosen(place == self.at)
+            .caret(caret == Some(place))
         });
 
         let count = self.tracks.len();
@@ -109,14 +120,17 @@ impl RenderOnce for Place {
             // numbers line up with the heading
             // the rows are the album's songs around this one, each placed on the whole album
             .child(
-                div()
-                    .id("song-place-list")
-                    .list(title, Some(count))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .mx(-pad)
-                    .children(rows),
+                walk.walked(
+                    div().id("song-place-list").list(title, Some(count)),
+                    lay,
+                    window,
+                    cx,
+                )
+                .flex()
+                .flex_col()
+                .gap_1()
+                .mx(-pad)
+                .children(rows),
             )
     }
 }

@@ -449,7 +449,7 @@ impl Render for ProfileView {
 
         let hero = self.hero(cx);
         let bar = customizing.then(|| self.customizing_bar(cx));
-        let cards = self.arrangement(frame, cx);
+        let cards = self.arrangement(frame, window, cx);
         // the tray stands over the page's foot, clear of the player bar, so the place to drop a
         // card is in reach wherever the page is scrolled to. The page's own colour fills the band
         // under it, so no card shows between the tray and the player bar.

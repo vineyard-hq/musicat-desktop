@@ -88,6 +88,15 @@ impl Page {
         keep_in_view(&bar, area, inset, window, cx);
     }
 
+    /// The room the page on show scrolls in, in window coordinates, up to the player bar, so a
+    /// part on it can tell whether it is in view.
+    pub(crate) fn view(cx: &App) -> Option<Bounds<Pixels>> {
+        let bar = cx
+            .try_global::<ShownPage>()
+            .and_then(|page| page.0.as_ref()?.upgrade())?;
+        Some(view_of(&bar, cx))
+    }
+
     #[track_caller]
     pub(crate) fn new(id: impl Into<ElementId>, bar: &Entity<Scrollbar>) -> Self {
         let id = id.into();
@@ -359,6 +368,13 @@ fn framing(cx: &App) -> Pixels {
 /// the table's head that sticks to the top as the page scrolls.
 fn below_head(window: &Window, cx: &App) -> Pixels {
     ui::snapped(cx.theme().metrics.header, window).max(Chrome::sheet_corners(cx).top_right)
+}
+
+/// The room `bar` scrolls in, in window coordinates, up to the player bar.
+pub(crate) fn view_of(bar: &Entity<Scrollbar>, cx: &App) -> Bounds<Pixels> {
+    let mut view = bar.read(cx).scroll().bounds();
+    view.size.height = (view.size.height - Chrome::bottom(cx)).max(Pixels::ZERO);
+    view
 }
 
 /// Scrolls the page `bar` scrolls so `area`, in window coordinates, stands `head` below the

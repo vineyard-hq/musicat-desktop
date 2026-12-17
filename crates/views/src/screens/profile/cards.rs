@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Pixels, SharedString, div, px};
+use gpui::{AnyElement, App, Context, Pixels, SharedString, Window, div, px};
 use i18n::t;
 use logic::profile::{CardKind, Move, Range, top_artists, top_tracks};
 use music::{ItemId, Track, TrackId};
@@ -22,6 +22,7 @@ use ui::{
 };
 
 use super::{ProfileView, now};
+use crate::shared::card_walk::{CardWalk, Lay, Top};
 use crate::shared::cards;
 
 /// How many rows a list card shows.
@@ -45,6 +46,7 @@ impl ProfileView {
         &self,
         kind: CardKind,
         width: Pixels,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = *cx.theme();
@@ -60,8 +62,8 @@ impl ProfileView {
             CardKind::TopTracks => self.top_tracks(range, open, cx),
             CardKind::TopArtists => self.top_artists(range, inner, cx),
             CardKind::Recent => self.recent(open, cx),
-            CardKind::PinnedPlaylists => self.pinned(&kept.pinned, inner, open, cx),
-            CardKind::SavedAlbums => self.albums(inner, open, cx),
+            CardKind::PinnedPlaylists => self.pinned(&kept.pinned, inner, open, window, cx),
+            CardKind::SavedAlbums => self.albums(inner, open, window, cx),
         };
         let action = match open {
             true => self.card_action(kind, range, cx),
@@ -342,10 +344,11 @@ impl ProfileView {
         chosen: &Option<Vec<ItemId>>,
         inner: Pixels,
         open: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = *cx.theme();
-        let (_, tile) = tiles(inner, cx);
+        let (columns, tile) = tiles(inner, cx);
         let musicat = Musicat::global(cx);
         let playback = musicat.playback.clone();
         let shelf = self.session.read(cx).primary_shelf();
@@ -443,7 +446,7 @@ impl ProfileView {
                 .spoken("profile-playlists-unpinned")
                 .into_any_element();
         }
-        let listed: Vec<AnyElement> = shown
+        let listed: Vec<Card> = shown
             .into_iter()
             .enumerate()
             .map(|(index, playlist)| {
@@ -462,14 +465,24 @@ impl ProfileView {
                     .meta(detail)
                     .flat()
                     .set_index(index)
-                    .into_any_element()
             })
             .collect();
-        tile_row(CardKind::PinnedPlaylists, listed, cx)
+        let walk = Walked {
+            columns,
+            tile,
+            open,
+        };
+        walk.tile_row(CardKind::PinnedPlaylists, listed, window, cx)
     }
 
     /// The first albums the listener saved, as the covers albums are everywhere else.
-    fn albums(&self, inner: Pixels, open: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn albums(
+        &self,
+        inner: Pixels,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (most, tile) = tiles(inner, cx);
         let musicat = Musicat::global(cx);
         let playback = musicat.playback.clone();
@@ -484,7 +497,7 @@ impl ProfileView {
                 .spoken("profile-albums-none")
                 .into_any_element();
         }
-        let listed: Vec<AnyElement> = albums
+        let listed: Vec<Card> = albums
             .iter()
             .take(most)
             .cloned()
@@ -502,10 +515,14 @@ impl ProfileView {
                     .fallback("icons/disc-3.svg")
                     .flat()
                     .set_index(index)
-                    .into_any_element()
             })
             .collect();
-        tile_row(CardKind::SavedAlbums, listed, cx)
+        let walk = Walked {
+            columns: most,
+            tile,
+            open,
+        };
+        walk.tile_row(CardKind::SavedAlbums, listed, window, cx)
     }
 }
 
@@ -580,16 +597,69 @@ fn tile_gap(cx: &App) -> Pixels {
 /// Tiles side by side, wrapping where a card is too narrow for them all, as the list the card of
 /// `kind` names.
 fn tile_row(kind: CardKind, tiles: Vec<AnyElement>, cx: &App) -> AnyElement {
-    let count = tiles.len();
-    div()
-        .id(SharedString::from(format!("{}-list", card_key(kind))))
-        .list(i18n::lookup(title_key(kind), None), Some(count))
+    tile_list(kind, tiles.len())
         .flex()
         .flex_wrap()
         .gap(tile_gap(cx))
         .pb(cx.theme().metrics.pad)
         .children(tiles)
         .into_any_element()
+}
+
+/// How the tiles of a card that opens what they show are laid out, so the keyboard can walk them.
+struct Walked {
+    columns: usize,
+    tile: Pixels,
+    /// Whether the tiles open what they show; while the cards are arranged they stand still and
+    /// the keyboard leaves them alone.
+    open: bool,
+}
+
+impl Walked {
+    /// [`tile_row`] as one stop for Tab, its tiles walked with the arrows while they open.
+    fn tile_row(
+        self,
+        kind: CardKind,
+        tiles: Vec<Card>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        if !self.open {
+            let tiles = tiles.into_iter().map(IntoElement::into_any_element);
+            return tile_row(kind, tiles.collect(), cx);
+        }
+        let walk = CardWalk::open(
+            SharedString::from(format!("{}-keys", card_key(kind))),
+            window,
+            cx,
+        );
+        let top = Top::default();
+        let tall = Card::tile_height(self.tile, window, cx);
+        let lay = Lay::grid(tiles.len(), self.columns, tall, tile_gap(cx), &top);
+        let caret = walk.caret(&lay, window, cx);
+        let count = tiles.len();
+        let tiles: Vec<AnyElement> = tiles
+            .into_iter()
+            .enumerate()
+            .map(|(place, tile)| tile.caret(caret == Some(place)).into_any_element())
+            .collect();
+        walk.walked(tile_list(kind, count), lay, window, cx)
+            .relative()
+            .flex()
+            .flex_wrap()
+            .gap(tile_gap(cx))
+            .pb(cx.theme().metrics.pad)
+            .children(tiles)
+            .child(top.measure())
+            .into_any_element()
+    }
+}
+
+/// The list the tiles of the card of `kind` stand in.
+fn tile_list(kind: CardKind, count: usize) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!("{}-list", card_key(kind))))
+        .list(i18n::lookup(title_key(kind), None), Some(count))
 }
 
 /// Rows under a card's title, as the list the card of `kind` names. They reach past the card's
