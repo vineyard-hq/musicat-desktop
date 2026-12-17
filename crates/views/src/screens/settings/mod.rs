@@ -324,6 +324,9 @@ pub struct SettingsView {
     recorder: Option<Subscription>,
     /// The rails of option cards, each one stop for Tab that the arrows walk.
     theme_choices: Choices,
+    /// The focus of the card beside the themes that opens their folder, which the theme rail
+    /// glides into view as it does a theme.
+    theme_folder: FocusHandle,
     icon_choices: Choices,
     corner_choices: Choices,
     layout_choices: Choices,
@@ -488,6 +491,7 @@ impl SettingsView {
             recording: None,
             recorder: None,
             theme_choices: Choices::new(cx),
+            theme_folder: cx.focus_handle().tab_stop(true),
             icon_choices: Choices::new(cx),
             corner_choices: Choices::new(cx),
             layout_choices: Choices::new(cx),

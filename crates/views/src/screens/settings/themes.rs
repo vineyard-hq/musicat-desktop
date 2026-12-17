@@ -74,12 +74,15 @@ impl SettingsView {
             window,
             cx,
         );
+        // the focus of every card, in order, so the rail glides to the one the keyboard holds
+        let mut focuses = Vec::new();
         let mut cards = entries
             .into_iter()
             .enumerate()
             .map(|(place, entry)| {
                 let on = chosen(&entry);
                 let focus = usable(&entry).then(|| self.theme_choices.focus(place, cx));
+                focuses.push(focus.clone());
                 self.theme_card(entry, on, adaptive, place, focus, cx)
             })
             .collect::<Vec<_>>();
@@ -98,9 +101,14 @@ impl SettingsView {
             );
         }
 
+        if missing {
+            focuses.push(None);
+        }
+        focuses.push(Some(self.theme_folder.clone()));
+
         let settings = self.settings.clone();
         let open_folder = OptionCard::new("open-theme-folder")
-            .reachable()
+            .focus(self.theme_folder.clone())
             .role(Role::Button)
             .aria_label(t!("settings-open-folder"))
             .w(CARD)
@@ -137,7 +145,8 @@ impl SettingsView {
             .py(room)
             .arrows_at(room + THUMB / 2.)
             .children(cards)
-            .beside(open_folder);
+            .beside(open_folder)
+            .reveals(focuses);
         div()
             .walks(&self.theme_choices)
             .child(rail)

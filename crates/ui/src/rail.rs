@@ -1,10 +1,13 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Pixels, ScrollEvent,
-    ScrollHandle, SharedString, Stateful, StyleRefinement, Window, div, point, px, relative, svg,
+    Animation, AnimationExt as _, AnyElement, App, Bounds, Div, ElementId, FocusHandle, Pixels,
+    ScrollEvent, ScrollHandle, SharedString, Stateful, StyleRefinement, Window, canvas, div, point,
+    px, relative, svg,
 };
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use i18n::t;
@@ -52,6 +55,17 @@ pub struct Rail {
     set: Option<Set>,
     /// What follows the items on the rail without being one of them, kept out of the set.
     beside: Vec<AnyElement>,
+    /// The focus of each item and then of each thing beside them, see [`Rail::reveals`].
+    focuses: Vec<Option<FocusHandle>>,
+}
+
+/// Where each item of a rail that reveals the focused one stood when it was last drawn, in
+/// window coordinates with how far the rail had scrolled then, and which item the rail last
+/// brought into view, kept between frames.
+#[derive(Default)]
+struct Revealed {
+    spots: Vec<Option<(Bounds<Pixels>, Pixels)>>,
+    shown: Option<usize>,
 }
 
 /// What a rail tells screen readers about the items on it: the role of the set, its name and
@@ -139,7 +153,17 @@ impl Rail {
             contained: false,
             set: None,
             beside: Vec::new(),
+            focuses: Vec::new(),
         }
+    }
+
+    /// Glides the rail to whichever item the keyboard holds, as it comes onto the rail and on
+    /// every move along it, so a focused item never stands outside the clip. `focuses` holds the
+    /// focus of each item in order, then of each thing [`Rail::beside`] them, `None` for one the
+    /// keyboard cannot reach.
+    pub fn reveals(mut self, focuses: impl IntoIterator<Item = Option<FocusHandle>>) -> Self {
+        self.focuses = focuses.into_iter().collect();
+        self
     }
 
     /// Reads the rail as the list `name` of `count` items placed with `set_index`, or of an
@@ -207,10 +231,65 @@ impl RenderOnce for Rail {
             contained,
             set,
             beside,
+            focuses,
         } = self;
 
         let rail = RailScroll::open((id.clone(), "rail"), window, cx);
         let scroll = rail.handle();
+        let revealed = (!focuses.is_empty()).then(|| {
+            window.use_keyed_state((id.clone(), "rail-revealed"), cx, |_, _| {
+                Rc::new(RefCell::new(Revealed::default()))
+            })
+        });
+        let spots = revealed.map(|revealed| {
+            let revealed = revealed.read(cx).clone();
+            let focused = focuses
+                .iter()
+                .position(|focus| focus.as_ref().is_some_and(|focus| focus.is_focused(window)));
+            let mut held = revealed.borrow_mut();
+            if focused != held.shown {
+                held.shown = focused;
+                let spot = focused.and_then(|at| held.spots.get(at).copied().flatten());
+                if let Some((bounds, then)) = spot {
+                    let view = scroll.bounds();
+                    let start = bounds.left() - view.left() + then;
+                    let hidden = -rail.goal();
+                    let depth = reveal_depth(
+                        (start, start + bounds.size.width),
+                        hidden,
+                        view.size.width,
+                        scroll.max_offset().x,
+                        FADE,
+                    );
+                    if let Some(depth) = depth {
+                        rail.glide_to(depth, window);
+                    }
+                }
+            }
+            held.spots.resize(focuses.len(), None);
+            drop(held);
+            revealed
+        });
+        // each item measures where it stands as it is drawn, for the next key that reaches it
+        let place = |at: usize, item: Div| match &spots {
+            Some(spots) => {
+                let (spots, scroll) = (spots.clone(), scroll.clone());
+                item.relative().child(
+                    canvas(
+                        move |bounds, _, _| {
+                            if let Some(spot) = spots.borrow_mut().spots.get_mut(at) {
+                                *spot = Some((bounds, -scroll.offset().x));
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            }
+            None => item,
+        };
+        let held = children.len();
 
         // Before the rail is first laid out its width is unknown, so neither arrow is wanted
         // yet. Its layout asks for one more frame once it has a width, which a rail in a column
@@ -252,7 +331,8 @@ impl RenderOnce for Rail {
             .map(|row| {
                 let items = children
                     .into_iter()
-                    .map(|child| div().flex_none().child(child));
+                    .enumerate()
+                    .map(|(at, child)| place(at, div().flex_none().child(child)));
                 match set {
                     // The set is a node of its own, so what stands beside it reads no count.
                     Some(set) => row.child(
@@ -271,7 +351,8 @@ impl RenderOnce for Rail {
             .children(
                 beside
                     .into_iter()
-                    .map(|child| div().flex_none().child(child)),
+                    .enumerate()
+                    .map(|(at, child)| place(held + at, div().flex_none().child(child))),
             );
         row.style().refine(&overrides);
 
@@ -392,5 +473,64 @@ impl RenderOnce for Arrow {
                 },
             )
             .into_any_element()
+    }
+}
+
+/// How far from its leading end a rail `width` wide, scrolled `hidden` of the most it can,
+/// `max`, glides so the item spanning `span` along its content stands clear of the fades
+/// `margin` wide at either side, or `None` when it already does. An item wider than the room
+/// shows its start.
+fn reveal_depth(
+    (start, end): (Pixels, Pixels),
+    hidden: Pixels,
+    width: Pixels,
+    max: Pixels,
+    margin: Pixels,
+) -> Option<Pixels> {
+    let room = (hidden + margin, hidden + width - margin);
+    let depth = match (start < room.0, end > room.1) {
+        (true, _) => start - margin,
+        (false, true) => (end - width + margin).min(start - margin),
+        (false, false) => return None,
+    };
+    Some(depth.clamp(Pixels::ZERO, max.max(Pixels::ZERO)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_focused_item_past_either_side_glides_clear_of_the_fade() {
+        let (width, max, margin) = (px(300.), px(700.), px(48.));
+        // in view already: no glide
+        assert_eq!(
+            reveal_depth((px(60.), px(200.)), px(0.), width, max, margin),
+            None
+        );
+        // the last item, past the trailing side, brings its end in clear of the fade
+        assert_eq!(
+            reveal_depth((px(860.), px(1000.)), px(0.), width, max, margin),
+            Some(px(700.))
+        );
+        assert_eq!(
+            reveal_depth((px(400.), px(540.)), px(0.), width, max, margin),
+            Some(px(288.))
+        );
+        // back past the leading side, its start comes in
+        assert_eq!(
+            reveal_depth((px(100.), px(240.)), px(400.), width, max, margin),
+            Some(px(52.))
+        );
+        // the first item goes all the way back
+        assert_eq!(
+            reveal_depth((px(0.), px(140.)), px(400.), width, max, margin),
+            Some(px(0.))
+        );
+        // an item wider than the room shows its start
+        assert_eq!(
+            reveal_depth((px(400.), px(800.)), px(0.), width, max, margin),
+            Some(px(352.))
+        );
     }
 }
