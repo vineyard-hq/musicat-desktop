@@ -365,8 +365,8 @@ fn regions() -> Vec<KeyBinding> {
 }
 
 /// How the keyboard walks a group of choices that is one stop, such as a rail of option cards:
-/// every arrow moves between them, Home and End go to either end, and Tab inside settings walks
-/// the dialog's own controls.
+/// every arrow moves between them, Home and End go to either end, and Tab inside settings and
+/// the mini player walks their own controls.
 fn choices() -> Vec<KeyBinding> {
     let choices = Some(CHOICES_CONTEXT);
 
@@ -379,6 +379,8 @@ fn choices() -> Vec<KeyBinding> {
         KeyBinding::new("end", SelectLast, choices),
         KeyBinding::new("tab", NextField, Some(SETTINGS_CONTEXT)),
         KeyBinding::new("shift-tab", PreviousField, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("tab", NextField, Some(MINI_PLAYER_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousField, Some(MINI_PLAYER_CONTEXT)),
     ]
 }
 

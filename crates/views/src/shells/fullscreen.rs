@@ -42,7 +42,7 @@ use crate::shared::volume::{
 };
 use crate::shared::{self, ambient};
 use crate::shells::Shell;
-use ui::{VeilEdge, VeilRamp, veil};
+use ui::{TabsWithin as _, VeilEdge, VeilRamp, veil};
 
 /// How many body text heights across the face of whoever queued the playing song stands.
 const ADDER_FACE: f32 = 1.5;
@@ -1904,6 +1904,8 @@ impl Render for FullscreenView {
             .aria_label(t!("player-fullscreen"))
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
+            // Tab walks the player's own controls and wraps round, leaving the window around it
+            .tabs_within(&self.focus)
             .relative()
             .flex()
             .flex_col()
