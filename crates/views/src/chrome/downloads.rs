@@ -144,7 +144,11 @@ impl DownloadsButton {
                 let popovers = self.popovers.clone();
                 let downloads = self.downloads.clone();
                 let (kind, set) = (*kind, set.clone());
+                // The heading stands among the counted songs without being one, so its link, which
+                // names it, and its Cancel read no count of the songs'.
                 base(format!("download-heading-{key}"))
+                    .role(Role::Group)
+                    .outside_set()
                     .child(
                         div()
                             .id(ElementId::Name(format!("download-open-{key}").into()))
@@ -172,9 +176,13 @@ impl DownloadsButton {
                                 cx.refresh_windows();
                             }),
                     )
-                    .child(cancel(format!("download-cancel-{key}"), move |cx| {
-                        downloads.update(cx, |downloads, cx| downloads.cancel_set(kind, &set, cx));
-                    }))
+                    .child(
+                        cancel(format!("download-cancel-{key}"), move |cx| {
+                            downloads
+                                .update(cx, |downloads, cx| downloads.cancel_set(kind, &set, cx));
+                        })
+                        .reachable(),
+                    )
                     .into_any_element()
             }
             Row::Song {
@@ -225,9 +233,13 @@ impl DownloadsButton {
                     .when(*alone, |this| {
                         let downloads = self.downloads.clone();
                         let id = pending.id.clone();
-                        this.child(cancel(format!("download-cancel-{key}"), move |cx| {
-                            downloads.update(cx, |downloads, cx| downloads.cancel_song(&id, cx));
-                        }))
+                        this.child(
+                            cancel(format!("download-cancel-{key}"), move |cx| {
+                                downloads
+                                    .update(cx, |downloads, cx| downloads.cancel_song(&id, cx));
+                            })
+                            .reachable(),
+                        )
                     })
                     .on_click(move |_, _, cx| {
                         popovers.close();

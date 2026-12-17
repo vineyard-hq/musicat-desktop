@@ -5,8 +5,8 @@ use input::{
     COVER_VIEWER_CONTEXT, CloseWindow, MinimizeWindow, NavigateBack, NavigateForward, OpenAlbums,
     OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenSearch, OpenSettings,
     OpenSongs, POWERBAR_CONTEXT, Refresh, SETTINGS_CONTEXT, ShowMembers, Throttle as _,
-    ToggleComments, ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue, ToggleSidebar,
-    ToggleWindowFullscreen, ZoomWindow,
+    ToggleComments, ToggleFullscreen, ToggleLyrics, ToggleMembers, TogglePowerbar, ToggleQueue,
+    ToggleSidebar, ToggleWindowFullscreen, ZoomWindow,
 };
 use music::TrackId;
 use music::features::Playcounts;
@@ -418,10 +418,14 @@ impl Root {
         update_focus_for_wake(window, cx);
 
         // A focused element that leaves the page takes the focus with it, and the shell takes it
-        // up again. One that leaves an open dialog hands it to another control of the dialog, or
-        // in settings to the category on show, since the page behind never hears a key while the
-        // dialog is up.
+        // up again. A menu that went away hands it back to what had it, and one that leaves an
+        // open dialog hands it to another control of the dialog, or in settings to the category
+        // on show, since the page behind never hears a key while the dialog is up.
         cx.on_focus_lost(window, |this, window, cx| {
+            // a menu that went away while it held the keyboard hands it back to what had it
+            if ui::Menu::recover_focus(window, cx) {
+                return;
+            }
             if ui::Modal::recover_focus(window, cx) {
                 return;
             }
@@ -2166,6 +2170,9 @@ impl Render for Root {
             }))
             .on_action(
                 cx.listener(|this, _: &ShowMembers, _, cx| this.reveal_side(SideTab::Members, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleMembers, _, cx| this.show_side(SideTab::Members, cx)),
             )
             .on_action(
                 cx.listener(|this, _: &ToggleComments, _, cx| {

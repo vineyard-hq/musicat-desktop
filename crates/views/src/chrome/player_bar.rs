@@ -18,7 +18,8 @@ use state::{
     Slot, Variant,
 };
 use ui::{
-    Artwork, Button, Flight, Glass as _, Pinnable, Popup, Room, Scrollbar, ScrubberState, Sprung,
+    Artwork, Button, Flight, Glass as _, MenuAnchor, Pinnable, Popup, Room, Scrollbar,
+    ScrubberState, ShowContextMenu, Sprung,
 };
 
 use crate::chrome::Chrome;
@@ -128,7 +129,10 @@ pub(crate) struct PlayerBar {
     settings: Entity<AppSettings>,
     track_menu: ItemMenu,
     sessions: Entity<SessionsButton>,
-    context_menu: Option<(music::Track, Point<Pixels>)>,
+    /// The track a context menu is open on, where it hangs, and whether a key opened it.
+    context_menu: Option<(music::Track, Point<Pixels>, bool)>,
+    /// Where the playing song's cover was last drawn, which a menu the keyboard opens hangs over.
+    song_anchor: MenuAnchor,
     /// The clocks and the seek bar, which follow the position without redrawing the bar.
     timeline: Entity<Timeline>,
     volume: ScrubberState,
@@ -212,6 +216,7 @@ impl PlayerBar {
             track_menu: ItemMenu::new(playlist_scrollbar, cx),
             sessions,
             context_menu: None,
+            song_anchor: MenuAnchor::default(),
             timeline,
             volume: ScrubberState::new("volume"),
             over_volume: None,
@@ -290,7 +295,21 @@ impl PlayerBar {
         cx: &mut Context<Self>,
     ) {
         self.track_menu.reset(cx);
-        self.context_menu = Some((track, position));
+        self.context_menu = Some((track, position, false));
+        cx.notify();
+    }
+
+    /// Opens the playing song's menu over its cover for the Menu key or Shift-F10 pressed with
+    /// the keyboard anywhere in the bar. Closing it hands the keyboard back to where it was.
+    fn show_context_menu(&mut self, _: &ShowContextMenu, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(track) = self.playback.read(cx).shown_track(cx) else {
+            return;
+        };
+        let Some(at) = self.song_anchor.over() else {
+            return;
+        };
+        self.track_menu.reset(cx);
+        self.context_menu = Some((track, at, true));
         cx.notify();
     }
 
@@ -496,6 +515,7 @@ impl PlayerBar {
                 .follows(!Self::floating(window, cx)),
             )
             .children(stamp)
+            .child(self.song_anchor.mark())
             .flex_none()
     }
 }
@@ -1106,6 +1126,7 @@ impl Render for PlayerBar {
             cx,
         )
         .occlude()
+        .on_action(cx.listener(Self::show_context_menu))
         .on_mouse_move(cx.listener(Self::hover))
         .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
             this.hovered(*hovered, window, cx);
@@ -1131,13 +1152,16 @@ impl Render for PlayerBar {
             false => (Self::frame(base, window, cx), Self::strip_row(window)),
         };
 
-        let context_menu = self.context_menu.clone().map(|(track, position)| {
-            Popup::new(position, self.track_menu.for_track(&track, cx)).on_close(cx.listener(
-                |this, _, _, cx| {
-                    this.context_menu = None;
-                    cx.notify();
-                },
-            ))
+        let context_menu = self.context_menu.clone().map(|(track, position, by_keys)| {
+            let popup = Popup::new(position, self.track_menu.for_track(&track, cx));
+            match by_keys {
+                true => popup.by_keys().above(),
+                false => popup,
+            }
+            .on_close(cx.listener(|this, _, _, cx| {
+                this.context_menu = None;
+                cx.notify();
+            }))
         });
 
         let content = match (stacked, layout) {

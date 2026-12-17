@@ -11,7 +11,7 @@ use gpui::{
     AbsoluteLength, AnyElement, App, ClickEvent, Context, Corners, Div, DragMoveEvent, Empty,
     Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Global, Interactivity, Modifiers,
     MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Stateful,
-    StyleRefinement, TextAlign, WeakEntity, Window, actions, div, point, px, rems, svg,
+    StyleRefinement, TextAlign, WeakEntity, Window, actions, canvas, div, point, px, rems, svg,
 };
 
 use i18n::t;
@@ -23,7 +23,7 @@ use crate::filters::FilterChange;
 use crate::glass::{Glass as _, blurring};
 use crate::input::SelectAll;
 use crate::layout::Steady;
-use crate::menu::{Menu, MenuItem};
+use crate::menu::{Menu, MenuItem, ShowContextMenu};
 use crate::metrics::{Metrics, Text, snapped, text_width};
 use crate::motion::{Glow, Glowing as _, glow_fill, solid_fill};
 use crate::pin::{DraggedPin, Pin, PinKind, Spot};
@@ -1165,12 +1165,19 @@ struct OpenMenu {
     rows: Vec<usize>,
     at: Point<Pixels>,
     keys: Option<Vec<SharedString>>,
+    /// Whether a key opened the menu, which then hangs from the row rather than the pointer.
+    by_keys: bool,
 }
 
 impl OpenMenu {
     fn new<S: TableSource>(rows: Vec<usize>, at: Point<Pixels>, source: &S, cx: &App) -> Self {
         let keys = rows.iter().map(|row| source.row_key(*row, cx)).collect();
-        Self { rows, at, keys }
+        Self {
+            rows,
+            at,
+            keys,
+            by_keys: false,
+        }
     }
 
     /// The same menu over the rows that now hold its items, or `None` once one of them is gone
@@ -1192,6 +1199,7 @@ impl OpenMenu {
             rows,
             at: self.at,
             keys: Some(keys),
+            by_keys: self.by_keys,
         })
     }
 }
@@ -1216,6 +1224,8 @@ pub struct TableState<S: TableSource> {
     /// The scrolling region the table sits in, which a page key glides instead of cutting to.
     bar: Option<Entity<Scrollbar>>,
     context_menu: Option<OpenMenu>,
+    /// Where the table was last drawn, which a menu the keyboard opens hangs its rows from.
+    drawn_at: Rc<StdCell<Option<gpui::Bounds<Pixels>>>>,
     moving: Option<(usize, usize)>,
     /// The head the left button went down on. Only a release on that same head sorts, so a
     /// press elsewhere on the page that ends over the head leaves the order alone.
@@ -1388,6 +1398,7 @@ impl<S: TableSource> TableState<S> {
             scroll: None,
             bar: None,
             context_menu: None,
+            drawn_at: Rc::default(),
             moving: None,
             pressed: None,
             sizing: None,
@@ -1636,6 +1647,57 @@ impl<S: TableSource> TableState<S> {
         if self.focus.is_focused(window) && self.delegate.pick_every() {
             cx.notify();
         }
+    }
+
+    /// Opens the context menu of the row the keyboard is on, or of every picked row when it is
+    /// one of them, hanging from that row rather than from the pointer. The menu hands the
+    /// keyboard back to the table when it closes.
+    fn show_context_menu(
+        &mut self,
+        _: &ShowContextMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(display) = self.caret(Pixels::ZERO, window, cx) else {
+            return;
+        };
+        let Some(at) = self.row_foot(display, window, cx) else {
+            return;
+        };
+        let row = self.delegate.row(display);
+        if !self.delegate.holds(row) {
+            self.delegate.pick(row, false, false);
+        }
+        let rows = self.delegate.picked();
+        let visible = self.delegate.visible();
+        if self
+            .delegate
+            .source
+            .context_menu(&rows, &visible, cx)
+            .is_none()
+        {
+            return;
+        }
+        self.delegate.source.context_menu_will_open(&rows, cx);
+        self.column_menu = None;
+        let mut open = OpenMenu::new(rows, at, &self.delegate.source, cx);
+        open.by_keys = true;
+        self.context_menu = Some(open);
+        cx.notify();
+    }
+
+    /// The window point at the bottom left of displayed row `display`, a little in from the
+    /// table's edge, as the table was last drawn.
+    fn row_foot(&self, display: usize, window: &Window, cx: &App) -> Option<Point<Pixels>> {
+        let bounds = self.drawn_at.get()?;
+        let metrics = cx.theme().metrics;
+        let row = snapped(self.delegate.row_height(metrics), window);
+        let head = snapped(metrics.header, window);
+        let slot = self.delegate.slot_of(display) as f32;
+        Some(point(
+            bounds.left() + snapped(metrics.pad, window),
+            bounds.top() + head + row * (slot + 1.),
+        ))
     }
 
     fn deselect(&mut self, _: &Deselect, _: &mut Window, cx: &mut Context<Self>) {
@@ -3198,7 +3260,12 @@ impl<S: TableSource> Render for TableState<S> {
                 .source
                 .context_menu(&open.rows, &visible, cx)
                 .map(|menu| {
-                    Popup::new(open.at, menu).on_close(cx.listener(|this, _, _, cx| {
+                    let popup = Popup::new(open.at, menu);
+                    match open.by_keys {
+                        true => popup.by_keys(),
+                        false => popup,
+                    }
+                    .on_close(cx.listener(|this, _, _, cx| {
                         this.context_menu = None;
                         cx.notify();
                     }))
@@ -3246,6 +3313,7 @@ impl<S: TableSource> Render for TableState<S> {
             .on_action(cx.listener(Self::remove))
             .on_action(cx.listener(Self::move_row_up))
             .on_action(cx.listener(Self::move_row_down))
+            .on_action(cx.listener(Self::show_context_menu))
             // A row dragged out of the table no longer has a gap to land in.
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<DraggedPin>, _, cx| {
@@ -3322,6 +3390,15 @@ impl<S: TableSource> Render for TableState<S> {
                     .rounded_tr(top.top_right)
                     .child(self.head_view(head, top, frosted, cx)),
             )
+            .child({
+                let drawn_at = self.drawn_at.clone();
+                canvas(
+                    move |bounds, _, _| drawn_at.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            })
             .when_some(context_menu, |this, menu| this.child(menu))
             .when_some(column_menu, |this, menu| this.child(menu))
             .child(self.pulse.clone())

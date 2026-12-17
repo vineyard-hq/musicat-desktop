@@ -4,12 +4,12 @@ use gpui::{App, KeyBinding, NoAction, actions};
 use ui::{
     Activate, Backspace, BackspaceToStart, BackspaceWord, CHOICES_CONTEXT, Copy, Cut, Delete,
     DeleteToEnd, DeleteWord, Deselect, Dismiss, Down, End, FORM_CONTEXT, Home, INPUT_CONTEXT,
-    LINK_CONTEXT, Left, MENU_CONTEXT, MoveRowDown, MoveRowUp, NextField, NextRegion,
-    PRESSABLE_CONTEXT, PageDown, PageUp, Paste, PreviousField, PreviousRegion, REGION_CONTEXT,
-    RedoEdit, Remove, Right, SLIDER_CONTEXT, SelectAll, SelectAllRows, SelectEnd, SelectFirst,
-    SelectHome, SelectLast, SelectLeft, SelectNext, SelectPrevious, SelectRight, SelectWordLeft,
-    SelectWordRight, ShowCharacterPalette, Space, Submit, TAB_STRIP_CONTEXT, TABLE_CONTEXT,
-    UndoEdit, Up, WordLeft, WordRight,
+    LINK_CONTEXT, Left, MENU_CONTEXT, MENU_HEADER_CONTEXT, MoveRowDown, MoveRowUp, NextField,
+    NextRegion, PRESSABLE_CONTEXT, PageDown, PageUp, Paste, PreviousField, PreviousRegion,
+    REGION_CONTEXT, RedoEdit, Remove, Right, SLIDER_CONTEXT, SelectAll, SelectAllRows, SelectEnd,
+    SelectFirst, SelectHome, SelectLast, SelectLeft, SelectNext, SelectPrevious, SelectRight,
+    SelectWordLeft, SelectWordRight, ShowCharacterPalette, ShowContextMenu, Space, Submit,
+    TAB_STRIP_CONTEXT, TABLE_CONTEXT, UndoEdit, Up, WordLeft, WordRight,
 };
 
 mod shortcuts;
@@ -60,6 +60,7 @@ actions!(
         PowerbarQueue,
         SearchQueue,
         ShowMembers,
+        ToggleMembers,
         ToggleComments,
         CloseWindow,
         MinimizeWindow,
@@ -179,7 +180,6 @@ fn shared() -> Vec<KeyBinding> {
     let away_from_text = format!("{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT}");
     let table = Some(TABLE_CONTEXT);
     let form = Some(FORM_CONTEXT);
-    let menu = Some(MENU_CONTEXT);
     let search = Some(SEARCH_CONTEXT);
     let filter = Some(FILTER_CONTEXT);
     let browsing = browsing();
@@ -254,11 +254,10 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("escape", Deselect, Some(&results)),
         KeyBinding::new("ctrl-tab", NextSettingsTab, Some(&settings)),
         KeyBinding::new("ctrl-shift-tab", PreviousSettingsTab, Some(&settings)),
-        KeyBinding::new("down", SelectNext, menu),
-        KeyBinding::new("up", SelectPrevious, menu),
-        KeyBinding::new("tab", SelectNext, menu),
-        KeyBinding::new("shift-tab", SelectPrevious, menu),
-        KeyBinding::new("enter", Submit, menu),
+    ]
+    .into_iter()
+    .chain(menus())
+    .chain([
         KeyBinding::new("escape", CloseWindow, Some(MINI_PLAYER_CONTEXT)),
         KeyBinding::new("enter", RestorePlayer, Some(MINI_PLAYER_CONTEXT)),
         KeyBinding::new("cmd-q", Quit, None),
@@ -338,7 +337,58 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("=", ZoomIn, Some(COVER_VIEWER_CONTEXT)),
         KeyBinding::new("-", ZoomOut, Some(COVER_VIEWER_CONTEXT)),
         KeyBinding::new("0", ZoomReset, Some(COVER_VIEWER_CONTEXT)),
-    ]
+    ])
+    .collect()
+}
+
+/// The keys of an open menu, which holds the keyboard while it is open: the arrows walk its
+/// rows and its submenus, Enter and Space pick, Escape closes one level and Tab the whole menu.
+/// The keys the page under it would take are unbound here, so nothing behind an open menu moves.
+/// The Menu key and Shift-F10 open the context menu of whatever holds the focus.
+fn menus() -> Vec<KeyBinding> {
+    let menu = Some(MENU_CONTEXT);
+    let header = Some(MENU_HEADER_CONTEXT);
+    let mut bindings = vec![
+        KeyBinding::new("menu", ShowContextMenu, None),
+        KeyBinding::new("shift-f10", ShowContextMenu, None),
+        KeyBinding::new("down", SelectNext, menu),
+        KeyBinding::new("up", SelectPrevious, menu),
+        KeyBinding::new("home", SelectFirst, menu),
+        KeyBinding::new("end", SelectLast, menu),
+        KeyBinding::new("right", SelectRight, menu),
+        KeyBinding::new("left", SelectLeft, menu),
+        KeyBinding::new("enter", Submit, menu),
+        KeyBinding::new("space", Submit, menu),
+        KeyBinding::new("escape", Dismiss, menu),
+        KeyBinding::new("tab", NextField, menu),
+        KeyBinding::new("shift-tab", PreviousField, menu),
+        KeyBinding::new("down", SelectNext, header),
+        KeyBinding::new("up", SelectPrevious, header),
+        KeyBinding::new("right", SelectRight, header),
+        KeyBinding::new("left", SelectLeft, header),
+    ];
+    bindings.extend(
+        [
+            "pageup",
+            "pagedown",
+            "shift-up",
+            "shift-down",
+            "shift-home",
+            "shift-end",
+            "shift-pageup",
+            "shift-pagedown",
+            "delete",
+            "ctrl-a",
+            "cmd-a",
+            "alt-up",
+            "alt-down",
+            "shift-enter",
+            "ctrl-enter",
+            "cmd-enter",
+        ]
+        .map(|key| KeyBinding::new(key, NoAction, menu)),
+    );
+    bindings
 }
 
 /// How the keyboard moves round the window's regions and the controls in them: Tab and Shift-Tab
@@ -643,14 +693,51 @@ mod tests {
             tab_in(false, &[WORKSPACE_CONTEXT, GRID_CONTEXT]),
             Some("form::NextField")
         );
-        // a menu walks its own items
+        // a menu answers Tab itself, closing rather than walking the page under it
         assert_eq!(
             tab_in(false, &[WORKSPACE_CONTEXT, MENU_CONTEXT]),
-            Some(gpui::Action::name(&SelectNext))
+            Some("form::NextField")
         );
         assert_eq!(
             tab_in(false, &[WORKSPACE_CONTEXT, FORM_CONTEXT]),
             Some("form::NextField")
         );
+    }
+
+    #[test]
+    fn an_open_menu_keeps_the_page_keys_from_the_table_under_it() {
+        let menu = [WORKSPACE_CONTEXT, TABLE_CONTEXT, MENU_CONTEXT];
+        assert_eq!(runs("down", &menu), Some(gpui::Action::name(&SelectNext)));
+        assert_eq!(runs("home", &menu), Some(gpui::Action::name(&SelectFirst)));
+        assert_eq!(runs("right", &menu), Some(gpui::Action::name(&SelectRight)));
+        assert_eq!(runs("left", &menu), Some(gpui::Action::name(&SelectLeft)));
+        assert_eq!(runs("enter", &menu), Some(gpui::Action::name(&Submit)));
+        assert_eq!(runs("space", &menu), Some(gpui::Action::name(&Submit)));
+        assert_eq!(runs("escape", &menu), Some(gpui::Action::name(&Dismiss)));
+        // the table's own keys go nowhere while its menu is open
+        for key in ["pagedown", "delete", "ctrl-a", "alt-up", "shift-down"] {
+            assert_eq!(runs(key, &menu), None, "{key}");
+        }
+        // a search field in the menu keeps its own keys
+        let field = [WORKSPACE_CONTEXT, MENU_CONTEXT, INPUT_CONTEXT];
+        assert_eq!(runs("left", &field), Some(gpui::Action::name(&Left)));
+        assert_eq!(runs("space", &field), Some(gpui::Action::name(&Space)));
+        // the buttons above a menu's items walk with Left and Right
+        let header = [WORKSPACE_CONTEXT, MENU_CONTEXT, MENU_HEADER_CONTEXT];
+        assert_eq!(
+            runs("right", &header),
+            Some(gpui::Action::name(&SelectRight))
+        );
+    }
+
+    #[test]
+    fn the_menu_key_and_shift_f10_ask_for_a_context_menu() {
+        for key in ["menu", "shift-f10"] {
+            assert_eq!(
+                runs(key, &[WORKSPACE_CONTEXT, TABLE_CONTEXT]),
+                Some(gpui::Action::name(&ShowContextMenu)),
+                "{key}"
+            );
+        }
     }
 }

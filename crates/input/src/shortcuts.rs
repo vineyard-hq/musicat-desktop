@@ -128,18 +128,25 @@ impl Shortcut {
     }
 
     /// The context `keystroke` is bound in. A key with no command modifier only works away from
-    /// text whatever the shortcut's scope, so binding a letter never stops it from typing.
+    /// text whatever the shortcut's scope, so binding a letter never stops it from typing, and
+    /// away from an open menu, where a letter moves to the row it starts.
     fn context(&self, keystroke: &str) -> Option<String> {
         let plain = !keystroke
             .split('-')
             .any(|part| COMMAND_MODIFIERS.contains(&part));
         match (self.scope, plain) {
             (Scope::Anywhere, false) => None,
-            (Scope::PlayerWindows, _) => Some(format!(
+            (Scope::PlayerWindows, false) => Some(format!(
                 "({WORKSPACE_CONTEXT} || {MINI_PLAYER_CONTEXT}) && !{INPUT_CONTEXT}"
             )),
+            (Scope::PlayerWindows, true) => Some(format!(
+                "({WORKSPACE_CONTEXT} || {MINI_PLAYER_CONTEXT}) && !{INPUT_CONTEXT} && !{MENU_CONTEXT}"
+            )),
             (Scope::Browsing, _) => Some(browsing_context()),
-            _ => Some(format!("{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT}")),
+            (_, false) => Some(format!("{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT}")),
+            (_, true) => Some(format!(
+                "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT}"
+            )),
         }
     }
 }
@@ -1128,6 +1135,49 @@ mod tests {
                 );
             }
         }
+        // the Menu key and Shift-F10 open the menu of the focused row, the marked card or the
+        // marked pin wherever it is, and Tab in a menu's own search field closes the menu
+        for focused in [
+            &[WORKSPACE_CONTEXT, "Region region=page", TABLE_CONTEXT][..],
+            &[WORKSPACE_CONTEXT, "Region region=page", crate::GRID_CONTEXT],
+            &[
+                WORKSPACE_CONTEXT,
+                "Region region=panel",
+                crate::GRID_CONTEXT,
+            ],
+            &[
+                WORKSPACE_CONTEXT,
+                "Region region=sidebar",
+                crate::GRID_CONTEXT,
+            ],
+            &[
+                WORKSPACE_CONTEXT,
+                "Region region=player-bar",
+                ui::LINK_CONTEXT,
+            ],
+        ] {
+            for key in ["menu", "shift-f10"] {
+                assert_eq!(
+                    first(&keymap, key, focused),
+                    Some(ui::ShowContextMenu.name().to_owned()),
+                    "{key} in {focused:?}"
+                );
+            }
+        }
+        let field = [
+            WORKSPACE_CONTEXT,
+            "Region region=page",
+            MENU_CONTEXT,
+            INPUT_CONTEXT,
+        ];
+        assert_eq!(
+            first(&keymap, "tab", &field),
+            Some(ui::NextField.name().to_owned())
+        );
+        assert_eq!(
+            first(&keymap, "shift-tab", &field),
+            Some(ui::PreviousField.name().to_owned())
+        );
         // the page still walks its own list
         let page = [WORKSPACE_CONTEXT, "Region region=page"];
         for (key, action) in [
@@ -1164,10 +1214,10 @@ mod tests {
                 name(&ui::PreviousRegion)
             );
         }
-        // a menu in a region keeps Tab for its items
+        // a menu in a region answers Tab itself, closing and handing the keyboard back
         assert_eq!(
             first(&keymap, "tab", &[WORKSPACE_CONTEXT, region, MENU_CONTEXT]),
-            name(&ui::SelectNext)
+            name(&ui::NextField)
         );
         // a transport button takes Space and Enter for itself, while the arrows still seek and
         // change the volume

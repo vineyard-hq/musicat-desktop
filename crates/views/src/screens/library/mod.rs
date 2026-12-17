@@ -1557,6 +1557,10 @@ impl LibraryView {
                     cx.notify();
                 }),
             )
+            // the Menu key and Shift-F10 open the menu of the tile the keys rest on, beside it
+            .on_action(|_: &ui::ShowContextMenu, window, cx| {
+                ui::Card::show_caret_menu(window, cx);
+            })
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
                 this.walk_grid(Walk::Down, false, window, cx)
             }))

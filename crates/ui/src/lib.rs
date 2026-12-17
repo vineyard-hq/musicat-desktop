@@ -126,7 +126,10 @@ pub use layout::{ALWAYS, GRAND, MIN_CONTENT, ROOMY, Room, SNUG, Steady, VAST, WI
 pub use lazy::Lazy;
 pub use level_meter::LevelMeter;
 pub use linger::{Linger, lingers};
-pub use menu::{MENU_CONTEXT, Menu, MenuItem, MenuPress, MenuSearch, SubmenuState};
+pub use menu::{
+    MENU_CONTEXT, MENU_HEADER_CONTEXT, Menu, MenuItem, MenuPress, MenuSearch, ShowContextMenu,
+    SubmenuState,
+};
 pub use metrics::{LEADING, Metrics, Rounding, RowSize, Text, snapped, text_width, tucked};
 pub use modal::{Modal, ModalFocus, corners};
 pub use motion::{
@@ -143,7 +146,7 @@ pub use panel::{Panel, Side};
 pub use picker::Picker;
 pub use pin::{DragOrigin, DragPayload, DraggedPin, Pin, PinKind, Pinnable, Spot};
 pub use popover::{Popover, Popovers};
-pub use popup::Popup;
+pub use popup::{MenuAnchor, Popup};
 pub use qr::Qr;
 pub use radio::Radio;
 pub use rail::{Rail, RailScroll};

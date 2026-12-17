@@ -4,7 +4,7 @@
 
 use gpui::{App, Window};
 use input::{
-    ShowMembers, ToggleComments, ToggleFullscreen, ToggleLyrics, TogglePowerbar, ToggleQueue,
+    ToggleComments, ToggleFullscreen, ToggleLyrics, ToggleMembers, TogglePowerbar, ToggleQueue,
 };
 use router::{Destination, LibraryTab, NavEntry, SettingsPage, navigate, open_settings};
 use state::{Item, Musicat, SideTab};
@@ -42,6 +42,12 @@ pub(crate) trait Tool {
     /// Whether a lit item takes the selected look along a bar, rather than only full ink.
     fn selects(&self) -> bool {
         true
+    }
+
+    /// Whether the item shows and hides a panel beside its button, which screen readers then
+    /// hear as expanded or collapsed and can close again as they opened it.
+    fn reveals(&self) -> bool {
+        false
     }
 
     /// Whether a press does anything now.
@@ -338,11 +344,15 @@ impl Tool for Side {
         Some(settings.sidebar_right_open() && settings.sidebar_right_tab() == self.0)
     }
 
+    fn reveals(&self) -> bool {
+        true
+    }
+
     fn press(&self, window: &mut Window, cx: &mut App) {
         match self.0 {
             SideTab::Lyrics => window.dispatch_action(Box::new(ToggleLyrics), cx),
             SideTab::Queue => window.dispatch_action(Box::new(ToggleQueue), cx),
-            SideTab::Members => window.dispatch_action(Box::new(ShowMembers), cx),
+            SideTab::Members => window.dispatch_action(Box::new(ToggleMembers), cx),
             SideTab::Comments => window.dispatch_action(Box::new(ToggleComments), cx),
         }
     }

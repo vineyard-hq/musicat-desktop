@@ -14,7 +14,7 @@ use gpui::{
 use ui::ActiveTheme as _;
 use ui::{
     Activate, PageDown, PageUp, Scrollbar, SelectFirst, SelectLast, SelectLeft, SelectNext,
-    SelectPrevious, SelectRight,
+    SelectPrevious, SelectRight, ShowContextMenu,
 };
 
 use crate::shared::grid_walk::{DeckRow, Keys, Press, Reach, Walk, tiles};
@@ -420,6 +420,12 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
             .on_action(move |_: &SelectLast, window, cx| last(window, cx))
             .on_action(move |_: &PageDown, window, cx| page_down(window, cx))
             .on_action(move |_: &PageUp, window, cx| page_up(window, cx))
+            // the Menu key and Shift-F10 open the menu of the card the keys marked, beside it
+            .on_action(|_: &ShowContextMenu, window, cx| {
+                if !ui::Card::show_caret_menu(window, cx) {
+                    cx.propagate();
+                }
+            })
             .on_action(move |_: &Activate, window, cx| enter(window, cx))
             .on_action(move |_: &ui::Space, window, cx| space(window, cx))
             .child(
