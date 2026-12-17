@@ -139,6 +139,7 @@ toast-output-direct-failed = No se puede reproducir directamente en el dispositi
 toast-output-rate-failed = No se puede cambiar la frecuencia de muestreo del dispositivo
 toast-library-pin-failed = No se pudo actualizar el elemento fijado.
 toast-session-needs-provider = Inicia sesión en un servicio de streaming para empezar una Sesión.
+toast-session-join-needs-provider = Inicia sesión en un servicio de streaming para unirte a una Sesión.
 toast-session-not-found = No hay ninguna Sesión con ese código.
 toast-session-provider = Esta Sesión reproduce desde { $name }. Inicia sesión en { $name } para unirte.
 toast-session-full = Esa Sesión está llena.
@@ -180,6 +181,7 @@ toast-downloads-cancelled = { $count ->
    *[other] Se canceló la descarga de { $count } pistas
 }
 toast-settings-broken = Corrige la línea { $name } de settings.toml para guardar los cambios
+toast-settings-unmoved = Corrige { $name } y reinicia Musicat para conservar tus ajustes
 toast-tray-unavailable = No hay ninguna bandeja del sistema donde poner el icono
 toast-autostart-failed = No se pudo cambiar si Musicat se abre al iniciar sesión
 toast-link-copied = Enlace copiado

@@ -121,6 +121,7 @@ toast-output-direct-failed = 無法直接在裝置上播放
 toast-output-rate-failed = 無法切換裝置的取樣率
 toast-library-pin-failed = 無法更新固定狀態。
 toast-session-needs-provider = 登入一個串流服務即可發起一起聽。
+toast-session-join-needs-provider = 登入一個串流服務即可加入一起聽。
 toast-session-not-found = 沒有使用該代碼的一起聽。
 toast-session-provider = 此一起聽從 { $name } 播放。登入 { $name } 即可加入。
 toast-session-full = 該一起聽已滿員。
@@ -159,6 +160,7 @@ toast-downloads-cancelled = { $count ->
    *[other] 已取消下載 { $count } 首歌曲
 }
 toast-settings-broken = 請修正 settings.toml 的第 { $name } 行以儲存更改
+toast-settings-unmoved = 請修正 { $name } 並重新啟動 Musicat，以保留你的設定
 toast-tray-unavailable = 沒有可放置圖示的系統匣
 toast-link-copied = 連結已複製
 toast-lyrics-copied = 歌詞已複製

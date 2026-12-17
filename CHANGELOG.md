@@ -109,7 +109,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Search from the center of the title bar on any page, replacing the sidebar Search tab.
 - Musicat can check saved lyrics for updates without downloading unchanged lyrics again.
 - Musicat checks older lyrics in the background and keeps the current song's lyrics steady while you listen.
-- More of Musicat is translated into Persian, Spanish, Turkish, Korean, Indonesian, Russian and Traditional Chinese, including folders, playback plans and launch at login.
+- More of Musicat is translated into Persian, Spanish, Turkish, Korean, Indonesian, Russian, Traditional Chinese and Czech, including folders, playback plans, launch at login, comments, song pages, background images and the page shortcuts.
 - Word shortcuts and double-click in text fields stop at punctuation, so Ctrl+Backspace on "AC/DC" deletes "DC" first.
 - History, and the listening history of the service you play from, now count a song only once it has played as long as a scrobble needs, so skipped songs leave no entry.
 - Song pages are redesigned around the song's album, credits and similar songs, with genres, tempo and other details only where the service gives them.
@@ -188,6 +188,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A cover's tooltip no longer flashes over the cover viewer after you click the cover.
+- On Windows, Musicat keeps taking clicks and keys after a sign-in window closes.
+- On Linux, Musicat names its audio stream, so volume mixers list it as Musicat and remember its volume, and Discord screen share can find it.
 - Refreshing the library several times in a row no longer starts its whole read over each time, and a refresh no longer waits on a read that has stalled.
 - Search stays centered in the title bar as you switch pages or resize the window.
 - A menu opened with the mouse now takes the keyboard, so the arrows no longer move the song table behind it.

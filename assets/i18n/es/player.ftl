@@ -68,6 +68,52 @@ play-resume = Reanudar
 signal-path-codec-alac = ALAC
 signal-path-codec-pcm = PCM
 signal-path-codec-other = Otro códec
+comments-title = Comentarios
+comments-nothing = Reproduce algo para leer lo que opinan quienes lo escuchan
+comments-unsupported = El servicio de esta canción no guarda comentarios
+comments-failed = No se pudieron cargar los comentarios
+comments-empty = Nadie ha comentado esta canción todavía
+comments-loading = Cargando más comentarios…
+comments-row = { $name }: { $text }
+comments-row-at = { $name } en { $time }: { $text }
+comments-play-from = Reproducir desde { $time }
+comments-artist = Artista
+comments-replies = { $count ->
+    [one] { $count } respuesta
+   *[other] { $count } respuestas
+}
+comments-replies-hide = Ocultar respuestas
+comments-replies-more = Más respuestas
+comments-read-more = Leer más
+comments-loading-replies = Cargando respuestas…
+comments-likes = { $count ->
+    [one] { $count } me gusta
+   *[other] { $count } me gusta
+}
+comments-age-minutes = { $count ->
+    [one] Hace un minuto
+   *[other] Hace { $count } minutos
+}
+comments-age-hours = { $count ->
+    [one] Hace una hora
+   *[other] Hace { $count } horas
+}
+comments-age-days = { $count ->
+    [one] Hace un día
+   *[other] Hace { $count } días
+}
+comments-age-weeks = { $count ->
+    [one] Hace una semana
+   *[other] Hace { $count } semanas
+}
+comments-age-months = { $count ->
+    [one] Hace un mes
+   *[other] Hace { $count } meses
+}
+comments-age-years = { $count ->
+    [one] Hace un año
+   *[other] Hace { $count } años
+}
 
 # lyrics
 lyrics-title = Letra

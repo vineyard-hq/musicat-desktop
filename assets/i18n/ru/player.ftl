@@ -64,6 +64,60 @@ play-resume = Продолжить
 signal-path-codec-alac = ALAC
 signal-path-codec-pcm = PCM
 signal-path-codec-other = Другой кодек
+comments-title = Комментарии
+comments-nothing = Включите что-нибудь, чтобы почитать, что о нём пишут слушатели
+comments-unsupported = У сервиса этой песни нет комментариев
+comments-failed = Не удалось загрузить комментарии
+comments-empty = Эту песню ещё никто не прокомментировал
+comments-loading = Загружаем ещё комментарии…
+comments-row = { $name }: { $text }
+comments-row-at = { $name } на { $time }: { $text }
+comments-play-from = Включить с { $time }
+comments-artist = Исполнитель
+comments-replies = { $count ->
+    [one] { $count } ответ
+    [few] { $count } ответа
+   *[other] { $count } ответов
+}
+comments-replies-hide = Скрыть ответы
+comments-replies-more = Ещё ответы
+comments-read-more = Читать дальше
+comments-loading-replies = Загружаем ответы…
+comments-likes = { $count ->
+    [one] { $count } лайк
+    [few] { $count } лайка
+   *[other] { $count } лайков
+}
+comments-age-minutes = { $count ->
+    [one] { $count } минуту назад
+    [few] { $count } минуты назад
+   *[other] { $count } минут назад
+}
+comments-age-hours = { $count ->
+    [one] { $count } час назад
+    [few] { $count } часа назад
+   *[other] { $count } часов назад
+}
+comments-age-days = { $count ->
+    [one] { $count } день назад
+    [few] { $count } дня назад
+   *[other] { $count } дней назад
+}
+comments-age-weeks = { $count ->
+    [one] { $count } неделю назад
+    [few] { $count } недели назад
+   *[other] { $count } недель назад
+}
+comments-age-months = { $count ->
+    [one] { $count } месяц назад
+    [few] { $count } месяца назад
+   *[other] { $count } месяцев назад
+}
+comments-age-years = { $count ->
+    [one] { $count } год назад
+    [few] { $count } года назад
+   *[other] { $count } лет назад
+}
 
 # lyrics
 lyrics-title = Текст

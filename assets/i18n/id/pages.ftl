@@ -124,8 +124,24 @@ search-saved = { $count ->
 # song page
 song-eyebrow = Lagu
 song-view-album = Lihat album
+song-on-album = Di { $album }
+song-similar = Lainnya yang serupa
+song-yours = Milik Anda
+song-yours-plays = { $count ->
+    [one] Diputar sekali
+   *[other] Diputar { $count } kali
+}
+song-yours-liked = Disukai pada { $date }
+song-yours-playlists = { $count ->
+    [one] Di daftar putar Anda
+   *[other] Di daftar putar Anda
+}
 song-show-in-folder = Tampilkan di folder
 song-album-artist = Artis album
+song-streams-count = { $count ->
+    [one] { $shown } pemutaran
+   *[other] { $shown } pemutaran
+}
 song-position = Posisi
 song-label = Label
 song-disc-track = Disk { $disc }, trek { $track }
