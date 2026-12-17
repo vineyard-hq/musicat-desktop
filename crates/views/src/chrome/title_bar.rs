@@ -27,6 +27,8 @@ use state::{AppSettings, Item, Musicat, Slot};
 
 /// The rule between the current screen's controls and the account and sidebar segment.
 const SEGMENT_RULE: Pixels = px(1.);
+/// The room the scrolling tools row leaves before its first tool, as wide as a focus ring.
+const TOOLS_RING_ROOM: Pixels = px(2.);
 /// The branch a debug build was compiled from, as `build.rs` found it, or `None` when it found none.
 /// An empty `MUSICAT_BRANCH` set for the build reaches rustc as it is, so it counts as none.
 const BRANCH: Option<&str> = match option_env!("MUSICAT_BRANCH") {
@@ -511,10 +513,14 @@ impl Render for TitleBar {
                     .h_full()
                     .justify_end()
                     .items_center()
+                    // The row scrolls sideways and so clips at its edges: it stands as tall as
+                    // the bar and leaves room at its start, so a tool's focus ring stays whole.
                     .child(
                         div()
                             .flex()
                             .min_w_0()
+                            .h_full()
+                            .pl(TOOLS_RING_ROOM)
                             .items_center()
                             .gap(panels::spacing(window))
                             .when(navigation, |this| {
