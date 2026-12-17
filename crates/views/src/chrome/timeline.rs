@@ -91,6 +91,11 @@ impl Timeline {
             .detach();
         let sponsorblock = Musicat::global(cx).sponsorblock.clone();
         cx.observe(&sponsorblock, |_, _, cx| cx.notify()).detach();
+        // a listen together session holding playback for a song that cannot play here takes the
+        // seek bar with it
+        let listening = Musicat::global(cx).listening.clone();
+        cx.observe(&listening, |this, _, cx| this.follow(cx))
+            .detach();
         Self {
             playback,
             settings,
@@ -184,7 +189,7 @@ impl Timeline {
             },
             total: total.as_secs(),
             fill: (at * travel * self.scale).round() as i64,
-            seekable: playback.has_shown_track(cx) && !playback.shown_listen_mode(cx).live(),
+            seekable: seekable(playback, cx),
             time_left,
         }
     }
@@ -226,7 +231,7 @@ impl Render for Timeline {
 
         let playback = self.playback.read(cx);
         let streaming = playback.shown_listen_mode(cx).live();
-        let seekable = playback.has_shown_track(cx) && !streaming;
+        let seekable = seekable(playback, cx);
         let (elapsed, total) = playback.shown_time(cx);
         let time_left = self.settings.read(cx).player_bar_time_left();
         let time = SeekTime::of(elapsed, total, self.pending, streaming, time_left);
@@ -363,4 +368,12 @@ impl Render for Timeline {
                 .inset_0(),
             )
     }
+}
+
+/// Whether the track shown can be sought: not a station, and not while a listen together session
+/// holds playback here for a song that cannot play here.
+fn seekable(playback: &Playback, cx: &App) -> bool {
+    playback.has_shown_track(cx)
+        && !playback.shown_listen_mode(cx).live()
+        && Musicat::global(cx).listening.read(cx).held().is_none()
 }
