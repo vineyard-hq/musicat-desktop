@@ -8,8 +8,8 @@ use gpui::prelude::*;
 use gpui::accesskit::{Role, Toggled};
 use gpui::{
     App, Bounds, ClickEvent, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
-    FontWeight, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    FontWeight, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollStrategy,
+    SharedString, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use i18n::t;
 use music::features::Radio;
@@ -29,7 +29,9 @@ use ui::{
 
 use crate::chrome::{Chrome, PlayerBar, section_label};
 use crate::shared::artist_links::ArtistLinks as _;
+use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::effects;
+use crate::shared::grid_walk::DeckRow;
 use crate::shared::menus::ItemMenu;
 use crate::shared::pins::Pinned as _;
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
@@ -293,6 +295,7 @@ impl QueuePanel {
                 |this| {
                     this.child(
                         Button::new("toggle-radio")
+                            .reachable()
                             .ghost()
                             .small()
                             .icon("icons/radio.svg")
@@ -318,6 +321,7 @@ impl QueuePanel {
             .when_some(self.lined_up(cx), |this, songs| {
                 this.child(
                     Button::new("save-queue")
+                        .reachable()
                         .ghost()
                         .small()
                         .icon("icons/list-plus.svg")
@@ -331,6 +335,7 @@ impl QueuePanel {
             })
             .child(
                 Button::new("reset-queue")
+                    .reachable()
                     .ghost()
                     .small()
                     .label(t!("queue-reset"))
@@ -342,6 +347,7 @@ impl QueuePanel {
             )
             .child(
                 Button::new("clear-queue")
+                    .reachable()
                     .ghost()
                     .small()
                     .label(t!("queue-clear"))
@@ -568,6 +574,7 @@ impl QueuePanel {
     fn row(
         track: Track,
         index: usize,
+        caret: bool,
         position: QueuePosition,
         queue_revision: u64,
         (look, listing, group): (RowLook, &state::QueueView, &Rc<[Pin]>),
@@ -646,6 +653,7 @@ impl QueuePanel {
         })
         .tint(title)
         .chosen(look.picked)
+        .caret(caret)
         .when(track.explicit, Card::explicit)
         .when(look.recommended, Card::recommended)
         .when(station, |card| card.fallback("icons/radio.svg").stops())
@@ -919,10 +927,42 @@ impl QueuePanel {
         Some((name, place))
     }
 
+    /// The queue's rows as the keyboard walks them, one song to a row: the headings between
+    /// the sections are passed over, a song counts as in view while any of it shows above the
+    /// player bar, and one the keys reach scrolls into view.
+    fn lay(&self, sections: &Sections, cx: &App) -> Lay {
+        let rows = (0..sections.len())
+            .map(|index| match sections.slot(index) {
+                Some(Slot::Track(_)) => DeckRow::Cards(vec![(index, index)]),
+                _ => DeckRow::Heading(index + 1),
+            })
+            .collect();
+        let under = (self.panel.bottom(cx) / cx.theme().metrics.list_row).ceil() as usize;
+        let count = sections.len() + under + TAIL_ROWS;
+        let top = cx.theme().metrics.pad;
+        let bottom = self.panel.bottom(cx);
+        let (scroll, reveal) = (self.scroll.clone(), self.scroll.clone());
+        Lay::new(
+            rows,
+            move |place, _, _| {
+                let state = scroll.0.borrow();
+                let Some(size) = state.last_item_size else {
+                    return false;
+                };
+                let height = (size.contents.height - top) / count.max(1) as f32;
+                let start = top + height * place as f32;
+                let scrolled = -state.base_handle.offset().y;
+                start + height > scrolled && start < scrolled + size.item.height - bottom
+            },
+            move |place, _, _| reveal.scroll_to_item(place, ScrollStrategy::Nearest),
+        )
+    }
+
     fn rows(
         &self,
         listing: QueueView,
         sections: Sections,
+        caret: Option<usize>,
         cx: &mut Context<Self>,
     ) -> gpui::UniformList {
         let remote = !listing.editable();
@@ -1001,6 +1041,7 @@ impl QueuePanel {
                         Self::row(
                             track,
                             index,
+                            caret == Some(index),
                             position,
                             revision,
                             (
@@ -1057,6 +1098,11 @@ impl Render for QueuePanel {
         }
 
         let controls = (!remote).then(|| self.controls(&sections, cx));
+        // the list is one stop for Tab, its songs walked with the arrows and Enter playing the
+        // one marked
+        let walk = CardWalk::open("queue-keys", window, cx);
+        let lay = self.lay(&sections, cx);
+        let caret = walk.caret(&lay, window, cx);
         div()
             .flex()
             .flex_col()
@@ -1167,17 +1213,22 @@ impl Render for QueuePanel {
                                     .child(
                                         // the headings between the sections are not songs, so
                                         // the count is of the songs alone
-                                        div()
-                                            .id("queue-list")
-                                            .list(t!("queue-title"), Some(sections.tracks()))
-                                            .size_full()
-                                            .child(
-                                                self.rows(listing, sections.clone(), cx)
-                                                    .px_2()
-                                                    .pt(cx.theme().metrics.pad)
-                                                    .track_scroll(&self.scroll)
-                                                    .size_full(),
-                                            ),
+                                        walk.walked(
+                                            div()
+                                                .id("queue-list")
+                                                .list(t!("queue-title"), Some(sections.tracks())),
+                                            lay,
+                                            window,
+                                            cx,
+                                        )
+                                        .size_full()
+                                        .child(
+                                            self.rows(listing, sections.clone(), caret, cx)
+                                                .px_2()
+                                                .pt(cx.theme().metrics.pad)
+                                                .track_scroll(&self.scroll)
+                                                .size_full(),
+                                        ),
                                     ),
                             ),
                         )

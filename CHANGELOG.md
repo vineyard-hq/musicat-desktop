@@ -36,6 +36,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Reach the play, shuffle, save and download buttons at the top of album, playlist, artist, song and folder pages with Tab.
 - Tab through search's back button, its filters, walked with the arrow keys, and its results.
 - Use Settings from the keyboard: Tab walks the search, the categories, every switch, slider, button and field of the open page and the close button, and the arrow keys walk the categories, option cards and shortcuts.
+- Tab onto the queue in the side panel, walk its songs with the arrow keys, Home and End, and play the marked one with Enter.
 - Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.
 - Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.
