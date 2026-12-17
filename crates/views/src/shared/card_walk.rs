@@ -242,8 +242,10 @@ impl<K: PartialEq> Lay<K> {
             .filter(|place| *place >= was)
             .find_map(found)
             .or_else(|| {
-                let before: Vec<usize> = tiles(&self.rows).filter(|place| *place < was).collect();
-                before.into_iter().rev().find_map(found)
+                tiles(&self.rows)
+                    .filter(|place| *place < was)
+                    .filter_map(found)
+                    .last()
             })
     }
 
