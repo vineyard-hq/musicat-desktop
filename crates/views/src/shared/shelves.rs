@@ -21,7 +21,7 @@ use crate::shared::album_grid::CardGrid;
 use crate::shared::card_walk::{CardWalk, Lay, Top};
 use crate::shared::cards;
 use crate::shared::grid_walk::DeckRow;
-use crate::shared::page::Span;
+use crate::shared::page::{Span, reveal_on_arrival};
 
 const PLATE: Pixels = px(260.);
 const LANES: usize = 5;
@@ -119,8 +119,10 @@ impl Shelves {
             .collect();
         let me = cx.entity().downgrade();
 
+        // the shelf past either edge is built too, so Tab walks on into it and brings it in
         let stack = Deck::new(self.tag("stack", 0))
             .hold()
+            .tabbed()
             .rows(heights)
             .gap(STACK_GAP)
             .draw(move |place, window, cx| {
@@ -829,28 +831,40 @@ impl RenderOnce for PagedHead {
             .heading(part(tag, "heading", place), 2);
         let heading = match more {
             None => heading.into_any_element(),
-            Some(more) => div()
-                .id(part(tag, "more", place))
-                .group(MORE)
-                .flex()
-                .items_center()
-                .gap_1()
-                .min_w_0()
-                .link(more)
-                .keyboard_stop(Stop::Link, cx)
-                .aria_label(t!("common-open-named", name = title.as_ref()))
-                .child(heading)
-                .child(
-                    svg()
-                        .path(icons::path("icons/chevron-right.svg"))
-                        .size(theme.text(Text::Large))
-                        .flex_none()
-                        .relative()
-                        .top(lowercase_drop(window, cx))
-                        .text_color(theme.muted_foreground)
-                        .group_hover(MORE, move |style| style.text_color(theme.foreground)),
-                )
-                .into_any_element(),
+            Some(more) => {
+                let focus = window
+                    .use_keyed_state(part(tag, "more-focus", place), cx, |_, cx| {
+                        cx.focus_handle()
+                    })
+                    .read(cx)
+                    .clone();
+                let arrival = reveal_on_arrival(part(tag, "more-came", place), &focus, window, cx);
+                div()
+                    .id(part(tag, "more", place))
+                    .relative()
+                    .track_focus(&focus)
+                    .group(MORE)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .link(more)
+                    .keyboard_stop(Stop::Link, cx)
+                    .aria_label(t!("common-open-named", name = title.as_ref()))
+                    .child(heading)
+                    .child(
+                        svg()
+                            .path(icons::path("icons/chevron-right.svg"))
+                            .size(theme.text(Text::Large))
+                            .flex_none()
+                            .relative()
+                            .top(lowercase_drop(window, cx))
+                            .text_color(theme.muted_foreground)
+                            .group_hover(MORE, move |style| style.text_color(theme.foreground)),
+                    )
+                    .child(arrival)
+                    .into_any_element()
+            }
         };
         let mut head = base
             .flex()

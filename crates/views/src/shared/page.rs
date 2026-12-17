@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ElementId, Entity, Global, Pixels, SharedString, StyleRefinement,
-    WeakEntity, Window, div, px,
+    AnyElement, App, Bounds, ElementId, Entity, FocusHandle, Global, Pixels, SharedString,
+    StyleRefinement, WeakEntity, Window, canvas, div, px,
 };
 
 use ui::ActiveTheme as _;
@@ -362,6 +362,36 @@ fn room(pane: Pane, inset: Pixels) -> Pixels {
 /// What a framed table takes off the page: the frame's inset and border on either side.
 fn framing(cx: &App) -> Pixels {
     (cx.theme().metrics.inset + TABLE_BORDER) * 2.
+}
+
+/// An element laid over a stop holding `focus`, kept under `id`, that scrolls the page to the
+/// stop when the keyboard brings the focus onto it, as Tab onto a shelf's title below the fold
+/// does. A stop the pointer focused stays where it is.
+pub(crate) fn reveal_on_arrival(
+    id: impl Into<ElementId>,
+    focus: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let held = window.use_keyed_state(id, cx, |_, _| false);
+    let focus = focus.clone();
+    canvas(
+        move |bounds, window, cx| {
+            let now = focus.is_focused(window);
+            let came = held.update(cx, |held, _| {
+                let came = now && !*held;
+                *held = now;
+                came
+            });
+            if came && window.last_input_was_keyboard() {
+                window.on_next_frame(move |window, cx| Page::reveal(bounds, window, cx));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }
 
 /// How far below the top of the page its scrollbar starts when a table fills it, which is under
