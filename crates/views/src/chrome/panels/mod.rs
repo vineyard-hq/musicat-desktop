@@ -1068,15 +1068,16 @@ pub(crate) fn face(item: Item, slot: Slot, variant: Variant, id: SharedString, c
     }
 }
 
-/// The working button of `item` in `slot`, or `None` while it has nothing to show or its tool
-/// is not pressed through it: a separator, which `rule` draws, or an item its bar draws itself.
+/// The working button of `item` in `slot`, a stop for Tab, or `None` while it has nothing to
+/// show or its tool is not pressed through it: a separator, which `rule` draws, or an item its
+/// bar draws itself.
 pub(crate) fn control(
     item: Item,
     slot: Slot,
     variant: Variant,
     window: &Window,
     cx: &App,
-) -> Option<AnyElement> {
+) -> Option<Button> {
     if !present(item, window, cx) {
         return None;
     }
@@ -1086,9 +1087,15 @@ pub(crate) fn control(
     }
     let id = SharedString::from(format!("{}-{}", slot.id(), item.id()));
     let button = lit(item, slot, face(item, slot, variant, id, cx), cx)
+        .reachable()
         .disabled(!tool.enabled(cx))
         .on_click(move |_, window, cx| tool.press(window, cx));
-    Some(button.into_any_element())
+    Some(button)
+}
+
+/// Whether the page or panel `item` opens is on show, as its button lights.
+pub(crate) fn is_on(item: Item, cx: &App) -> bool {
+    on(item, cx) == Some(true)
 }
 
 /// Whether what `item` opens is on show, or `None` for an item that opens nothing to light it by.
@@ -1546,6 +1553,9 @@ fn tile(
     // An item flying into its place hides its tile until it lands, without taking it out of
     // reach, so it can be picked up again mid-flight.
     let lands = landing_at(item, slot, index, cx);
+    // Once the customize page has closed, the tiles only ease back into buttons, so they can be
+    // neither picked up nor taken out of their slot.
+    let arranged = arranging(cx);
 
     let look = match item {
         Item::Separator => rule(slot, cx).into_any_element(),
@@ -1576,25 +1586,24 @@ fn tile(
         .when(slot.stacks() && variant == Variant::Compact, |this| {
             this.justify_center()
         })
-        .cursor_grab()
         .child(look)
         .child(measure(measured.clone()))
         .children(landing_spot(item, shape, Some((slot, variant, index)), cx))
-        .on_drag(
-            DraggedItem {
-                item,
-                from: Some((slot, index)),
-            },
-            {
-                let measured = measured.clone();
+        .when(arranged, |this| {
+            let measured = measured.clone();
+            this.cursor_grab().on_drag(
+                DraggedItem {
+                    item,
+                    from: Some((slot, index)),
+                },
                 move |dragged, grab, window, cx| {
                     let bounds = measured.get();
                     Arranging::hold(dragged.item, dragged.from, (bounds, shape, variant), cx);
                     Arranging::lift(Lift::new(dragged, grab, bounds, shape, window, cx), cx);
                     cx.new(|_| Lifted)
-                }
-            },
-        )
+                },
+            )
+        })
         .on_drag_move(move |event: &DragMoveEvent<DraggedItem>, _, cx| {
             let (bounds, position) = (event.bounds, event.event.position);
             // A tile also answers for the room between it and the next, so a pointer resting
@@ -1693,7 +1702,7 @@ fn tile(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when(resting, |this| this.opacity(RESTING))
         .child(body)
-        .child(corner);
+        .when(arranged, |this| this.child(corner));
     // A tile keeps its flight by item, so it slides wherever the hole pushes it. A separator
     // can stand in a slot more than once, so it goes by its place.
     let id = match item.repeats() {

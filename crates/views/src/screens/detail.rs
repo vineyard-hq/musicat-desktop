@@ -17,8 +17,8 @@ use state::{
     Playback, Progress, Reorder, Shelf, Toasts,
 };
 use ui::{
-    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, NextField,
-    Picker, Popovers, Popup, PreviousField, SortAxis,
+    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, Picker,
+    Popovers, Popup, SortAxis,
 };
 use ui::{
     ColumnSpec, FilterChange, Listing as _, MIN_CONTENT, Pending, Pin, PinKind, Scrollbar,
@@ -26,7 +26,7 @@ use ui::{
 };
 
 use crate::shared::artist_links::ArtistLinks as _;
-use crate::shared::import::{self, ImportLine, ImportReview, PlaylistReview};
+use crate::shared::import::{self, ImportLine, PlaylistReview};
 use crate::shared::menus::Item;
 use crate::shared::trouble;
 
@@ -39,7 +39,7 @@ use crate::shared::cover_viewer::CoverViewer;
 use crate::shared::hero::{
     ACTION_GAP, HeroMetaStrip, HeroPlayButton, PageHero, copyright_notices, release_date_label,
 };
-use crate::shared::page::{Page, Span};
+use crate::shared::page::{Page, Span, keep_in_view};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 use crate::shared::shelved::Shelved;
 use crate::shared::shelves::CardRail;
@@ -177,9 +177,6 @@ pub(crate) struct DetailView {
     /// Followed over the import review, so the focus returns to the song list when the review's
     /// last song is accepted or skipped and the section goes away.
     review_focus: FocusHandle,
-    /// The empty stop after the import review's last control, which Shift-Tab from the song
-    /// list steps back from into the review.
-    review_end: FocusHandle,
     /// Whether the review held the focus when the page last drew.
     review_held: bool,
     /// Whether the page drew the import review last, so the preview it started ends as the
@@ -445,7 +442,6 @@ impl DetailView {
             sliders: Sliders::default(),
             me: me.downgrade(),
             review_focus: cx.focus_handle(),
-            review_end: cx.focus_handle().tab_stop(true),
             review_held: false,
             review_open: false,
             review_top: Rc::default(),
@@ -618,12 +614,10 @@ impl DetailView {
 
         let mut strip = HeroMetaStrip::new();
         if let Some(artist) = artist {
-            strip = strip.item(InlineLinks::artists(
-                "detail-artist",
-                &artist_refs,
-                artist,
-                muted,
-            ));
+            // the header's links are stops for Tab, as the player bar's are
+            strip = strip.item(
+                InlineLinks::artists("detail-artist", &artist_refs, artist, muted).reachable(cx),
+            );
         }
         if let Some(owner) = owner {
             strip = strip.item(
@@ -634,6 +628,7 @@ impl DetailView {
                     muted,
                 )
                 .on_click(|id, cx| navigate(Destination::User(id), cx))
+                .reachable(cx)
                 .truncate(),
             );
         }
@@ -805,6 +800,7 @@ impl DetailView {
             let empty = detail.read(cx).tracks().is_empty();
             return Some(
                 Button::new("import-soundcloud")
+                    .reachable()
                     .outline()
                     .icon("icons/square-plus.svg")
                     .tooltip("playlist-create-title")
@@ -833,6 +829,7 @@ impl DetailView {
         };
 
         let heart = Button::new("detail-toggle-library")
+            .reachable()
             .outline()
             .icon(match saved {
                 true => "icons/heart-filled.svg",
@@ -906,7 +903,7 @@ impl DetailView {
         let ring = |done: f32, color: Hsla| {
             ArrowRing::new("detail-download-ring", Some(done)).color(color)
         };
-        let button = Button::new("detail-download").outline();
+        let button = Button::new("detail-download").reachable().outline();
         Some(
             match progress {
                 None => button.icon("icons/download.svg").tooltip("menu-download"),
@@ -1171,8 +1168,6 @@ impl Render for DetailView {
         }
         self.review_open = review.is_some();
         let exit = list.clone();
-        let end = self.review_end.clone();
-        let (back_list, back_end) = (list.clone(), end.clone());
         let bar = self.scrollbar.clone();
         let (held_bar, review_top) = (self.scrollbar.clone(), self.review_top.clone());
         let review_focus = self.review_focus.clone();
@@ -1183,14 +1178,10 @@ impl Render for DetailView {
         div()
             .relative()
             .size_full()
+            // the song list, then the review under it, are one stretch of the page's Tab order,
+            // walked as they are drawn and left at either end for the stops around them
             .when(review.is_some(), |this| {
                 this.key_context(input::REVIEW_PAGE_CONTEXT)
-                    .on_action(move |_: &NextField, window, cx| {
-                        ImportReview::step_around(false, &list, &end, window, cx)
-                    })
-                    .on_action(move |_: &PreviousField, window, cx| {
-                        ImportReview::step_around(true, &back_list, &back_end, window, cx)
-                    })
             })
             .child(
                 page
@@ -1217,14 +1208,20 @@ impl Render for DetailView {
                             .child(
                                 PlaylistReview::new("import-review", id)
                                     .exit(exit)
-                                    .end(self.review_end.clone())
                                     .on_reveal(move |area, window, cx| {
                                         // the area is laid out at the scroll of this frame, and
                                         // the page moves on the next
                                         let seen = -bar.read(cx).scroll().offset().y;
                                         let bar = bar.clone();
                                         window.on_next_frame(move |window, cx| {
-                                            keep_in_view(&bar, area, seen, window, cx)
+                                            let scrolled = -bar.read(cx).scroll().offset().y;
+                                            keep_in_view(
+                                                &bar,
+                                                since(area, seen, scrolled),
+                                                cx.theme().metrics.header,
+                                                window,
+                                                cx,
+                                            )
                                         });
                                     }),
                             )
@@ -1456,39 +1453,6 @@ fn hold_place(
     });
 }
 
-/// Scrolls the page so `area`, in window coordinates as laid out while the page stood scrolled
-/// `seen` down, stands between the song list's sticky header and the player bar, its top first
-/// when it is taller than the room, and clear of the bar by the page's inset, as a grid tile the
-/// keys reach is. A page that got shorter, as when a review's Find another closes, is settled
-/// back within its reach. A glide an earlier key set off stops when the part needs no scroll.
-fn keep_in_view(
-    bar: &Entity<Scrollbar>,
-    area: Bounds<Pixels>,
-    seen: Pixels,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let metrics = cx.theme().metrics;
-    let (head, foot) = (metrics.header, Chrome::bottom(cx) + metrics.inset);
-    bar.update(cx, |bar, _| {
-        let scroll = bar.scroll().clone();
-        let view = scroll.bounds();
-        let scrolled = -scroll.offset().y;
-        let area = since(area, seen, scrolled);
-        let shift = into_view(area, view.top() + head, view.bottom() - foot);
-        let goal = (scrolled + shift)
-            .min(scroll.max_offset().y)
-            .max(Pixels::ZERO);
-        match goal == scrolled {
-            // a glide an earlier key set off stops once the part needs no scroll, so it cannot
-            // carry the part away
-            true if bar.gliding() => bar.place(-scrolled),
-            true => {}
-            false => bar.aim(-goal, window),
-        }
-    });
-}
-
 /// How far the review was pushed down the page since it stood `was` from the top of the page's
 /// content, now that it stands `at`, when the focus is in it (`held`) and it moved at all.
 fn pushed(was: Option<Pixels>, at: Pixels, held: bool) -> Option<Pixels> {
@@ -1506,20 +1470,11 @@ fn since(area: Bounds<Pixels>, seen: Pixels, scrolled: Pixels) -> Bounds<Pixels>
     }
 }
 
-/// How far to scroll down so `area` stands between `top` and `bottom`, all in window
-/// coordinates: its top first when it is taller than the room, nothing when it already fits.
-fn into_view(area: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Pixels {
-    match (area.top() < top, area.bottom() > bottom) {
-        (true, _) => area.top() - top,
-        (false, true) => (area.bottom() - bottom).min(area.top() - top),
-        (false, false) => Pixels::ZERO,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, px, size};
+    use gpui::{Bounds, point, px, size};
+    use ui::into_view;
 
     #[test]
     fn a_song_added_above_the_focused_review_moves_the_page_by_its_height() {

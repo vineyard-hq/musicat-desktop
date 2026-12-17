@@ -44,6 +44,28 @@ const TEXT_GAP: f32 = 0.375;
 
 pub const CARD_GROUP: &str = "card";
 
+/// The press of the card the keyboard marks in a grid, rail or deck that holds the focus, kept
+/// as it is drawn so Enter or Space can press it as a click does. Only a card marked with
+/// [`Card::caret`] keeps it there.
+#[derive(Default)]
+struct MarkedPress(Option<SharedPress>);
+
+impl gpui::Global for MarkedPress {}
+
+/// Presses the card the keyboard marks, as a click on it would, answering whether one was
+/// marked and pressable. A grid calls it for Enter or Space only once its own walk says the
+/// marked card is in view.
+pub fn press_marked(window: &mut Window, cx: &mut App) -> bool {
+    let Some(press) = cx
+        .try_global::<MarkedPress>()
+        .and_then(|marked| marked.0.clone())
+    else {
+        return false;
+    };
+    press(&ClickEvent::default(), window, cx);
+    true
+}
+
 type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 /// The play handler, shared by the pointer's click and a screen reader's.
 type SharedPress = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -903,6 +925,10 @@ impl RenderOnce for Card {
             cx.set_global(CaretMenu(Some((show.clone(), drawn.downgrade()))));
         }
         let pressable = press.is_some();
+        let press: Option<SharedPress> = press.map(Rc::from);
+        if caret {
+            cx.set_global(MarkedPress(press.clone()));
+        }
         let card = base
             // A card that opens something reads as one button named for its
             // title, while a still card is a group so the title stays reachable.

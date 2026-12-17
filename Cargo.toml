@@ -41,7 +41,7 @@ youtube = { path = "crates/youtube" }
 
 alsa = "0.11"
 anyhow = "1.0"
-ardftsrc = "0.4.4"
+ardftsrc = "0.5"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.23"
@@ -200,7 +200,7 @@ rodio = { version = "0.22", default-features = false, features = [
     "experimental",
 ] }
 rtrb = "0.4"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # Pinned exactly: a young crate, and the decoder every HE-AAC stream goes through.
 rusty_aac = { version = "=2.3.0", default-features = false }
 rustfft = "6.4"

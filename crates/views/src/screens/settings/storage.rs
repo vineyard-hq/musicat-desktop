@@ -62,6 +62,7 @@ impl SettingsView {
             )
             .child(
                 Button::new("clear-cache")
+                    .reachable()
                     .label(t!("settings-cache-clear"))
                     .small()
                     .outline()
@@ -79,6 +80,7 @@ impl SettingsView {
     pub(super) fn retired_player_row(&self) -> AnyElement {
         let folders = self.retired_player.clone();
         let reveal = Button::new("show-retired-player")
+            .reachable()
             .label(t!("settings-retired-player-show"))
             .outline()
             .small()
@@ -123,6 +125,7 @@ impl SettingsView {
         let vault = self.playback.read(cx).vault().clone();
 
         Button::new("open-downloads")
+            .reachable()
             .label(t!("settings-downloads-open"))
             .outward(cx)
             .disabled(provider.is_none())
@@ -160,6 +163,7 @@ impl SettingsView {
             )
             .child(
                 Button::new("remove-downloads")
+                    .reachable()
                     .label(t!("settings-downloads-remove"))
                     .small()
                     .outline()

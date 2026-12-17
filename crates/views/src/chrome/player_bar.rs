@@ -1,5 +1,6 @@
 use router::Destination;
 use ui::ActiveTheme as _;
+use ui::{Landmark as _, Region};
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
@@ -139,6 +140,11 @@ pub(crate) struct PlayerBar {
     /// over the button where the bar has no room for one beside it.
     rising: RisingVolume,
     over_volume: Option<f32>,
+    /// The focus the playing track's title holds, a link Tab stops on.
+    title_focus: gpui::FocusHandle,
+    /// The focus of the button that opens the fullscreen player. The bar is not drawn while the
+    /// player stands over it, so the bar keeps it for leaving the player to give the keyboard back.
+    fullscreen_focus: gpui::FocusHandle,
     /// How far the slim seek line has opened on its spring, 0 shut and 1 open with a
     /// little swing past either end, and whether it is headed for open. It opens once the pointer
     /// has rested on the line and shuts when it leaves.
@@ -217,7 +223,9 @@ impl PlayerBar {
             timeline,
             volume: ScrubberState::new("volume"),
             over_volume: None,
-            rising: RisingVolume::new("volume-rise"),
+            title_focus: cx.focus_handle().tab_stop(true),
+            fullscreen_focus: cx.focus_handle().tab_stop(true),
+            rising: RisingVolume::new("volume-rise", cx),
             seek_open: Sprung::at(0.),
             opening: false,
             dwell: None,
@@ -232,12 +240,16 @@ impl PlayerBar {
     }
 
     /// Follows the pointer onto the bar and off it. Leaving shuts the slim seek line
-    /// and drops the seek bar's hover. Only a floating island is held, so a bar along the
-    /// window's foot never stirs the workspace.
+    /// and drops the seek bar's and the volume slider's hover, since no move inside the bar is
+    /// left to clear them. Only a floating island is held, so a bar along the window's foot
+    /// never stirs the workspace.
     fn hovered(&mut self, hovered: bool, window: &Window, cx: &mut Context<Self>) {
         if !hovered {
             self.aim_seek(false, cx);
             self.timeline.update(cx, |timeline, cx| timeline.leave(cx));
+            if self.over_volume.take().is_some() {
+                cx.notify();
+            }
         }
         let held = hovered && Self::floating(window, cx);
         if self.held != held {
@@ -329,7 +341,7 @@ impl PlayerBar {
     }
 
     /// The volume control, drawn the way `volume` says.
-    fn sound(&self, volume: Volume, cx: &mut Context<Self>) -> AnyElement {
+    fn sound(&self, volume: Volume, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match volume {
             Volume::Slider(width) => volume_slider(
                 &self.volume,
@@ -341,7 +353,7 @@ impl PlayerBar {
             )
             .into_any_element(),
             Volume::Rising => {
-                rising_volume(&self.rising, &self.playback, false, cx).into_any_element()
+                rising_volume(&self.rising, &self.playback, false, window, cx).into_any_element()
             }
         }
     }
@@ -367,7 +379,8 @@ impl PlayerBar {
                 let element = match item {
                     Item::Sessions => panels::present(item, window, cx)
                         .then(|| self.sessions.clone().into_any_element()),
-                    item => panels::control(item, Slot::Player, Variant::Compact, window, cx),
+                    item => panels::control(item, Slot::Player, Variant::Compact, window, cx)
+                        .map(IntoElement::into_any_element),
                 };
                 (item, element)
             })
@@ -385,6 +398,8 @@ impl PlayerBar {
             .small()
             .icon("icons/maximize.svg")
             .tooltip_above("player-fullscreen")
+            .reachable()
+            .focus(&self.fullscreen_focus)
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleFullscreen), cx));
         ShellSwap::global(cx).handoff(button, Phase::Closing)
     }
@@ -431,7 +446,15 @@ impl PlayerBar {
     /// The title and artist block beside the cover.
     fn details(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.playback.read(cx).shown_track(cx);
-        track_details(shown.as_ref(), &self.playback, false, Self::menu_at, cx)
+        let focus = &self.title_focus;
+        track_details(
+            shown.as_ref(),
+            &self.playback,
+            false,
+            Self::menu_at,
+            focus,
+            cx,
+        )
     }
 
     fn menu_at(&mut self, position: Point<Pixels>, _: &mut Window, cx: &mut Context<Self>) {
@@ -1103,10 +1126,7 @@ impl Render for PlayerBar {
         let seek = self.timeline.clone();
 
         let base = Self::surface(
-            div()
-                .id("player-bar")
-                .role(Role::Toolbar)
-                .aria_label(t!("settings-page-player-bar")),
+            div().id("player-bar").landmark(Region::PlayerBar),
             window,
             cx,
         )
@@ -1188,6 +1208,7 @@ impl Render for PlayerBar {
                                 &self.playback,
                                 true,
                                 Self::menu_at,
+                                &self.title_focus,
                                 cx,
                             )
                             .w_full();
@@ -1215,6 +1236,7 @@ impl Render for PlayerBar {
                         .child(buttons)
                         .child(self.sound(
                             island_volume.unwrap_or(Volume::Slider(px(VOLUME_WIDTH))),
+                            window,
                             cx,
                         ))
                         .child(self.fullscreen_button(cx)),
@@ -1247,6 +1269,7 @@ impl Render for PlayerBar {
                                         &self.playback,
                                         false,
                                         Self::menu_at,
+                                        &self.title_focus,
                                         cx,
                                     )
                                     // The two lines stand flush, so they read as one block
@@ -1265,7 +1288,7 @@ impl Render for PlayerBar {
                             .items_center()
                             .gap_2()
                             .child(buttons)
-                            .child(self.sound(Volume::Rising, cx))
+                            .child(self.sound(Volume::Rising, window, cx))
                             .child(self.fullscreen_button(cx)),
                     )
             }
@@ -1285,6 +1308,7 @@ impl Render for PlayerBar {
                     tools: Some(buttons.into_any_element()),
                     sound: self.sound(
                         island_volume.unwrap_or_else(|| Self::volume_in(row, window, cx)),
+                        window,
                         cx,
                     ),
                     corner: self.fullscreen_button(cx),

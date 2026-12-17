@@ -172,6 +172,7 @@ impl SettingsView {
                     .w(theme.metrics.cover * SLEEP_WIDTH)
                     .child(
                         Scrubber::new(&self.cache, fraction)
+                            .reachable()
                             .name(t!("settings-cache-size"))
                             .value(t!("unit-gb", value = current))
                             .colors(
@@ -368,6 +369,7 @@ impl SettingsView {
                     .w(theme.metrics.cover * SLEEP_WIDTH)
                     .child(
                         Scrubber::new(&self.sleep, sleep_slot(current) as f32 / SLEEP_LAST as f32)
+                            .reachable()
                             .name(t!("settings-sleep"))
                             .value(sleep_label(current))
                             .colors(

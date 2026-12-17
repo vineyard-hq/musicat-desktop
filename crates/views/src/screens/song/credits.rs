@@ -2,13 +2,16 @@
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ElementId, FontWeight, SharedString, Window, div};
+use gpui::{AnyElement, App, ElementId, FocusHandle, FontWeight, SharedString, Window, div};
 use i18n::t;
 use music::{ArtistRef, Credit, CreditSection, ItemId};
 use router::Destination;
 use state::{Peek, SongDetail};
 use ui::InSet as _;
-use ui::{ActiveTheme as _, Avatar, Initials, SMALL_INSET, Tails as _, Text};
+use ui::{
+    ActiveTheme as _, Avatar, Choices, Initials, KeyboardStop as _, SMALL_INSET, Stop, Tails as _,
+    Text, WalksChoices as _,
+};
 
 use super::rail::Rail;
 use crate::shared::person_row::{opening, person_row};
@@ -146,15 +149,36 @@ impl RenderOnce for Credits {
             true => ROWS,
             false => usize::MAX,
         };
+        // the rows shown, each with its place among them, group by group
         let mut index = 0;
-        let mut groups = Vec::new();
-        for (at, group) in self.groups.into_iter().enumerate() {
+        let mut shown_groups = Vec::new();
+        for group in self.groups {
             if left == 0 {
                 break;
             }
             let shown = group.people.len().min(left);
             left -= shown;
-            let roles = group.roles;
+            let people: Vec<(usize, Person)> = group
+                .people
+                .into_iter()
+                .take(shown)
+                .map(|person| {
+                    index += 1;
+                    (index - 1, person)
+                })
+                .collect();
+            shown_groups.push((group.roles, people));
+        }
+        // the rows that open a page are one stop for Tab, walked with the arrows
+        let choices = Choices::keyed("song-credits-keys", window, cx);
+        let linked = shown_groups
+            .iter()
+            .flat_map(|(_, people)| people.iter())
+            .filter(|(_, person)| person.id.is_some())
+            .map(|(place, _)| *place);
+        choices.arrange(linked, None, window, cx);
+        let mut groups = Vec::new();
+        for (at, (roles, people)) in shown_groups.into_iter().enumerate() {
             let heading = div()
                 .id(("song-credit-roles", at))
                 .role(Role::Label)
@@ -166,10 +190,9 @@ impl RenderOnce for Credits {
                 .text_size(theme.text(Text::Small))
                 .text_color(theme.muted_foreground)
                 .child(ui::ClippedText::new("roles", roles.clone()));
-            let rows = group.people.into_iter().take(shown).map(|person| {
-                let row = credit_row(index, person, &roles, cx);
-                index += 1;
-                row
+            let rows = people.into_iter().map(|(place, person)| {
+                let focus = person.id.is_some().then(|| choices.focus(place, cx));
+                credit_row(place, person, &roles, focus, cx)
             });
             // The roles head their people from outside the run that carries the count, so
             // only the people read it.
@@ -199,7 +222,15 @@ impl RenderOnce for Credits {
             )
             // the rows pad themselves for their hover, so they step out by as much and their
             // text lines up with the heading
-            .child(div().flex().flex_col().gap_3().mx(-pad).children(groups))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .mx(-pad)
+                    .walks(&choices)
+                    .children(groups),
+            )
             .when(long, |this| {
                 this.child(
                     div().flex().pt_1().child(
@@ -220,8 +251,15 @@ impl RenderOnce for Credits {
 
 /// The row of `person`, credited with `roles`, which opens their page when they have one. The
 /// row is keyed by who it credits, so it keeps its id when another song lists people in another
-/// order, and `index`, counted from 0, only tells screen readers where it stands.
-fn credit_row(index: usize, person: Person, roles: &SharedString, cx: &App) -> AnyElement {
+/// order, and `index`, counted from 0, only tells screen readers where it stands. A row with a
+/// page holds `focus`, a stop for Tab while it is the one the credits are entered on.
+fn credit_row(
+    index: usize,
+    person: Person,
+    roles: &SharedString,
+    focus: Option<FocusHandle>,
+    cx: &mut App,
+) -> AnyElement {
     let thumb = cx.theme().metrics.thumb;
     let Person { name, id, portrait } = person;
     let avatar = match portrait {
@@ -250,7 +288,9 @@ fn credit_row(index: usize, person: Person, roles: &SharedString, cx: &App) -> A
         );
     match id {
         Some(id) => opening(
-            row,
+            row.when_some(focus, |row, focus| {
+                row.keyboard_stop(Stop::Link, &focus, cx)
+            }),
             Destination::Artist(id.text().into()),
             Some(Peek::Artist(id)),
             cx,

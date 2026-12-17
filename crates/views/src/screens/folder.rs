@@ -13,6 +13,7 @@ use ui::{ActiveTheme as _, Button, Card, Deck, PinKind, Scrollbar, Steady, Vacan
 
 use crate::chrome::Chrome;
 use crate::shared::album_grid::CardGrid;
+use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::cards;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
 use crate::shared::page::{Page, Span};
@@ -174,6 +175,7 @@ impl FolderView {
             .flex()
             .child(
                 Button::new("folder-shuffle")
+                    .reachable()
                     .label(t!("player-shuffle"))
                     .icon("icons/shuffle.svg")
                     .primary()
@@ -188,7 +190,7 @@ impl FolderView {
 
     /// The folders and playlists directly inside, folders first, a grid row at a time, as one
     /// list named for the folder. Only the rows in view are built.
-    fn cards(&self, name: SharedString, window: &Window, cx: &App) -> AnyElement {
+    fn cards(&self, name: SharedString, window: &mut Window, cx: &mut App) -> AnyElement {
         let grid = CardGrid::layout(self.span(window, cx), window);
         let columns = grid.columns.max(1);
         let contents = self.contents.clone();
@@ -197,10 +199,16 @@ impl FolderView {
         let tile = Card::tile_height(grid.card, window, cx);
         let library = self.library.clone();
         let playback = self.playback.clone();
+        let gap = snapped(window.rem_size() * 1.5, window);
+        // the grid is one stop for Tab, its cards walked with the arrows
+        let walk = CardWalk::open("folder-keys", window, cx);
+        let top = walk.top(cx);
+        let lay = Lay::grid(total, columns, tile, gap, &top);
+        let caret = walk.caret(&lay, window, cx);
 
         let deck = Deck::new("folder-deck")
             .rows(std::iter::repeat_n(tile, rows))
-            .gap(snapped(window.rem_size() * 1.5, window))
+            .gap(gap)
             .draw(move |row, _, cx| {
                 let start = row * columns;
                 let end = (start + columns).min(total);
@@ -223,18 +231,23 @@ impl FolderView {
                         card.tile(grid.card)
                             .flat()
                             .set_index(seat)
+                            .caret(caret == Some(seat))
                             .into_any_element(),
                     )
                 });
                 CardGrid::new(grid).children(cards).into_any_element()
             });
-        div()
-            .id("folder-contents")
-            .list(name, Some(total))
-            .w_full()
-            .flex_none()
-            .child(deck)
-            .into_any_element()
+        walk.walked(
+            div().id("folder-contents").list(name, Some(total)),
+            lay,
+            window,
+            cx,
+        )
+        .w_full()
+        .flex_none()
+        .child(deck)
+        .child(top.measure())
+        .into_any_element()
     }
 }
 

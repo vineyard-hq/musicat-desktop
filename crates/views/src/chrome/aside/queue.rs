@@ -8,8 +8,8 @@ use gpui::prelude::*;
 use gpui::accesskit::{Role, Toggled};
 use gpui::{
     App, Bounds, ClickEvent, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
-    FontWeight, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    FontWeight, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollStrategy,
+    SharedString, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use i18n::t;
 use music::features::Radio;
@@ -23,13 +23,15 @@ use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Avatar, Button, Card, ClippedText, Deselect, Dismiss, DraggedPin, Edge,
     Glowing as _, Initials, Label, PREFETCH_REACH, Perch, Pin, PinKind, Pinnable as _, Popup,
-    Scrollbar, Scroller, Spot, Tails as _, Text, drop_gap, drop_marker, picked_gap_sits, prefetch,
-    snapped,
+    Remove, Scrollbar, Scroller, Spot, Tails as _, Text, drop_gap, drop_marker, picked_gap_sits,
+    prefetch, snapped,
 };
 
 use crate::chrome::{Chrome, PlayerBar, section_label};
 use crate::shared::artist_links::ArtistLinks as _;
+use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::effects;
+use crate::shared::grid_walk::DeckRow;
 use crate::shared::menus::ItemMenu;
 use crate::shared::pins::Pinned as _;
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
@@ -81,6 +83,8 @@ struct RowLook {
     recommended: bool,
     /// Whether the row is part of the picked selection, which a drag carries together.
     picked: bool,
+    /// Whether the keyboard marks the row in a list that holds the focus.
+    caret: bool,
 }
 
 /// The queue rows picked in the panel, by the row identity of each song, so a pick stays with
@@ -293,6 +297,7 @@ impl QueuePanel {
                 |this| {
                     this.child(
                         Button::new("toggle-radio")
+                            .reachable()
                             .ghost()
                             .small()
                             .icon("icons/radio.svg")
@@ -318,6 +323,7 @@ impl QueuePanel {
             .when_some(self.lined_up(cx), |this, songs| {
                 this.child(
                     Button::new("save-queue")
+                        .reachable()
                         .ghost()
                         .small()
                         .icon("icons/list-plus.svg")
@@ -331,6 +337,7 @@ impl QueuePanel {
             })
             .child(
                 Button::new("reset-queue")
+                    .reachable()
                     .ghost()
                     .small()
                     .label(t!("queue-reset"))
@@ -342,6 +349,7 @@ impl QueuePanel {
             )
             .child(
                 Button::new("clear-queue")
+                    .reachable()
                     .ghost()
                     .small()
                     .label(t!("queue-clear"))
@@ -646,6 +654,7 @@ impl QueuePanel {
         })
         .tint(title)
         .chosen(look.picked)
+        .caret(look.caret)
         .when(track.explicit, Card::explicit)
         .when(look.recommended, Card::recommended)
         .when(station, |card| card.fallback("icons/radio.svg").stops())
@@ -926,10 +935,123 @@ impl QueuePanel {
         Some((name, place))
     }
 
+    /// What Delete does on the queue: removes the song the keyboard marks, as its remove button
+    /// and its menu's Remove from queue do, and the mark goes on to the song that takes its
+    /// place. The song playing now stays, as it has no such button.
+    fn remove_marked(
+        &self,
+        walk: &CardWalk<Occurrence>,
+        listing: &QueueView,
+        sections: &Sections,
+        caret: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&Remove, &mut Window, &mut App) + 'static {
+        let (walk, listing, sections) = (walk.clone(), listing.clone(), sections.clone());
+        cx.listener(move |this, _: &Remove, _, cx| {
+            let Some(Slot::Track(position)) = caret.and_then(|index| sections.slot(index)) else {
+                return;
+            };
+            if position == QueuePosition::Current {
+                return;
+            }
+            if let Some(uid) = listing.uid(position, cx) {
+                walk.hand_on(cx);
+                this.playback
+                    .update(cx, |playback, cx| playback.remove_row(&uid, cx));
+            }
+        })
+    }
+
+    /// The queue's rows as the keyboard walks them, one song to a row: the headings between
+    /// the sections are passed over, a song counts as in view while any of it shows above the
+    /// player bar, and one the keys reach scrolls into view. The mark holds on to the occurrence
+    /// it reached as playback moves on or the queue is reordered, and is let go once that
+    /// occurrence leaves the queue, unless Delete removed it, when it goes on to the song in its
+    /// place.
+    fn lay(&self, listing: &QueueView, sections: &Sections, cx: &App) -> Lay<Occurrence> {
+        let rows = (0..sections.len())
+            .map(|index| match sections.slot(index) {
+                Some(Slot::Track(_)) => DeckRow::Cards(vec![(index, index)]),
+                _ => DeckRow::Heading(index + 1),
+            })
+            .collect();
+        let under = (self.panel.bottom(cx) / cx.theme().metrics.list_row).ceil() as usize;
+        let count = sections.len() + under + TAIL_ROWS;
+        let top = cx.theme().metrics.pad;
+        let bottom = self.panel.bottom(cx);
+        let (scroll, whole, paged, reveal) = (
+            self.scroll.clone(),
+            self.scroll.clone(),
+            self.scroll.clone(),
+            self.scroll.clone(),
+        );
+        Lay::new(
+            rows,
+            move |place, _, _| {
+                let state = scroll.0.borrow();
+                let Some(size) = state.last_item_size else {
+                    return false;
+                };
+                let height = (size.contents.height - top) / count.max(1) as f32;
+                let start = top + height * place as f32;
+                let scrolled = -state.base_handle.offset().y;
+                start + height > scrolled && start < scrolled + size.item.height - bottom
+            },
+            // The list's foot runs under the player bar, so a row further down is brought in
+            // as far as the row that many rows past it, which leaves it standing above the bar.
+            move |place, _, _| {
+                let below = {
+                    let state = reveal.0.borrow();
+                    state.last_item_size.is_none_or(|size| {
+                        let height = (size.contents.height - top) / count.max(1) as f32;
+                        top + height * place as f32 >= -state.base_handle.offset().y
+                    })
+                };
+                let target = match below {
+                    true => (place + under).min(count.saturating_sub(1)),
+                    false => place,
+                };
+                reveal.scroll_to_item(target, ScrollStrategy::Nearest)
+            },
+        )
+        // the keyboard comes in on the first song wholly above the player bar
+        .whole(move |place, _, _| {
+            let state = whole.0.borrow();
+            let Some(size) = state.last_item_size else {
+                return false;
+            };
+            let height = (size.contents.height - top) / count.max(1) as f32;
+            let start = top + height * place as f32;
+            let scrolled = -state.base_handle.offset().y;
+            start >= scrolled && start + height <= scrolled + size.item.height - bottom
+        })
+        // Page Down and Page Up walk as many songs as show above the player bar
+        .paging(move |_, _| {
+            let state = paged.0.borrow();
+            let Some(size) = state.last_item_size else {
+                return 1;
+            };
+            let height = (size.contents.height - top) / count.max(1) as f32;
+            ((size.item.height - bottom) / height).floor().max(1.) as usize
+        })
+        .keyed({
+            let (listing, sections) = (listing.clone(), sections.clone());
+            move |place, cx| match sections.slot(place)? {
+                Slot::Track(position) => Some(match listing.uid(position, cx) {
+                    Some(uid) => Occurrence::Uid(uid),
+                    None => Occurrence::At(position),
+                }),
+                Slot::Header(_) => None,
+            }
+        })
+        .off_page()
+    }
+
     fn rows(
         &self,
         listing: QueueView,
         sections: Sections,
+        caret: Option<usize>,
         cx: &mut Context<Self>,
     ) -> gpui::UniformList {
         let remote = !listing.editable();
@@ -993,6 +1115,7 @@ impl QueuePanel {
                             _ => None,
                         };
                         let look = RowLook {
+                            caret: caret == Some(index),
                             playing: audible && position == QueuePosition::Current,
                             drop_line,
                             queued: sections.kind(position) == Some(state::QueueKind::Queued),
@@ -1064,6 +1187,11 @@ impl Render for QueuePanel {
         }
 
         let controls = (!remote).then(|| self.controls(&sections, cx));
+        // the list is one stop for Tab, its songs walked with the arrows and Enter playing the
+        // one marked
+        let walk = CardWalk::open("queue-keys", window, cx);
+        let lay = self.lay(&listing, &sections, cx);
+        let caret = walk.caret(&lay, window, cx);
         div()
             .flex()
             .flex_col()
@@ -1172,19 +1300,28 @@ impl Render for QueuePanel {
                                         this.fade_edges(over, under)
                                     })
                                     .child(
-                                        // the headings between the sections are not songs, so
                                         // the songs carry their count themselves, see `row`
-                                        div()
-                                            .id("queue-list")
-                                            .list(t!("queue-title"), None)
-                                            .size_full()
-                                            .child(
-                                                self.rows(listing, sections.clone(), cx)
-                                                    .px_2()
-                                                    .pt(cx.theme().metrics.pad)
-                                                    .track_scroll(&self.scroll)
-                                                    .size_full(),
-                                            ),
+                                        walk.walked(
+                                            div()
+                                                .id("queue-list")
+                                                .list(t!("queue-title"), None)
+                                                .when(!remote, |list| {
+                                                    list.on_action(self.remove_marked(
+                                                        &walk, &listing, &sections, caret, cx,
+                                                    ))
+                                                }),
+                                            lay,
+                                            window,
+                                            cx,
+                                        )
+                                        .size_full()
+                                        .child(
+                                            self.rows(listing, sections.clone(), caret, cx)
+                                                .px_2()
+                                                .pt(cx.theme().metrics.pad)
+                                                .track_scroll(&self.scroll)
+                                                .size_full(),
+                                        ),
                                     ),
                             ),
                         )
@@ -1215,6 +1352,14 @@ fn adder(added: &Contributor, theme: &ui::Theme) -> Div {
             None => Initials::new(added.name.clone(), face).into_any_element(),
         })
         .child(t!("queue-added-by", name = added.name.as_str()))
+}
+
+/// Which song of the queue the keyboard marked: the occurrence's own id, or its place in play
+/// order for a queue shown without ids.
+#[derive(Clone, Debug, PartialEq)]
+enum Occurrence {
+    Uid(String),
+    At(QueuePosition),
 }
 
 /// Where the song at `position` stands among every song the queue lists, counted from 0 and

@@ -11,7 +11,7 @@ use gpui::{
 use i18n::t;
 use music::GenreItem;
 use state::{Home, Musicat, Network, Playback};
-use ui::{ActiveTheme as _, Lazy, Mode, Popup, Scrollbar, Steady};
+use ui::{ActiveTheme as _, Mode, Popup, Scrollbar, Steady};
 
 use crate::shared::page::{Page, Span};
 use crate::shared::picks::{Picks, Shape};
@@ -216,10 +216,13 @@ impl Render for HomeView {
             }))
         });
 
-        let view = cx.entity();
-        let picks = Lazy::new("home-quick-picks", move |_, cx| {
-            view.update(cx, |this, cx| this.quick_picks(available, cx))
-        });
+        // the deck is built off screen too, so Shift-Tab from the shelves under it finds its
+        // stops and brings it back into view
+        let picks = div()
+            .id("home-quick-picks")
+            .w_full()
+            .flex_none()
+            .child(self.quick_picks(available, cx));
         let sections = self.home.read(cx).sections();
         let feeding = self.home.read(cx).is_feeding();
         let width = span.held(self.width.get());

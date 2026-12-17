@@ -29,7 +29,6 @@ pub(crate) struct PlaylistReview {
     base: Div,
     playlist: ItemId,
     exit: Option<FocusHandle>,
-    end: Option<FocusHandle>,
     reveal: Option<Reveal>,
 }
 
@@ -40,20 +39,14 @@ impl PlaylistReview {
             base: div(),
             playlist,
             exit: None,
-            end: None,
             reveal: None,
         }
     }
 
-    /// Where Tab goes past the section's last control, such as the page's song list.
+    /// Where the focus goes once the section has no row left to hold it, such as the page's song
+    /// list.
     pub(crate) fn exit(mut self, exit: FocusHandle) -> Self {
         self.exit = Some(exit);
-        self
-    }
-
-    /// The empty stop after the section's last control, see [`ImportReview::end`].
-    pub(crate) fn end(mut self, end: FocusHandle) -> Self {
-        self.end = Some(end);
         self
     }
 
@@ -101,7 +94,6 @@ impl RenderOnce for PlaylistReview {
             mut base,
             playlist,
             exit,
-            end,
             reveal,
         } = self;
         let overrides = std::mem::take(base.style());
@@ -158,7 +150,6 @@ impl RenderOnce for PlaylistReview {
                         .retrying(retrying)
                         .choosing(choosing)
                         .when_some(exit, ImportReview::exit)
-                        .when_some(end, ImportReview::end)
                         .when_some(stopped, ImportReview::stopped)
                         .handlers(handlers),
                 )

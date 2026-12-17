@@ -25,6 +25,8 @@ actions!(
         DeleteToEnd,
         Left,
         Right,
+        Up,
+        Down,
         WordLeft,
         WordRight,
         SelectLeft,
@@ -422,7 +424,8 @@ pub struct Input {
 impl Input {
     pub fn new(hint: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            // a text field is a stop for Tab wherever it stands
+            focus_handle: cx.focus_handle().tab_stop(true),
             hint: hint.into(),
             name: None,
             icon: None,

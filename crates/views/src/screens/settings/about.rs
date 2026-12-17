@@ -95,6 +95,7 @@ impl SettingsView {
             spin.turn(window, cx)
         };
         let check = Button::new("check-updates-now")
+            .reachable()
             .outline()
             .small()
             .icon("icons/refresh-cw.svg")
@@ -168,6 +169,7 @@ impl SettingsView {
         let path = state::log_file();
 
         Button::new("open-log")
+            .reachable()
             .label(t!("settings-log-open"))
             .outward(cx)
             .disabled(path.is_none())
