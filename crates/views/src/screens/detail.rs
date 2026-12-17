@@ -17,8 +17,8 @@ use state::{
     Playback, Progress, Reorder, Shelf, Toasts,
 };
 use ui::{
-    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, NextField,
-    Picker, Popovers, Popup, PreviousField, SortAxis,
+    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, Picker,
+    Popovers, Popup, SortAxis,
 };
 use ui::{
     ColumnSpec, FilterChange, Listing as _, MIN_CONTENT, Pending, Pin, PinKind, Scrollbar,
@@ -26,7 +26,7 @@ use ui::{
 };
 
 use crate::shared::artist_links::ArtistLinks as _;
-use crate::shared::import::{ImportLine, ImportReview, PlaylistReview};
+use crate::shared::import::{ImportLine, PlaylistReview};
 use crate::shared::menus::Item;
 use crate::shared::trouble;
 
@@ -178,9 +178,6 @@ pub(crate) struct DetailView {
     /// Followed over the import review, so the focus returns to the song list when the review's
     /// last song is accepted or skipped and the section goes away.
     review_focus: FocusHandle,
-    /// The empty stop after the import review's last control, which Shift-Tab from the song
-    /// list steps back from into the review.
-    review_end: FocusHandle,
     /// Whether the review held the focus when the page last drew.
     review_held: bool,
     /// Whether the page drew the import review last, so the preview it started ends as the
@@ -446,7 +443,6 @@ impl DetailView {
             sliders: Sliders::default(),
             me: me.downgrade(),
             review_focus: cx.focus_handle(),
-            review_end: cx.focus_handle().tab_stop(true),
             review_held: false,
             review_open: false,
             review_top: Rc::default(),
@@ -1167,8 +1163,6 @@ impl Render for DetailView {
         }
         self.review_open = review.is_some();
         let exit = list.clone();
-        let end = self.review_end.clone();
-        let (back_list, back_end) = (list.clone(), end.clone());
         let bar = self.scrollbar.clone();
         let (held_bar, review_top) = (self.scrollbar.clone(), self.review_top.clone());
         let review_focus = self.review_focus.clone();
@@ -1179,14 +1173,10 @@ impl Render for DetailView {
         div()
             .relative()
             .size_full()
+            // the song list, then the review under it, are one stretch of the page's Tab order,
+            // walked as they are drawn and left at either end for the stops around them
             .when(review.is_some(), |this| {
                 this.key_context(input::REVIEW_PAGE_CONTEXT)
-                    .on_action(move |_: &NextField, window, cx| {
-                        ImportReview::step_around(false, &list, &end, window, cx)
-                    })
-                    .on_action(move |_: &PreviousField, window, cx| {
-                        ImportReview::step_around(true, &back_list, &back_end, window, cx)
-                    })
             })
             .child(
                 page
@@ -1213,7 +1203,6 @@ impl Render for DetailView {
                             .child(
                                 PlaylistReview::new("import-review", id)
                                     .exit(exit)
-                                    .end(self.review_end.clone())
                                     .on_reveal(move |area, window, cx| {
                                         keep_in_view(
                                             &bar,
