@@ -336,9 +336,15 @@ fn shared() -> Vec<KeyBinding> {
 /// the window lets them go on to seeking.
 fn regions() -> Vec<KeyBinding> {
     let region = Some(REGION_CONTEXT);
-    let slider = Some(SLIDER_CONTEXT);
-    let nav = Some(NAV_LIST_CONTEXT);
-    let strip = Some(TAB_STRIP_CONTEXT);
+    // a text field inside keeps its own arrows, Home and End
+    let slider = format!("{SLIDER_CONTEXT} && !{INPUT_CONTEXT}");
+    let nav = format!("{NAV_LIST_CONTEXT} && !{INPUT_CONTEXT}");
+    let strip = format!("{TAB_STRIP_CONTEXT} && !{INPUT_CONTEXT}");
+    let (slider, nav, strip) = (
+        Some(slider.as_str()),
+        Some(nav.as_str()),
+        Some(strip.as_str()),
+    );
 
     vec![
         KeyBinding::new("tab", NextField, region),
@@ -371,7 +377,9 @@ fn regions() -> Vec<KeyBinding> {
 /// every arrow moves between them, Home and End go to either end, and Tab inside settings and
 /// the mini player walks their own controls.
 fn choices() -> Vec<KeyBinding> {
-    let choices = Some(CHOICES_CONTEXT);
+    // a text field inside keeps its own arrows, Home and End
+    let choices = format!("{CHOICES_CONTEXT} && !{INPUT_CONTEXT}");
+    let choices = Some(choices.as_str());
 
     vec![
         KeyBinding::new("right", SelectNext, choices),
@@ -531,6 +539,47 @@ mod tests {
             true => runs("shift-tab", contexts),
             false => runs("tab", contexts),
         }
+    }
+
+    #[test]
+    fn a_text_field_inside_a_walked_group_keeps_its_own_arrows_home_and_end() {
+        let mut bindings = shared();
+        bindings.extend(regions());
+        bindings.extend(choices());
+        let keymap = gpui::Keymap::new(bindings);
+        let runs = |typed: &'static str, contexts: &[&str]| -> Option<&'static str> {
+            let (found, _) = keymap
+                .bindings_for_input(&[gpui::Keystroke::parse(typed).unwrap()], &stack(contexts));
+            found.first().map(|binding| binding.action().name())
+        };
+        for group in [
+            NAV_LIST_CONTEXT,
+            TAB_STRIP_CONTEXT,
+            CHOICES_CONTEXT,
+            SLIDER_CONTEXT,
+        ] {
+            let field = [WORKSPACE_CONTEXT, group, INPUT_CONTEXT];
+            for key in ["up", "down"] {
+                assert_eq!(runs(key, &field), None, "{key} in {group}");
+            }
+            for (key, action) in [
+                ("left", gpui::Action::name(&Left)),
+                ("right", gpui::Action::name(&Right)),
+                ("home", gpui::Action::name(&Home)),
+                ("end", gpui::Action::name(&End)),
+            ] {
+                assert_eq!(runs(key, &field), Some(action), "{key} in {group}");
+            }
+        }
+        // the group itself still walks
+        assert_eq!(
+            runs("down", &[WORKSPACE_CONTEXT, NAV_LIST_CONTEXT]),
+            Some(gpui::Action::name(&SelectNext))
+        );
+        assert_eq!(
+            runs("right", &[WORKSPACE_CONTEXT, CHOICES_CONTEXT]),
+            Some(gpui::Action::name(&SelectNext))
+        );
     }
 
     #[test]
