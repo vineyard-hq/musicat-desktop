@@ -141,10 +141,13 @@ pub fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyB
 }
 
 /// Where the keys walk the list a page shows: on the page itself, away from any text field,
-/// menu, form, table or search of its own, each of which answers them first.
+/// menu, form, table or search of its own, each of which answers them first, and away from the
+/// player bar and the toasts, whose controls never send the keyboard into the page.
 fn browsing() -> String {
+    let player_bar = ui::Region::PlayerBar.predicate();
+    let toasts = ui::Region::Toasts.predicate();
     format!(
-        "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT} && !{FORM_CONTEXT} && !{TABLE_CONTEXT} && !{SEARCH_CONTEXT}"
+        "{WORKSPACE_CONTEXT} && !{INPUT_CONTEXT} && !{MENU_CONTEXT} && !{FORM_CONTEXT} && !{TABLE_CONTEXT} && !{SEARCH_CONTEXT} && !({player_bar}) && !({toasts})"
     )
 }
 
@@ -539,6 +542,42 @@ mod tests {
             true => runs("shift-tab", contexts),
             false => runs("tab", contexts),
         }
+    }
+
+    #[test]
+    fn no_key_on_a_player_bar_control_walks_the_page() {
+        let bar = "Region region=player-bar";
+        for control in [PRESSABLE_CONTEXT, SLIDER_CONTEXT] {
+            let held = [WORKSPACE_CONTEXT, bar, control];
+            for key in [
+                "up", "down", "home", "end", "pageup", "pagedown", "enter", "escape",
+            ] {
+                let walked = runs(key, &held).is_some_and(|action| {
+                    [
+                        gpui::Action::name(&SelectNext),
+                        gpui::Action::name(&SelectPrevious),
+                        gpui::Action::name(&SelectFirst),
+                        gpui::Action::name(&SelectLast),
+                        gpui::Action::name(&PageUp),
+                        gpui::Action::name(&PageDown),
+                        gpui::Action::name(&Activate),
+                        gpui::Action::name(&Deselect),
+                    ]
+                    .contains(&action)
+                });
+                assert!(
+                    !walked,
+                    "{key} on a {control} in the player bar walks the page"
+                );
+            }
+        }
+        // the page itself still walks its list
+        let page = [WORKSPACE_CONTEXT, "Region region=page"];
+        assert_eq!(runs("down", &page), Some(gpui::Action::name(&SelectNext)));
+        assert_eq!(
+            runs("down", &[WORKSPACE_CONTEXT]),
+            Some(gpui::Action::name(&SelectNext))
+        );
     }
 
     #[test]

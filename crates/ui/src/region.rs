@@ -60,6 +60,12 @@ impl Region {
         }
     }
 
+    /// The key binding predicate that holds inside the region, for bindings that apply only
+    /// there or, behind a `!`, everywhere but there.
+    pub fn predicate(self) -> String {
+        format!("{REGION_KEY} == {}", self.id())
+    }
+
     /// The name a screen reader gives the region, resolved now, so call it while rendering.
     pub fn name(self) -> SharedString {
         i18n::lookup(self.key(), None)
