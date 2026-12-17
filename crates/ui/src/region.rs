@@ -934,7 +934,7 @@ mod tests {
             cx.simulate_keystrokes("tab");
         }
         let before = cx.update(|window, cx| window.focused(cx));
-        let spot = cx.update(|window, cx| KeyboardSpot::note(window, cx));
+        let spot = cx.update(KeyboardSpot::note);
         assert_eq!(cx.update(|window, cx| window.focused(cx)), before);
         let dialog = view.read_with(cx, |view, _| view.dialog.clone());
         view.update(cx, |view, cx| {
