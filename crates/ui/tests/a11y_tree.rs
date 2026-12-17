@@ -396,6 +396,39 @@ async fn input_names_itself_from_hint(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn an_empty_input_still_has_a_value(cx: &mut TestAppContext) {
+    // Windows raises a value change only between two nodes that both have a value, so a field
+    // that dropped its value when empty would stay silent on its first and last character.
+    let lines = open_probe(cx, |window, cx| {
+        let field = cx.new(|cx| Input::new("common-search", cx));
+        field.update(cx, |field, cx| {
+            let empty = snapshot("empty-input", &field.render(window, cx).into_element());
+            field.set_text("a", cx);
+            let typed = snapshot("typed-input", &field.render(window, cx).into_element());
+            format!("{empty}\n{typed}")
+        })
+    });
+    let lines = rendered(&lines, "input").join("\n");
+    let line = |what: &str| {
+        lines
+            .lines()
+            .find(|line| line.starts_with(what))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let empty = line("empty-input");
+    assert!(
+        empty.contains("text=Some(\"\")"),
+        "an empty input has no value, so typing its first character raises no change: {empty}"
+    );
+    let typed = line("typed-input");
+    assert!(
+        typed.contains("text=Some(\"a\")"),
+        "a typed input does not report what was typed: {typed}"
+    );
+}
+
+#[gpui::test]
 async fn compact_search_can_join_the_window_tab_order(cx: &mut TestAppContext) {
     use gpui::Focusable as _;
 
@@ -2389,4 +2422,81 @@ async fn a_walked_choice_keeps_its_radio_role_name_and_state(cx: &mut TestAppCon
             && line.contains("\"Corners\"")),
         "{lines:?}"
     );
+}
+
+/// A menu with a search field over two rows, as the Add to playlist submenu draws it.
+struct SearchedMenu {
+    search: ui::MenuSearch,
+}
+
+impl Render for SearchedMenu {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            ui::Menu::new("searched-menu")
+                .search(self.search.clone())
+                .item(ui::MenuItem::new("alpha", "Alpha").on_click(|_, _, _| {}))
+                .item(ui::MenuItem::new("beta", "Beta").on_click(|_, _, _| {})),
+        )
+    }
+}
+
+/// The name, role and place of the node the focused text field names as its active descendant,
+/// or `None` when it names none.
+fn named_by_field(cx: &mut gpui::VisualTestContext) -> Option<(String, String, Option<u64>)> {
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a frame drawn with a screen reader connected sends its tree");
+    let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+    let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+    let field = nodes
+        .values()
+        .find(|node| node["aria"]["role"] == "TextInput")
+        .unwrap_or_else(|| panic!("no search field: {json}"));
+    let named = field["aria"]["active_descendant"].as_str()?;
+    let row = &nodes[named]["aria"];
+    Some((
+        row["label"].as_str().unwrap_or_default().to_owned(),
+        row["role"].as_str().unwrap_or_default().to_owned(),
+        row["position_in_set"].as_u64(),
+    ))
+}
+
+#[gpui::test]
+async fn a_menus_search_field_names_the_row_the_arrows_lit(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(Theme::dark());
+        cx.bind_keys([gpui::KeyBinding::new(
+            "down",
+            ui::SelectNext,
+            Some(ui::MENU_CONTEXT),
+        )]);
+    });
+    let (_view, cx) = cx.add_window_view(|_, cx| SearchedMenu {
+        search: ui::MenuSearch::new("menu-search-playlists", cx),
+    });
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    // the field holds the keyboard, with nothing typed and so no row lit
+    assert_eq!(named_by_field(cx), None);
+
+    // typing lights the first match without naming it, so what is typed stays audible
+    cx.simulate_input("a");
+    cx.run_until_parked();
+    assert_eq!(named_by_field(cx), None);
+
+    // the arrows move to a row, which the field names while it keeps the keyboard
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        named_by_field(cx),
+        Some(("Beta".to_owned(), "MenuItem".to_owned(), Some(1)))
+    );
+
+    // typing again lets go of it
+    cx.simulate_input("b");
+    cx.run_until_parked();
+    assert_eq!(named_by_field(cx), None);
 }

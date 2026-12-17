@@ -482,12 +482,16 @@ impl Powerbar {
     ) -> Card {
         let chosen = self.cursor == Some(item_idx);
         let current = self.current(hit);
+        // The panel hangs beside the field rather than inside it, so the field names the row
+        // the arrows reached to a screen reader while it keeps the keyboard. Only the arrows
+        // set the cursor and typing clears it, so typing is never spoken over.
+        let field = self.input.read(cx).focus_handle(cx);
 
         hit.card(item_idx, true, current, cx)
             .chosen(chosen)
             .set_index(item_idx)
             .when(chosen, |card| {
-                card.aria_selected(true).aria_active_descendant()
+                card.aria_selected(true).aria_active_descendant_of(&field)
             })
             .press(on_open)
             .play(self.playing(hit, cx), on_play)
