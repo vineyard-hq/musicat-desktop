@@ -1375,17 +1375,21 @@ pub(super) fn lyrics_wrap_rows(
     let (widths, marks) = match has_right_to_left(&whole) {
         // right-to-left text sits left of what follows it, so positions along the shaped line no
         // longer measure a fragment: each is shaped on its own instead, and cut only at its ends
-        true => parts
-            .iter()
-            .map(|(text, _)| {
+        true => {
+            let mut measure = |text: &str| {
                 let run = style.to_run(text.len());
-                let width = window
+                window
                     .text_system()
-                    .shape_line(SharedString::from(text.clone()), font_size, &[run], None)
-                    .width;
-                (width, vec![px(0.)])
-            })
-            .unzip::<_, _, Vec<_>, Vec<_>>(),
+                    .shape_line(SharedString::from(text.to_owned()), font_size, &[run], None)
+                    .width
+            };
+            let mut widths = parts
+                .iter()
+                .map(|(text, _)| measure(text))
+                .collect::<Vec<_>>();
+            join_word_widths(parts, &mut widths, plan.rtl, &mut measure);
+            (widths, vec![vec![px(0.)]; parts.len()])
+        }
         false => {
             let run = style.to_run(whole.len());
             let shaped = window
@@ -1636,7 +1640,8 @@ fn wide(letter: char) -> bool {
 }
 
 fn parts(left: char, right: char) -> bool {
-    if !wide(left) || !wide(right) {
+    // a combining voiced sound mark belongs to the kana before it, so a decomposed `が` stays one
+    if !wide(left) || !wide(right) || matches!(right, '\u{3099}' | '\u{309A}') {
         return false;
     }
 
@@ -2069,20 +2074,62 @@ pub(super) fn has_right_to_left(text: &str) -> bool {
 /// Joins consecutive cells of any word marked `whole` into one shaped piece so right-to-left,
 /// cursive and top-bar scripts keep their letter joins intact across syllables and swell.
 fn word_pieces(marks: &[Mark], texts: &[SharedString]) -> Vec<(Mark, SharedString)> {
-    let mut pieces: Vec<(Mark, SharedString)> = Vec::with_capacity(marks.len());
+    // a piece holds its first cell's text until a second joins it, so a word drawn letter by
+    // letter allocates nothing and a joined one is built up once
+    let mut pieces: Vec<(Mark, SharedString, Option<String>)> = Vec::with_capacity(marks.len());
     for (mark, text) in marks.iter().zip(texts) {
         match pieces.last_mut() {
-            Some((last, joined)) if last.whole && last.word == mark.word => {
+            Some((last, first, joined)) if last.whole && last.word == mark.word => {
                 last.start = last.start.min(mark.start);
                 last.end = last.end.max(mark.end);
                 // a joined word swells only as far as all of its letters do
                 last.grown = last.grown.min(mark.grown);
-                *joined = SharedString::from(format!("{joined}{text}"));
+                joined
+                    .get_or_insert_with(|| first.to_string())
+                    .push_str(text);
             }
-            _ => pieces.push((*mark, text.clone())),
+            _ => pieces.push((*mark, text.clone(), None)),
         }
     }
     pieces
+        .into_iter()
+        .map(|(mark, first, joined)| (mark, joined.map_or(first, SharedString::from)))
+        .collect()
+}
+
+/// Fits the fragments of every word a line draws joined to the width of the joined word. The
+/// fragments of a line with right-to-left text are measured one by one, and a word whose letters
+/// join across them draws narrower or wider than their sum. Each fragment keeps its share of the
+/// word, so the fill still reaches a syllable about where it is drawn.
+fn join_word_widths(
+    parts: &[(String, usize)],
+    widths: &mut [Pixels],
+    rtl: bool,
+    measure: &mut dyn FnMut(&str) -> Pixels,
+) {
+    let mut first = 0;
+    while first < parts.len() {
+        let word = parts[first].1;
+        let end = first
+            + parts[first..]
+                .iter()
+                .take_while(|(_, spoken)| *spoken == word)
+                .count();
+        let text = parts[first..end]
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<String>();
+        let apart = widths[first..end]
+            .iter()
+            .fold(px(0.), |sum, width| sum + *width);
+        if end - first > 1 && apart > px(0.) && (rtl || joins_across_clusters(&text)) {
+            let scale = measure(&text) / apart;
+            for width in &mut widths[first..end] {
+                *width *= scale;
+            }
+        }
+        first = end;
+    }
 }
 
 /// Whether `text` has letters that join across grapheme clusters within a word. That covers
@@ -2119,8 +2166,8 @@ mod tests {
     use ui::{Motion, Springs};
 
     use super::{
-        Mark, Wrapped, group_graphemes, joins_across_clusters, lyrics_parts, risen_row,
-        spoken_units, word_pieces, wrap_rows,
+        Mark, Wrapped, group_graphemes, join_word_widths, joins_across_clusters, lyrics_parts,
+        risen_row, spoken_units, word_pieces, wrap_rows,
     };
     use super::{
         active_lyrics_row, anchored_lyrics_offset, background_line_singing, glyph_start,
@@ -2406,6 +2453,28 @@ mod tests {
             assert_eq!(full.cells[0], cells);
             assert_eq!(row_word_spans(&full, &|u| u), [(0, 0), (1, 1)]);
         }
+    }
+
+    #[test]
+    fn joined_words_take_the_width_they_are_drawn_at() {
+        // "Oh " stays Latin, "حبي" + "بي " join into one Arabic word, and "ya" is alone
+        let parts = [("Oh ", 0), ("حبي", 1), ("بي ", 1), ("ya", 2)]
+            .map(|(text, word)| (text.to_owned(), word));
+        let mut widths = [px(30.), px(40.), px(20.), px(20.)];
+        let mut measure = |text: &str| match text {
+            "حبيبي " => px(45.),
+            _ => panic!("only joined words are measured again, not {text:?}"),
+        };
+        join_word_widths(&parts, &mut widths, false, &mut measure);
+
+        assert_eq!(widths, [px(30.), px(30.), px(15.), px(20.)]);
+    }
+
+    #[test]
+    fn a_decomposed_voiced_mark_stays_with_its_kana() {
+        let fragments = plain_lyrics_fragments("あか\u{3099}な");
+
+        assert_eq!(fragments, ["あ", "か\u{3099}", "な"]);
     }
 
     #[test]
