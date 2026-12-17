@@ -147,6 +147,13 @@ impl<K: PartialEq> Keys<K> {
         self.parked = focused;
     }
 
+    /// Lets the marked tile go, as one scrolled out of view, so nothing is pressed or heard
+    /// until the next key, which starts from the first tile in view.
+    pub(crate) fn let_go(&mut self, focused: bool) {
+        self.mark = None;
+        self.parked = focused;
+    }
+
     /// Brings the mark up to date as the grid is drawn, answering the place of the tile a screen
     /// reader hears as focused: the marked one, while the grid holds the focus and the tile is in
     /// view. A grid the keyboard holds with no tile marked marks `entry`, the first tile in view,

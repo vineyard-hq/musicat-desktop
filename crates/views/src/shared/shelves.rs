@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Axis, ClickEvent, Context, Div, ElementId, Entity, Pixels, SharedString,
-    StyleRefinement, WeakEntity, Window, div, linear_color_stop, linear_gradient, px, svg,
+    StyleRefinement, WeakEntity, Window, div, linear_color_stop, linear_gradient, px, rems, svg,
 };
 use std::hash::{DefaultHasher, Hash, Hasher as _};
 use std::rc::Rc;
@@ -32,6 +32,8 @@ const RAIL_GAP: Pixels = px(16.);
 const STACK_GAP: Pixels = px(32.);
 const LANE_GAP: Pixels = px(8.);
 const HEADING_GAP: Pixels = px(12.);
+/// The room between a rail's heading and its cards, in rems.
+const RAIL_HEAD_GAP: f32 = 0.75;
 const LEADING: f32 = 1.4;
 const HEADING: Pixels = px(140.);
 const RAIL_STATE: SharedString = SharedString::new_static("rail-state");
@@ -723,7 +725,9 @@ impl RenderOnce for CardRail {
                 false => Pixels::ZERO,
             };
         let inset = cx.theme().metrics.inset;
-        let rail = div().flex().flex_col().gap_3();
+        let rail = div().flex().flex_col().gap(rems(RAIL_HEAD_GAP));
+        // the page brings the heading in with the cards
+        let lead = head(window, cx) + window.rem_size() * RAIL_HEAD_GAP;
         let head = PagedHead::new(tag, title.clone())
             .place(place)
             .more(more)
@@ -764,7 +768,7 @@ impl RenderOnce for CardRail {
         });
 
         let walk = CardWalk::open((key, "keys"), window, cx);
-        let lay = rail_lay(&scroll, count, card, gap, inset);
+        let lay = rail_lay(&scroll, count, card, gap, inset).leading(lead);
         let caret = walk.caret(&lay, window, cx);
         let surface = scroll
             .surface(div(), (tag, place), inset)

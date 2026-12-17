@@ -88,6 +88,15 @@ impl Page {
         keep_in_view(&bar, area, inset, window, cx);
     }
 
+    /// How far the page on show is scrolled down, so a part measured on an earlier frame can
+    /// tell where it stands now without being drawn again.
+    pub(crate) fn scrolled(cx: &App) -> Option<Pixels> {
+        let bar = cx
+            .try_global::<ShownPage>()
+            .and_then(|page| page.0.as_ref()?.upgrade())?;
+        Some(-bar.read(cx).scroll().offset().y)
+    }
+
     /// The room the page on show scrolls in, in window coordinates, up to the player bar, so a
     /// part on it can tell whether it is in view.
     pub(crate) fn view(cx: &App) -> Option<Bounds<Pixels>> {

@@ -34,6 +34,9 @@ pub(crate) struct CardKeys<K> {
     keys: Keys<K>,
     /// Where the set stood when it was last drawn, in window coordinates.
     bounds: Option<Bounds<Pixels>>,
+    /// How far the page was scrolled when the set was last drawn, so the set's place now is
+    /// known after the wheel moved the page without drawing the set again.
+    scrolled: Pixels,
     /// Whether the set held the focus when it was last drawn, to tell when the keyboard comes
     /// onto it.
     held: bool,
@@ -49,6 +52,8 @@ pub(crate) struct Lay<K = usize> {
     rows: Vec<DeckRow>,
     shown: Shown,
     reveal: Reveal,
+    /// How much above the set the page also brings into view with it, such as a rail's heading.
+    lead: Pixels,
     /// Whether the set stands on the page, which scrolls it into view as the keyboard comes
     /// onto it, see [`Lay::off_page`].
     paged: bool,
@@ -71,9 +76,17 @@ impl Lay {
             shown: Box::new(shown),
             reveal: Box::new(reveal),
             paged: true,
+            lead: Pixels::ZERO,
             item: Box::new(|place, _| Some(place)),
             follows: false,
         }
+    }
+
+    /// Brings `lead` of what stands above the set into view with it whenever the page scrolls
+    /// to it, such as the heading over a rail.
+    pub(crate) fn leading(mut self, lead: Pixels) -> Self {
+        self.lead = lead;
+        self
     }
 
     /// A set whose cards stand for `item` at each place, such as an occurrence in the queue or
@@ -85,6 +98,7 @@ impl Lay {
             shown: self.shown,
             reveal: self.reveal,
             paged: self.paged,
+            lead: self.lead,
             item: Box::new(item),
             follows: true,
         }
@@ -223,6 +237,7 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
             focus: cx.focus_handle().tab_stop(true),
             keys: Keys::default(),
             bounds: None,
+            scrolled: Pixels::ZERO,
             held: false,
             top: Top::default(),
         });
@@ -239,6 +254,8 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
     /// [`ui::Card::caret`]: none unless the set holds the focus and the card is in view.
     pub(crate) fn caret(&self, lay: &Lay<K>, window: &Window, cx: &mut App) -> Option<usize> {
         let focused = self.state.read(cx).focus.is_focused(window);
+        // a set the page scrolled away shows none of its cards, whatever its own scroll says
+        let on_page = !lay.paged || !off_page(&self.state, cx);
         let mut keys = self
             .state
             .update(cx, |state, _| std::mem::take(&mut state.keys));
@@ -255,7 +272,7 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
                 let place = lay.entry(window, cx)?;
                 Some(((lay.item)(place, cx)?, place))
             },
-            |place| (lay.shown)(place, window, cx),
+            |place| on_page && (lay.shown)(place, window, cx),
         );
         // a set that scrolls as it lays out brings the card in after this frame drew it out of
         // view, so the ring waits for the next
@@ -298,8 +315,19 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
             step(Walk::Last),
         );
         let (clicked, held) = (self.state.clone(), focus.clone());
+        let paged = lay.paged;
         let pressed = |state: Entity<CardKeys<K>>| {
             move |window: &mut Window, cx: &mut App| {
+                // a card the page scrolled away is neither pressed nor heard, and the next key
+                // starts from the first card in view
+                if paged
+                    && off_page(&state, cx)
+                    && matches!(state.read(cx).keys.press(), Press::Open(..))
+                {
+                    state.update(cx, |state, _| state.keys.let_go(true));
+                    cx.notify(view);
+                    return;
+                }
                 let open = match state.read(cx).keys.press() {
                     Press::Pass => false,
                     Press::Hold => true,
@@ -315,7 +343,7 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
         };
         let (enter, space) = (pressed(self.state.clone()), pressed(self.state.clone()));
         let measured = self.state.clone();
-        let paged = lay.paged;
+        let lead = lay.lead;
 
         set.key_context(input::GRID_CONTEXT)
             .track_focus(&focus)
@@ -338,16 +366,19 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
                 canvas(
                     move |bounds, window, cx| {
                         let focused = focus.is_focused(window);
+                        let scrolled = Page::scrolled(cx).unwrap_or_default();
                         let came = measured.update(cx, |state, _| {
                             let came = focused && !state.held;
                             state.held = focused;
                             state.bounds = Some(bounds);
+                            state.scrolled = scrolled;
                             came
                         });
-                        // the keyboard came onto the set, which scrolls into the page
+                        // the keyboard came onto the set, which scrolls into the page with
+                        // whatever leads it, either way Tab came
                         if came && paged && window.last_input_was_keyboard() {
-                            window
-                                .on_next_frame(move |window, cx| Page::reveal(bounds, window, cx));
+                            let area = led(bounds, lead);
+                            window.on_next_frame(move |window, cx| Page::reveal(area, window, cx));
                         }
                     },
                     |_, _, _, _| {},
@@ -367,6 +398,10 @@ fn step<K: Clone + PartialEq + 'static>(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    // a set the page scrolled away lets its mark go, and the key starts from the first card
+    if lay.paged && off_page(state, cx) {
+        state.update(cx, |state, _| state.keys.let_go(true));
+    }
     let entry = lay.entry(window, cx);
     let reach = state.update(cx, |state, _| state.keys.reach(&lay.rows, walk, entry));
     let place = match reach {
@@ -380,11 +415,37 @@ fn step<K: Clone + PartialEq + 'static>(
     state.update(cx, |state, _| state.keys.mark(item, place, 0));
     (lay.reveal)(place, window, cx);
     if lay.paged
-        && let Some(bounds) = state.read(cx).bounds
+        && let Some(bounds) = now(state, cx)
     {
-        Page::reveal(bounds, window, cx);
+        Page::reveal(led(bounds, lay.lead), window, cx);
     }
     true
+}
+
+/// Where the set stands now, in window coordinates: where it was drawn, moved by as far as the
+/// page scrolled since.
+fn now<K: 'static>(state: &Entity<CardKeys<K>>, cx: &App) -> Option<Bounds<Pixels>> {
+    let held = state.read(cx);
+    let mut bounds = held.bounds?;
+    if let Some(scrolled) = Page::scrolled(cx) {
+        bounds.origin.y -= scrolled - held.scrolled;
+    }
+    Some(bounds)
+}
+
+/// Whether the page has scrolled the whole set out of view.
+fn off_page<K: 'static>(state: &Entity<CardKeys<K>>, cx: &App) -> bool {
+    let (Some(bounds), Some(view)) = (now(state, cx), Page::view(cx)) else {
+        return false;
+    };
+    bounds.bottom() <= view.top() || bounds.top() >= view.bottom()
+}
+
+/// `bounds` grown upward by `lead`, to take in what stands above it.
+fn led(mut bounds: Bounds<Pixels>, lead: Pixels) -> Bounds<Pixels> {
+    bounds.origin.y -= lead;
+    bounds.size.height += lead;
+    bounds
 }
 
 #[cfg(test)]
