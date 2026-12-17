@@ -1,13 +1,18 @@
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ElementId, Entity, Global, Pixels, SharedString, StyleRefinement,
-    WeakEntity, Window, div, px,
+    AnyElement, App, Bounds, ContentMask, Element, ElementId, Entity, Global, GlobalElementId,
+    InspectorElementId, Interactivity, LayoutId, Pixels, SharedString, StyleRefinement, WeakEntity,
+    Window, div, px,
 };
 
 use ui::ActiveTheme as _;
-use ui::{Listing, Scrollbar, Scroller, Table, TableSource, TableState, Viewport, scrolled};
+use ui::{
+    Listing, Scrollbar, Scroller, Table, TableSource, TableState, Viewport, blurring, scrolled,
+};
 
 use crate::chrome::{Chrome, Pane, SheetTint};
+use crate::shared::hero::{FoldHeights, PageHero};
+use crate::shared::stage::{Fold, Stage, StickyHero};
 
 /// The width of the border around a framed table, which starts its rows this much lower than
 /// the box the page measures the scroll from.
@@ -24,7 +29,7 @@ pub(crate) struct Span {
 }
 
 /// Draws the page's table once the page knows whether it stands framed.
-type DrawTable = Box<dyn FnOnce(bool, &App) -> AnyElement>;
+type DrawTable = Box<dyn FnOnce(bool, bool, &App) -> AnyElement>;
 
 /// A screen's scrolling page. It stands centred in the page margin with `side` padding inside
 /// that, leaves room for the player bar under its last child and starts its scrollbar below the
@@ -36,6 +41,9 @@ type DrawTable = Box<dyn FnOnce(bool, &App) -> AnyElement>;
 /// shows. Once the page stands centred the table stands framed, inset with rounded corners and a
 /// border, and until then its head sticks to the top of the page, where the scrollbar starts
 /// below it.
+///
+/// A page given a `sticky_header` pins its hero over the top of the page, where it folds into a
+/// compact header as the page scrolls under it, and a table's head then sticks below that.
 #[derive(IntoElement)]
 pub(crate) struct Page {
     id: ElementId,
@@ -47,6 +55,9 @@ pub(crate) struct Page {
     parts: Vec<Part>,
     /// The table the page keeps in step, and its place among the page's children.
     table: Option<(usize, Box<dyn Listing>)>,
+    frame_table: bool,
+    /// The hero pinned over the top of the page.
+    sticky: Option<Sticky>,
 }
 
 /// The scrollbar of the page drawn last, which a part of it the keyboard comes onto scrolls
@@ -58,19 +69,18 @@ impl Global for ShownPage {}
 
 /// One child of a page, in order.
 enum Part {
+    /// The stage that keeps the pinned hero's room and lays its banner behind it.
+    Stage(AnyElement),
     Element(AnyElement),
     Table(DrawTable),
 }
 
-/// Where a table sits in a page's scroll, which tells it which of its rows are on screen.
-#[derive(Clone, Copy)]
-pub(crate) struct Seat {
-    /// The table's place among the scroller's direct children.
-    pub place: usize,
-    /// The padding above the scroller's first child.
-    pub lead: Pixels,
-    /// Whether the table stands framed, which starts its rows a border lower.
-    pub framed: bool,
+/// A hero the page pins over its top, and the heights it folds between.
+struct Sticky {
+    hero: PageHero,
+    /// How far below the page's top padding the hero's cover stands at rest.
+    rise: Pixels,
+    heights: FoldHeights,
 }
 
 impl Page {
@@ -86,13 +96,6 @@ impl Page {
         };
         let inset = cx.theme().metrics.inset;
         keep_in_view(&bar, area, inset, window, cx);
-    }
-
-    /// Makes `bar` the page on show, for a screen that draws its own scroller rather than a
-    /// [`Page`], so what [`Page::reveal`], [`Page::view`] and [`Page::scrolled`] answer is about
-    /// the page a reader sees.
-    pub(crate) fn show(bar: &Entity<Scrollbar>, cx: &mut App) {
-        cx.set_global(ShownPage(Some(bar.downgrade())));
     }
 
     /// How far the page on show is scrolled down, so a part measured on an earlier frame can
@@ -124,6 +127,8 @@ impl Page {
             snapped: false,
             parts: Vec::new(),
             table: None,
+            frame_table: false,
+            sticky: None,
         }
     }
 
@@ -147,6 +152,29 @@ impl Page {
         self
     }
 
+    /// Starts the page with `stage` and pins `hero` over it. The hero scrolls with the page until
+    /// it reaches the top, then folds into a compact header by as much as the page scrolls on,
+    /// and stays there with the content passing under it. The stage keeps the hero's room at
+    /// rest the whole time, so the content below moves with the scroll alone.
+    pub(crate) fn sticky_header(
+        mut self,
+        stage: Stage,
+        hero: PageHero,
+        window: &Window,
+        cx: &App,
+    ) -> Self {
+        let heights = hero.fold_heights(window, cx);
+        let rise = stage.rise(window, cx);
+        self.parts
+            .push(Part::Stage(stage.room(heights.rest).into_any_element()));
+        self.sticky = Some(Sticky {
+            hero,
+            rise,
+            heights,
+        });
+        self
+    }
+
     /// Places the table that fills the page here among its children and keeps it in step with
     /// the page, named `name` for screen readers. A page keeps one table, so a second call
     /// takes over from the first.
@@ -157,9 +185,16 @@ impl Page {
     ) -> Self {
         let table = ui::table(state).name(name);
         self.table = Some((self.parts.len(), state.boxed()));
-        self.parts.push(Part::Table(Box::new(move |framed, cx| {
-            bleed(table, framed, cx).into_any_element()
-        })));
+        self.parts
+            .push(Part::Table(Box::new(move |framed, under_hero, cx| {
+                bleed(table, framed, under_hero, cx).into_any_element()
+            })));
+        self
+    }
+
+    /// Keeps a table framed even when the page fills a narrow sheet.
+    pub(crate) fn framed_table(mut self) -> Self {
+        self.frame_table = true;
         self
     }
 
@@ -182,7 +217,12 @@ impl Page {
 
     /// The width of a table that fills the page of `pane`, framed or not.
     pub(crate) fn table_width_in(pane: Pane, cx: &App) -> Pixels {
-        match pane.margin() > Pixels::ZERO {
+        Self::width_in(pane, pane.margin() > Pixels::ZERO, cx)
+    }
+
+    /// The width of a table that fills the page of `pane`, framed when `framed` is true.
+    fn width_in(pane: Pane, framed: bool, cx: &App) -> Pixels {
+        match framed {
             true => room(pane, framing(cx)),
             false => room(pane, Pixels::ZERO),
         }
@@ -206,6 +246,58 @@ impl Page {
         Self::span(window, framing(cx), cx)
     }
 
+    /// Where the pinned hero stands at the scroll shown now, which a glide under way still
+    /// carries toward where the scroll has landed, and the room it keeps above its cover.
+    fn fold(&self, sticky: &Sticky, lead: Pixels, cx: &App) -> (Fold, Pixels) {
+        let bar = self.bar.read(cx);
+        let scroll = bar.offset() - bar.presentation().y;
+        let resting = sticky.heights.resting(lead + sticky.rise);
+        let fold = Fold::at(
+            scroll,
+            resting.start,
+            resting.height,
+            sticky.heights.compact,
+            cx.reduce_motion(),
+        );
+        (fold, resting.above)
+    }
+
+    /// Fits the table to the page and tells it which of its rows show below the `covered` top
+    /// of the viewport, which a pinned hero takes.
+    fn follow_table(
+        &self,
+        place: usize,
+        table: &dyn Listing,
+        lead: Pixels,
+        covered: Pixels,
+        window: &Window,
+        cx: &mut App,
+    ) {
+        let framed = self.frame_table || Self::framed(window, cx);
+        table.set_width(Self::width_in(Chrome::pane(window, cx), framed, cx), cx);
+        table.claim(cx);
+        let scroll = self.bar.read(cx).scroll();
+        let above = scroll
+            .bounds_for_item(0)
+            .zip(scroll.bounds_for_item(place))
+            .map_or(Pixels::ZERO, |(first, table)| table.top() - first.top());
+        let mut viewport = Viewport::measured(
+            scrolled(scroll) - lead - above + covered,
+            scroll.bounds().size.height,
+            window,
+        )
+        .covered(Chrome::bottom(cx));
+        // Measured whole first, since a hero taller than a short window leaves the rows less
+        // than nothing, which is no reason to take the window for not laid out yet. The height
+        // stays below zero then: the table finds the window's bottom edge from it.
+        viewport.height -= covered;
+        viewport.covered_top = covered;
+        if framed {
+            viewport.top = (viewport.top - TABLE_BORDER).max(Pixels::ZERO);
+        }
+        table.set_viewport(viewport, cx);
+    }
+
     /// The padding the caller gave the top of the page, which is where the first child starts.
     fn lead(&mut self, window: &Window) -> Pixels {
         self.scroller
@@ -214,42 +306,6 @@ impl Page {
             .top
             .unwrap_or_default()
             .to_pixels(Pixels::ZERO.into(), window.rem_size())
-    }
-}
-
-impl Seat {
-    /// Claims `table` as the listing on show and tells it which of its rows the scroll behind
-    /// `bar` shows now, with the band the player bar covers marked. The scroller's children are
-    /// measured as they were laid out last frame.
-    pub(crate) fn follow(
-        self,
-        table: &dyn Listing,
-        bar: &Entity<Scrollbar>,
-        window: &Window,
-        cx: &mut App,
-    ) {
-        table.claim(cx);
-        let viewport = {
-            let bar = bar.read(cx);
-            bar.quantize(window);
-            let scroll = bar.scroll();
-            let top = |place: usize| scroll.bounds_for_item(place).map(|bounds| bounds.origin.y);
-            let above = match (top(0), top(self.place)) {
-                (Some(first), Some(table)) => table - first,
-                _ => Pixels::ZERO,
-            };
-            let start = scrolled(scroll) - self.lead - above;
-            Viewport::measured(start, scroll.bounds().size.height, window)
-                .covered(Chrome::bottom(cx))
-        };
-        let viewport = match self.framed {
-            true => Viewport {
-                top: (viewport.top - TABLE_BORDER).max(Pixels::ZERO),
-                ..viewport
-            },
-            false => viewport,
-        };
-        table.set_viewport(viewport, cx);
     }
 }
 
@@ -304,6 +360,12 @@ impl Styled for Page {
     }
 }
 
+impl InteractiveElement for Page {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.scroller.interactivity()
+    }
+}
+
 impl ParentElement for Page {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
         self.parts.extend(elements.into_iter().map(Part::Element));
@@ -315,17 +377,23 @@ impl RenderOnce for Page {
         cx.set_global(ShownPage(Some(self.bar.downgrade())));
         // a page drawing anew lays its tint again from its stage, if it still has one
         SheetTint::clear(cx);
-        let framed = Self::framed(window, cx);
+        let framed = self.frame_table || Self::framed(window, cx);
         let lead = self.lead(window);
-        let top = match &self.table {
+        let sticky = self.sticky.take();
+        // The table's rows land on whole pixels, and the hero has to follow the scroll they
+        // land at.
+        if self.table.is_some() {
+            self.bar.read(cx).quantize(window);
+        }
+        let fold = sticky.as_ref().map(|sticky| self.fold(sticky, lead, cx));
+        // A glide springs the page between frames of its own, and the hero follows each.
+        if fold.is_some() && self.bar.read(cx).presentation().y != Pixels::ZERO {
+            window.request_animation_frame();
+        }
+        let covered = fold.map_or(Pixels::ZERO, |(fold, _)| fold.covered);
+        let head = match &self.table {
             Some((place, table)) => {
-                table.set_width(Self::table_width(window, cx), cx);
-                let seat = Seat {
-                    place: *place,
-                    lead,
-                    framed,
-                };
-                seat.follow(table.as_ref(), &self.bar, window, cx);
+                self.follow_table(*place, table.as_ref(), lead, covered, window, cx);
                 // The table is measured where last frame laid it out, so when a child that comes
                 // or goes above it moves it to another place, the next frame measures it again.
                 let laid = window.use_keyed_state((self.id.clone(), "table"), cx, |_, _| *place);
@@ -333,30 +401,71 @@ impl RenderOnce for Page {
                     laid.update(cx, |laid, _| *laid = *place);
                     window.request_animation_frame();
                 }
-                below_head(window, cx)
+                Some(below_head(window, cx))
             }
-            None => Chrome::sheet_corners(cx).top_right,
+            None => None,
         };
-        let parts = self.parts.into_iter().map(|part| match part {
-            Part::Element(element) => element,
-            Part::Table(draw) => draw(framed, cx),
+        // Under a pinned hero the scrollbar starts below the compact header, and below the
+        // table's head that sticks under it, the same at every step of the fold.
+        let top = match (&sticky, head) {
+            (Some(sticky), head) => sticky.heights.compact + head.unwrap_or_default(),
+            (None, Some(head)) => head,
+            (None, None) => Chrome::sheet_corners(cx).top_right,
+        };
+        // Frosted or opaque, the header hides what passes under it. A see-through window
+        // without blurs would let it show, so the content is cut off below the header there.
+        // A see-through window also shows it past the curve of the sheet's top corners, whose
+        // cut paints the chrome's see-through colour over it, so with blurs the content still
+        // stops short of the band the corners round across, which the header covers anyway.
+        let cut = fold.filter(|_| cx.theme().transparent).map(|(fold, _)| {
+            let corners = Chrome::sheet_corners(cx);
+            let band = corners.top_left.max(corners.top_right);
+            let edge = match blurring(cx) {
+                true => band,
+                false => fold.covered.max(band),
+            };
+            // The glide moves the content's drawing, its mask included, by its presentation,
+            // so the cut is set that much the other way to stand at `edge` on screen.
+            edge - self.bar.read(cx).presentation().y
+        });
+        let pinned = sticky.is_some();
+        let parts = self.parts.into_iter().map(|part| {
+            let child = match part {
+                Part::Stage(stage) => return stage,
+                Part::Element(element) => element,
+                Part::Table(draw) => draw(framed, pinned, cx),
+            };
+            match cut {
+                Some(cut) => BelowHeader { child, cut }.into_any_element(),
+                None => child,
+            }
+        });
+        let sides = match self.snapped {
+            true => Chrome::snapped_sides(self.side, window, cx),
+            false => Chrome::sides(self.side, window, cx),
+        };
+        let hero = sticky.zip(fold).map(|(sticky, (fold, above))| {
+            StickyHero::new(sticky.hero, fold, above, &self.bar, sides)
         });
         let scroller = self
             .scroller
             .bottom_inset(Chrome::track_bottom(cx))
             .top_inset(top)
-            .children(parts);
+            .children(parts)
+            .when_some(hero, Scroller::overlay);
 
-        let sides = match self.snapped {
-            true => Chrome::snapped_sides(self.side, window, cx),
-            false => Chrome::sides(self.side, window, cx),
-        };
         sides.pad(scroller)
     }
 }
 
-/// Wraps a table that fills the page, framed when `framed` is true.
-fn bleed<S: TableSource>(table: Table<S>, framed: bool, cx: &App) -> impl IntoElement {
+/// Wraps a table that fills the page, framed when `framed` is true. Under a pinned hero an
+/// unframed head sticks below the hero rather than to the page's rounded top.
+fn bleed<S: TableSource>(
+    table: Table<S>,
+    framed: bool,
+    pinned: bool,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     div()
         .when(framed, |this| this.px(theme.metrics.inset))
@@ -366,7 +475,9 @@ fn bleed<S: TableSource>(table: Table<S>, framed: bool, cx: &App) -> impl IntoEl
                 .border_1()
                 .border_color(theme.border),
             // Unframed, the head sticks to the top of the page, so it rounds with the page.
-            false => table.stuck_corners(crate::chrome::inner_corners(cx)),
+            false => table.when(!pinned, |table| {
+                table.stuck_corners(crate::chrome::inner_corners(cx))
+            }),
         })
 }
 
@@ -378,6 +489,77 @@ fn room(pane: Pane, inset: Pixels) -> Pixels {
 /// What a framed table takes off the page: the frame's inset and border on either side.
 fn framing(cx: &App) -> Pixels {
     (cx.theme().metrics.inset + TABLE_BORDER) * 2.
+}
+
+/// Keeps scrolling content and its hitboxes below a pinned hero without changing layout, for a
+/// see-through window, whose header without blurs or whose rounded top corners would otherwise
+/// let it show through.
+struct BelowHeader {
+    child: AnyElement,
+    /// How far below the top of the scroller's own clip the content starts to show.
+    cut: Pixels,
+}
+
+impl BelowHeader {
+    /// The scroller's clip with `cut` taken off its top. It is read from the frame being drawn,
+    /// since the scroll handle only learns the scroller's bounds as it is laid out.
+    fn mask(&self, window: &Window) -> ContentMask<Pixels> {
+        let mut bounds = window.content_mask().bounds;
+        let cut = self.cut.clamp(Pixels::ZERO, bounds.size.height);
+        bounds.origin.y += cut;
+        bounds.size.height -= cut;
+        ContentMask { bounds }
+    }
+}
+
+impl Element for BelowHeader {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mask = self.mask(window);
+        window.with_content_mask(Some(mask), |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mask = self.mask(window);
+        window.with_content_mask(Some(mask), |window| self.child.paint(window, cx));
+    }
 }
 
 /// How far below the top of the page its scrollbar starts when a table fills it, which is under
@@ -395,8 +577,8 @@ pub(crate) fn view_of(bar: &Entity<Scrollbar>, cx: &App) -> Bounds<Pixels> {
 
 /// Scrolls the page `bar` scrolls so `area`, in window coordinates, stands `head` below the
 /// page's top and clear of the player bar by the page's inset, its top first when it is taller
-/// than the room. A glide an earlier key set off stops when the part needs no scroll, so it
-/// cannot carry the part away.
+/// than the room, and never under a hero or table head the page pins over its top. A glide an
+/// earlier key set off stops when the part needs no scroll, so it cannot carry the part away.
 pub(crate) fn keep_in_view(
     bar: &Entity<Scrollbar>,
     area: Bounds<Pixels>,
@@ -404,6 +586,7 @@ pub(crate) fn keep_in_view(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let head = head.max(bar.read(cx).covered_top());
     let foot = Chrome::bottom(cx) + cx.theme().metrics.inset;
     ui::bring_into_view(bar, area, head, foot, window, cx);
 }

@@ -23,7 +23,6 @@ menu-downloading = Downloading. Click to stop
 menu-start-radio = Start radio
 menu-go-to-album = Go to album
 menu-go-to-artist = Go to artist
-menu-go-to-playlist = Go to playlist
 menu-go-to-folder = Go to folder
 menu-move-to-folder = Move to folder
 menu-folder-top = No folder

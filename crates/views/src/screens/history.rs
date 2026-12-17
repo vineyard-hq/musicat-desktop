@@ -159,7 +159,7 @@ impl HistoryView {
         )
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn header(&self, cx: &mut Context<Self>) -> PageHero {
         let (count, duration) = {
             let history = self.history.read(cx);
             let tracks = history.tracks();
@@ -177,21 +177,18 @@ impl HistoryView {
             .when(Stage::shown(cx), PageHero::shadowed)
             .eyebrow(t!("kind-playlist"))
             .meta(strip)
-            .actions(
-                div().flex().items_center().child(
-                    Button::new("clear-history")
-                        .reachable()
-                        .outline()
-                        .icon("icons/trash-2.svg")
-                        .label(t!("history-clear"))
-                        .disabled(count == 0)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.clearing = true;
-                            cx.notify();
-                        })),
-                ),
+            .action(
+                Button::new("clear-history")
+                    .reachable()
+                    .outline()
+                    .icon("icons/trash-2.svg")
+                    .label(t!("history-clear"))
+                    .disabled(count == 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clearing = true;
+                        cx.notify();
+                    })),
             )
-            .into_any_element()
     }
 
     fn confirmation(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -224,13 +221,18 @@ impl HistoryView {
 }
 
 impl Render for HistoryView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let inset = cx.theme().metrics.inset;
         let note = self.note(cx);
         let page = Page::new("history-page", &self.scrollbar)
             .pt(inset)
             .pb(inset)
-            .child(Stage::new(self.header(cx), &self.scrollbar).accent())
+            .sticky_header(
+                Stage::backdrop(&self.scrollbar).accent(),
+                self.header(cx),
+                window,
+                cx,
+            )
             .table(&self.table, t!("nav-history"))
             .when_some(note, |this, note| this.child(note));
 

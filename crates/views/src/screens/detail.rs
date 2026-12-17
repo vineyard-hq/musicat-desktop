@@ -580,7 +580,7 @@ impl DetailView {
         TableMemory::of(&key).restore(&self.settings, &self.table, cx);
     }
 
-    fn header(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn header(&self, window: &Window, cx: &Context<Self>) -> PageHero {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let header = self.detail.read(cx).header();
@@ -699,25 +699,14 @@ impl DetailView {
                 .left()
                 .menu(menu.lead(folded.into_iter().chain(import)))
         });
-        // the row wraps, so an import's progress line and Stop import go under the buttons
-        // rather than past the edge of a narrow page
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(ACTION_GAP)
-            .child(play)
-            .children(shuffle)
-            .children(library)
-            .children(download)
-            .children(overflow)
-            .when_some(
-                self.detail
-                    .read(cx)
-                    .id()
-                    .filter(|_| kind == Collection::Playlist),
-                |row, id| row.child(ImportLine::new(id.clone()).stoppable()),
-            );
+        // While an import fills the playlist, its progress and Stop import stand with the
+        // buttons, in their shortest words so the row keeps to one line.
+        let importing = self
+            .detail
+            .read(cx)
+            .id()
+            .filter(|id| kind == Collection::Playlist && ImportLine::spoken(id, None, cx).is_some())
+            .map(|id| ImportLine::new(id.clone()).stoppable().compact());
 
         let cover = header.and_then(|header| header.cover.clone());
         let detail = self.detail.read(cx);
@@ -755,7 +744,12 @@ impl DetailView {
             .eyebrow(eyebrow)
             .when_some(description, PageHero::description)
             .meta(strip)
-            .actions(actions)
+            .action(play)
+            .actions(shuffle)
+            .actions(library)
+            .actions(download)
+            .actions(overflow)
+            .actions(importing)
             .drag_start(move |event, window, cx| {
                 window.prevent_default();
                 view.update(cx, |this, cx| {
@@ -764,7 +758,6 @@ impl DetailView {
                 })
                 .ok();
             })
-            .into_any_element()
     }
 
     /// Opens the album's or the playlist's `large` cover in the viewer.
@@ -1096,7 +1089,7 @@ impl Render for DetailView {
         });
 
         let rails = self.recommended(window, cx);
-        let stage = self.stage(window, cx);
+        let stage = self.stage(cx);
         let release_at = self
             .detail
             .read(cx)
@@ -1123,7 +1116,7 @@ impl Render for DetailView {
             .hold()
             .pt(inset)
             .pb(inset)
-            .child(stage)
+            .sticky_header(stage, self.header(window, cx), window, cx)
             // The countdown keeps its place while it is away, so the table stays the page's
             // third child and its rows are measured from the same child each frame.
             .child(div().when_some(countdown, |this, pill| {
@@ -1276,7 +1269,8 @@ impl DetailView {
                     return;
                 };
                 let reach = scroll.max_offset().y;
-                let goal = (section.origin.y - first.origin.y)
+                // the section stands below what a pinned page hero covers of the top
+                let goal = (section.origin.y - first.origin.y - bar.covered_top())
                     .min(reach)
                     .max(Pixels::ZERO);
                 bar.aim(-goal, window);
@@ -1287,11 +1281,11 @@ impl DetailView {
     /// The hero with its cover washed down to its colours behind it. The banner's room is kept
     /// while the header loads, so the skeleton stands where the hero will, and a header with no
     /// cover goes without.
-    fn stage(&self, window: &Window, cx: &Context<Self>) -> Stage {
+    fn stage(&self, cx: &Context<Self>) -> Stage {
         let header = self.detail.read(cx).header();
         let cover = header.map(|header| header.cover.clone());
         let preview = header.and_then(|header| header.cover_preview.clone());
-        Stage::new(self.header(window, cx), &self.scrollbar).map(|stage| match cover {
+        Stage::backdrop(&self.scrollbar).map(|stage| match cover {
             Some(None) => stage,
             cover => stage.cover(cover.flatten(), preview),
         })

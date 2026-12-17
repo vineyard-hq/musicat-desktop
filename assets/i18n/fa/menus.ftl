@@ -23,7 +23,6 @@ menu-downloading = در حال دانلود. برای توقف کلیک کنید
 menu-start-radio = شروع رادیو
 menu-go-to-album = رفتن به آلبوم
 menu-go-to-artist = رفتن به هنرمند
-menu-go-to-playlist = رفتن به لیست پخش
 menu-go-to-folder = رفتن به پوشه
 menu-move-to-folder = انتقال به پوشه
 menu-folder-top = بدون پوشه
