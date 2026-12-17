@@ -1772,6 +1772,18 @@ impl Listening {
             self.unplayable.insert(id.clone());
             return self.stay_on(id, cx);
         }
+        // a copy that already ended early here stays held through a queue edit or a read of the
+        // room, rather than be loaded again only to end at once; a seek back into it lets go
+        let held = self.held.as_ref().map(|held| &held.song);
+        if still_over(
+            held,
+            &id,
+            state.playing,
+            self.unclamped(&state),
+            track.duration,
+        ) {
+            return self.stay_on(id, cx);
+        }
         self.release(cx);
         if state.playing && self.finishing(&id, cx) {
             self.waiting = Some(state);
@@ -1937,6 +1949,17 @@ impl Listening {
             )
         };
         let announces = self.room.as_ref().is_some_and(Room::announces);
+        // a copy here shorter than the session's played out while the session's song still runs:
+        // said, the end would move everyone else on early. It is taken as heard and playback
+        // held, and `carry_on` moves the session on once its own song would have played out.
+        if taking_over.is_none()
+            && announces
+            && let Some(song) = self.ended_early(ends, &mark)
+        {
+            log::info!("listening: the copy here ended before the session's song, holding");
+            self.baseline.ends = ends;
+            return self.stay_on(song, cx);
+        }
         // the host taking over is told apart from the held song, so whatever plays here goes out
         // as a move off it. That is made on a copy, kept only once the room is moved off.
         let look = self.baseline.look(
@@ -2084,21 +2107,46 @@ impl Listening {
             false => None,
         };
         let shared = self.mirror.shared();
+        let failed = playback.given_up().cloned();
         let Some(song) = held_for(
-            playback.given_up(),
+            failed.as_ref(),
             shared.track_id(),
             self.held.as_ref().map(|held| &held.song),
             moved_to,
         ) else {
             return false;
         };
-        self.unplayable.insert(song.clone());
+        // only the song that failed is one that cannot play here: another failing while a song
+        // that ended early is held keeps the hold, and never silences that song
+        if cannot_play(failed.as_ref(), &song) {
+            self.unplayable.insert(song.clone());
+        }
         // only a start of this very song stays meant to play
         if self.baseline.launch.song() != Some(&song) {
             self.baseline.launch = Launch::No;
         }
         self.stay_on(song, cx);
         true
+    }
+
+    /// The session's song, when the copy of it that played here last ended with the `ends`
+    /// count while the session still has more than `LATE` of it to come, and playback here has
+    /// only moved on by itself since, to `now`. Anything the listener changed meanwhile, a song
+    /// picked or queued while a command waited for its answer, goes out as usual instead, so it
+    /// is never held back or lost.
+    fn ended_early(&self, ends: u64, now: &Mark) -> Option<TrackId> {
+        if ends == self.baseline.ends {
+            return None;
+        }
+        let shared = self.mirror.shared();
+        let song = shared.track_id()?;
+        let before = self.baseline.mark.as_ref()?;
+        let total = shared.track()?.duration;
+        (shared.playing
+            && before.track.as_ref() == Some(song)
+            && moved_on_by_itself(before, now)
+            && ends_early(self.unclamped(&shared), total))
+        .then(|| song.clone())
     }
 
     /// Holds playback here while the session plays `song`, which cannot play here. Playback is
@@ -2926,8 +2974,8 @@ fn moves_on(held: &TrackId, playing: Option<&TrackId>, running: bool, over: bool
 /// Whether playback here waits paused at the end of its copy of the session's song, `total`
 /// long, rather than play or seek it, while the session, `playing`, stands `at` in the song: the
 /// copy here is shorter than the session's and over already. The member that `announces` ends
-/// plays its copy out instead, since its end is what moves the session on, and holding it would
-/// keep everyone on the song.
+/// plays its copy out instead; an end that comes early is then held rather than said, and the
+/// session moved on once its own song would have played out.
 fn waits_at_end(playing: bool, announces: bool, at: Duration, total: Duration) -> bool {
     playing && !announces && !total.is_zero() && at >= total
 }
@@ -2946,6 +2994,48 @@ fn plays_out(
     playing && !here && parked && announces && !total.is_zero() && at >= total
 }
 
+/// Whether a copy that played out here ended early for the session, whose song is `total` long
+/// and stands `at`: more than `LATE` of it is still to come, as when the copy here is shorter. A
+/// song of no known length never ends early, and copies a few seconds apart, as services round
+/// them, end as usual.
+fn ends_early(at: Duration, total: Duration) -> bool {
+    !total.is_zero() && at + LATE < total
+}
+
+/// Whether the song playback here is held for, `song`, is one that cannot play here, after the
+/// track that `failed`: only when that is the song itself. Another song failing while a song
+/// that ended early is held keeps the hold but never takes that song from later plays.
+fn cannot_play(failed: Option<&TrackId>, song: &TrackId) -> bool {
+    failed == Some(song)
+}
+
+/// Whether playback here went from `before` to `now` only by moving on to the next song by
+/// itself: the first song that followed is playing as the one before did, and what follows it
+/// is what followed then,
+/// though the collection's window may have taken in more at its end. A song queued by hand at
+/// the end is the listener's edit, never the window's.
+fn moved_on_by_itself(before: &Mark, now: &Mark) -> bool {
+    let Some(((next, _), rest)) = before.upcoming.split_first() else {
+        return false;
+    };
+    now.track.as_ref() == Some(next)
+        && now.playing == before.playing
+        && now.upcoming.starts_with(rest)
+        && now.upcoming[rest.len()..].iter().all(|(_, queued)| !queued)
+}
+
+/// Whether playback held for `held` stays held as the room plays `song` from `at`: it is the
+/// same song, the session still plays it, and the copy here, `total` long, would be over.
+fn still_over(
+    held: Option<&TrackId>,
+    song: &TrackId,
+    playing: bool,
+    at: Duration,
+    total: Duration,
+) -> bool {
+    held == Some(song) && playing && !total.is_zero() && at >= total
+}
+
 fn apart(a: Duration, b: Duration) -> Duration {
     a.abs_diff(b)
 }
@@ -2961,9 +3051,9 @@ mod tests {
     use super::{
         ANSWER, Applied, Changed, END_TRIES, GiveUp, HEARD, Intent, Launch, Look, Mark, OnHold,
         Overdue, PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING,
-        Waits, apply_track_switch, capped, end_due, end_spent, give_up, held_for, moves_on,
-        on_hold, overdue, overflow, own_echo, passed, plays_out, resumed, seat_request, signed,
-        switches, taken_over, waits_at_end,
+        Waits, apply_track_switch, cannot_play, capped, end_due, end_spent, ends_early, give_up,
+        held_for, moved_on_by_itself, moves_on, on_hold, overdue, overflow, own_echo, passed,
+        plays_out, resumed, seat_request, signed, still_over, switches, taken_over, waits_at_end,
     };
     use crate::listening::mirror::{Local, Mirror, Now};
     use crate::listening::wire::{Op, State, WireEntry, WireTrack};
@@ -3936,5 +4026,96 @@ mod tests {
         let (queued, capped) = taken_over(&[], &[song("y")], false, &room);
         assert_eq!(queued.len(), UPCOMING);
         assert!(capped);
+    }
+
+    /// A copy that played out here with more than `LATE` of the session's song to come ended
+    /// early; one a little shorter, or a song of no known length, ended as usual.
+    #[test]
+    fn only_a_copy_well_short_of_the_session_ends_early() {
+        let total = Duration::from_secs(240);
+        assert!(ends_early(Duration::from_secs(220), total));
+        assert!(!ends_early(Duration::from_secs(238), total));
+        assert!(!ends_early(total, total));
+        assert!(!ends_early(Duration::from_secs(10), Duration::ZERO));
+    }
+
+    /// A copy held after it ended early stays held while the room still plays the song past
+    /// its end here, and lets go for another song, a pause or a seek back into the copy.
+    #[test]
+    fn a_copy_that_ended_early_stays_held_until_the_room_moves() {
+        let (a, b) = (song("a"), song("b"));
+        let (at, total) = (Duration::from_secs(225), Duration::from_secs(220));
+        assert!(still_over(Some(&a), &a, true, at, total));
+        assert!(!still_over(Some(&a), &b, true, at, total));
+        assert!(!still_over(None, &a, true, at, total));
+        assert!(!still_over(Some(&a), &a, false, at, total));
+        assert!(!still_over(
+            Some(&a),
+            &a,
+            true,
+            Duration::from_secs(100),
+            total
+        ));
+    }
+
+    /// Only the queue moving on to the next song by itself counts: a song picked, or one queued
+    /// while a command waited for its answer, is the listener's own change.
+    #[test]
+    fn only_moving_on_by_itself_counts_as_the_early_end() {
+        let before = mark("a", true, &[("y", true), ("c", false)]);
+        assert!(moved_on_by_itself(
+            &before,
+            &mark("y", true, &[("c", false)])
+        ));
+        // the collection's window took in one more song at its end
+        assert!(moved_on_by_itself(
+            &before,
+            &mark("y", true, &[("c", false), ("d", false)])
+        ));
+        // a song queued while the end waited
+        assert!(!moved_on_by_itself(
+            &before,
+            &mark("y", true, &[("x", true), ("c", false)])
+        ));
+        // another song picked
+        assert!(!moved_on_by_itself(
+            &before,
+            &mark("z", true, &[("c", false)])
+        ));
+        // the next song paused while the end waited
+        assert!(!moved_on_by_itself(
+            &before,
+            &mark("y", false, &[("c", false)])
+        ));
+        // a song queued behind the only song that followed, while the end waited
+        assert!(!moved_on_by_itself(
+            &mark("a", true, &[("y", true)]),
+            &mark("y", true, &[("x", true)])
+        ));
+        assert!(moved_on_by_itself(
+            &mark("a", true, &[("y", true)]),
+            &mark("y", true, &[("c", false)])
+        ));
+        // nothing followed the song that ended
+        assert!(!moved_on_by_itself(
+            &mark("a", true, &[]),
+            &mark("a", false, &[])
+        ));
+    }
+
+    /// The next song failing while a song that ended early is held keeps the hold on that song
+    /// but never counts it as one that cannot play here; the song that failed itself does.
+    #[test]
+    fn a_next_song_failing_while_held_never_silences_the_held_song() {
+        let (a, b) = (song("a"), song("b"));
+        // b, which the queue here moved on to, failed while a is held after it ended early
+        assert_eq!(
+            held_for(Some(&b), Some(&a), Some(&a), None),
+            Some(a.clone())
+        );
+        assert!(!cannot_play(Some(&b), &a));
+        // a failing itself is one that cannot play here
+        assert!(cannot_play(Some(&a), &a));
+        assert!(!cannot_play(None, &a));
     }
 }
