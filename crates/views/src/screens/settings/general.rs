@@ -149,8 +149,11 @@ impl SettingsView {
     }
 
     pub(super) fn tray_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let on = self.settings.read(cx).close_to_tray();
+        let settings = self.settings.read(cx);
+        let (on, icon) = (settings.close_to_tray(), settings.tray_icon());
 
+        // Musicat stays in the background only where its tray icon brings it back, so with the
+        // icon off the row says the option does nothing, though it can still be set for later
         Row::switch(
             t!("settings-close-to-tray"),
             Switch::new("close-to-tray", on).on_click(cx.listener(move |this, _, _, cx| {
@@ -158,6 +161,9 @@ impl SettingsView {
                     .update(cx, |settings, cx| settings.set_close_to_tray(!on, cx));
             })),
         )
+        .when(on && !icon, |row| {
+            row.status(t!("settings-close-to-tray-needs-icon"))
+        })
         .into_any_element()
     }
 

@@ -139,6 +139,7 @@ impl RenderOnce for Credits {
         let pad = theme.metrics.pad;
         let unfolded = window.use_keyed_state(self.key, cx, |_, _| false);
         let expanded = *unfolded.read(cx);
+        // the whole credit list, also while Show all holds the rest back
         let total: usize = self.groups.iter().map(|group| group.people.len()).sum();
         let long = total > ROWS + SPARE;
         let mut left = match long && !expanded {
@@ -170,21 +171,24 @@ impl RenderOnce for Credits {
                 index += 1;
                 row
             });
+            // The roles head their people from outside the run that carries the count, so
+            // only the people read it.
             groups.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(heading)
-                    .children(rows.collect::<Vec<_>>()),
+                div().flex().flex_col().min_w_0().child(heading).child(
+                    div()
+                        .id(("song-credit-people", at))
+                        .items_of(total)
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .children(rows.collect::<Vec<_>>()),
+                ),
             );
         }
         div()
             .id("song-credits")
             .role(Role::Group)
             .aria_label(t!("song-credits"))
-            // the whole credit list, also while Show all holds the rest back
-            .set_size(total)
             .flex()
             .flex_col()
             .min_w_0()
