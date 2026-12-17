@@ -768,6 +768,7 @@ impl Render for Powerbar {
             .when(!overlay, |this| {
                 this.child(
                     Button::new("search-submit")
+                        .reachable()
                         .secondary()
                         .icon("icons/search.svg")
                         .label(t!("search-submit"))

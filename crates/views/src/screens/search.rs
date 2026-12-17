@@ -1689,7 +1689,10 @@ impl SearchView {
             .flex_1()
             .min_h_0()
             .when(asked, |this| {
-                this.track_focus(&self.results_focus)
+                // a node of its own, so the result the arrows reach reads as the one focused
+                this.role(Role::Group)
+                    .aria_label(t!("search-results"))
+                    .track_focus(&self.results_focus)
                     .on_any_mouse_down(cx.listener(|this, _, window, cx| {
                         window.prevent_default();
                         this.take_focus(window, cx);

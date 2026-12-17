@@ -667,9 +667,13 @@ mod tests {
         assert_eq!(view.read_with(cx, |view, _| view.opened), 1);
         assert!(!view.read_with(cx, |view, _| view.toasting));
         assert!(focused2(&view, cx, |view| &view.play));
-        // and with the toast gone, F6 from the player bar comes round to the title bar
+        // and with the toast gone, F6 from the player bar comes round to the title bar, on its
+        // text field, the first of its stops
         cx.simulate_keystrokes("f6");
-        assert!(focused2(&view, cx, |view| &view.after));
+        let field = view.read_with(cx, |view, _| view.field.clone());
+        assert!(cx.update(|window, cx| {
+            gpui::Focusable::focus_handle(field.read(cx), cx).is_focused(window)
+        }));
     }
 
     /// A reachable button alone at the window's corner.
