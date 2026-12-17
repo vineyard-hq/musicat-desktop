@@ -656,8 +656,13 @@ impl SidebarLeft {
             false => self.pins_toggle(focus, cx),
         };
 
+        // a group of its own with no count, since a screen reader takes an item's count from
+        // the nearest node above it, which would otherwise be the pages above
         div()
             .id("sidebar-pins-header")
+            .role(Role::Group)
+            .aria_label(i18n::lookup("nav-pinned", None))
+            .outside_set()
             .flex()
             .flex_none()
             .items_center()
