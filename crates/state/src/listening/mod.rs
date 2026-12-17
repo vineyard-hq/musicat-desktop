@@ -2107,15 +2107,20 @@ impl Listening {
             false => None,
         };
         let shared = self.mirror.shared();
+        let failed = playback.given_up().cloned();
         let Some(song) = held_for(
-            playback.given_up(),
+            failed.as_ref(),
             shared.track_id(),
             self.held.as_ref().map(|held| &held.song),
             moved_to,
         ) else {
             return false;
         };
-        self.unplayable.insert(song.clone());
+        // only the song that failed is one that cannot play here: another failing while a song
+        // that ended early is held keeps the hold, and never silences that song
+        if failed.as_ref() == Some(&song) {
+            self.unplayable.insert(song.clone());
+        }
         // only a start of this very song stays meant to play
         if self.baseline.launch.song() != Some(&song) {
             self.baseline.launch = Launch::No;
@@ -2998,7 +3003,8 @@ fn ends_early(at: Duration, total: Duration) -> bool {
 }
 
 /// Whether playback here went from `before` to `now` only by moving on to the next song by
-/// itself: the first song that followed is playing, and what follows it is what followed then,
+/// itself: the first song that followed is playing as the one before did, and what follows it
+/// is what followed then,
 /// though the collection's window may have taken in more at its end. A song queued by hand at
 /// the end is the listener's edit, never the window's.
 fn moved_on_by_itself(before: &Mark, now: &Mark) -> bool {
@@ -3006,6 +3012,7 @@ fn moved_on_by_itself(before: &Mark, now: &Mark) -> bool {
         return false;
     };
     now.track.as_ref() == Some(next)
+        && now.playing == before.playing
         && now.upcoming.starts_with(rest)
         && now.upcoming[rest.len()..].iter().all(|(_, queued)| !queued)
 }
@@ -4067,6 +4074,11 @@ mod tests {
         assert!(!moved_on_by_itself(
             &before,
             &mark("z", true, &[("c", false)])
+        ));
+        // the next song paused while the end waited
+        assert!(!moved_on_by_itself(
+            &before,
+            &mark("y", false, &[("c", false)])
         ));
         // a song queued behind the only song that followed, while the end waited
         assert!(!moved_on_by_itself(
