@@ -245,9 +245,8 @@ impl Render for Toolbar {
         div()
             .id("toolbar")
             .role(Role::Toolbar)
-            .when(self.apply.is_some(), |this| {
-                this.aria_label(i18n::lookup("common-search", None))
-            })
+            // the page's own tools, named apart from the page they work on
+            .aria_label(i18n::lookup("region-page-tools", None))
             .flex()
             .min_w_0()
             .items_center()

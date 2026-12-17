@@ -171,6 +171,8 @@ nav-pin-hint = Drop here to pin
 region-title-bar = Title bar
 region-sidebar = Sidebar
 region-page = Page
+# the page's own tools, which stand in the title bar or in a row under it
+region-page-tools = Page tools
 region-panel = Side panel
 region-player-bar = Player bar
 region-toasts = Notifications
