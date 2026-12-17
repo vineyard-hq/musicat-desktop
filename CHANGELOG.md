@@ -358,6 +358,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The heart on an album no longer shows its old tooltip after you favorite or un-favorite the album.
 - Local releases sort by their full tagged date, not only the year.
 - Editing the tags of the playing song no longer makes it skip or blip, except for a file with several hard links or one another account owns.
+- Leaving Customize panels no longer flashes a remove badge under the pointer.
 
 ## [0.52.0] - 2026-12-05
 
