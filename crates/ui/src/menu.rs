@@ -31,7 +31,9 @@ use crate::tooltip::{ClippedText, Perch, Tipped as _};
 
 // `ShowContextMenu` opens the context menu of whatever holds the focus, as the Menu key and
 // Shift-F10 do. Whatever has a context menu answers it by opening that menu beside itself.
-actions!(menu, [ShowContextMenu]);
+// `CloseSubmenu` is what Left at the start of a submenu's search asks, since the field keeps
+// Left and `SelectLeft` for its caret: it closes the submenu and goes back to its row.
+actions!(menu, [ShowContextMenu, CloseSubmenu]);
 
 pub const MENU_CONTEXT: &str = "Menu";
 /// The context of the row of buttons above a menu's items, where Left and Right walk the buttons
@@ -327,7 +329,12 @@ pub struct MenuSearch {
 impl MenuSearch {
     pub fn new(hint: &'static str, cx: &mut App) -> Self {
         Self {
-            input: cx.new(|cx| Input::new(hint, cx).compact().tucked()),
+            input: cx.new(|cx| {
+                Input::new(hint, cx)
+                    .compact()
+                    .tucked()
+                    .left_at_start(CloseSubmenu)
+            }),
             hint,
             cursor: Rc::default(),
             asked: Rc::default(),
@@ -612,6 +619,7 @@ impl Steer {
         let submit = steer.clone();
         let right = steer.clone();
         let left = steer.clone();
+        let up = steer.clone();
         let escape = steer.clone();
         let tab = steer.clone();
         let back_tab = steer.clone();
@@ -631,13 +639,20 @@ impl Steer {
             })
             .on_action(move |_: &SelectRight, window, cx| right.right(window, cx))
             .on_action(move |_: &SelectLeft, window, cx| left.left(window, cx))
+            .on_action(move |_: &CloseSubmenu, window, cx| {
+                if let Some(parent) = up.parent.as_ref() {
+                    parent.back(window, cx);
+                }
+            })
             .on_action(move |_: &Dismiss, window, cx| escape.close_level(window, cx))
             .on_action(move |_: &NextField, window, cx| tab.close_all(window, cx))
             .on_action(move |_: &PreviousField, window, cx| back_tab.close_all(window, cx))
     }
 
+    /// Whether the keyboard is on the header's buttons. A search's header is its field, which
+    /// the arrows leave to the field and its `Keys`.
     fn holds_header(&self, window: &Window, cx: &App) -> bool {
-        self.steering.read(cx).header.contains_focused(window, cx)
+        self.keyed && self.steering.read(cx).header.contains_focused(window, cx)
     }
 
     /// Closes every open submenu but the one of `keep`, so a key that moves the highlight off a
@@ -2498,6 +2513,11 @@ mod tests {
                 KeyBinding::new("tab", NextField, Some(MENU_CONTEXT)),
                 KeyBinding::new("down", SelectNext, Some(MENU_HEADER_CONTEXT)),
                 KeyBinding::new("up", SelectPrevious, Some(MENU_HEADER_CONTEXT)),
+                KeyBinding::new(
+                    "left",
+                    crate::input::Left,
+                    Some(crate::input::INPUT_CONTEXT),
+                ),
                 KeyBinding::new("right", SelectRight, Some(MENU_HEADER_CONTEXT)),
                 KeyBinding::new("left", SelectLeft, Some(MENU_HEADER_CONTEXT)),
                 // a focused button takes Enter for itself, as in the app
@@ -2532,6 +2552,8 @@ mod tests {
         /// Whether the page opens its menu as for a pointer even when a key asked, as an owner
         /// that hands the menu a made-up press does.
         as_pointer: bool,
+        /// The search the submenu under "More" starts with, if it has one.
+        search: Option<MenuSearch>,
     }
 
     impl Keyed {
@@ -2545,6 +2567,7 @@ mod tests {
                 siblings: false,
                 also: SubmenuState::default(),
                 as_pointer: false,
+                search: None,
                 open: false,
                 by_keys: false,
                 downs: 0,
@@ -2586,12 +2609,17 @@ mod tests {
                                 .disabled()
                                 .on_click(pick("gone", cx)),
                         )
-                        .item(MenuItem::new("more", "More").submenu(
-                            Menu::new("inner").item(
-                                MenuItem::new("inner-item", "Inner").on_click(pick("inner", cx)),
+                        .item(
+                            MenuItem::new("more", "More").submenu(
+                                Menu::new("inner")
+                                    .when_some(self.search.clone(), Menu::search)
+                                    .item(
+                                        MenuItem::new("inner-item", "Inner")
+                                            .on_click(pick("inner", cx)),
+                                    ),
+                                self.state.clone(),
                             ),
-                            self.state.clone(),
-                        ))
+                        )
                 })
                 .when(self.siblings, |menu| {
                     menu.item(MenuItem::new("also", "Also").submenu(
@@ -3181,5 +3209,44 @@ mod tests {
         cx.simulate_mouse_up(play, MouseButton::Right, gpui::Modifiers::none());
         cx.run_until_parked();
         page.read_with(cx, |page, _| assert!(page.picked.is_empty()));
+    }
+
+    #[gpui::test]
+    async fn left_at_the_start_of_a_submenus_search_comes_back_to_its_row(cx: &mut TestAppContext) {
+        let (page, cx) = keyed(false, false, cx);
+        page.update(cx, |page, cx| {
+            page.search = Some(MenuSearch::new("menu-search", cx));
+            page.open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let (state, search) = page.read_with(cx, |page, _| {
+            (page.state.clone(), page.search.clone().expect("a search"))
+        });
+        let field = cx.update(|_, cx| search.input.read(cx).focus_handle(cx));
+        let in_field = |cx: &mut VisualTestContext| cx.update(|window, _| field.is_focused(window));
+        cx.simulate_keystrokes("end right");
+        cx.run_until_parked();
+        assert!(state.is_open());
+        assert!(in_field(cx));
+        // with text, Left belongs to the caret until it reaches the start
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        assert!(state.is_open());
+        assert!(in_field(cx));
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        assert!(!state.is_open());
+        assert!(!in_field(cx));
+        // back on the row it opened from, which Right opens again with the field emptied
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert!(state.is_open());
+        assert!(in_field(cx));
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        assert!(!state.is_open());
+        page.read_with(cx, |page, _| assert!(page.open));
     }
 }
