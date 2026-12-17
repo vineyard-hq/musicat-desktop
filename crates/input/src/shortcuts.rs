@@ -1227,6 +1227,19 @@ mod tests {
         assert_eq!(first(&keymap, "left", &button), name(&SeekBack));
         // Up selects in the page first, as it did, and changes the volume when nothing selects
         assert!(follows(&keymap, "up", &button, &VolumeUp));
+        // a button or link of the player bar leaves Up and Down alone, while its volume slider
+        // and the page change the volume
+        let bar = "Region region=player-bar";
+        for control in [ui::PRESSABLE_CONTEXT, ui::LINK_CONTEXT] {
+            let held = [WORKSPACE_CONTEXT, bar, control];
+            assert_eq!(first(&keymap, "up", &held), None, "up on a {control}");
+            assert_eq!(first(&keymap, "down", &held), None, "down on a {control}");
+        }
+        let volume = [WORKSPACE_CONTEXT, bar, ui::SLIDER_CONTEXT];
+        assert!(follows(&keymap, "up", &volume, &VolumeUp));
+        assert!(follows(&keymap, "down", &volume, &VolumeDown));
+        let page = [WORKSPACE_CONTEXT, "Region region=page"];
+        assert!(follows(&keymap, "up", &page, &VolumeUp));
         // a slider takes Left, Right, Home and End and leaves Up, Down and Space to the window
         let slider = [WORKSPACE_CONTEXT, region, ui::SLIDER_CONTEXT];
         assert_eq!(first(&keymap, "left", &slider), name(&ui::Left));

@@ -187,6 +187,10 @@ fn shared() -> Vec<KeyBinding> {
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
     let settings = format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT}");
     let review_row = review_row();
+    let bar_control = format!(
+        "({}) > ({PRESSABLE_CONTEXT} || {LINK_CONTEXT})",
+        ui::Region::PlayerBar.predicate()
+    );
 
     vec![
         KeyBinding::new("down", SelectNext, table),
@@ -319,6 +323,10 @@ fn shared() -> Vec<KeyBinding> {
         // Submit of a form round it
         KeyBinding::new("enter", NoAction, Some(PRESSABLE_CONTEXT)),
         KeyBinding::new("space", NoAction, Some(PRESSABLE_CONTEXT)),
+        // a button or link of the player bar leaves Up and Down alone rather than letting them
+        // through to the volume, which the volume slider and the page still change
+        KeyBinding::new("up", NoAction, Some(&bar_control)),
+        KeyBinding::new("down", NoAction, Some(&bar_control)),
         KeyBinding::new("enter", Submit, form),
         KeyBinding::new("escape", Dismiss, form),
         KeyBinding::new("tab", NextField, form),
