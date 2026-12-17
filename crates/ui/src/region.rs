@@ -161,22 +161,17 @@ pub trait JumpsRegions: InteractiveElement + Sized {
 impl<E: InteractiveElement> JumpsRegions for E {}
 
 /// Moves the focus to the first stop of the region after or before the focused one. The stops
-/// come from the drawn tab order, walked once from its start, so an empty region is skipped and
-/// the regions keep the order Tab gives them.
+/// come from the drawn tab order, so an empty region is skipped and the regions keep the order
+/// Tab gives them.
 fn jump(forward: bool, window: &mut Window, cx: &mut App) {
     if crate::Modal::any_open(window, cx) || crate::menu::menu_open(cx) {
         return;
     }
     let from = Region::focused(window);
-    let held = window.focused(cx);
-    let stops = stops(window, cx);
+    let stops = stops(window);
     let order: Vec<Option<Region>> = stops.iter().map(|(_, region)| *region).collect();
-    match target(&order, from, forward) {
-        Some(at) => window.focus(&stops[at].0, cx),
-        None => match held {
-            Some(held) => window.focus(&held, cx),
-            None => window.blur(cx),
-        },
+    if let Some(at) = target(&order, from, forward) {
+        window.focus(&stops[at].0, cx);
     }
 }
 
@@ -192,27 +187,17 @@ pub fn redraw_for_focus(window: &mut Window, cx: &mut App) {
 /// Moves the focus to the first stop of `region`, or its last when `last`, answering whether it
 /// holds any. Without one the focus stays where it was.
 pub fn enter_region(region: Region, last: bool, window: &mut Window, cx: &mut App) -> bool {
-    let held = window.focused(cx);
-    let stops = stops(window, cx);
+    let stops = stops(window);
     let mut inside = stops.iter().filter(|(_, at)| *at == Some(region));
     let found = match last {
         true => inside.next_back(),
         false => inside.next(),
     };
-    match (found, held) {
-        (Some((stop, _)), _) => {
-            window.focus(stop, cx);
-            true
-        }
-        (None, Some(held)) => {
-            window.focus(&held, cx);
-            false
-        }
-        (None, None) => {
-            window.blur(cx);
-            false
-        }
-    }
+    let Some((stop, _)) = found else {
+        return false;
+    };
+    window.focus(stop, cx);
+    true
 }
 
 /// Where the keyboard stood before a dialog took it: the stop itself, the region it lay in and the
@@ -227,13 +212,12 @@ pub struct KeyboardSpot {
 }
 
 impl KeyboardSpot {
-    /// Notes the focused stop and its neighbours in its region. The walk moves the focus and puts
-    /// it back where it was, so call it before giving the focus to the dialog.
+    /// Notes the focused stop and its neighbours in its region. Call it before giving the focus
+    /// to the dialog.
     pub fn note(window: &mut Window, cx: &mut App) -> Option<Self> {
         let held = window.focused(cx)?;
         let region = Region::focused(window);
-        let stops = stops(window, cx);
-        window.focus(&held, cx);
+        let stops = stops(window);
         let near = match stops.iter().position(|(stop, _)| *stop == held) {
             Some(at) => {
                 let same = |(stop, at): &(FocusHandle, Option<Region>)| {
@@ -335,23 +319,19 @@ impl KeyboardSpot {
     }
 }
 
-/// Every tab stop of the drawn window in tab order, each with the region it lies in. The walk
-/// starts with nothing focused, which is where the order starts, and stops once it comes round.
-/// The focus moves along the way and the caller puts it where it belongs.
-fn stops(window: &mut Window, cx: &mut App) -> Vec<(FocusHandle, Option<Region>)> {
-    window.blur(cx);
-    let mut stops: Vec<(FocusHandle, Option<Region>)> = Vec::new();
-    loop {
-        window.focus_next(cx);
-        let Some(focused) = window.focused(cx) else {
-            break;
-        };
-        if stops.iter().any(|(stop, _)| *stop == focused) {
-            break;
-        }
-        stops.push((focused, Region::focused(window)));
-    }
-    stops
+/// Every tab stop of the last drawn frame in tab order, each with the region it lies in. Looking
+/// moves no focus.
+fn stops(window: &Window) -> Vec<(FocusHandle, Option<Region>)> {
+    window
+        .tab_order()
+        .into_iter()
+        .map(|stop| {
+            let region = window
+                .key_contexts_of(&stop)
+                .and_then(|contexts| Region::of(&contexts));
+            (stop, region)
+        })
+        .collect()
 }
 
 /// Which of `order`, the regions of the window's stops in tab order, F6 goes to from `from`:
@@ -557,6 +537,23 @@ mod tests {
         cx.simulate_keystrokes("shift-tab");
         assert!(focused(&shell, cx, |shell| &shell.play));
         cx.simulate_keystrokes("shift-tab");
+        assert!(focused(&shell, cx, |shell| &shell.grid));
+    }
+
+    #[gpui::test]
+    fn the_stops_come_in_tab_order_with_their_regions_and_leave_the_focus_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let (shell, cx) = shell(cx);
+        let grid = shell.read_with(cx, |shell, _| shell.grid.clone());
+        cx.update(|window, cx| window.focus(&grid, cx));
+        let regions = cx.update(|window, _| {
+            super::stops(window)
+                .into_iter()
+                .map(|(_, region)| region)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(regions, [T, T, S, P, P, B]);
         assert!(focused(&shell, cx, |shell| &shell.grid));
     }
 
