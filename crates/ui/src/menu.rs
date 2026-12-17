@@ -1541,6 +1541,11 @@ impl RenderOnce for Menu {
             .and_then(|search| search.place(pickable.len()))
             .map(|place| pickable[place]);
         let picked = cursor.and_then(|place| items[place].press.clone());
+        // The field keeps the keyboard while the arrows light a row, and names that row to a
+        // screen reader as the one it has reached.
+        let field = search
+            .as_ref()
+            .map(|search| search.input.read(cx).focus_handle(cx));
         let picked_stays = cursor.is_some_and(|place| items[place].stays);
 
         if let (Some(scrollbar), Some(guard)) = (scrollbar.as_ref(), hover_guard.clone()) {
@@ -1680,6 +1685,7 @@ impl RenderOnce for Menu {
             // The keys and the pointer share one highlight, drawn the way the pointer lights a
             // row, so a row the keys reach looks like one the pointer rests on.
             let lit_here = lit == Some(place);
+            let named_by = field.clone().filter(|_| cursor == Some(place));
             let fill = match disabled {
                 true => None,
                 false => {
@@ -1719,6 +1725,9 @@ impl RenderOnce for Menu {
                 .when_some(expanded, |this, open| this.aria_expanded(open))
                 // the row the keys reached is the one a screen reader reports focused
                 .when(lit_here && steered, |this| this.aria_active_descendant())
+                .when_some(named_by, |this, field| {
+                    this.aria_active_descendant_of(&field)
+                })
                 // UI Automation offers an item with a submenu only its expand and collapse. Both
                 // leave the keyboard on the row, so a collapse never drops it to the window.
                 .when_some(spoken_submenu, |this, state| {
@@ -2237,7 +2246,9 @@ impl RenderOnce for Menu {
                 let viewport = window.viewport_size();
                 this.child(
                     anchored().position(point(Pixels::ZERO, chrome)).child(
+                        // a right click on the page closes the menu and opens the one under it
                         Shield::new("menu-shield")
+                            .right_press_through()
                             .w(viewport.width)
                             .h(viewport.height - chrome),
                     ),
@@ -3041,35 +3052,28 @@ mod tests {
         assert!(!cx.update(|_, cx| menu_open(cx)));
     }
 
-    /// A right press on the page while a menu is up lands on the shield, so it only closes that
-    /// menu: what was under it then cannot be known, so it is never sent on to whatever is there
-    /// later. The press after it opens a menu as usual.
+    /// A right press on the page while a menu is up goes through the shield once the menu has
+    /// closed, so the one press closes that menu and opens the one under the pointer. A left
+    /// press there only closes it.
     #[gpui::test]
-    async fn a_right_press_on_the_page_only_closes_the_menu_and_the_next_opens_one(
-        cx: &mut TestAppContext,
-    ) {
+    async fn a_right_press_on_the_page_closes_the_menu_and_opens_the_next(cx: &mut TestAppContext) {
         let (page, cx) = keyed(false, false, cx);
         let at = point(px(20.), px(220.));
-        let right = |cx: &mut VisualTestContext| {
-            cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
-            cx.simulate_mouse_up(at, MouseButton::Right, gpui::Modifiers::none());
+        let press = |button: MouseButton, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_down(at, button, gpui::Modifiers::none());
+            cx.simulate_mouse_up(at, button, gpui::Modifiers::none());
             cx.run_until_parked();
         };
-        right(cx);
-        assert_eq!(
-            page.read_with(cx, |page, _| (page.open, page.opened)),
-            (true, 1)
-        );
-        right(cx);
-        assert_eq!(
-            page.read_with(cx, |page, _| (page.open, page.opened)),
-            (false, 1)
-        );
-        right(cx);
-        assert_eq!(
-            page.read_with(cx, |page, _| (page.open, page.opened)),
-            (true, 2)
-        );
+        let seen = |cx: &mut VisualTestContext| {
+            page.read_with(cx, |page, _| (page.open, page.opened, page.dismissed))
+        };
+        press(MouseButton::Right, cx);
+        assert_eq!(seen(cx), (true, 1, 0));
+        press(MouseButton::Right, cx);
+        assert_eq!(seen(cx), (true, 2, 1), "one right click switches menus");
+        press(MouseButton::Left, cx);
+        assert_eq!(seen(cx), (false, 2, 2), "a left click outside only closes");
+        page.read_with(cx, |page, _| assert!(page.picked.is_empty()));
     }
 
     /// Which header button holds the keyboard: 1, 2 or 0 for neither.
