@@ -45,6 +45,9 @@ pub(crate) struct CardKeys<K> {
     /// Where a grid of the set measured its top when it was last drawn, kept between frames so
     /// the caret worked out before the next layout still knows which cards are in view.
     top: Top,
+    /// Whether the marked card is being removed by the keyboard, so the mark goes on to the
+    /// card that takes its place rather than waiting for a key.
+    handing_on: bool,
 }
 
 /// How the cards of a set stand, asked as it is drawn and as the keys move: the rows they make,
@@ -231,6 +234,19 @@ impl<K: PartialEq> Lay<K> {
 
     /// Where the card standing for `key` stands now, asking its old place `was` first, which it
     /// seldom leaves.
+    /// The card that took the place `was` of one that went: the first card at that place or after
+    /// it, or the last before it when none follows, with what it stands for.
+    fn heir(&self, was: usize, cx: &App) -> Option<(K, usize)> {
+        let found = |place: usize| (self.item)(place, cx).map(|item| (item, place));
+        tiles(&self.rows)
+            .filter(|place| *place >= was)
+            .find_map(found)
+            .or_else(|| {
+                let before: Vec<usize> = tiles(&self.rows).filter(|place| *place < was).collect();
+                before.into_iter().rev().find_map(found)
+            })
+    }
+
     fn find(&self, key: &K, was: usize, cx: &App) -> Option<usize> {
         let holds = |place: usize| (self.item)(place, cx).as_ref() == Some(key);
         match holds(was) {
@@ -280,6 +296,7 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
             scrolled: Pixels::ZERO,
             held: false,
             top: Top::default(),
+            handing_on: false,
         });
         Self { state }
     }
@@ -288,6 +305,13 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
     /// [`Lay::grid`] and lay [`Top::measure`] over the grid.
     pub(crate) fn top(&self, cx: &App) -> Top {
         self.state.read(cx).top.clone()
+    }
+
+    /// Notes that the marked card is about to go at the keyboard's word, as Delete removes it,
+    /// so once it is gone the mark moves to the card that came to stand in its place, or to the
+    /// one before it when it was the last, as a table's selection does after a removal.
+    pub(crate) fn hand_on(&self, cx: &mut App) {
+        self.state.update(cx, |state, _| state.handing_on = true);
     }
 
     /// The place of the card the keyboard marks this frame, which wears the ring through
@@ -301,8 +325,18 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
             .update(cx, |state, _| std::mem::take(&mut state.keys));
         // the mark stays on what it reached, and is let go once that is gone, so Enter never
         // presses whatever came to stand in its place
+        let was = keys.marked();
+        let handing_on = self
+            .state
+            .update(cx, |state, _| std::mem::take(&mut state.handing_on));
         if lay.follows && keys.relocate(|key, was| Some((key.clone(), lay.find(key, was, cx)?))) {
-            keys.park(focused);
+            match was.filter(|_| handing_on).and_then(|was| lay.heir(was, cx)) {
+                Some((item, place)) => keys.mark(item, place, 0),
+                None => keys.park(focused),
+            }
+        } else if handing_on && keys.marked().is_some() {
+            // the card is still there this frame, so the mark waits for it to go
+            self.state.update(cx, |state, _| state.handing_on = true);
         }
         // the first card in view is looked for only when the keyboard comes in unmarked
         let caret = keys.draw(
@@ -891,5 +925,26 @@ mod tests {
         // the next key marks the first card in view again
         cx.simulate_keystrokes("left enter");
         assert_eq!(*pressed.borrow(), ["b", "a"]);
+    }
+
+    #[gpui::test]
+    fn a_removed_card_hands_the_mark_to_the_one_in_its_place(cx: &mut TestAppContext) {
+        // the queue's songs, a heading between its sections: heading, two songs, heading, a song
+        let rows = vec![
+            DeckRow::Heading(1),
+            DeckRow::Cards(vec![(1, 1)]),
+            DeckRow::Cards(vec![(2, 2)]),
+            DeckRow::Heading(4),
+            DeckRow::Cards(vec![(4, 4)]),
+        ];
+        cx.update(|cx| {
+            let lay = Lay::new(rows, |_, _, _| true, |_, _, _| {});
+            // the song that followed the removed one now stands in its place
+            assert_eq!(lay.heir(1, cx), Some((1, 1)));
+            // a heading in its place is passed over for the song after it
+            assert_eq!(lay.heir(3, cx), Some((4, 4)));
+            // the last song went, so the one before it takes the mark
+            assert_eq!(lay.heir(5, cx), Some((4, 4)));
+        });
     }
 }

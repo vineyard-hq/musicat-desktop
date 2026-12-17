@@ -935,21 +935,18 @@ impl QueuePanel {
         Some((name, place))
     }
 
-    /// The queue's rows as the keyboard walks them, one song to a row: the headings between
-    /// the sections are passed over, a song counts as in view while any of it shows above the
-    /// player bar, and one the keys reach scrolls into view. The mark holds on to the occurrence
-    /// it reached as playback moves on or the queue is reordered, and is let go once that
-    /// occurrence leaves the queue.
     /// What Delete does on the queue: removes the song the keyboard marks, as its remove button
-    /// and its menu's Remove from queue do. The song playing now stays, as it has no such button.
+    /// and its menu's Remove from queue do, and the mark goes on to the song that takes its
+    /// place. The song playing now stays, as it has no such button.
     fn remove_marked(
         &self,
+        walk: &CardWalk<Occurrence>,
         listing: &QueueView,
         sections: &Sections,
         caret: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl Fn(&Remove, &mut Window, &mut App) + 'static {
-        let (listing, sections) = (listing.clone(), sections.clone());
+        let (walk, listing, sections) = (walk.clone(), listing.clone(), sections.clone());
         cx.listener(move |this, _: &Remove, _, cx| {
             let Some(Slot::Track(position)) = caret.and_then(|index| sections.slot(index)) else {
                 return;
@@ -958,12 +955,19 @@ impl QueuePanel {
                 return;
             }
             if let Some(uid) = listing.uid(position, cx) {
+                walk.hand_on(cx);
                 this.playback
                     .update(cx, |playback, cx| playback.remove_row(&uid, cx));
             }
         })
     }
 
+    /// The queue's rows as the keyboard walks them, one song to a row: the headings between
+    /// the sections are passed over, a song counts as in view while any of it shows above the
+    /// player bar, and one the keys reach scrolls into view. The mark holds on to the occurrence
+    /// it reached as playback moves on or the queue is reordered, and is let go once that
+    /// occurrence leaves the queue, unless Delete removed it, when it goes on to the song in its
+    /// place.
     fn lay(&self, listing: &QueueView, sections: &Sections, cx: &App) -> Lay<Occurrence> {
         let rows = (0..sections.len())
             .map(|index| match sections.slot(index) {
@@ -1303,7 +1307,7 @@ impl Render for QueuePanel {
                                                 .list(t!("queue-title"), None)
                                                 .when(!remote, |list| {
                                                     list.on_action(self.remove_marked(
-                                                        &listing, &sections, caret, cx,
+                                                        &walk, &listing, &sections, caret, cx,
                                                     ))
                                                 }),
                                             lay,
