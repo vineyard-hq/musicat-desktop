@@ -282,8 +282,8 @@ symphonia-format-riff = { git = "https://github.com/vineyard-hq/symphonia-musica
 rodio = { git = "https://github.com/vineyard-hq/rodio-musicat", rev = "aae5ad20127b258f293c1a073d3692bfa81c52ac" }
 # cpal 0.18.2 plus RustAudio/cpal#1409, which lets the PulseAudio host name the application and
 # its streams instead of `cpal-pulseaudio-<pid>`, so volume mixers and Discord's screen share see
-# Musicat. Taken from Sonora's backport until the pull request lands in a cpal release.
-cpal = { git = "https://github.com/sonorahq/cpal", rev = "a37ee787063ba91ba78d3c5edd54b5a1fc44036d" }
+# Musicat. Kept in vineyard-hq/cpal-musicat until the pull request lands in a cpal release.
+cpal = { git = "https://github.com/vineyard-hq/cpal-musicat", rev = "a37ee787063ba91ba78d3c5edd54b5a1fc44036d" }
 
 [workspace.lints.clippy]
 redundant_clone = "warn"
