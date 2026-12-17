@@ -494,6 +494,14 @@ impl Steering {
     fn holds(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx) || self.header.contains_focused(window, cx)
     }
+
+    /// Forgets the open menu, so the next one drawn under the same id opens afresh.
+    fn closed(&mut self) {
+        self.lit = None;
+        self.restore = None;
+        self.taken = false;
+        self.by_keys = false;
+    }
 }
 
 /// The top menu whose closing should hand the keyboard back, and where to. A menu that goes away
@@ -1501,10 +1509,16 @@ impl RenderOnce for Menu {
         let dismiss = dismiss.map(|dismiss| -> Close {
             let searches = searches.clone();
             let back = back.clone();
+            let steering = steering.downgrade();
             Rc::new(move |_, window, cx| {
                 release(&searches, window, cx);
                 if let Some(back) = back.as_ref() {
                     back(window, cx);
+                }
+                // An owner that opens a menu of the same id in the same event, as a right click
+                // on another row does, draws a new menu, which takes the keyboard as it opens.
+                if let Some(steering) = steering.upgrade() {
+                    steering.update(cx, |steering, _| steering.closed());
                 }
                 dismiss(&(), window, cx);
             })
@@ -3207,6 +3221,131 @@ mod tests {
             seen(cx),
             ([false, false], [1, 1]),
             "a left click outside only closes"
+        );
+    }
+
+    /// The two rows of `Owners` as one table draws them: a right press focuses the table, then
+    /// opens the one menu the table owns, under the same id whichever row it is for.
+    struct Shared {
+        table: FocusHandle,
+        /// Which row the menu is open for, and where.
+        open: Option<(usize, Point<Pixels>)>,
+        picked: Vec<&'static str>,
+        /// The Downs that reached the table rather than the menu.
+        downs: usize,
+    }
+
+    impl Render for Shared {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let row = |at: usize, cx: &mut Context<Self>| {
+                div()
+                    .id(("shared-row", at))
+                    .absolute()
+                    .top(px(200.))
+                    .h(px(500.))
+                    .map(|this| match at {
+                        0 => this.left_0().w(px(20.)),
+                        _ => this.left(px(20.)).w(px(600.)),
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.table.clone(), cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            this.open = Some((at, event.position));
+                            cx.notify();
+                        }),
+                    )
+            };
+            let menu = self.open.map(|(at, place)| {
+                let name = ["Narrow item", "Wide item"][at];
+                crate::Popup::new(
+                    place,
+                    Menu::new("shared-menu").item(MenuItem::new("shared-item", name).on_click(
+                        cx.listener(move |this: &mut Shared, _: &ClickEvent, _, cx| {
+                            this.picked.push(name);
+                            cx.notify();
+                        }),
+                    )),
+                )
+                .on_close(cx.listener(|this, _, _, cx| {
+                    this.open = None;
+                    cx.notify();
+                }))
+            });
+            div()
+                .size_full()
+                .key_context("Page")
+                .track_focus(&self.table)
+                .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                    this.downs += 1;
+                    cx.notify();
+                }))
+                .child(row(0, cx))
+                .child(row(1, cx))
+                .children(menu)
+        }
+    }
+
+    /// A right press on another row of a table, whose rows share one menu, closes the menu and
+    /// opens it again for that row, and the menu it opens holds the keyboard as the first did.
+    #[gpui::test]
+    async fn a_menu_a_right_press_switches_to_holds_the_keyboard(cx: &mut TestAppContext) {
+        bind_menu_keys(cx);
+        let (page, cx) = cx.add_window_view(|_, cx| Shared {
+            table: cx.focus_handle(),
+            open: None,
+            picked: Vec::new(),
+            downs: 0,
+        });
+        cx.run_until_parked();
+        let right = |at: Point<Pixels>, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Right, gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        let table_focused = |cx: &mut VisualTestContext| {
+            let table = page.read_with(cx, |page, _| page.table.clone());
+            cx.update(|window, cx| (table.is_focused(window), window.focused(cx).is_some()))
+        };
+
+        right(point(px(10.), px(220.)), cx);
+        assert_eq!(
+            table_focused(cx),
+            (false, true),
+            "the first menu takes the keyboard"
+        );
+        let panel = panel_bounds(cx);
+
+        let away = point(px(500.), panel.bottom() + px(100.));
+        right(away, cx);
+        assert_eq!(
+            page.read_with(cx, |page, _| page.open.map(|(at, _)| at)),
+            Some(1),
+            "one right click switches menus"
+        );
+        assert_eq!(
+            table_focused(cx),
+            (false, true),
+            "the menu the right click switched to takes the keyboard"
+        );
+
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        page.read_with(cx, |page, _| {
+            assert_eq!(
+                page.picked,
+                ["Wide item"],
+                "Down lit the new menu's first row"
+            );
+            assert_eq!(page.downs, 0, "the table heard none of the arrows");
+            assert!(page.open.is_none());
+        });
+        assert_eq!(
+            table_focused(cx),
+            (true, true),
+            "the pick hands the keyboard back"
         );
     }
 
