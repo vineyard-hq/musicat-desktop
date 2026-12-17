@@ -1954,7 +1954,7 @@ impl Listening {
         // held, and `carry_on` moves the session on once its own song would have played out.
         if taking_over.is_none()
             && announces
-            && let Some(song) = self.ended_early(ends)
+            && let Some(song) = self.ended_early(ends, &mark)
         {
             log::info!("listening: the copy here ended before the session's song, holding");
             self.baseline.ends = ends;
@@ -2125,17 +2125,23 @@ impl Listening {
     }
 
     /// The session's song, when the copy of it that played here last ended with the `ends`
-    /// count while the session still has more than `LATE` of it to come.
-    fn ended_early(&self, ends: u64) -> Option<TrackId> {
+    /// count while the session still has more than `LATE` of it to come, and playback here has
+    /// only moved on by itself since, to `now`. Anything the listener changed meanwhile, a song
+    /// picked or queued while a command waited for its answer, goes out as usual instead, so it
+    /// is never held back or lost.
+    fn ended_early(&self, ends: u64, now: &Mark) -> Option<TrackId> {
         if ends == self.baseline.ends {
             return None;
         }
         let shared = self.mirror.shared();
         let song = shared.track_id()?;
-        let played = self.baseline.mark.as_ref()?.track.as_ref()?;
+        let before = self.baseline.mark.as_ref()?;
         let total = shared.track()?.duration;
-        (shared.playing && played == song && ends_early(self.unclamped(&shared), total))
-            .then(|| song.clone())
+        (shared.playing
+            && before.track.as_ref() == Some(song)
+            && moved_on_by_itself(before, now)
+            && ends_early(self.unclamped(&shared), total))
+        .then(|| song.clone())
     }
 
     /// Holds playback here while the session plays `song`, which cannot play here. Playback is
@@ -2991,6 +2997,16 @@ fn ends_early(at: Duration, total: Duration) -> bool {
     !total.is_zero() && at + LATE < total
 }
 
+/// Whether playback here went from `before` to `now` only by moving on to the next song by
+/// itself: the first song that followed is playing, and what follows it is what followed then,
+/// though the collection's window may have taken in more at its end.
+fn moved_on_by_itself(before: &Mark, now: &Mark) -> bool {
+    let Some(((next, _), rest)) = before.upcoming.split_first() else {
+        return false;
+    };
+    now.track.as_ref() == Some(next) && now.upcoming.starts_with(rest)
+}
+
 /// Whether playback held for `held` stays held as the room plays `song` from `at`: it is the
 /// same song, the session still plays it, and the copy here, `total` long, would be over.
 fn still_over(
@@ -3019,8 +3035,8 @@ mod tests {
         ANSWER, Applied, Changed, END_TRIES, GiveUp, HEARD, Intent, Launch, Look, Mark, OnHold,
         Overdue, PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING,
         Waits, apply_track_switch, capped, end_due, end_spent, ends_early, give_up, held_for,
-        moves_on, on_hold, overdue, overflow, own_echo, passed, plays_out, resumed, seat_request,
-        signed, still_over, switches, taken_over, waits_at_end,
+        moved_on_by_itself, moves_on, on_hold, overdue, overflow, own_echo, passed, plays_out,
+        resumed, seat_request, signed, still_over, switches, taken_over, waits_at_end,
     };
     use crate::listening::mirror::{Local, Mirror, Now};
     use crate::listening::wire::{Op, State, WireEntry, WireTrack};
@@ -4022,6 +4038,37 @@ mod tests {
             true,
             Duration::from_secs(100),
             total
+        ));
+    }
+
+    /// Only the queue moving on to the next song by itself counts: a song picked, or one queued
+    /// while a command waited for its answer, is the listener's own change.
+    #[test]
+    fn only_moving_on_by_itself_counts_as_the_early_end() {
+        let before = mark("a", true, &[("y", true), ("c", false)]);
+        assert!(moved_on_by_itself(
+            &before,
+            &mark("y", true, &[("c", false)])
+        ));
+        // the collection's window took in one more song at its end
+        assert!(moved_on_by_itself(
+            &before,
+            &mark("y", true, &[("c", false), ("d", false)])
+        ));
+        // a song queued while the end waited
+        assert!(!moved_on_by_itself(
+            &before,
+            &mark("y", true, &[("x", true), ("c", false)])
+        ));
+        // another song picked
+        assert!(!moved_on_by_itself(
+            &before,
+            &mark("z", true, &[("c", false)])
+        ));
+        // nothing followed the song that ended
+        assert!(!moved_on_by_itself(
+            &mark("a", true, &[]),
+            &mark("a", false, &[])
         ));
     }
 }
