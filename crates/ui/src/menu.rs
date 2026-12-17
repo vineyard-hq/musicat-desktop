@@ -419,6 +419,12 @@ impl MenuSearch {
         (count > 0).then(|| place.min(count - 1))
     }
 
+    /// Whether the arrow keys put the cursor where it is, rather than typing lighting the first
+    /// match. Typing drops it again.
+    fn arrowed(&self) -> bool {
+        self.cursor.get().is_some()
+    }
+
     fn walk(&self, count: usize, step: isize) {
         if count == 0 {
             return;
@@ -1542,9 +1548,12 @@ impl RenderOnce for Menu {
             .map(|place| pickable[place]);
         let picked = cursor.and_then(|place| items[place].press.clone());
         // The field keeps the keyboard while the arrows light a row, and names that row to a
-        // screen reader as the one it has reached.
+        // screen reader as the one it has reached. Only the arrows do: a screen reader then
+        // treats the row as focused, which on Linux silences the field's caret, so the first
+        // match typing lights is left unnamed and typing stays audible.
         let field = search
             .as_ref()
+            .filter(|search| search.arrowed())
             .map(|search| search.input.read(cx).focus_handle(cx));
         let picked_stays = cursor.is_some_and(|place| items[place].stays);
 
@@ -2221,20 +2230,25 @@ impl RenderOnce for Menu {
             false => frosted.into_any_element(),
         };
 
+        // Where a press leaves the menu open: on the panel or just around it, on an open
+        // submenu, or on the trigger above the shield. A right press there is not sent on to the
+        // page either, so it never opens another menu while this one stays.
+        let blocked: Rc<dyn Fn(Point<Pixels>) -> bool> = Rc::new(move |position| {
+            let reachable = !shielded || position.y < chrome;
+            panel.contains(position, PANEL_SLACK)
+                || dismiss_guards.iter().any(|guard| guard.contains(position))
+                || reachable
+                    && trigger
+                        .as_ref()
+                        .is_some_and(|trigger| trigger.contains(position, Pixels::ZERO))
+        });
+        let dismissable = dismiss.is_some();
+        let kept = blocked.clone();
         let mut menu = base
             .absolute()
             .flex()
             .flex_col()
             .when_some(dismiss, |this, dismiss| {
-                let blocked = move |position: Point<Pixels>| {
-                    let reachable = !shielded || position.y < chrome;
-                    panel.contains(position, PANEL_SLACK)
-                        || dismiss_guards.iter().any(|guard| guard.contains(position))
-                        || reachable
-                            && trigger
-                                .as_ref()
-                                .is_some_and(|trigger| trigger.contains(position, Pixels::ZERO))
-                };
                 this.on_mouse_down_out(move |event, window, cx| {
                     if blocked(event.position) {
                         return;
@@ -2246,9 +2260,15 @@ impl RenderOnce for Menu {
                 let viewport = window.viewport_size();
                 this.child(
                     anchored().position(point(Pixels::ZERO, chrome)).child(
-                        // a right click on the page closes the menu and opens the one under it
+                        // A right click on the page closes the menu and opens the one under it.
+                        // One that leaves the menu open goes no further.
                         Shield::new("menu-shield")
                             .right_press_through()
+                            .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                                if !dismissable || kept(event.position) {
+                                    cx.stop_propagation();
+                                }
+                            })
                             .w(viewport.width)
                             .h(viewport.height - chrome),
                     ),
@@ -3052,28 +3072,142 @@ mod tests {
         assert!(!cx.update(|_, cx| menu_open(cx)));
     }
 
+    /// Two song rows with menus of their own: a narrow one at the left edge and a wide one
+    /// beside it, under the menu the narrow one opens.
+    struct Owners {
+        /// Where each row's menu is open, the narrow row's first.
+        open: [Option<Point<Pixels>>; 2],
+        opened: [usize; 2],
+    }
+
+    impl Render for Owners {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let row = |at: usize, cx: &mut Context<Self>| {
+                div()
+                    .id(("owner-row", at))
+                    .absolute()
+                    .top(px(200.))
+                    .h(px(500.))
+                    .map(|this| match at {
+                        0 => this.left_0().w(px(20.)),
+                        _ => this.left(px(20.)).w(px(600.)),
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            this.open[at] = Some(event.position);
+                            this.opened[at] += 1;
+                            cx.notify();
+                        }),
+                    )
+            };
+            let popup = |at: usize, place: Point<Pixels>, cx: &mut Context<Self>| {
+                let name = ["Narrow item", "Wide item"][at];
+                crate::Popup::new(
+                    place,
+                    Menu::new(("owner-menu", at)).item(MenuItem::new(("owner-item", at), name)),
+                )
+                .on_close(cx.listener(move |this, _, _, cx| {
+                    this.open[at] = None;
+                    cx.notify();
+                }))
+            };
+            let menus: Vec<_> = (0..2)
+                .filter_map(|at| self.open[at].map(|place| popup(at, place, cx)))
+                .collect();
+            div()
+                .size_full()
+                .child(row(0, cx))
+                .child(row(1, cx))
+                .children(menus)
+        }
+    }
+
+    /// The window bounds of the open menu's panel, from the accessibility tree.
+    fn panel_bounds(cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        let tree: serde_json::Value = cx.update(|window, cx| {
+            window.set_a11y_active_for_test(true);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            serde_json::from_str(&window.debug_a11y_tree_json().expect("a tree")).expect("json")
+        });
+        let node = tree["nodes"]
+            .as_object()
+            .and_then(|nodes| nodes.values().find(|node| node["aria"]["role"] == "Menu"))
+            .cloned()
+            .expect("a menu is open");
+        let scale = cx.update(|window, _| window.scale_factor());
+        let bounds = node["bounds"].as_array().expect("the menu has bounds");
+        let at = |ix: usize| px(bounds[ix].as_f64().expect("a number") as f32 / scale);
+        Bounds::from_corners(point(at(0), at(1)), point(at(2), at(3)))
+    }
+
     /// A right press on the page while a menu is up goes through the shield once the menu has
-    /// closed, so the one press closes that menu and opens the one under the pointer. A left
-    /// press there only closes it.
+    /// closed, so one press closes that menu and opens the one under the pointer. A right press
+    /// just outside the panel, where the menu stays open, goes nowhere, and a left press on the
+    /// page only closes the menu.
     #[gpui::test]
-    async fn a_right_press_on_the_page_closes_the_menu_and_opens_the_next(cx: &mut TestAppContext) {
-        let (page, cx) = keyed(false, false, cx);
-        let at = point(px(20.), px(220.));
-        let press = |button: MouseButton, cx: &mut VisualTestContext| {
-            cx.simulate_mouse_down(at, button, gpui::Modifiers::none());
-            cx.simulate_mouse_up(at, button, gpui::Modifiers::none());
+    async fn a_right_press_on_another_row_switches_to_its_menu(cx: &mut TestAppContext) {
+        bind_menu_keys(cx);
+        let (page, cx) = cx.add_window_view(|_, _| Owners {
+            open: [None, None],
+            opened: [0, 0],
+        });
+        cx.run_until_parked();
+        let right = |at: Point<Pixels>, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Right, gpui::Modifiers::none());
             cx.run_until_parked();
         };
         let seen = |cx: &mut VisualTestContext| {
-            page.read_with(cx, |page, _| (page.open, page.opened, page.dismissed))
+            page.read_with(cx, |page, _| {
+                (page.open.map(|open| open.is_some()), page.opened)
+            })
         };
-        press(MouseButton::Right, cx);
-        assert_eq!(seen(cx), (true, 1, 0));
-        press(MouseButton::Right, cx);
-        assert_eq!(seen(cx), (true, 2, 1), "one right click switches menus");
-        press(MouseButton::Left, cx);
-        assert_eq!(seen(cx), (false, 2, 2), "a left click outside only closes");
-        page.read_with(cx, |page, _| assert!(page.picked.is_empty()));
+
+        right(point(px(10.), px(220.)), cx);
+        assert_eq!(seen(cx), ([true, false], [1, 0]));
+        let panel = panel_bounds(cx);
+
+        // just outside the panel, over the wide row: the menu stays and the wide row hears nothing
+        let slack = point(panel.right() + PANEL_SLACK / 2., panel.center().y);
+        right(slack, cx);
+        assert_eq!(
+            seen(cx),
+            ([true, false], [1, 0]),
+            "the slack around the panel"
+        );
+
+        // well away from it, on the wide row: its menu replaces the narrow row's
+        let away = point(px(500.), panel.bottom() + px(100.));
+        right(away, cx);
+        assert_eq!(
+            seen(cx),
+            ([false, true], [1, 1]),
+            "one right click switches menus"
+        );
+        panel_bounds(cx);
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().expect("a tree"));
+        assert!(
+            tree.contains("Wide item"),
+            "the wide row's menu shows: {tree}"
+        );
+        assert!(
+            !tree.contains("Narrow item"),
+            "the narrow row's menu is gone: {tree}"
+        );
+
+        // a left press on the page only closes it
+        cx.simulate_mouse_down(away, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(away, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            seen(cx),
+            ([false, false], [1, 1]),
+            "a left click outside only closes"
+        );
     }
 
     /// Which header button holds the keyboard: 1, 2 or 0 for neither.

@@ -483,7 +483,8 @@ impl Powerbar {
         let chosen = self.cursor == Some(item_idx);
         let current = self.current(hit);
         // The panel hangs beside the field rather than inside it, so the field names the row
-        // the arrows reached to a screen reader while it keeps the keyboard.
+        // the arrows reached to a screen reader while it keeps the keyboard. Only the arrows
+        // set the cursor and typing clears it, so typing is never spoken over.
         let field = self.input.read(cx).focus_handle(cx);
 
         hit.card(item_idx, true, current, cx)

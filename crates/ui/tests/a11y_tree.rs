@@ -2429,8 +2429,15 @@ fn named_by_field(cx: &mut gpui::VisualTestContext) -> Option<(String, String, O
 }
 
 #[gpui::test]
-async fn a_menus_search_field_names_the_row_the_keys_lit(cx: &mut TestAppContext) {
-    cx.update(|cx| cx.set_global(Theme::dark()));
+async fn a_menus_search_field_names_the_row_the_arrows_lit(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(Theme::dark());
+        cx.bind_keys([gpui::KeyBinding::new(
+            "down",
+            ui::SelectNext,
+            Some(ui::MENU_CONTEXT),
+        )]);
+    });
     let (_view, cx) = cx.add_window_view(|_, cx| SearchedMenu {
         search: ui::MenuSearch::new("menu-search-playlists", cx),
     });
@@ -2442,11 +2449,21 @@ async fn a_menus_search_field_names_the_row_the_keys_lit(cx: &mut TestAppContext
     // the field holds the keyboard, with nothing typed and so no row lit
     assert_eq!(named_by_field(cx), None);
 
-    // typing lights the first match, which the field names while it keeps the keyboard
+    // typing lights the first match without naming it, so what is typed stays audible
     cx.simulate_input("a");
+    cx.run_until_parked();
+    assert_eq!(named_by_field(cx), None);
+
+    // the arrows move to a row, which the field names while it keeps the keyboard
+    cx.simulate_keystrokes("down");
     cx.run_until_parked();
     assert_eq!(
         named_by_field(cx),
-        Some(("Alpha".to_owned(), "MenuItem".to_owned(), Some(0)))
+        Some(("Beta".to_owned(), "MenuItem".to_owned(), Some(1)))
     );
+
+    // typing again lets go of it
+    cx.simulate_input("b");
+    cx.run_until_parked();
+    assert_eq!(named_by_field(cx), None);
 }
