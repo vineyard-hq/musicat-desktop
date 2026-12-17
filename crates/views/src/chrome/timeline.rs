@@ -164,6 +164,12 @@ impl Timeline {
 
     /// Redraws when what the timeline shows has changed since the last render.
     fn follow(&mut self, cx: &mut Context<Self>) {
+        // a drag going on when seeking stops, as a listen together session holding playback
+        // here, is let go without seeking, so its place never stands in for where playback is
+        if self.pending.is_some() && !seekable(self.playback.read(cx), cx) {
+            self.pending = None;
+            cx.notify();
+        }
         if self.drawn != Some(self.shown(cx)) {
             cx.notify();
         }
@@ -201,8 +207,10 @@ impl Timeline {
             return;
         };
         self.over = self.seek.hovered(at, cx.theme().metrics.pad);
-        self.playback
-            .update(cx, |playback, cx| playback.seek_fraction(fraction, cx));
+        if seekable(self.playback.read(cx), cx) {
+            self.playback
+                .update(cx, |playback, cx| playback.seek_fraction(fraction, cx));
+        }
         cx.emit(Released(at));
     }
 }
@@ -375,5 +383,9 @@ impl Render for Timeline {
 fn seekable(playback: &Playback, cx: &App) -> bool {
     playback.has_shown_track(cx)
         && !playback.shown_listen_mode(cx).live()
-        && Musicat::global(cx).listening.read(cx).held().is_none()
+        && Musicat::global(cx)
+            .listening
+            .read(cx)
+            .held_here(playback, cx)
+            .is_none()
 }

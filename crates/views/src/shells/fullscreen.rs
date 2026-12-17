@@ -247,8 +247,14 @@ impl FullscreenView {
         let devices = Musicat::global(cx).devices.clone();
         cx.observe(&devices, |this, _, cx| this.redraw(cx)).detach();
         let listening = Musicat::global(cx).listening.clone();
-        cx.observe(&listening, |this, _, cx| this.redraw(cx))
-            .detach();
+        cx.observe(&listening, |this, _, cx| {
+            // a drag going on when the session holds playback here is let go without seeking
+            if this.pending.is_some() && this.held(cx) {
+                this.pending = None;
+            }
+            this.redraw(cx)
+        })
+        .detach();
         // Shuffle, repeat and who queued the playing song.
         cx.observe(&queue, |this, _, cx| this.redraw(cx)).detach();
         // The track menu over the title shows download progress and pins.
@@ -397,6 +403,16 @@ impl FullscreenView {
 
     /// Renders the player again for something it shows, but only while it is the shell on show.
     /// `set_shown` renders it afresh as it opens.
+    /// Whether a listen together session holds this app's own playback for a song that cannot
+    /// play here, which takes seeking with it.
+    fn held(&self, cx: &App) -> bool {
+        Musicat::global(cx)
+            .listening
+            .read(cx)
+            .held_here(self.playback.read(cx), cx)
+            .is_some()
+    }
+
     fn redraw(&mut self, cx: &mut Context<Self>) {
         if self.on_show {
             cx.notify();
@@ -676,6 +692,9 @@ impl FullscreenView {
         let Some(fraction) = self.pending.take() else {
             return;
         };
+        if self.held(cx) {
+            return cx.notify();
+        }
         self.playback
             .update(cx, |playback, cx| playback.seek_fraction(fraction, cx));
         cx.notify();
@@ -1181,7 +1200,7 @@ impl FullscreenView {
         let streaming = playback.shown_listen_mode(cx).live();
         // a listen together session holding playback for a song that cannot play here seeks
         // nowhere either
-        let held = Musicat::global(cx).listening.read(cx).held().is_some();
+        let held = self.held(cx);
         let seekable = playback.has_shown_track(cx) && !streaming && !held;
         let (elapsed, total) = playback.shown_time(cx);
         let time_left = self.settings.read(cx).player_bar_time_left();

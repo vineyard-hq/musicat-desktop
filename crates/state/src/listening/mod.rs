@@ -723,6 +723,16 @@ impl Listening {
         })
     }
 
+    /// [`Self::held`] as it reaches the player's controls, which wait for it only while they
+    /// steer this app's own playback: another device that has playback plays on untouched by
+    /// the hold, so its controls stay as they are.
+    pub fn held_here(&self, playback: &Playback, cx: &App) -> Option<HeldSong<'_>> {
+        if playback.steered(cx).is_some() {
+            return None;
+        }
+        self.held()
+    }
+
     /// Whether the connection dropped and is being made again.
     pub fn reconnecting(&self) -> bool {
         self.room.is_some() && (self.retry.is_some() || self.asking)

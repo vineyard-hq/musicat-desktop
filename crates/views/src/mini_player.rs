@@ -232,8 +232,15 @@ impl MiniPlayer {
         cx.observe(&devices, |_, _, cx| cx.notify()).detach();
         cx.observe(&lines, |_, _, cx| cx.notify()).detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
-        // the transport waits while a listen together session holds playback here
-        cx.observe(&listening, |_, _, cx| cx.notify()).detach();
+        // the transport waits while a listen together session holds playback here, and a wheel
+        // seek still settling is let go
+        cx.observe(&listening, |this, _, cx| {
+            if this.held(cx) {
+                this.scrub = None;
+            }
+            cx.notify();
+        })
+        .detach();
         let ticks = playback.read(cx).ticks().clone();
         cx.observe(&ticks, |this, _, cx| {
             let second = this.playback.read(cx).shown_time(cx).0.as_secs();
@@ -269,11 +276,21 @@ impl MiniPlayer {
         Layout::new(cx).window_size(false)
     }
 
+    /// Whether a listen together session holds this app's own playback for a song that cannot
+    /// play here, which takes the wheel's seeking with it.
+    fn held(&self, cx: &App) -> bool {
+        Musicat::global(cx)
+            .listening
+            .read(cx)
+            .held_here(self.playback.read(cx), cx)
+            .is_some()
+    }
+
     /// Accumulate wheel events against the preview, discarding a seek if playback moves on.
     fn scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let player = self.playback.read(cx);
         let (elapsed, total) = player.shown_time(cx);
-        if total.is_zero() || player.shown_listen_mode(cx).live() {
+        if total.is_zero() || player.shown_listen_mode(cx).live() || self.held(cx) {
             return;
         }
         let Some(track) = player.shown_track(cx).and_then(|track| track.id) else {
@@ -310,8 +327,10 @@ impl MiniPlayer {
         let commit = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             this.update(cx, |this, cx| {
+                let held = this.held(cx);
                 let player = this.playback.read(cx);
                 if let Some(scrub) = this.scrub.take()
+                    && !held
                     && scrub.matches(
                         player.shown_track(cx).and_then(|t| t.id).as_ref(),
                         &Playthrough::current(player, cx),

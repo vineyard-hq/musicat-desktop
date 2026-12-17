@@ -172,7 +172,11 @@ impl RenderOnce for Transport {
 /// What the transport waits for while the listen together session plays a song that cannot play
 /// here.
 fn waiting(cx: &App) -> Option<Waiting> {
-    let held = Musicat::global(cx).listening.read(cx).held()?;
+    let musicat = Musicat::global(cx);
+    let held = musicat
+        .listening
+        .read(cx)
+        .held_here(musicat.playback.read(cx), cx)?;
     Some(Waiting {
         said: match held.name {
             Some(name) => t!("player-session-held", name = name),
