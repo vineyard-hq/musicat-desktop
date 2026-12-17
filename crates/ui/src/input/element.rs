@@ -400,10 +400,10 @@ impl Render for Input {
                     this.aria_label(self.placeholder())
                 }),
             })
-            .when_some(
-                (!self.masked && !self.content.is_empty()).then(|| self.content.clone()),
-                |this, value| this.aria_value(value),
-            )
+            // An empty field still writes its value, as an empty string: Windows
+            // raises a value change only between two nodes that both have a value,
+            // so typing the first character or deleting the last would go unheard.
+            .when(!self.masked, |this| this.aria_value(self.content.clone()))
             .flex()
             .flex_1()
             .items_center()

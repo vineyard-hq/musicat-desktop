@@ -396,6 +396,39 @@ async fn input_names_itself_from_hint(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn an_empty_input_still_has_a_value(cx: &mut TestAppContext) {
+    // Windows raises a value change only between two nodes that both have a value, so a field
+    // that dropped its value when empty would stay silent on its first and last character.
+    let lines = open_probe(cx, |window, cx| {
+        let field = cx.new(|cx| Input::new("common-search", cx));
+        field.update(cx, |field, cx| {
+            let empty = snapshot("empty-input", &field.render(window, cx).into_element());
+            field.set_text("a", cx);
+            let typed = snapshot("typed-input", &field.render(window, cx).into_element());
+            format!("{empty}\n{typed}")
+        })
+    });
+    let lines = rendered(&lines, "input").join("\n");
+    let line = |what: &str| {
+        lines
+            .lines()
+            .find(|line| line.starts_with(what))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let empty = line("empty-input");
+    assert!(
+        empty.contains("text=Some(\"\")"),
+        "an empty input has no value, so typing its first character raises no change: {empty}"
+    );
+    let typed = line("typed-input");
+    assert!(
+        typed.contains("text=Some(\"a\")"),
+        "a typed input does not report what was typed: {typed}"
+    );
+}
+
+#[gpui::test]
 async fn compact_search_can_join_the_window_tab_order(cx: &mut TestAppContext) {
     use gpui::Focusable as _;
 
