@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Axis, ClickEvent, Context, Div, ElementId, Entity, Pixels, SharedString,
-    StyleRefinement, WeakEntity, Window, div, linear_color_stop, linear_gradient, px, svg,
+    StyleRefinement, WeakEntity, Window, div, linear_color_stop, linear_gradient, px, rems, svg,
 };
 use std::hash::{DefaultHasher, Hash, Hasher as _};
 use std::rc::Rc;
@@ -12,11 +12,15 @@ use router::{Destination, Link as _};
 use state::Playback;
 use ui::InSet as _;
 use ui::{
-    ActiveTheme as _, Button, Card, Deck, Hold, Label, Mode, RailScroll, Skeleton, Text, snapped,
+    ActiveTheme as _, Button, Card, Deck, Hold, Label, Mode, RailScroll, Scrollbar, Skeleton, Text,
+    snapped,
 };
+use ui::{KeyboardStop as _, Stop};
 
 use crate::shared::album_grid::CardGrid;
+use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::cards;
+use crate::shared::grid_walk::DeckRow;
 use crate::shared::page::Span;
 
 const PLATE: Pixels = px(260.);
@@ -28,12 +32,17 @@ const RAIL_GAP: Pixels = px(16.);
 const STACK_GAP: Pixels = px(32.);
 const LANE_GAP: Pixels = px(8.);
 const HEADING_GAP: Pixels = px(12.);
+/// The room between a rail's heading and its cards, in rems.
+const RAIL_HEAD_GAP: f32 = 0.75;
 const LEADING: f32 = 1.4;
 const HEADING: Pixels = px(140.);
 const RAIL_STATE: SharedString = SharedString::new_static("rail-state");
 /// The hover group of a shelf heading that opens a page, which lights its chevron.
 const MORE: &str = "shelf-more";
+/// The name under which a shelf laid out in lanes or rows keeps its keyboard walk.
+const SHELF_KEYS: SharedString = SharedString::new_static("shelf-keys");
 
+#[derive(Clone)]
 pub(crate) struct Shelves {
     id: &'static str,
     playback: Entity<Playback>,
@@ -115,8 +124,10 @@ impl Shelves {
             .collect();
         let me = cx.entity().downgrade();
 
+        // the shelf past either edge is built too, so Tab walks on into it and brings it in
         let stack = Deck::new(self.tag("stack", 0))
             .hold()
+            .tabbed()
             .rows(heights)
             .gap(STACK_GAP)
             .draw(move |place, window, cx| {
@@ -127,7 +138,7 @@ impl Shelves {
                     return div().into_any_element();
                 };
                 let holder = view.downgrade();
-                let shelves = view.read(cx);
+                let shelves = view.read(cx).clone();
 
                 match mode {
                     Mode::Grid if shelves.whole => shelves.rows(place, section, width, window, cx),
@@ -184,17 +195,30 @@ impl Shelves {
         }
     }
 
-    /// Lays out a section as inset columns without horizontal scrolling.
+    /// The keyboard's walk of the shelf at `place` laid out in lanes or rows, started over with
+    /// a new set of sections as a rail's is.
+    fn walk(&self, place: usize, window: &mut Window, cx: &mut App) -> CardWalk {
+        let key = ElementId::NamedInteger(SHELF_KEYS, keyed(self.id, place, self.generation));
+        CardWalk::open(key, window, cx)
+    }
+
+    /// Lays out a section as inset columns without horizontal scrolling. Its cards are one stop
+    /// for Tab, walked with the arrows in reading order across the lanes.
     fn lane(
         &self,
         place: usize,
         section: &GenreSection,
         width: Span,
-        window: &Window,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut App,
     ) -> AnyElement {
         let lanes = lanes(width.now());
         let total = self.listed(section, lanes);
+        let row = snapped(cx.theme().metrics.list_row, window);
+        let walk = self.walk(place, window, cx);
+        let top = walk.top(cx);
+        let lay = Lay::grid(total, lanes, row, LANE_GAP, &top);
+        let caret = walk.caret(&lay, window, cx);
         let cards = section
             .items
             .iter()
@@ -204,10 +228,14 @@ impl Shelves {
                 self.card(place * 100 + index, item, cx)
                     .bg(cx.theme().secondary)
                     .set_index(index)
+                    .caret(caret == Some(index))
                     .into_any_element()
             })
             .collect();
         let title = i18n::translate(&section.title);
+        let list = spread(cards, lanes)
+            .id(part(self.id, "list", Some(place)))
+            .list(title.clone(), Some(total));
 
         div()
             .flex()
@@ -215,29 +243,36 @@ impl Shelves {
             .px(cx.theme().metrics.inset)
             .gap_3()
             .child(
-                PagedHead::new(self.id, title.clone())
+                PagedHead::new(self.id, title)
                     .place(place)
                     .more(section.more.as_ref().map(destination))
                     .h(head(window, cx)),
             )
             .child(
-                spread(cards, lanes)
-                    .id(part(self.id, "list", Some(place)))
-                    .list(title, Some(total)),
+                walk.walked(list, lay, window, cx)
+                    .relative()
+                    .child(top.measure()),
             )
             .into_any_element()
     }
 
-    /// A section's heading over all of its cards, in as many rows of the card grid as they take.
+    /// A section's heading over all of its cards, in as many rows of the card grid as they take,
+    /// one stop for Tab walked with the arrows.
     fn rows(
         &self,
         place: usize,
         section: &GenreSection,
         width: Span,
-        window: &Window,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut App,
     ) -> AnyElement {
         let layout = CardGrid::layout(width, window);
+        let tile = Card::tile_height(layout.card, window, cx);
+        let count = section.items.len();
+        let walk = self.walk(place, window, cx);
+        let top = walk.top(cx);
+        let lay = Lay::grid(count, layout.columns, tile, RAIL_GAP, &top);
+        let caret = walk.caret(&lay, window, cx);
         let rows = section
             .items
             .chunks(layout.columns)
@@ -249,6 +284,7 @@ impl Shelves {
                         .tile(layout.card)
                         .flat()
                         .set_index(index)
+                        .caret(caret == Some(index))
                         .into_any_element()
                 }))
             });
@@ -266,13 +302,20 @@ impl Shelves {
                     .h(head(window, cx)),
             )
             .child(
-                div()
-                    .id(part(self.id, "list", Some(place)))
-                    .list(title, Some(section.items.len()))
-                    .flex()
-                    .flex_col()
-                    .gap(RAIL_GAP)
-                    .children(rows),
+                walk.walked(
+                    div()
+                        .id(part(self.id, "list", Some(place)))
+                        .list(title, Some(count)),
+                    lay,
+                    window,
+                    cx,
+                )
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(RAIL_GAP)
+                .children(rows)
+                .child(top.measure()),
             )
             .into_any_element()
     }
@@ -317,19 +360,24 @@ pub(crate) fn plate(
 }
 
 /// The genre plates as one list named `name`, a row of them at a time, only the rows in view
-/// built.
+/// built. It scrolls in `bar` and is one stop for Tab, its plates walked with the arrows.
 pub(crate) fn grid(
     id: &'static str,
     name: SharedString,
     genres: Rc<Vec<music::Genre>>,
     width: Pixels,
-    window: &Window,
-    cx: &App,
+    bar: &Entity<Scrollbar>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let lanes = lanes(width);
     let row = snapped(cx.theme().metrics.list_row, window);
     let rows = genres.len().div_ceil(lanes);
     let count = genres.len();
+    let walk = CardWalk::open(part(id, "keys", None), window, cx);
+    let top = walk.top(cx);
+    let lay = Lay::grid_in(count, lanes, row, LANE_GAP, &top, Some(bar.clone()));
+    let caret = walk.caret(&lay, window, cx);
 
     let deck = Deck::new(id)
         .hold_items((0..rows).map(|row| row * lanes))
@@ -337,8 +385,11 @@ pub(crate) fn grid(
         .gap(LANE_GAP)
         .draw(move |place, _, cx| {
             let first = place * lanes;
-            let cells = (first..(first + lanes).min(genres.len()))
-                .map(|index| plate((id, index), &genres[index], None, cx).set_index(index));
+            let cells = (first..(first + lanes).min(genres.len())).map(|index| {
+                plate((id, index), &genres[index], None, cx)
+                    .set_index(index)
+                    .caret(caret == Some(index))
+            });
 
             div()
                 .flex()
@@ -347,13 +398,18 @@ pub(crate) fn grid(
                 .children(cells.map(|cell| div().flex().flex_col().flex_1().min_w_0().child(cell)))
                 .into_any_element()
         });
-    div()
-        .id(part(id, "list", None))
-        .list(name, Some(count))
-        .w_full()
-        .flex_none()
-        .child(deck)
-        .into_any_element()
+    walk.walked(
+        div().id(part(id, "list", None)).list(name, Some(count)),
+        lay,
+        window,
+        cx,
+    )
+    .relative()
+    .w_full()
+    .flex_none()
+    .child(deck)
+    .child(top.measure())
+    .into_any_element()
 }
 
 /// Category tiles keep their height as the grid changes columns.
@@ -363,77 +419,128 @@ pub(crate) fn category_height(cx: &App) -> Pixels {
 }
 
 /// Displays the ordered cards of a Browse shelf or directory in a responsive grid, as one list
-/// named `name`.
+/// named `name`, one stop for Tab with its cards walked by the arrows.
 pub(crate) fn categories(
     id: &str,
     name: SharedString,
     genres: &[music::Genre],
     width: Pixels,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let theme = *cx.theme();
     let gap = theme.metrics.pad;
     let columns = lanes(width);
     let tile = (width - gap * columns.saturating_sub(1) as f32) / columns as f32;
+    let walk = CardWalk::open(part(id, "keys", None), window, cx);
+    let top = walk.top(cx);
+    let lay = Lay::grid(genres.len(), columns, category_height(cx), gap, &top);
+    let caret = walk.caret(&lay, window, cx);
     let mut covers = std::collections::HashMap::new();
     for cover in genres.iter().filter_map(|genre| genre.cover.as_deref()) {
         *covers.entry(cover).or_insert(0) += 1;
     }
-    div()
-        .id(part(id, "list", None))
-        .list(name, Some(genres.len()))
-        .flex()
-        .flex_col()
-        .gap(gap)
-        .children(
-            genres
-                .chunks(columns)
-                .enumerate()
-                .map(|(row, genres_in_row)| {
-                    div()
-                        .flex()
-                        .gap(gap)
-                        .children(genres_in_row.iter().enumerate().map(|(column, genre)| {
-                            let mut tint = theme.primary;
-                            // Spread tints around the theme's accent while keeping titles on the neutral side.
-                            let index = row * columns + column;
-                            tint.h = (tint.h + (index % 5) as f32 * 0.13).fract();
-                            let tint = theme.accent(tint);
-                            let cover = genre.cover.clone().filter(|url| covers[url.as_str()] == 1);
+    walk.walked(
+        div()
+            .id(part(id, "list", None))
+            .list(name, Some(genres.len())),
+        lay,
+        window,
+        cx,
+    )
+    .relative()
+    .child(top.measure())
+    .flex()
+    .flex_col()
+    .gap(gap)
+    .children(
+        genres
+            .chunks(columns)
+            .enumerate()
+            .map(|(row, genres_in_row)| {
+                div()
+                    .flex()
+                    .gap(gap)
+                    .children(genres_in_row.iter().enumerate().map(|(column, genre)| {
+                        let mut tint = theme.primary;
+                        // Spread tints around the theme's accent while keeping titles on the neutral side.
+                        let index = row * columns + column;
+                        tint.h = (tint.h + (index % 5) as f32 * 0.13).fract();
+                        let tint = theme.accent(tint);
+                        let cover = genre.cover.clone().filter(|url| covers[url.as_str()] == 1);
 
-                            cards::genre_card(
-                                SharedString::from(format!("{id}-category-{}", genre.id)),
-                                genre,
-                            )
-                            .cover(cover)
-                            .accent()
-                            .hint()
-                            .set_index(index)
-                            .art(theme.metrics.row)
-                            .art_radius(theme.radius.min(gap))
-                            .size(Text::Heading)
-                            .h(category_height(cx))
-                            .w(tile)
-                            .min_w_0()
-                            .flex_none()
-                            .px(gap * 1.5)
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(linear_gradient(
-                                115.,
-                                linear_color_stop(theme.secondary.blend(tint.opacity(0.46)), 0.),
-                                linear_color_stop(theme.secondary, 0.75),
-                            ))
-                            .hover(|style| style.border_color(tint))
-                        }))
-                }),
-        )
-        .into_any_element()
+                        cards::genre_card(
+                            SharedString::from(format!("{id}-category-{}", genre.id)),
+                            genre,
+                        )
+                        .cover(cover)
+                        .accent()
+                        .hint()
+                        .set_index(index)
+                        .caret(caret == Some(index))
+                        .art(theme.metrics.row)
+                        .art_radius(theme.radius.min(gap))
+                        .size(Text::Heading)
+                        .h(category_height(cx))
+                        .w(tile)
+                        .min_w_0()
+                        .flex_none()
+                        .px(gap * 1.5)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(linear_gradient(
+                            115.,
+                            linear_color_stop(theme.secondary.blend(tint.opacity(0.46)), 0.),
+                            linear_color_stop(theme.secondary, 0.75),
+                        ))
+                        .hover(|style| style.border_color(tint))
+                    }))
+            }),
+    )
+    .into_any_element()
 }
 
 /// How many columns a grid of genre plates `width` wide lays out.
 pub(crate) fn lanes(width: Pixels) -> usize {
     ((width / PLATE).floor().max(1.) as usize).min(LANES)
+}
+
+/// How the `count` cards of a rail stand, `card` wide and `gap` apart past a lead of `inset`:
+/// a card is in view while any of it shows, and one the keys reach glides in clear of the
+/// rail's fades. The keyboard comes in on the first card wholly in view.
+fn rail_lay(scroll: &RailScroll, count: usize, card: Pixels, gap: Pixels, inset: Pixels) -> Lay {
+    let (seen, whole, aimed) = (scroll.clone(), scroll.clone(), scroll.clone());
+    let left = move |place: usize| inset + (card + gap) * place as f32;
+    Lay::new(
+        DeckRow::rail(count),
+        move |place, _, _| {
+            let handle = seen.handle();
+            let depth = -handle.offset().x;
+            let view = handle.bounds().size.width;
+            let left = left(place);
+            view > Pixels::ZERO && left < depth + view && left + card > depth
+        },
+        move |place, window, _| {
+            let handle = aimed.handle();
+            let view = handle.bounds().size.width;
+            let reach = handle.max_offset().x;
+            let depth = -aimed.goal();
+            let (start, end) = (left(place) - inset, left(place) + card + inset);
+            let goal = match (start < depth, end > depth + view) {
+                (true, _) => start,
+                (false, true) => end - view,
+                (false, false) => return,
+            };
+            aimed.glide_to(goal.min(reach).max(Pixels::ZERO), window);
+        },
+    )
+    .whole(move |place, _, _| {
+        let handle = whole.handle();
+        let depth = -handle.offset().x;
+        let view = handle.bounds().size.width;
+        let left = left(place);
+        view > Pixels::ZERO && left >= depth && left + card <= depth + view
+    })
 }
 
 fn spread(cards: Vec<AnyElement>, lanes: usize) -> Div {
@@ -447,12 +554,13 @@ fn spread(cards: Vec<AnyElement>, lanes: usize) -> Div {
         .w_full()
         .gap_2()
         .children(columns.into_iter().map(|column| {
+            // the rows stand LANE_GAP apart, as the shelf's height and its keyboard walk count
             div()
                 .flex()
                 .flex_1()
                 .min_w_0()
                 .flex_col()
-                .gap_2()
+                .gap(LANE_GAP)
                 .children(column)
         }))
 }
@@ -542,6 +650,8 @@ pub(crate) struct PagedHead {
     /// The page the section is the first row of. With one, the title and a chevron after it
     /// are the link that opens it.
     more: Option<Destination>,
+    /// Whether Tab stops on the paging arrows, for a deck whose keys walk only the page on show.
+    reachable: bool,
 }
 
 impl CardRail {
@@ -622,7 +732,9 @@ impl RenderOnce for CardRail {
                 false => Pixels::ZERO,
             };
         let inset = cx.theme().metrics.inset;
-        let rail = div().flex().flex_col().gap_3();
+        let rail = div().flex().flex_col().gap(rems(RAIL_HEAD_GAP));
+        // the page brings the heading in with the cards
+        let lead = head(window, cx) + window.rem_size() * RAIL_HEAD_GAP;
         let head = PagedHead::new(tag, title.clone())
             .place(place)
             .more(more)
@@ -638,7 +750,7 @@ impl RenderOnce for CardRail {
 
         let page = window.current_view();
         let key = ElementId::NamedInteger(RAIL_STATE, keyed(tag, place, subject));
-        let scroll = RailScroll::open(key, window, cx);
+        let scroll = RailScroll::open(key.clone(), window, cx);
         // The gap spreads the room the cards leave exactly, unlike the grid's whole-pixel gap,
         // so a full row ends on the content's right edge and an arrow press moves one row.
         let gap = row_gap(width, card, columns);
@@ -662,30 +774,38 @@ impl RenderOnce for CardRail {
             )
         });
 
+        let walk = CardWalk::open((key, "keys"), window, cx);
+        let lay = rail_lay(&scroll, count, card, gap, inset).leading(lead);
+        let caret = walk.caret(&lay, window, cx);
+        let surface = scroll
+            .surface(div(), (tag, place), inset)
+            .list(title, Some(count))
+            .w_full()
+            .px(inset)
+            .h(tall)
+            .child(
+                Deck::new(part(tag, "rail", Some(place)))
+                    .across()
+                    .hold()
+                    .rows(std::iter::repeat_n(card, count))
+                    .gap(gap)
+                    .draw(move |index, window, cx| match draw(index, window, cx) {
+                        Some(drawn) => drawn
+                            .tile(card)
+                            .flat()
+                            .set_index(index)
+                            .caret(caret == Some(index))
+                            .into_any_element(),
+                        None => div().into_any_element(),
+                    }),
+            );
+
         rail.child(head)
             .child(Hold::new(
                 (tag, place),
                 Axis::Horizontal,
                 scroll.handle(),
-                scroll
-                    .surface(div(), (tag, place), inset)
-                    .list(title, Some(count))
-                    .w_full()
-                    .px(inset)
-                    .h(tall)
-                    .child(
-                        Deck::new(part(tag, "rail", Some(place)))
-                            .across()
-                            .hold()
-                            .rows(std::iter::repeat_n(card, count))
-                            .gap(gap)
-                            .draw(move |index, window, cx| match draw(index, window, cx) {
-                                Some(drawn) => {
-                                    drawn.tile(card).flat().set_index(index).into_any_element()
-                                }
-                                None => div().into_any_element(),
-                            }),
-                    ),
+                walk.walked(surface, lay, window, cx),
             ))
             .into_any_element()
     }
@@ -700,7 +820,15 @@ impl PagedHead {
             base: div(),
             arrows: None,
             more: None,
+            reachable: false,
         }
+    }
+
+    /// Makes the paging arrows stops for Tab, for a deck whose arrow keys walk only the page on
+    /// show. A rail's arrow keys walk all of it, so its arrows stay out of the order.
+    pub(crate) fn reachable(mut self) -> Self {
+        self.reachable = true;
+        self
     }
 
     /// Suffixes the heading and arrow element ids with `place` so stacked shelves stay distinct.
@@ -741,6 +869,7 @@ impl RenderOnce for PagedHead {
             mut base,
             arrows,
             more,
+            reachable,
         } = self;
         let overrides = std::mem::take(base.style());
         let theme = *cx.theme();
@@ -749,27 +878,37 @@ impl RenderOnce for PagedHead {
             .heading(part(tag, "heading", place), 2);
         let heading = match more {
             None => heading.into_any_element(),
-            Some(more) => div()
-                .id(part(tag, "more", place))
-                .group(MORE)
-                .flex()
-                .items_center()
-                .gap_1()
-                .min_w_0()
-                .link(more)
-                .aria_label(t!("common-open-named", name = title.as_ref()))
-                .child(heading)
-                .child(
-                    svg()
-                        .path(icons::path("icons/chevron-right.svg"))
-                        .size(theme.text(Text::Large))
-                        .flex_none()
-                        .relative()
-                        .top(lowercase_drop(window, cx))
-                        .text_color(theme.muted_foreground)
-                        .group_hover(MORE, move |style| style.text_color(theme.foreground)),
-                )
-                .into_any_element(),
+            Some(more) => {
+                let focus = window
+                    .use_keyed_state(part(tag, "more-focus", place), cx, |_, cx| {
+                        cx.focus_handle()
+                    })
+                    .read(cx)
+                    .clone();
+                div()
+                    .id(part(tag, "more", place))
+                    .relative()
+                    .group(MORE)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .link(more)
+                    .keyboard_stop(Stop::Link, &focus, cx)
+                    .aria_label(t!("common-open-named", name = title.as_ref()))
+                    .child(heading)
+                    .child(
+                        svg()
+                            .path(icons::path("icons/chevron-right.svg"))
+                            .size(theme.text(Text::Large))
+                            .flex_none()
+                            .relative()
+                            .top(lowercase_drop(window, cx))
+                            .text_color(theme.muted_foreground)
+                            .group_hover(MORE, move |style| style.text_color(theme.foreground)),
+                    )
+                    .into_any_element()
+            }
         };
         let mut head = base
             .flex()
@@ -785,8 +924,14 @@ impl RenderOnce for PagedHead {
                         .items_center()
                         .gap_1()
                         .h(heading_line(window, cx))
-                        .child(arrow(part(tag, "previous", place), false, back))
-                        .child(arrow(part(tag, "next", place), true, forward)),
+                        .child(
+                            arrow(part(tag, "previous", place), false, back)
+                                .when(reachable, Button::reachable),
+                        )
+                        .child(
+                            arrow(part(tag, "next", place), true, forward)
+                                .when(reachable, Button::reachable),
+                        ),
                 )
             });
         head.style().refine(&overrides);

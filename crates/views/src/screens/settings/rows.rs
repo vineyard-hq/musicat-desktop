@@ -70,7 +70,7 @@ impl Row {
     /// A segmented choice named for the setting it changes, which stands under the label once
     /// the column is no longer roomy.
     pub(crate) fn tabs(title: SharedString, tabs: TabBar) -> Self {
-        Self::new(title.clone(), tabs.name(title).max_w_full()).wide()
+        Self::new(title.clone(), tabs.name(title).reachable().max_w_full()).wide()
     }
 
     /// Keeps the control beside the label however narrow the column, for one as small as a
@@ -251,6 +251,7 @@ impl<V: Copy + 'static> RenderOnce for Stepper<V> {
         let button = |(id, name, next): (_, _, Option<V>), label: &'static str| {
             let handler = next.zip(on_step.clone());
             Button::new(id)
+                .reachable()
                 .label(label)
                 .name(name)
                 .small()

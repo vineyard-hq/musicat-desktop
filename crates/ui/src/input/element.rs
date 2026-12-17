@@ -435,6 +435,8 @@ impl Render for Input {
             .overflow_hidden()
             .key_context(INPUT_CONTEXT)
             .track_focus(&self.focus_handle)
+            // a field the keyboard reaches comes into view in every scroller around it
+            .child(crate::reveal::reached(&self.focus_handle))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::backspace_word))

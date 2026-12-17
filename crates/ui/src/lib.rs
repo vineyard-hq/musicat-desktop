@@ -44,8 +44,11 @@ mod popup;
 mod qr;
 mod radio;
 mod rail;
+mod region;
 mod response_graph;
 mod response_sketch;
+mod reveal;
+mod roving;
 mod scrollbar;
 mod scroller;
 mod scrubber;
@@ -82,9 +85,11 @@ pub use artwork::{
     marked, prefetch, prefetching, set_artwork_variants,
 };
 pub use badge::Badge;
-pub use button::{Button, Expands, PRESSABLE_CONTEXT, SMALL_INSET};
+pub use button::{
+    Button, Expands, KeyboardStop, LINK_CONTEXT, PRESSABLE_CONTEXT, SMALL_INSET, Stop,
+};
 pub use card::CARD_GROUP;
-pub use card::Card;
+pub use card::{Card, press_marked};
 pub use checkbox::Checkbox;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub use controls::WindowFrame;
@@ -97,7 +102,8 @@ pub use filters::{
 };
 pub use flight::{Flight, Zoom};
 pub use form::{
-    FORM_CONTEXT, Field, Form, NextField, PreviousField, Submit, TabThroughWindow, step_focus,
+    FORM_CONTEXT, Field, Form, NextField, PreviousField, Submit, TabThroughWindow, TabsWithin,
+    step_focus,
 };
 pub use glass::{BAR_FILL, GLASS_BLUR, GLASS_FILL, Glass, blurring, popover_fill};
 pub use glide::{Glide, ScrollPosition, scrolling};
@@ -108,10 +114,10 @@ pub use info_card::{Fact, InfoCard};
 pub use inline_links::{InlineLink, InlineLinks};
 pub use input::{
     Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd, DeleteWord,
-    Dismiss, End, FocusAfterFrame, FocusFallback, Home, INPUT_CONTEXT, Input, Left, Paste, Pasted,
-    RedoEdit, Right, SelectAll, SelectEnd, SelectHome, SelectLeft, SelectRight, SelectWordLeft,
-    SelectWordRight, ShowCharacterPalette, Space, UndoEdit, WordLeft, WordRight,
-    refresh_primary_paste, single_line,
+    Dismiss, Down, End, FocusAfterFrame, FocusFallback, Home, INPUT_CONTEXT, Input, Left, Paste,
+    Pasted, RedoEdit, Right, SelectAll, SelectEnd, SelectHome, SelectLeft, SelectRight,
+    SelectWordLeft, SelectWordRight, ShowCharacterPalette, Space, UndoEdit, Up, WordLeft,
+    WordRight, refresh_primary_paste, single_line,
 };
 pub use kbd::Kbd;
 pub use label::{Faint, Label, SpokenLabel, Tails};
@@ -125,7 +131,7 @@ pub use menu::{
     SubmenuState,
 };
 pub use metrics::{LEADING, Metrics, Rounding, RowSize, Text, snapped, text_width, tucked};
-pub use modal::{Modal, ModalFocus, corners};
+pub use modal::{DIALOG_CONTEXT, Modal, ModalFocus, corners};
 pub use motion::{
     Entrance, Fading, Glow, Glowed, Glowing, HoverFade, Motion, Motioned, PRESS_SCALE,
     PRESS_SCALE_CARD, Pace, Pressing, Rising, Springs, Sprung, Stillness, Veiled, css_ease,
@@ -144,13 +150,19 @@ pub use popup::{MenuAnchor, Popup};
 pub use qr::Qr;
 pub use radio::Radio;
 pub use rail::{Rail, RailScroll};
+pub use region::{
+    JumpsRegions, KeyboardSpot, Landmark, NextRegion, PreviousRegion, REGION_CONTEXT, Region,
+    Regioned, enter_region, redraw_for_focus,
+};
 pub use response_graph::{
     GraphEdit, ResponseAxes, ResponseGraph, ResponseGraphState, ResponseNode, ResponsePoint,
 };
 pub use response_sketch::ResponseSketch;
+pub use reveal::{Bring, bring_into_view, into_view, reached};
+pub use roving::{CHOICES_CONTEXT, Choices, Roving, Step, WalksChoices};
 pub use scrollbar::{MiddleScroll, RowMarker, Scrollbar, scrolled};
 pub use scroller::{MiddleScrolling, Scroller, perch_room, perched, return_to, return_top};
-pub use scrubber::{Scrubber, ScrubberState};
+pub use scrubber::{SLIDER_CONTEXT, Scrubber, ScrubberState};
 pub use separator::Separator;
 pub use shield::Shield;
 pub use skeleton::{Initials, Skeleton};
@@ -166,7 +178,7 @@ pub use table::{
     TableDelegate, TableEvent, TableSource, TableState, Toggle, Viewport, Width, clear_listing,
     rank, show_listing, shown_listing, table,
 };
-pub use tabs::{TabBar, Tabs};
+pub use tabs::{TAB_STRIP_CONTEXT, TabBar, Tabs};
 pub use theme::{
     ActiveTheme, BACKDROP_TRANSPARENCY, COMPOSITOR_OPACITY, CoverFill, Look, MAX_FONT,
     MAX_LYRICS_SCALE, MAX_TRANSPARENCY, MIN_FONT, MIN_LYRICS_SCALE, Theme, ThemeKind,
@@ -174,7 +186,7 @@ pub use theme::{
 };
 pub use themed::Themed;
 pub use time::{clock, runtime, tabular};
-pub use toast::{Toast, ToastFocus};
+pub use toast::{FocusReturn, Toast, ToastFocus};
 pub use tooltip::{ClippedText, Perch, Tipped, Tooltip};
 pub use traffic_light_controls::TrafficLightControls;
 pub use unfold::{Cascade, Unfold};

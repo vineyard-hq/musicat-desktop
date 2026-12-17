@@ -14,7 +14,9 @@ use crate::button::Button;
 use crate::glass::{Glass as _, blurring};
 use crate::glide::Glide;
 use crate::motion::{Motion, Motioned as _, animates};
+use crate::roving::{Roving, Step};
 use crate::theme::ActiveTheme as _;
+use crate::{SelectFirst, SelectLast, SelectLeft, SelectRight};
 
 const LINE: f32 = 1.;
 const INDENT: f32 = 16.;
@@ -36,6 +38,10 @@ pub struct Tabs {
     base: Div,
     items: Vec<AnyElement>,
 }
+
+/// The key context of a tab strip the keyboard walks, see [`TabBar::reachable`]: Left and
+/// Right move between its tabs, Home and End go to either end.
+pub const TAB_STRIP_CONTEXT: &str = "TabStrip";
 
 /// What a segmented control does with the option picked in it.
 type Pick<T> = Rc<dyn Fn(&T, &mut Window, &mut App)>;
@@ -60,6 +66,8 @@ pub struct TabBar {
     items: Vec<Button>,
     blurred: bool,
     reveal: Option<usize>,
+    /// Whether the bar is one stop for Tab, walked with the arrows.
+    reachable: bool,
 }
 
 impl TabBar {
@@ -72,7 +80,16 @@ impl TabBar {
             items: Vec::new(),
             blurred: false,
             reveal: None,
+            reachable: false,
         }
+    }
+
+    /// Makes the bar one stop for Tab, entered on the tab `reveal` names, the chosen one. Left
+    /// and Right move the focus between its tabs, Home and End go to either end, and Enter or
+    /// Space choose the tab the keys reached, so nothing changes while the keys only walk.
+    pub fn reachable(mut self) -> Self {
+        self.reachable = true;
+        self
     }
 
     /// A choice between a few options as one segmented control, each option a small segment
@@ -85,10 +102,14 @@ impl TabBar {
         pick: impl Fn(&T, &mut Window, &mut App) + 'static,
     ) -> Self {
         let pick: Pick<T> = Rc::new(pick);
+        let mut lit = None;
         let items = options
             .into_iter()
             .enumerate()
             .map(|(index, (option, label))| {
+                if option == chosen {
+                    lit = Some(index);
+                }
                 let pick = pick.clone();
                 Button::new((id, index))
                     .label(label)
@@ -98,7 +119,8 @@ impl TabBar {
                     .on_click(move |_, window, cx| pick(&option, window, cx))
             })
             .collect::<Vec<_>>();
-        Self::new(id).items(items)
+        // a bar the keyboard reaches is entered on the option chosen
+        Self::new(id).items(items).reveal(lit)
     }
 
     /// Names the bar for screen readers, which read it on entering the bar before the option
@@ -243,8 +265,18 @@ impl RenderOnce for TabBar {
             items,
             blurred,
             reveal,
+            reachable,
         } = self;
         let theme = *cx.theme();
+        let roving = reachable.then(|| {
+            let roving = window.use_keyed_state((id.clone(), "roving"), cx, |_, _| {
+                Roving::<usize>::default()
+            });
+            roving.update(cx, |roving, _| {
+                roving.arrange((0..items.len()).collect(), reveal, window)
+            });
+            roving
+        });
         let glassy = blurred && blurring(cx);
         let rem = window.rem_size();
         let overrides = std::mem::take(base.style());
@@ -319,8 +351,37 @@ impl RenderOnce for TabBar {
                         cx.stop_propagation();
                     })
             })
+            .when_some(roving.clone(), |row, roving| {
+                let step = |step: Step| {
+                    let roving = roving.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        roving.update(cx, |roving, cx| roving.step(step, window, cx));
+                    }
+                };
+                let (left, right, first, last) = (
+                    step(Step::Previous),
+                    step(Step::Next),
+                    step(Step::First),
+                    step(Step::Last),
+                );
+                row.key_context(TAB_STRIP_CONTEXT)
+                    .on_action(move |_: &SelectLeft, window, cx| left(window, cx))
+                    .on_action(move |_: &SelectRight, window, cx| right(window, cx))
+                    .on_action(move |_: &SelectFirst, window, cx| first(window, cx))
+                    .on_action(move |_: &SelectLast, window, cx| last(window, cx))
+            })
             .children({
+                let mut focus: Vec<Option<gpui::FocusHandle>> = match &roving {
+                    Some(roving) => (0..items.len())
+                        .map(|index| Some(roving.update(cx, |roving, cx| roving.focus(&index, cx))))
+                        .collect(),
+                    None => vec![None; items.len()],
+                };
                 items.into_iter().enumerate().map(move |(index, item)| {
+                    let item = match focus[index].take() {
+                        Some(handle) => item.reachable().focus(&handle),
+                        None => item,
+                    };
                     item.tab().set_index(index).flex_shrink_0().rounded(radius)
                 })
             });

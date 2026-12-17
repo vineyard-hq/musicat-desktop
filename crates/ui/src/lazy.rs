@@ -230,3 +230,75 @@ fn remember(
         )
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, FocusHandle, KeyBinding, TestAppContext};
+
+    use super::*;
+    use crate::{Button, NextField, TabThroughWindow as _};
+
+    /// A reachable button that keeps its own focus, built in a lazy block or, once `built`,
+    /// in place under the block's id.
+    struct Block {
+        main: FocusHandle,
+        built: bool,
+        /// How often the focus went with an element that left.
+        lost: usize,
+    }
+
+    impl Render for Block {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let key = ElementId::from(("group", 3_usize));
+            let button = || {
+                Button::new("inside")
+                    .label("Inside")
+                    .reachable()
+                    .on_click(|_, _, _| {})
+            };
+            div()
+                .size_full()
+                .track_focus(&self.main)
+                .key_context("Block")
+                .tabs_through_window()
+                .child(match self.built {
+                    true => div().id(key).w_full().child(button()).into_any_element(),
+                    false => {
+                        Lazy::new(key, move |_, _| button().into_any_element()).into_any_element()
+                    }
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn a_block_built_in_place_under_its_id_keeps_the_focus_inside(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::Theme::dark());
+            cx.bind_keys([KeyBinding::new("tab", NextField, Some("Block"))]);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            cx.on_focus_lost(window, |this: &mut Block, _, _| this.lost += 1)
+                .detach();
+            Block {
+                main: cx.focus_handle(),
+                built: false,
+                lost: 0,
+            }
+        });
+        let main = view.read_with(cx, |view, _| view.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        let held = cx.update(|window, cx| window.focused(cx));
+        assert!(held.as_ref().is_some_and(|held| *held != main));
+
+        view.update(cx, |view, cx| {
+            view.built = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), held);
+        assert_eq!(view.read_with(cx, |view, _| view.lost), 0);
+    }
+}

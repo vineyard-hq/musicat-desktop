@@ -3,16 +3,19 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     App, Context, DispatchPhase, Entity, EntityId, Global, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, SpringConfig, Window, canvas, div, point,
     px,
 };
+use input::TOASTS_CONTEXT;
 use router::{Destination, SettingsPage, navigate};
 use state::{Outcome, Target, ToastAction, Toasts};
-use ui::{ActiveTheme as _, Springs, Sprung, Toast, ToastFocus};
+use ui::{
+    ActiveTheme as _, Dismiss, FocusReturn, Landmark as _, Region, Regioned as _, Springs, Sprung,
+    Toast, ToastFocus,
+};
 
 /// The toast width in multiples of the font size.
 const WIDTH: f32 = 26.;
@@ -96,6 +99,9 @@ pub struct ToastStack {
     /// over the stack or swiping, and any with keyboard focus on one of its buttons.
     held: Vec<usize>,
     swipe: Option<Swipe>,
+    /// What held the focus before the keyboard came onto a toast's buttons, which Escape, a
+    /// press of one of them or the toast going away hands it back to.
+    before: FocusReturn,
 }
 
 /// One toast on screen, kept after the toast is dismissed for as long as it takes to fade out.
@@ -242,7 +248,15 @@ impl ToastStack {
             hovered: false,
             held: Vec::new(),
             swipe: None,
+            before: FocusReturn::default(),
         }
+    }
+
+    /// Notes what holds the focus while no toast does, so a keyboard that comes onto a toast
+    /// can be sent back there. Read every frame, since moving the focus redraws the window.
+    fn follow_focus(&mut self, window: &Window, cx: &App) {
+        let held = self.slots.iter().any(|slot| slot.focus.holds(window));
+        self.before.note(held, window, cx);
     }
 
     /// Takes the footing of the shell on show, which an open overlay's raised one still
@@ -637,8 +651,21 @@ impl ToastStack {
             ),
             false => card.inert(),
         };
+        // A press of a button the keyboard holds sends the focus back to where it was, since the
+        // toast it is on goes away.
+        let focus = slot.focus.clone();
+        let before = self.before.clone();
+        let back = move |window: &mut Window, cx: &mut App| {
+            if focus.holds(window) {
+                before.give_back(window, cx);
+            }
+        };
+        let (on_dismiss, on_cancel, on_action) = (back.clone(), back.clone(), back);
         let card = card
-            .on_dismiss(move |_, _, cx| Toasts::discard(id, cx))
+            .on_dismiss(move |_, window, cx| {
+                on_dismiss(window, cx);
+                Toasts::discard(id, cx)
+            })
             // the name in a covered toast's message is a link no pointer should reach
             .when_some(
                 toast
@@ -651,31 +678,39 @@ impl ToastStack {
         let card = match cancel {
             Some(cancel) => {
                 let toasts = toasts.clone();
-                card.cancel(i18n::lookup(&cancel.key, Some(&args)), move |_, _, cx| {
-                    cancel.run(cx);
-                    if let Some(target) = cancel.target.clone() {
-                        navigate(destination(target), cx);
-                    }
-                    toasts.update(cx, |this, cx| this.dismiss(id, cx));
-                })
+                card.cancel(
+                    i18n::lookup(&cancel.key, Some(&args)),
+                    move |_, window, cx| {
+                        on_cancel(window, cx);
+                        cancel.run(cx);
+                        if let Some(target) = cancel.target.clone() {
+                            navigate(destination(target), cx);
+                        }
+                        toasts.update(cx, |this, cx| this.dismiss(id, cx));
+                    },
+                )
             }
             None => card,
         };
         match action {
-            Some(action) => card.action(i18n::lookup(&action.key, Some(&args)), move |_, _, cx| {
-                action.run(cx);
-                match action.target.clone() {
-                    Some(Target::Search(query)) => {
-                        crate::shared::powerbar::Powerbar::search_for(query.to_string(), cx);
+            Some(action) => card.action(
+                i18n::lookup(&action.key, Some(&args)),
+                move |_, window, cx| {
+                    on_action(window, cx);
+                    action.run(cx);
+                    match action.target.clone() {
+                        Some(Target::Search(query)) => {
+                            crate::shared::powerbar::Powerbar::search_for(query.to_string(), cx);
+                        }
+                        Some(target) => navigate(destination(target), cx),
+                        None => {}
                     }
-                    Some(target) => navigate(destination(target), cx),
-                    None => {}
-                }
-                if let Some(url) = &action.url {
-                    cx.open_url(url);
-                }
-                toasts.update(cx, |this, cx| this.dismiss(id, cx));
-            }),
+                    if let Some(url) = &action.url {
+                        cx.open_url(url);
+                    }
+                    toasts.update(cx, |this, cx| this.dismiss(id, cx));
+                },
+            ),
             None => card,
         }
     }
@@ -748,6 +783,7 @@ impl Render for ToastStack {
         );
         let height = self.arrange(cx);
         self.hold(window, cx);
+        self.follow_focus(window, cx);
         // every spring asks for the next frame while it moves; a toast waiting to be measured or
         // to be dropped once it has faded asks here, since under reduced motion nothing moves,
         // and so does a stand just put in place, which the next frame settles
@@ -768,6 +804,7 @@ impl Render for ToastStack {
         // and a toast entering or leaving slides out from under the bar rather than across it.
         let viewport = window.viewport_size().height;
         let span = div()
+            .region(Region::Toasts)
             .absolute()
             .top_0()
             .bottom_0()
@@ -782,7 +819,15 @@ impl Render for ToastStack {
             .child(
                 div()
                     .id("toast-stack")
-                    .role(Role::Log)
+                    .landmark(Region::Toasts)
+                    .key_context(TOASTS_CONTEXT)
+                    // Escape on a toast's button hands the focus back to where it was.
+                    .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                        match this.slots.iter().any(|slot| slot.focus.holds(window)) {
+                            true => this.before.give_back(window, cx),
+                            false => cx.propagate(),
+                        }
+                    }))
                     .relative()
                     .occlude()
                     .w(theme.font_size * WIDTH)

@@ -141,6 +141,7 @@ impl SettingsView {
                 .when_some(settings_uri, |row, uri| {
                     row.child(
                         Button::new("sample-rate-change")
+                            .reachable()
                             .label(t!("settings-sample-rate-change"))
                             .small()
                             .outline()

@@ -5,7 +5,7 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
-use ui::{FORM_CONTEXT, INPUT_CONTEXT, MENU_CONTEXT, TABLE_CONTEXT};
+use ui::{DIALOG_CONTEXT, FORM_CONTEXT, INPUT_CONTEXT, MENU_CONTEXT, TABLE_CONTEXT};
 
 use crate::{
     CycleRepeat, DecreaseFontSize, IncreaseFontSize, MINI_PLAYER_CONTEXT, NavigateBack,
@@ -129,11 +129,25 @@ impl Shortcut {
 
     /// The context `keystroke` is bound in. A key with no command modifier only works away from
     /// text whatever the shortcut's scope, so binding a letter never stops it from typing, and
-    /// away from an open menu, where a letter moves to the row it starts.
+    /// away from an open menu, where a letter moves to the row it starts. Under a dialog neither
+    /// such a key nor any playback shortcut works, so a key a dialog's control has no use for
+    /// never reaches the player behind it.
     fn context(&self, keystroke: &str) -> Option<String> {
         let plain = !keystroke
             .split('-')
             .any(|part| COMMAND_MODIFIERS.contains(&part));
+        let context = self.scoped(plain);
+        match plain || self.section == Section::Playback {
+            true => Some(match context {
+                Some(context) => format!("({context}) && !{DIALOG_CONTEXT}"),
+                None => format!("!{DIALOG_CONTEXT}"),
+            }),
+            false => context,
+        }
+    }
+
+    /// The context the shortcut's scope gives a key, `plain` when it has no command modifier.
+    fn scoped(&self, plain: bool) -> Option<String> {
         match (self.scope, plain) {
             (Scope::Anywhere, false) => None,
             (Scope::PlayerWindows, false) => Some(format!(
@@ -1032,6 +1046,418 @@ mod tests {
             for owner in owners {
                 assert!(!predicate.eval(&stack(&["Workspace", owner])));
             }
+        }
+    }
+
+    /// The first action `key` runs with `contexts` focused in the whole keymap, or `None` when it
+    /// runs nothing and goes on to gpui, which presses a focused control with Enter and Space.
+    fn first(keymap: &gpui::Keymap, key: &'static str, contexts: &[&str]) -> Option<String> {
+        let keystroke = gpui::Keystroke::parse(key).expect("a valid keystroke");
+        keymap
+            .bindings_for_input(&[keystroke], &stack(contexts))
+            .0
+            .first()
+            .map(|binding| binding.action().name().to_owned())
+    }
+
+    /// Whether `action` is among the actions `key` falls through to with `contexts` focused.
+    fn follows(
+        keymap: &gpui::Keymap,
+        key: &'static str,
+        contexts: &[&str],
+        action: &dyn gpui::Action,
+    ) -> bool {
+        let keystroke = gpui::Keystroke::parse(key).expect("a valid keystroke");
+        keymap
+            .bindings_for_input(&[keystroke], &stack(contexts))
+            .0
+            .iter()
+            .any(|binding| binding.action().name() == action.name())
+    }
+
+    #[gpui::test]
+    fn home_end_and_the_page_keys_on_a_lone_button_walk_nothing(cx: &mut TestAppContext) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let page = "Region region=page";
+        let keys = [
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+            "shift-home",
+            "shift-end",
+            "shift-pageup",
+            "shift-pagedown",
+        ];
+        // a header button, a link, and a button of the import review beside the song list
+        for held in [
+            &[WORKSPACE_CONTEXT, page, ui::PRESSABLE_CONTEXT][..],
+            &[WORKSPACE_CONTEXT, page, ui::LINK_CONTEXT],
+            &[
+                WORKSPACE_CONTEXT,
+                page,
+                crate::REVIEW_CONTEXT,
+                crate::REVIEW_ROW_CONTEXT,
+                ui::PRESSABLE_CONTEXT,
+            ],
+        ] {
+            for key in keys {
+                assert_eq!(first(&keymap, key, held), None, "{key} in {held:?}");
+            }
+        }
+        // a group of buttons that is one stop keeps them
+        let strip = [
+            WORKSPACE_CONTEXT,
+            page,
+            ui::TAB_STRIP_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(
+            first(&keymap, "end", &strip),
+            Some(ui::SelectLast.name().to_owned())
+        );
+        let nav = [
+            WORKSPACE_CONTEXT,
+            "Region region=sidebar",
+            crate::NAV_LIST_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(
+            first(&keymap, "home", &nav),
+            Some(ui::SelectFirst.name().to_owned())
+        );
+        // and the page itself still walks its list
+        assert_eq!(
+            first(&keymap, "end", &[WORKSPACE_CONTEXT, page]),
+            Some(ui::SelectLast.name().to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn no_key_a_dialogs_control_leaves_alone_reaches_the_player(cx: &mut TestAppContext) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let playback: [&dyn Action; 7] = [
+            &TogglePlayback,
+            &VolumeUp,
+            &VolumeDown,
+            &SeekBack,
+            &SeekForward,
+            &SongNext,
+            &SongPrevious,
+        ];
+        // a switch, a button, a slider and the dialog's own page, as Settings holds them
+        for control in [
+            ui::PRESSABLE_CONTEXT,
+            ui::SLIDER_CONTEXT,
+            ui::CHOICES_CONTEXT,
+            ui::REGION_CONTEXT,
+        ] {
+            let held = [WORKSPACE_CONTEXT, ui::DIALOG_CONTEXT, control];
+            for key in [
+                "up",
+                "down",
+                "left",
+                "right",
+                "space",
+                "home",
+                "end",
+                "pageup",
+                "pagedown",
+                "ctrl-left",
+                "ctrl-right",
+            ] {
+                for action in playback {
+                    assert!(
+                        !follows(&keymap, key, &held, action),
+                        "{key} on a {control} in a dialog reaches {}",
+                        action.name()
+                    );
+                }
+            }
+        }
+        // the page behind no dialog still has them
+        let page = [WORKSPACE_CONTEXT, "Region region=page"];
+        assert!(follows(&keymap, "up", &page, &VolumeUp));
+        assert!(follows(&keymap, "space", &page, &TogglePlayback));
+        assert!(follows(&keymap, "ctrl-right", &page, &SongNext));
+    }
+
+    #[gpui::test]
+    fn no_key_in_the_sidebar_or_the_panel_walks_the_pages_list(cx: &mut TestAppContext) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let page_walk = [
+            ui::SelectNext.name(),
+            ui::SelectPrevious.name(),
+            ui::SelectFirst.name(),
+            ui::SelectLast.name(),
+            ui::PageDown.name(),
+            ui::PageUp.name(),
+            ui::SelectAllRows.name(),
+        ];
+        // every key that walks or selects in the page's list
+        let keys = [
+            "up",
+            "down",
+            "shift-up",
+            "shift-down",
+            "pageup",
+            "pagedown",
+            "shift-pageup",
+            "shift-pagedown",
+            "home",
+            "end",
+            "shift-home",
+            "shift-end",
+            "ctrl-a",
+        ];
+        for region in ["Region region=sidebar", "Region region=panel"] {
+            // a button there walks nothing
+            let button = [WORKSPACE_CONTEXT, region, ui::PRESSABLE_CONTEXT];
+            for key in keys {
+                let action = first(&keymap, key, &button);
+                assert!(
+                    !action
+                        .as_deref()
+                        .is_some_and(|action| page_walk.contains(&action)),
+                    "{key} on a button in {region} walks the page: {action:?}"
+                );
+            }
+            // a set of cards there, as the queue and the pins are, walks only itself: the keys
+            // it binds are its own, and Shift with them walks nothing
+            let cards = [WORKSPACE_CONTEXT, region, crate::GRID_CONTEXT];
+            assert_eq!(
+                first(&keymap, "pagedown", &cards),
+                Some(ui::PageDown.name().to_owned())
+            );
+            for key in keys.iter().filter(|key| key.starts_with("shift-")) {
+                let action = first(&keymap, key, &cards);
+                assert!(
+                    !action
+                        .as_deref()
+                        .is_some_and(|action| page_walk.contains(&action)),
+                    "{key} on the cards in {region} walks the page: {action:?}"
+                );
+            }
+            // a row of a list there takes the arrows, Home and End for its own walk, and
+            // nothing else
+            let row = [
+                WORKSPACE_CONTEXT,
+                region,
+                crate::NAV_LIST_CONTEXT,
+                ui::PRESSABLE_CONTEXT,
+            ];
+            for key in ["pageup", "pagedown", "shift-up", "shift-down", "ctrl-a"] {
+                let action = first(&keymap, key, &row);
+                assert!(
+                    !action
+                        .as_deref()
+                        .is_some_and(|action| page_walk.contains(&action)),
+                    "{key} on a list row in {region} walks the page: {action:?}"
+                );
+            }
+        }
+        // the Menu key and Shift-F10 open the menu of the focused row, the marked card or the
+        // marked pin wherever it is, and Tab in a menu's own search field closes the menu
+        for focused in [
+            &[WORKSPACE_CONTEXT, "Region region=page", TABLE_CONTEXT][..],
+            &[WORKSPACE_CONTEXT, "Region region=page", crate::GRID_CONTEXT],
+            &[
+                WORKSPACE_CONTEXT,
+                "Region region=panel",
+                crate::GRID_CONTEXT,
+            ],
+            &[
+                WORKSPACE_CONTEXT,
+                "Region region=sidebar",
+                crate::GRID_CONTEXT,
+            ],
+            &[
+                WORKSPACE_CONTEXT,
+                "Region region=player-bar",
+                ui::LINK_CONTEXT,
+            ],
+        ] {
+            for key in ["menu", "shift-f10"] {
+                assert_eq!(
+                    first(&keymap, key, focused),
+                    Some(ui::ShowContextMenu.name().to_owned()),
+                    "{key} in {focused:?}"
+                );
+            }
+        }
+        // Delete reaches the queue in the panel, which removes the song it marks
+        let queue = [
+            WORKSPACE_CONTEXT,
+            "Region region=panel",
+            crate::GRID_CONTEXT,
+        ];
+        assert_eq!(
+            first(&keymap, "delete", &queue),
+            Some(ui::Remove.name().to_owned())
+        );
+        let field = [
+            WORKSPACE_CONTEXT,
+            "Region region=page",
+            MENU_CONTEXT,
+            INPUT_CONTEXT,
+        ];
+        assert_eq!(
+            first(&keymap, "tab", &field),
+            Some(ui::NextField.name().to_owned())
+        );
+        assert_eq!(
+            first(&keymap, "shift-tab", &field),
+            Some(ui::PreviousField.name().to_owned())
+        );
+        // the page still walks its own list
+        let page = [WORKSPACE_CONTEXT, "Region region=page"];
+        for (key, action) in [
+            ("pagedown", ui::PageDown.name()),
+            ("shift-down", ui::SelectNext.name()),
+            ("home", ui::SelectFirst.name()),
+        ] {
+            assert_eq!(first(&keymap, key, &page), Some(action.to_owned()));
+        }
+    }
+
+    #[gpui::test]
+    fn the_shells_stops_keep_their_keys_and_leave_the_rest_to_the_shortcuts(
+        cx: &mut TestAppContext,
+    ) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let name = |action: &dyn Action| Some(action.name().to_owned());
+        let region = ui::REGION_CONTEXT;
+        // the title bar lies outside the workspace: Tab still walks on from its buttons and its
+        // fields, and F6 jumps from anywhere
+        for contexts in [
+            &[region, ui::PRESSABLE_CONTEXT][..],
+            &[region, INPUT_CONTEXT],
+            &[WORKSPACE_CONTEXT, region, ui::PRESSABLE_CONTEXT],
+        ] {
+            assert_eq!(first(&keymap, "tab", contexts), name(&ui::NextField));
+            assert_eq!(
+                first(&keymap, "shift-tab", contexts),
+                name(&ui::PreviousField)
+            );
+            assert_eq!(first(&keymap, "f6", contexts), name(&ui::NextRegion));
+            assert_eq!(
+                first(&keymap, "shift-f6", contexts),
+                name(&ui::PreviousRegion)
+            );
+        }
+        // a menu in a region answers Tab itself, closing and handing the keyboard back
+        assert_eq!(
+            first(&keymap, "tab", &[WORKSPACE_CONTEXT, region, MENU_CONTEXT]),
+            name(&ui::NextField)
+        );
+        // a transport button takes Space and Enter for itself, while the arrows still seek and
+        // change the volume
+        let button = [WORKSPACE_CONTEXT, region, ui::PRESSABLE_CONTEXT];
+        assert_eq!(first(&keymap, "space", &button), None);
+        assert_eq!(first(&keymap, "enter", &button), None);
+        assert_eq!(first(&keymap, "left", &button), name(&SeekBack));
+        // Up selects in the page first, as it did, and changes the volume when nothing selects
+        assert!(follows(&keymap, "up", &button, &VolumeUp));
+        // a button or link of the player bar leaves Up and Down alone, while its volume slider
+        // and the page change the volume
+        let bar = "Region region=player-bar";
+        for control in [ui::PRESSABLE_CONTEXT, ui::LINK_CONTEXT] {
+            let held = [WORKSPACE_CONTEXT, bar, control];
+            assert_eq!(first(&keymap, "up", &held), None, "up on a {control}");
+            assert_eq!(first(&keymap, "down", &held), None, "down on a {control}");
+        }
+        let volume = [WORKSPACE_CONTEXT, bar, ui::SLIDER_CONTEXT];
+        assert!(follows(&keymap, "up", &volume, &VolumeUp));
+        assert!(follows(&keymap, "down", &volume, &VolumeDown));
+        let page = [WORKSPACE_CONTEXT, "Region region=page"];
+        assert!(follows(&keymap, "up", &page, &VolumeUp));
+        // a slider takes Left, Right, Home and End and leaves Up, Down and Space to the window
+        let slider = [WORKSPACE_CONTEXT, region, ui::SLIDER_CONTEXT];
+        assert_eq!(first(&keymap, "left", &slider), name(&ui::Left));
+        assert_eq!(first(&keymap, "right", &slider), name(&ui::Right));
+        assert_eq!(first(&keymap, "home", &slider), name(&ui::Home));
+        assert_eq!(first(&keymap, "end", &slider), name(&ui::End));
+        assert!(follows(&keymap, "up", &slider, &VolumeUp));
+        assert_eq!(first(&keymap, "space", &slider), name(&TogglePlayback));
+        // a link takes Enter to follow it, and Space still plays and pauses
+        let link = [WORKSPACE_CONTEXT, region, ui::LINK_CONTEXT];
+        assert_eq!(first(&keymap, "enter", &link), None);
+        assert_eq!(first(&keymap, "space", &link), name(&TogglePlayback));
+        // a row of the sidebar's list walks the list with the arrows and is pressed by Enter and
+        // Space
+        let row = [
+            WORKSPACE_CONTEXT,
+            region,
+            crate::NAV_LIST_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(first(&keymap, "down", &row), name(&ui::SelectNext));
+        assert_eq!(first(&keymap, "up", &row), name(&ui::SelectPrevious));
+        assert_eq!(first(&keymap, "home", &row), name(&ui::SelectFirst));
+        assert_eq!(first(&keymap, "end", &row), name(&ui::SelectLast));
+        assert_eq!(first(&keymap, "space", &row), None);
+        assert_eq!(first(&keymap, "enter", &row), None);
+        // a tab of a tab strip walks the strip sideways and is chosen by Enter and Space, while
+        // Up and Down keep what they do on the page
+        let tab = [
+            WORKSPACE_CONTEXT,
+            region,
+            ui::TAB_STRIP_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(first(&keymap, "left", &tab), name(&ui::SelectLeft));
+        assert_eq!(first(&keymap, "right", &tab), name(&ui::SelectRight));
+        assert_eq!(first(&keymap, "home", &tab), name(&ui::SelectFirst));
+        assert_eq!(first(&keymap, "end", &tab), name(&ui::SelectLast));
+        assert_eq!(first(&keymap, "space", &tab), None);
+        assert_eq!(first(&keymap, "enter", &tab), None);
+        assert!(follows(&keymap, "up", &tab, &VolumeUp));
+        // in the search page the strip's tabs take the arrows before the results do
+        let filter = [
+            WORKSPACE_CONTEXT,
+            region,
+            SEARCH_CONTEXT,
+            ui::TAB_STRIP_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(first(&keymap, "left", &filter), name(&ui::SelectLeft));
+        assert_eq!(first(&keymap, "enter", &filter), None);
+        // a rail or deck of cards takes the arrows, Home, End, Enter and Space, as the
+        // library's grid does, and so does the song table Tab now stops on
+        let rail = [WORKSPACE_CONTEXT, region, crate::GRID_CONTEXT];
+        assert_eq!(first(&keymap, "left", &rail), name(&ui::SelectLeft));
+        assert_eq!(first(&keymap, "right", &rail), name(&ui::SelectRight));
+        assert_eq!(first(&keymap, "home", &rail), name(&ui::SelectFirst));
+        assert_eq!(first(&keymap, "enter", &rail), name(&ui::Activate));
+        assert_eq!(first(&keymap, "space", &rail), name(&ui::Space));
+        let table = [WORKSPACE_CONTEXT, region, TABLE_CONTEXT];
+        assert_eq!(first(&keymap, "down", &table), name(&ui::SelectNext));
+        assert_eq!(first(&keymap, "enter", &table), name(&ui::Activate));
+        assert_eq!(first(&keymap, "tab", &table), name(&ui::NextField));
+        // away from all of them the arrows and Space keep playback's meaning
+        let page = [WORKSPACE_CONTEXT, region];
+        assert_eq!(first(&keymap, "left", &page), name(&SeekBack));
+        assert_eq!(first(&keymap, "space", &page), name(&TogglePlayback));
+        // a region leaves Escape as it was, and on a toast's button Escape hands the focus back
+        assert_eq!(
+            first(&keymap, "escape", &[WORKSPACE_CONTEXT, region]),
+            first(&keymap, "escape", &[WORKSPACE_CONTEXT])
+        );
+        assert_eq!(
+            first(
+                &keymap,
+                "escape",
+                &[region, crate::TOASTS_CONTEXT, ui::PRESSABLE_CONTEXT]
+            ),
+            name(&ui::Dismiss)
+        );
+        // letters never fire from a field, wherever it is
+        for contexts in [
+            &[region, INPUT_CONTEXT][..],
+            &[WORKSPACE_CONTEXT, region, INPUT_CONTEXT],
+        ] {
+            assert_eq!(first(&keymap, "q", contexts), None, "{contexts:?}");
+            assert_eq!(first(&keymap, "f", contexts), None, "{contexts:?}");
         }
     }
 }

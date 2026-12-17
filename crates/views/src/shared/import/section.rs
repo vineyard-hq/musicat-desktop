@@ -8,8 +8,7 @@ use gpui::prelude::*;
 use gpui::{App, Div, ElementId, FocusHandle, FontWeight, StyleRefinement, Window, div, relative};
 use i18n::t;
 use ui::{
-    ActiveTheme as _, Button, InSet as _, Label, Menu, NextField, PreviousField, Room, SelectNext,
-    SelectPrevious, Separator, Text,
+    ActiveTheme as _, Button, InSet as _, Label, Room, SelectNext, SelectPrevious, Separator, Text,
 };
 
 use super::entry::{EntryId, ReviewEntry, ReviewHandlers};
@@ -23,9 +22,11 @@ use crate::chrome::Chrome;
 /// counting the songs no longer available that cannot be looked for and one counting the songs
 /// the list repeats, which went in once. A notice that the import was stopped, when it was, goes
 /// under the heading. With no rows the heading reads as a note about the import rather than a
-/// list to work through, and with nothing to say it draws nothing at all. Tab and Shift-Tab walk its controls in reading order and, past its last
-/// control or before its first, hand the focus to the `exit` the page gives, such as its song
-/// list. From `Room::Wide` up the two sides are named once, over the rows. With a retry handler
+/// list to work through, and with nothing to say it draws nothing at all. Tab and Shift-Tab walk its controls in reading order,
+/// as one stretch of the page's own order, and go on past its last control or before its first
+/// to the page's stops after and before it, so the keyboard is never held inside it. Once the
+/// row holding the focus leaves with no row to take its place, the focus goes to the `exit` the
+/// page gives, such as its song list. From `Room::Wide` up the two sides are named once, over the rows. With a retry handler
 /// the heading offers Try again for the whole section.
 #[derive(IntoElement)]
 pub struct ImportReview {
@@ -38,7 +39,6 @@ pub struct ImportReview {
     retrying: bool,
     choosing: bool,
     exit: Option<FocusHandle>,
-    end: Option<FocusHandle>,
     stopped: Option<StoppedNotice>,
 }
 
@@ -71,39 +71,6 @@ enum AfterNotice {
     Exit,
 }
 
-/// Where one step of Tab or Shift-Tab from inside the section landed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Landing {
-    /// On another control of the section.
-    Inside,
-    /// On the stop after the section's last control, which draws nothing.
-    Edge,
-    /// Somewhere outside the section, including a wrap round the window.
-    Outside,
-}
-
-/// Where a step of Tab or Shift-Tab taken on the page around the section goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Around {
-    /// On to the next stop.
-    Next,
-    /// Back to the stop before.
-    Previous,
-    /// Into the section at its last control.
-    Last,
-}
-
-/// What the section does once a step has landed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Settle {
-    /// The focus stays where it landed.
-    Stay,
-    /// The focus goes to the exit the page gave.
-    Exit,
-    /// The focus steps once more the same way, past the empty stop.
-    Beyond,
-}
-
 impl ImportReview {
     pub fn new(id: impl Into<ElementId>, entries: Rc<Vec<ReviewEntry>>) -> Self {
         Self {
@@ -116,7 +83,6 @@ impl ImportReview {
             retrying: false,
             choosing: false,
             exit: None,
-            end: None,
             stopped: None,
         }
     }
@@ -160,43 +126,11 @@ impl ImportReview {
         self
     }
 
-    /// Where Tab goes after the section's last control, and Shift-Tab before its first, so the
-    /// keyboard is never held inside it.
+    /// Where the focus goes once the row holding it leaves with no row left to take its place,
+    /// and from the stopped import's notice once it has nothing left to offer.
     pub fn exit(mut self, exit: FocusHandle) -> Self {
         self.exit = Some(exit);
         self
-    }
-
-    /// The empty stop after the section's last control, held by the page so Shift-Tab from its
-    /// song list can enter the section from the end, see [`ImportReview::step_around`]. It has
-    /// to be a tab stop. Without one the section keeps a stop of its own.
-    pub fn end(mut self, end: FocusHandle) -> Self {
-        self.end = Some(end);
-        self
-    }
-
-    /// Takes one step of Tab, or of Shift-Tab when `back`, for the page around the section:
-    /// Shift-Tab from the page's song list `list` enters the section at its last control, the
-    /// one before its `end` stop, since the section follows the list, and any other step goes
-    /// on to the next stop or the one before.
-    pub fn step_around(
-        back: bool,
-        list: &FocusHandle,
-        end: &FocusHandle,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if Menu::any_open(cx) {
-            return;
-        }
-        match around(back, list.is_focused(window)) {
-            Around::Next => window.focus_next(cx),
-            Around::Previous => window.focus_prev(cx),
-            Around::Last => {
-                window.focus(end, cx);
-                window.focus_prev(cx);
-            }
-        }
     }
 }
 
@@ -218,7 +152,6 @@ impl RenderOnce for ImportReview {
             retrying,
             choosing,
             exit,
-            end,
             stopped,
         } = self;
         let theme = *cx.theme();
@@ -444,55 +377,6 @@ impl RenderOnce for ImportReview {
             );
         }
 
-        // past the last control, Tab lands here for a moment and is sent on to the exit
-        let end = end.unwrap_or_else(|| {
-            window
-                .use_keyed_state(named("end"), cx, |_, cx| cx.focus_handle().tab_stop(true))
-                .read(cx)
-                .clone()
-        });
-        // Tab and Shift-Tab arrive as actions, since the review's key context binds them, so the
-        // section walks its controls here rather than on the key itself
-        let walk = {
-            let (end, heading_focus, notice_focus, rows_held) = (
-                end.clone(),
-                heading_focus.clone(),
-                notice_focus,
-                rows_held.clone(),
-            );
-            Rc::new(move |back: bool, window: &mut Window, cx: &mut App| {
-                // a menu or a popover over the page keeps the focus where it is
-                if Menu::any_open(cx) {
-                    return;
-                }
-                let step = |window: &mut Window, cx: &mut App| match back {
-                    true => window.focus_prev(cx),
-                    false => window.focus_next(cx),
-                };
-                step(window, cx);
-                let landing = match end.is_focused(window) {
-                    true => Landing::Edge,
-                    false
-                        if heading_focus.contains_focused(window, cx)
-                            || notice_focus.contains_focused(window, cx)
-                            || rows_held.iter().any(|row| row.contains_focused(window, cx)) =>
-                    {
-                        Landing::Inside
-                    }
-                    false => Landing::Outside,
-                };
-                match settle(landing, exit.is_some()) {
-                    Settle::Stay => {}
-                    Settle::Exit => {
-                        if let Some(exit) = &exit {
-                            window.focus(exit, cx);
-                        }
-                    }
-                    Settle::Beyond => step(window, cx),
-                }
-            })
-        };
-        let walk_back = walk.clone();
         // Up and Down on a row holding the focus itself go to the row above or below, and past
         // either end on to whatever the page does with them. A text field or a button in a row
         // never sees them, since the row's keys leave those alone.
@@ -520,8 +404,6 @@ impl RenderOnce for ImportReview {
             .flex_col()
             .gap_1()
             .min_w_0()
-            .on_action(move |_: &NextField, window, cx| walk(false, window, cx))
-            .on_action(move |_: &PreviousField, window, cx| walk_back(true, window, cx))
             .child(heading)
             .children(notice)
             .children(explain)
@@ -542,35 +424,9 @@ impl RenderOnce for ImportReview {
                         .when(!wide, |list| list.pt_3())
                         .children(rows),
                 )
-            })
-            .child(div().track_focus(&end));
+            });
         section.style().refine(&overrides);
         section.into_any_element()
-    }
-}
-
-/// What follows a step of Tab or Shift-Tab: a step onto another control of the section stays,
-/// and a step that leaves the section, past its last control or before its first, goes to the
-/// page's exit, so the keyboard never sits on the empty stop or wraps back into the section.
-/// Without an exit, the empty stop is stepped past.
-fn settle(landing: Landing, exit: bool) -> Settle {
-    match (landing, exit) {
-        (Landing::Inside, _) => Settle::Stay,
-        (Landing::Edge | Landing::Outside, true) => Settle::Exit,
-        (Landing::Edge, false) => Settle::Beyond,
-        (Landing::Outside, false) => Settle::Stay,
-    }
-}
-
-/// Where a step from the page around the section goes: Shift-Tab from the song list, which the
-/// section follows, enters the section at its last control, and Tab from it reaches the
-/// section's first control as the next stop. Every other step takes the next stop or the one
-/// before.
-fn around(back: bool, on_list: bool) -> Around {
-    match (back, on_list) {
-        (true, true) => Around::Last,
-        (true, false) => Around::Previous,
-        (false, _) => Around::Next,
     }
 }
 
@@ -673,6 +529,8 @@ fn successor(place: usize, left: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use ui::PreviousField;
+
     use super::*;
 
     #[test]
@@ -713,43 +571,12 @@ mod tests {
         assert_eq!(heir(0, &[[false, false, false]]), Heir::Row(0));
     }
 
-    #[test]
-    fn a_step_between_controls_stays_in_the_section() {
-        assert_eq!(settle(Landing::Inside, true), Settle::Stay);
-        assert_eq!(settle(Landing::Inside, false), Settle::Stay);
-    }
-
-    #[test]
-    fn a_step_past_either_end_goes_to_the_exit() {
-        // past the last control Tab meets the empty stop, before the first Shift-Tab leaves
-        assert_eq!(settle(Landing::Edge, true), Settle::Exit);
-        assert_eq!(settle(Landing::Outside, true), Settle::Exit);
-    }
-
-    #[test]
-    fn shift_tab_from_the_song_list_enters_the_section_at_its_end() {
-        assert_eq!(around(true, true), Around::Last);
-        assert_eq!(around(false, true), Around::Next);
-    }
-
-    #[test]
-    fn steps_elsewhere_on_the_page_walk_the_stops_in_order() {
-        assert_eq!(around(true, false), Around::Previous);
-        assert_eq!(around(false, false), Around::Next);
-    }
-
-    #[test]
-    fn without_an_exit_the_empty_stop_is_never_left_holding_the_focus() {
-        assert_eq!(settle(Landing::Edge, false), Settle::Beyond);
-        assert_eq!(settle(Landing::Outside, false), Settle::Stay);
-    }
-
     /// A stop before a review of three rows, which is also the review's exit, as the page's song
-    /// list is.
+    /// list is, and a stop after it.
     struct Review {
         entries: Vec<ReviewEntry>,
         before: FocusHandle,
-        end: FocusHandle,
+        after: FocusHandle,
     }
 
     impl Render for Review {
@@ -770,9 +597,9 @@ mod tests {
                     ImportReview::new("review", Rc::new(self.entries.clone()))
                         .handlers(handlers)
                         .choosing(choosing)
-                        .exit(self.before.clone())
-                        .end(self.end.clone()),
+                        .exit(self.before.clone()),
                 )
+                .child(div().id("after").track_focus(&self.after).h_4())
         }
     }
 
@@ -805,7 +632,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, cx| Review {
             entries: (0..3).map(entry).collect(),
             before: cx.focus_handle().tab_stop(true),
-            end: cx.focus_handle().tab_stop(true),
+            after: cx.focus_handle().tab_stop(true),
         });
         cx.run_until_parked();
         let before = view.read_with(cx, |view, _| view.before.clone());
@@ -851,7 +678,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, cx| Review {
             entries: (0..3).map(entry).collect(),
             before: cx.focus_handle().tab_stop(true),
-            end: cx.focus_handle().tab_stop(true),
+            after: cx.focus_handle().tab_stop(true),
         });
         cx.run_until_parked();
         let before = view.read_with(cx, |view, _| view.before.clone());
@@ -937,6 +764,145 @@ mod tests {
         assert_eq!(
             after_notice(NoticePress::Dismiss, false, &[]),
             AfterNotice::Exit
+        );
+    }
+
+    /// A playlist page as the window lays it out: a header button, the song list and the review
+    /// under it on the page, a rail after them, and the player bar after the page.
+    struct Shell {
+        main: FocusHandle,
+        header: FocusHandle,
+        list: FocusHandle,
+        rail: FocusHandle,
+        play: FocusHandle,
+        entries: Vec<ReviewEntry>,
+    }
+
+    impl Render for Shell {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            use ui::{Regioned as _, TabThroughWindow as _};
+            let handlers = ReviewHandlers::default()
+                .on_accept(|_, _, _, _| {})
+                .on_skip(|_, _, _| {})
+                .on_retry(|_, _| {})
+                .on_reveal(|_, _, _| {});
+            div()
+                .key_context(input::WORKSPACE_CONTEXT)
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .size_full()
+                .child(
+                    div()
+                        .region(ui::Region::Page)
+                        .child(div().id("header").track_focus(&self.header).h_4())
+                        .child(
+                            div()
+                                .key_context(input::REVIEW_PAGE_CONTEXT)
+                                .child(
+                                    div()
+                                        .id("list")
+                                        .key_context(ui::TABLE_CONTEXT)
+                                        .track_focus(&self.list)
+                                        .h_4(),
+                                )
+                                .child(
+                                    div().key_context(input::REVIEW_CONTEXT).child(
+                                        ImportReview::new("review", Rc::new(self.entries.clone()))
+                                            .handlers(handlers)
+                                            .exit(self.list.clone()),
+                                    ),
+                                )
+                                .child(div().id("rail").track_focus(&self.rail).h_4()),
+                        ),
+                )
+                .child(
+                    div()
+                        .region(ui::Region::PlayerBar)
+                        .child(div().id("play").track_focus(&self.play).h_4()),
+                )
+        }
+    }
+
+    #[gpui::test]
+    async fn tab_walks_the_song_list_then_the_review_and_leaves_at_either_end(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::KeyBinding;
+        use ui::NextField;
+        cx.update(|cx| {
+            cx.set_global(ui::Theme::dark());
+            // as the app binds Tab: in every region, in the review, and from a page's song list
+            let hand_off = format!("{} > {}", input::REVIEW_PAGE_CONTEXT, ui::TABLE_CONTEXT);
+            cx.bind_keys([
+                KeyBinding::new("tab", NextField, Some(ui::REGION_CONTEXT)),
+                KeyBinding::new("shift-tab", PreviousField, Some(ui::REGION_CONTEXT)),
+                KeyBinding::new("tab", NextField, Some(input::REVIEW_CONTEXT)),
+                KeyBinding::new("shift-tab", PreviousField, Some(input::REVIEW_CONTEXT)),
+                KeyBinding::new("tab", NextField, Some(hand_off.as_str())),
+                KeyBinding::new("shift-tab", PreviousField, Some(hand_off.as_str())),
+            ]);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Shell {
+            main: cx.focus_handle(),
+            header: cx.focus_handle().tab_stop(true),
+            list: cx.focus_handle().tab_stop(true),
+            rail: cx.focus_handle().tab_stop(true),
+            play: cx.focus_handle().tab_stop(true),
+            entries: (0..3).map(entry).collect(),
+        });
+        let handles = view.read_with(cx, |view, _| {
+            [
+                view.header.clone(),
+                view.list.clone(),
+                view.rail.clone(),
+                view.play.clone(),
+            ]
+        });
+        let [header, list, rail, play] = handles;
+        cx.update(|window, cx| window.focus(&header, cx));
+        cx.run_until_parked();
+        let on = |cx: &mut gpui::VisualTestContext, handle: &FocusHandle| {
+            cx.update(|window, _| handle.is_focused(window))
+        };
+
+        // forward: the header, the song list, then Try again and the three controls of each of
+        // the three rows, then on past the review to the rail and out of the page
+        cx.simulate_keystrokes("tab");
+        assert!(on(cx, &list), "the song list after the header");
+        let mut review = Vec::new();
+        for _ in 0..10 {
+            cx.simulate_keystrokes("tab");
+            let focused = cx.update(|window, cx| window.focused(cx)).expect("a stop");
+            assert!(![&header, &list, &rail, &play].contains(&&focused));
+            review.push(focused);
+        }
+        cx.simulate_keystrokes("tab");
+        assert!(
+            on(cx, &rail),
+            "past the review's last control Tab leaves it"
+        );
+        cx.simulate_keystrokes("tab");
+        assert!(on(cx, &play), "and goes on out of the page");
+
+        // back: into the review from its end, through it, to the song list and before it
+        cx.simulate_keystrokes("shift-tab shift-tab");
+        assert!(
+            on(cx, &review[9]),
+            "Shift-Tab from the rail enters the review at its end"
+        );
+        for at in (0..9).rev() {
+            cx.simulate_keystrokes("shift-tab");
+            assert!(on(cx, &review[at]));
+        }
+        cx.simulate_keystrokes("shift-tab");
+        assert!(
+            on(cx, &list),
+            "before the review's first control comes the song list"
+        );
+        cx.simulate_keystrokes("shift-tab");
+        assert!(
+            on(cx, &header),
+            "and Shift-Tab leaves the song list for the header"
         );
     }
 }

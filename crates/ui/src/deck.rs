@@ -31,6 +31,7 @@ pub struct Deck {
     across: bool,
     held: bool,
     keys: Option<Rc<[usize]>>,
+    tabbed: bool,
     draw: Option<Draw>,
     measure: Option<Measure>,
 }
@@ -46,6 +47,7 @@ impl Deck {
             across: false,
             held: false,
             keys: None,
+            tabbed: false,
             draw: None,
             measure: None,
         }
@@ -71,6 +73,14 @@ impl Deck {
         self
     }
 
+    /// Builds the row just past either edge of the view as well, clipped out of sight, so Tab
+    /// and Shift-Tab find the stops of the row beyond the last one on screen and the row that
+    /// takes the focus brings itself into view.
+    pub fn tabbed(mut self) -> Self {
+        self.tabbed = true;
+        self
+    }
+
     pub fn rows(mut self, rows: impl IntoIterator<Item = Pixels>) -> Self {
         self.rows = rows.into_iter().collect();
         self
@@ -81,7 +91,8 @@ impl Deck {
         self
     }
 
-    /// Builds the row at an index. Asked only for the rows in view, every frame they are.
+    /// Builds the row at an index. Asked only for the rows in view, every frame they are, and
+    /// for one past either edge of the view when the deck is [`Deck::tabbed`].
     pub fn draw(
         mut self,
         draw: impl Fn(usize, &mut Window, &mut App) -> AnyElement + 'static,
@@ -216,8 +227,12 @@ impl Element for Deck {
             },
         );
 
-        let mut built = Vec::with_capacity(shown.len());
-        for index in shown.clone() {
+        let drawn = match self.tabbed && !shown.is_empty() {
+            true => shown.start.saturating_sub(1)..(shown.end + 1).min(self.rows.len()),
+            false => shown.clone(),
+        };
+        let mut built = Vec::with_capacity(drawn.len());
+        for index in drawn.clone() {
             let (width, height) = match across {
                 true => (self.rows[index], bounds.size.height),
                 false => (bounds.size.width, self.rows[index]),
@@ -246,7 +261,7 @@ impl Element for Deck {
         }
         let unseen: Vec<usize> = near
             .clone()
-            .filter(|index| !shown.contains(index))
+            .filter(|index| !drawn.contains(index))
             .collect();
         if !unseen.is_empty()
             && let Some(id) = id

@@ -8,7 +8,7 @@ use gpui::{
     AnyElement, AnyView, App, Bounds, ClickEvent, Context, Corners, Entity, EntityId, FocusHandle,
     FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, ScrollEvent, SharedString, SpringConfig, SpringState,
-    Stateful, StyleRefinement, Task, TextRun, TextShadow,
+    Stateful, StyleRefinement, Subscription, Task, TextRun, TextShadow,
 };
 use gpui::{Div, Window, anchored, canvas, div, phi, px, rems};
 use i18n::t;
@@ -42,7 +42,7 @@ use crate::shared::volume::{
 };
 use crate::shared::{self, ambient};
 use crate::shells::Shell;
-use ui::{VeilEdge, VeilRamp, veil};
+use ui::{NextField, PreviousField, TabsWithin as _, VeilEdge, VeilRamp, veil};
 
 /// How many body text heights across the face of whoever queued the playing song stands.
 const ADDER_FACE: f32 = 1.5;
@@ -191,6 +191,19 @@ pub struct FullscreenView {
     /// The Sessions picker below `Room::Wide`, where the player bar has its own.
     sessions: Entity<SessionsButton>,
     over_volume: Option<f32>,
+    /// The focus the playing track's title holds, a link Tab stops on.
+    title_focus: FocusHandle,
+    /// Whether the keyboard was used since the pointer last moved, so the controls show and stay
+    /// up while a key walks them, whatever the autohide setting says.
+    keyed: bool,
+    /// Whether one of the controls holds the focus, as of the last frame.
+    holds_control: bool,
+    /// Whether the last frame drew the controls asleep, with none of them a stop for Tab.
+    drawn_asleep: bool,
+    /// A Tab, forward or back, that woke the sleeping controls and walks them once they are
+    /// drawn.
+    pending_walk: Option<bool>,
+    _keys: Subscription,
 }
 
 impl VolumeHost for FullscreenView {
@@ -280,6 +293,14 @@ impl FullscreenView {
         visualizer.draw_through(spectrum.entity_id());
         let me = cx.entity_id();
         let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(me));
+        // Any key pressed in the player wakes its controls and holds them up while the keyboard
+        // walks them, including the keys an action takes, which no key listener hears.
+        let keys = cx.observe_keystrokes(|this, _, window, cx| {
+            if this.on_show && this.focus.contains_focused(window, cx) {
+                this.keyed = true;
+                this.stir(cx);
+            }
+        });
 
         Self {
             playback,
@@ -291,7 +312,7 @@ impl FullscreenView {
             seek: ScrubberState::new("fullscreen-seek"),
             pending: None,
             over_seek: None,
-            volume: RisingVolume::new("fullscreen-volume-slider"),
+            volume: RisingVolume::new("fullscreen-volume-slider", cx),
             over_pill: false,
             over_transport: false,
             over_leave: false,
@@ -328,6 +349,12 @@ impl FullscreenView {
             volume_bar: ScrubberState::new("fullscreen-volume"),
             sessions: cx.new(SessionsButton::new),
             over_volume: None,
+            title_focus: cx.focus_handle().tab_stop(true),
+            keyed: false,
+            holds_control: false,
+            drawn_asleep: false,
+            pending_walk: None,
+            _keys: keys,
         }
     }
 
@@ -472,7 +499,21 @@ impl FullscreenView {
             return;
         }
         self.last_pos = Some(event.position);
+        self.keyed = false;
         self.poke(cx);
+    }
+
+    /// Wakes the sleeping controls for a Tab, `forward` or back, keeping the key until they are
+    /// drawn, and lets it walk at once when they already are.
+    fn wake_to_walk(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.keyed = true;
+        if !self.drawn_asleep {
+            return;
+        }
+        cx.stop_propagation();
+        self.pending_walk = Some(forward);
+        self.stir(cx);
+        cx.notify();
     }
 
     fn poke(&mut self, cx: &mut Context<Self>) {
@@ -498,6 +539,7 @@ impl FullscreenView {
             || self.over_volume.is_some()
             || self.scrollbar_held(cx);
         (self.inside && parked)
+            || (self.keyed && self.holds_control)
             || self.volume.held
             || self.pending.is_some()
             || self.context_menu.is_some()
@@ -916,6 +958,7 @@ impl FullscreenView {
                             track.artists.clone(),
                             shared::quiet(&theme),
                         )
+                        .reachable(cx)
                         .text_size(theme.text(Text::Body))
                         .truncate()
                         .when(shadowed, |this| this.text_shadow(shadow)),
@@ -1050,8 +1093,10 @@ impl FullscreenView {
                 )
             }));
         let cover = PlayerBar::tuck(cover, side, room, window);
-        let details = PlayerBar::shows_track(window)
-            .then(|| track_details(track, &self.playback, false, Self::menu_at, cx));
+        let details = PlayerBar::shows_track(window).then(|| {
+            let focus = &self.title_focus;
+            track_details(track, &self.playback, false, Self::menu_at, focus, cx)
+        });
         let sound = match PlayerBar::volume(window, cx) {
             Volume::Slider(width) => dozing(
                 volume_slider(
@@ -1065,8 +1110,11 @@ impl FullscreenView {
                 hide,
             )
             .into_any_element(),
-            Volume::Rising => dozing(rising_volume(&self.volume, &self.playback, false, cx), hide)
-                .into_any_element(),
+            Volume::Rising => dozing(
+                rising_volume(&self.volume, &self.playback, false, window, cx),
+                hide,
+            )
+            .into_any_element(),
         };
         let parts = BarParts {
             now_playing: div()
@@ -1175,6 +1223,12 @@ impl FullscreenView {
                             theme.foreground.opacity(0.4),
                         )
                         .enabled(seekable)
+                        // a stop for Tab as the player bar's is, Home going to the start
+                        // while Left and Right keep seeking by the shortcuts' set time
+                        .reachable()
+                        .leaves_arrows()
+                        // End would finish the song and start the next
+                        .holds_end()
                         .when_some(bubble, |this, (at, text)| this.bubble(at, text))
                         .on_move(cx.listener(|this, fraction: &f32, _, cx| {
                             this.pending = Some(*fraction);
@@ -1249,7 +1303,7 @@ impl FullscreenView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(self.sound(cx)),
+                            .child(self.sound(window, cx)),
                     ),
             );
 
@@ -1374,6 +1428,14 @@ impl FullscreenView {
             .child(
                 TabBar::new("fullscreen-pill-bar")
                     .name(t!("fullscreen-panels"))
+                    // one stop for Tab, entered on the panel showing
+                    .reachable()
+                    .reveal(match self.panel {
+                        None => Some(0),
+                        Some(SideTab::Lyrics) => Some(1),
+                        Some(SideTab::Queue) => Some(1 + usize::from(lyrics)),
+                        Some(_) => None,
+                    })
                     .when(frosted, TabBar::blurred)
                     .rounded(theme.radius + gap)
                     .items(
@@ -1405,8 +1467,8 @@ impl FullscreenView {
             )
     }
 
-    fn sound(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        rising_volume(&self.volume, &self.playback, ambient::shown(cx), cx)
+    fn sound(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        rising_volume(&self.volume, &self.playback, ambient::shown(cx), window, cx)
     }
 
     /// Covers the whole view while the controls sleep and the cursor is hidden, so nothing under
@@ -1457,6 +1519,7 @@ impl FullscreenView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let leave = Button::new("leave-fullscreen")
+            .reachable()
             .ghost()
             .when(frosted, Button::frosted)
             .small()
@@ -1658,8 +1721,31 @@ impl Render for FullscreenView {
         let hide = match self.settings.read(cx).fullscreen_controls_autohide() {
             FullscreenControlsAutohide::Automatic => idle,
             FullscreenControlsAutohide::AlwaysShown => 0.,
+            // the keyboard still reaches them
+            FullscreenControlsAutohide::AlwaysHidden if self.keyed => idle,
             FullscreenControlsAutohide::AlwaysHidden => 1.,
         };
+        self.holds_control =
+            self.focus.contains_focused(window, cx) && !self.focus.is_focused(window);
+        self.drawn_asleep = hide >= 1.;
+        // Controls going to sleep under the pointer hand the focus to the player itself, so it
+        // never rests on a control that is no longer drawn.
+        if self.drawn_asleep && self.holds_control {
+            self.holds_control = false;
+            window.focus(&self.focus, cx);
+        }
+        // A Tab that woke the controls walks them once this frame has drawn them.
+        match (self.pending_walk, self.drawn_asleep) {
+            (Some(forward), false) => {
+                self.pending_walk = None;
+                window.defer(cx, move |window, cx| match forward {
+                    true => window.dispatch_action(Box::new(NextField), cx),
+                    false => window.dispatch_action(Box::new(PreviousField), cx),
+                });
+            }
+            (Some(_), true) => window.request_animation_frame(),
+            (None, _) => {}
+        }
         let (tall, wide, ceiling, tall_rest, wide_rest, ceiling_rest) = match room.fits(Room::Wide)
         {
             true => (
@@ -1904,6 +1990,14 @@ impl Render for FullscreenView {
             .aria_label(t!("player-fullscreen"))
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
+            // Tab on sleeping controls wakes them and walks them once they are drawn, since
+            // asleep none of them is a stop
+            .capture_action(cx.listener(|this, _: &NextField, _, cx| this.wake_to_walk(true, cx)))
+            .capture_action(
+                cx.listener(|this, _: &PreviousField, _, cx| this.wake_to_walk(false, cx)),
+            )
+            // Tab walks the player's own controls and wraps round, leaving the window around it
+            .tabs_within(&self.focus)
             .relative()
             .flex()
             .flex_col()
@@ -1934,12 +2028,13 @@ impl Render for FullscreenView {
             // Capture phase: every click stirs the idle timer, even one a
             // control underneath swallows for itself. Asleep, it only wakes, which covers the
             // frame before the dormant layer first paints.
-            .capture_any_mouse_down(cx.listener(
-                |this, _: &MouseDownEvent, _, cx| match this.awake {
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.keyed = false;
+                match this.awake {
                     true => this.poke(cx),
                     false => this.rouse(cx),
-                },
-            ))
+                }
+            }))
             // A trackpad reports fingers that only touch it as a scroll that moves nothing.
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 if event.delta.pixel_delta(window.line_height()) != Point::default() {

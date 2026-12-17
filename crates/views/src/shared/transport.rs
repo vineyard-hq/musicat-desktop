@@ -75,6 +75,7 @@ impl RenderOnce for LikeButton {
         let hidden = self.station || !self.saves;
 
         Button::new("toggle-liked-track")
+            .reachable()
             .ghost()
             .backgroundless()
             .small()
@@ -165,6 +166,7 @@ fn toggle(playback: &Entity<Playback>, big: bool, frosted: bool, cx: &App) -> Bu
 
     // One id for both states, so the button keeps its press and swaps one icon for the other.
     Button::new("play-pause")
+        .reachable()
         .ghost()
         .when(frosted, Button::frosted)
         .when(!big, Button::small)
@@ -183,6 +185,7 @@ fn shuffle(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
     let playback = playback.clone();
 
     Button::new("shuffle")
+        .reachable()
         .ghost()
         .when(frosted, Button::frosted)
         .small()
@@ -207,6 +210,7 @@ fn repeat(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
     let playback = playback.clone();
 
     Button::new("repeat")
+        .reachable()
         .ghost()
         .when(frosted, Button::frosted)
         .small()
@@ -243,6 +247,7 @@ fn previous(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
     let playback = playback.clone();
 
     Button::new("previous")
+        .reachable()
         .ghost()
         .when(frosted, Button::frosted)
         .small()
@@ -264,6 +269,7 @@ fn next(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
     let playback = playback.clone();
 
     Button::new("next")
+        .reachable()
         .ghost()
         .when(frosted, Button::frosted)
         .small()

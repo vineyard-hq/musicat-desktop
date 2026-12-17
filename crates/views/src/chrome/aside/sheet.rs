@@ -452,6 +452,7 @@ impl LyricsSheet {
         }
         (!self.pinned).then(|| {
             let button = Button::new("resume-pin")
+                .reachable()
                 .secondary()
                 .icon("icons/undo-2.svg")
                 .tooltip("lyrics-follow")
