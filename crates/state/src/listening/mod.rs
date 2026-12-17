@@ -1937,6 +1937,17 @@ impl Listening {
             )
         };
         let announces = self.room.as_ref().is_some_and(Room::announces);
+        // a copy here shorter than the session's played out while the session's song still runs:
+        // said, the end would move everyone else on early. It is taken as heard and playback
+        // held, and `carry_on` moves the session on once its own song would have played out.
+        if taking_over.is_none()
+            && announces
+            && let Some(song) = self.ended_early(ends)
+        {
+            log::info!("listening: the copy here ended before the session's song, holding");
+            self.baseline.ends = ends;
+            return self.stay_on(song, cx);
+        }
         // the host taking over is told apart from the held song, so whatever plays here goes out
         // as a move off it. That is made on a copy, kept only once the room is moved off.
         let look = self.baseline.look(
@@ -2099,6 +2110,20 @@ impl Listening {
         }
         self.stay_on(song, cx);
         true
+    }
+
+    /// The session's song, when the copy of it that played here last ended with the `ends`
+    /// count while the session still has more than `LATE` of it to come.
+    fn ended_early(&self, ends: u64) -> Option<TrackId> {
+        if ends == self.baseline.ends {
+            return None;
+        }
+        let shared = self.mirror.shared();
+        let song = shared.track_id()?;
+        let played = self.baseline.mark.as_ref()?.track.as_ref()?;
+        let total = shared.track()?.duration;
+        (shared.playing && played == song && ends_early(self.unclamped(&shared), total))
+            .then(|| song.clone())
     }
 
     /// Holds playback here while the session plays `song`, which cannot play here. Playback is
@@ -2926,8 +2951,8 @@ fn moves_on(held: &TrackId, playing: Option<&TrackId>, running: bool, over: bool
 /// Whether playback here waits paused at the end of its copy of the session's song, `total`
 /// long, rather than play or seek it, while the session, `playing`, stands `at` in the song: the
 /// copy here is shorter than the session's and over already. The member that `announces` ends
-/// plays its copy out instead, since its end is what moves the session on, and holding it would
-/// keep everyone on the song.
+/// plays its copy out instead; an end that comes early is then held rather than said, and the
+/// session moved on once its own song would have played out.
 fn waits_at_end(playing: bool, announces: bool, at: Duration, total: Duration) -> bool {
     playing && !announces && !total.is_zero() && at >= total
 }
@@ -2946,6 +2971,14 @@ fn plays_out(
     playing && !here && parked && announces && !total.is_zero() && at >= total
 }
 
+/// Whether a copy that played out here ended early for the session, whose song is `total` long
+/// and stands `at`: more than `LATE` of it is still to come, as when the copy here is shorter. A
+/// song of no known length never ends early, and copies a few seconds apart, as services round
+/// them, end as usual.
+fn ends_early(at: Duration, total: Duration) -> bool {
+    !total.is_zero() && at + LATE < total
+}
+
 fn apart(a: Duration, b: Duration) -> Duration {
     a.abs_diff(b)
 }
@@ -2961,9 +2994,9 @@ mod tests {
     use super::{
         ANSWER, Applied, Changed, END_TRIES, GiveUp, HEARD, Intent, Launch, Look, Mark, OnHold,
         Overdue, PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING,
-        Waits, apply_track_switch, capped, end_due, end_spent, give_up, held_for, moves_on,
-        on_hold, overdue, overflow, own_echo, passed, plays_out, resumed, seat_request, signed,
-        switches, taken_over, waits_at_end,
+        Waits, apply_track_switch, capped, end_due, end_spent, ends_early, give_up, held_for,
+        moves_on, on_hold, overdue, overflow, own_echo, passed, plays_out, resumed, seat_request,
+        signed, switches, taken_over, waits_at_end,
     };
     use crate::listening::mirror::{Local, Mirror, Now};
     use crate::listening::wire::{Op, State, WireEntry, WireTrack};
@@ -3936,5 +3969,16 @@ mod tests {
         let (queued, capped) = taken_over(&[], &[song("y")], false, &room);
         assert_eq!(queued.len(), UPCOMING);
         assert!(capped);
+    }
+
+    /// A copy that played out here with more than `LATE` of the session's song to come ended
+    /// early; one a little shorter, or a song of no known length, ended as usual.
+    #[test]
+    fn only_a_copy_well_short_of_the_session_ends_early() {
+        let total = Duration::from_secs(240);
+        assert!(ends_early(Duration::from_secs(220), total));
+        assert!(!ends_early(Duration::from_secs(238), total));
+        assert!(!ends_early(total, total));
+        assert!(!ends_early(Duration::from_secs(10), Duration::ZERO));
     }
 }
