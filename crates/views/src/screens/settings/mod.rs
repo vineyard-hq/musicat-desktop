@@ -1562,7 +1562,7 @@ impl SettingsView {
                                 bar.update(cx, |bar, _| {
                                     let scroll = bar.scroll().clone();
                                     let view = scroll.bounds();
-                                    let shift = crate::shared::page::into_view(
+                                    let shift = ui::into_view(
                                         bounds,
                                         view.top() + lead,
                                         view.bottom() - pad,

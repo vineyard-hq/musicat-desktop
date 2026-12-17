@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, HoverListenerMode, Hsla,
-    Interactivity, MouseButton, Pixels, SharedString, Stateful, StyleRefinement, Svg,
-    TextStyleRefinement, Transformation, Window, canvas, div, point, px, radians, relative, size,
-    svg,
+    AnyElement, App, BoxShadow, ClickEvent, Div, ElementId, FocusHandle, FontWeight,
+    HoverListenerMode, Hsla, Interactivity, MouseButton, Pixels, SharedString, Stateful,
+    StyleRefinement, Svg, TextStyleRefinement, Transformation, Window, canvas, div, point, px,
+    radians, relative, size, svg,
 };
 
 use crate::glass::{GLASS_BLUR, Glass as _, blurring};
@@ -682,6 +682,19 @@ impl RenderOnce for Button {
                     .read(cx)
                     .clone(),
             });
+        // A reachable button keeps its focus between frames, so the keyboard reaching it can
+        // bring it into view, see `reveal::reached`.
+        let stop_focus = (reachable && wrapped_stop.is_none()).then(|| match &focus {
+            Some(handle) => handle.clone(),
+            None => window
+                .use_keyed_state(
+                    ElementId::NamedChild(Arc::new(id.clone()), "focus".into()),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone(),
+        });
         let fits = label.is_some()
             && reserve.is_empty()
             && leading.is_none()
@@ -1248,7 +1261,7 @@ impl RenderOnce for Button {
                     .inset_0(),
                 )
             })
-            .when(interactive && reachable && wrapped_stop.is_none(), |this| {
+            .when_some(stop_focus.filter(|_| interactive), |this, handle| {
                 // A button filled with the ring's colour gets a band of the page's colour
                 // between its edge and the ring, the later shadow drawn over the earlier, so the
                 // ring reads as a ring rather than as the button grown wider.
@@ -1259,21 +1272,19 @@ impl RenderOnce for Button {
                     ],
                     false => vec![ring(theme.primary, FOCUS_RING, false)],
                 };
-                match focus {
-                    Some(handle) => this.track_focus(&handle),
-                    None => this.focusable(),
-                }
-                .key_context(PRESSABLE_CONTEXT)
-                .tab_stop(true)
-                .focus_visible(move |style| style.shadow(rings))
-                // gpui hands the focus to a pressed element whatever the button, so a press of
-                // the pointer's other buttons is kept from doing so here, as the left one's is
-                // by the click below, and Space after a right-click still plays and pauses
-                .on_any_mouse_down(|event, window, _| {
-                    if event.button != MouseButton::Left {
-                        window.prevent_default();
-                    }
-                })
+                this.child(crate::reveal::reached(&handle))
+                    .track_focus(&handle)
+                    .key_context(PRESSABLE_CONTEXT)
+                    .tab_stop(true)
+                    .focus_visible(move |style| style.shadow(rings))
+                    // gpui hands the focus to a pressed element whatever the button, so a press of
+                    // the pointer's other buttons is kept from doing so here, as the left one's is
+                    // by the click below, and Space after a right-click still plays and pauses
+                    .on_any_mouse_down(|event, window, _| {
+                        if event.button != MouseButton::Left {
+                            window.prevent_default();
+                        }
+                    })
             })
             .when(interactive, |this| {
                 this.when_some(on_click.filter(|_| !pointerless), |this, handler| {
@@ -1330,7 +1341,8 @@ impl RenderOnce for Button {
             })
             .when_some(wrapped_stop.clone(), |this, handle| {
                 let rings = vec![ring(ring_color, FOCUS_RING, false)];
-                this.track_focus(&handle)
+                this.child(crate::reveal::reached(&handle))
+                    .track_focus(&handle)
                     .key_context(PRESSABLE_CONTEXT)
                     .tab_stop(true)
                     .rounded(radius)
@@ -1427,20 +1439,23 @@ pub enum Stop {
 /// keyboard holds it. Only the keyboard gives it the focus: a press of the pointer leaves the
 /// focus where it was, so Space still plays and pauses after a click, and nothing above the
 /// control takes the focus or a pressed look from that press either. The control needs an id,
-/// a role and a name of its own, and a click handler for Enter or Space to press.
-pub trait KeyboardStop: StatefulInteractiveElement + Sized {
-    fn keyboard_stop(self, stop: Stop, cx: &App) -> Self {
-        self.keyboard_stop_ringed(stop, cx.theme().primary)
+/// a role and a name of its own, and a click handler for Enter or Space to press. It holds
+/// `focus`, kept by its owner between frames, and comes into view in every scroller around it
+/// when the keyboard reaches it.
+pub trait KeyboardStop: StatefulInteractiveElement + ParentElement + Sized {
+    fn keyboard_stop(self, stop: Stop, focus: &FocusHandle, cx: &App) -> Self {
+        self.keyboard_stop_ringed(stop, focus, cx.theme().primary)
     }
 
     /// [`KeyboardStop::keyboard_stop`] with the ring drawn in `color`, for an element that
     /// reads the theme before it is drawn.
-    fn keyboard_stop_ringed(self, stop: Stop, color: Hsla) -> Self {
+    fn keyboard_stop_ringed(self, stop: Stop, focus: &FocusHandle, color: Hsla) -> Self {
         // A link runs on in a line that clips at its edges, so its ring stays inside it.
         let inset = stop == Stop::Link;
         let rings = vec![ring(color, FOCUS_RING, inset)];
         let this = self
-            .focusable()
+            .child(crate::reveal::reached(focus))
+            .track_focus(focus)
             .tab_stop(true)
             .focus_visible(move |style| style.shadow(rings))
             .on_any_mouse_down(|_, window, _| window.prevent_default());
@@ -1452,7 +1467,7 @@ pub trait KeyboardStop: StatefulInteractiveElement + Sized {
     }
 }
 
-impl<E: StatefulInteractiveElement> KeyboardStop for E {}
+impl<E: StatefulInteractiveElement + ParentElement> KeyboardStop for E {}
 
 /// The accent ring a control the keyboard holds draws, `spread` wide, outside its edge or, when
 /// `inset`, just inside it.

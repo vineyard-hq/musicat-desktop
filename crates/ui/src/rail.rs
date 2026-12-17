@@ -290,6 +290,32 @@ impl RenderOnce for Rail {
             None => item,
         };
         let held = children.len();
+        // A rail that does not reveal its items itself brings in a stop the keyboard reaches
+        // on it, clear of its fades.
+        let entered = focuses.is_empty().then(|| {
+            let rail = rail.clone();
+            let bring: crate::Bring = Rc::new(move |area, window, _| {
+                let scroll = rail.handle();
+                let view = scroll.bounds();
+                let hidden = -scroll.offset().x;
+                let start = area.left() - view.left() + hidden;
+                let goal = -rail.goal();
+                let depth = reveal_depth(
+                    (start, start + area.size.width),
+                    goal,
+                    view.size.width,
+                    scroll.max_offset().x,
+                    FADE,
+                );
+                let Some(depth) = depth else {
+                    return point(Pixels::ZERO, Pixels::ZERO);
+                };
+                rail.glide_to(depth, window);
+                point(hidden - depth, Pixels::ZERO)
+            });
+            crate::reveal::entered(bring)
+        });
+        let reveals = entered.is_some();
 
         // Before the rail is first laid out its width is unknown, so neither arrow is wanted
         // yet. Its layout asks for one more frame once it has a width, which a rail in a column
@@ -371,16 +397,19 @@ impl RenderOnce for Rail {
         div()
             .relative()
             .when(!measured, |this| {
-                this.on_children_prepainted(|children, window, _| {
+                // the row follows the marker of a rail that reveals what the keyboard reaches
+                this.on_children_prepainted(move |children, window, _| {
                     if children
-                        .first()
+                        .get(usize::from(reveals))
                         .is_some_and(|row| row.size.width > Pixels::ZERO)
                     {
                         window.request_animation_frame();
                     }
                 })
             })
+            .children(entered)
             .child(row)
+            .when(reveals, |this| this.child(crate::reveal::left()))
             .children(arrows)
     }
 }

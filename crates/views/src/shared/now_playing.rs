@@ -1,7 +1,8 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window, div,
+    Context, Entity, FocusHandle, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window,
+    div,
 };
 use i18n::t;
 use router::Destination;
@@ -24,12 +25,14 @@ type OpenMenu<V> = fn(&mut V, Point<Pixels>, &mut Window, &mut Context<V>);
 /// recommended the song. The fullscreen player draws the same block where the
 /// bar has it, so the two read as one. Its two lines are spaced like a track row's stacked title
 /// and artists. `centered` keeps the title centred without moving the
-/// heart into it, and a right click on the title calls `open_menu`.
+/// heart into it, and a right click on the title calls `open_menu`. The title is a link Tab
+/// stops on, holding `focus`, which its owner keeps between frames.
 pub(crate) fn track_details<V: 'static>(
     track: Option<&music::Track>,
     playback: &Entity<Playback>,
     centered: bool,
     open_menu: OpenMenu<V>,
+    focus: &FocusHandle,
     cx: &mut Context<V>,
 ) -> gpui::Div {
     let theme = cx.theme();
@@ -52,7 +55,7 @@ pub(crate) fn track_details<V: 'static>(
                         .aria_label(name.clone())
                         .hover(|style| style.underline())
                         .link_ahead(Destination::Album(album_id.text().into()))
-                        .keyboard_stop(Stop::Link, cx),
+                        .keyboard_stop(Stop::Link, focus, cx),
                     None => this.role(Role::Label).aria_value(name.clone()),
                 })
                 .on_mouse_down(

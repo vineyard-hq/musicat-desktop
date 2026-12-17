@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ElementId, Entity, FocusHandle, Global, Pixels, SharedString,
-    StyleRefinement, WeakEntity, Window, canvas, div, px,
+    AnyElement, App, Bounds, ElementId, Entity, Global, Pixels, SharedString, StyleRefinement,
+    WeakEntity, Window, div, px,
 };
 
 use ui::ActiveTheme as _;
@@ -86,6 +86,13 @@ impl Page {
         };
         let inset = cx.theme().metrics.inset;
         keep_in_view(&bar, area, inset, window, cx);
+    }
+
+    /// Makes `bar` the page on show, for a screen that draws its own scroller rather than a
+    /// [`Page`], so what [`Page::reveal`], [`Page::view`] and [`Page::scrolled`] answer is about
+    /// the page a reader sees.
+    pub(crate) fn show(bar: &Entity<Scrollbar>, cx: &mut App) {
+        cx.set_global(ShownPage(Some(bar.downgrade())));
     }
 
     /// How far the page on show is scrolled down, so a part measured on an earlier frame can
@@ -373,36 +380,6 @@ fn framing(cx: &App) -> Pixels {
     (cx.theme().metrics.inset + TABLE_BORDER) * 2.
 }
 
-/// An element laid over a stop holding `focus`, kept under `id`, that scrolls the page to the
-/// stop when the keyboard brings the focus onto it, as Tab onto a shelf's title below the fold
-/// does. A stop the pointer focused stays where it is.
-pub(crate) fn reveal_on_arrival(
-    id: impl Into<ElementId>,
-    focus: &FocusHandle,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let held = window.use_keyed_state(id, cx, |_, _| false);
-    let focus = focus.clone();
-    canvas(
-        move |bounds, window, cx| {
-            let now = focus.is_focused(window);
-            let came = held.update(cx, |held, _| {
-                let came = now && !*held;
-                *held = now;
-                came
-            });
-            if came && window.last_input_was_keyboard() {
-                window.on_next_frame(move |window, cx| Page::reveal(bounds, window, cx));
-            }
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .inset_0()
-    .into_any_element()
-}
-
 /// How far below the top of the page its scrollbar starts when a table fills it, which is under
 /// the table's head that sticks to the top as the page scrolls.
 fn below_head(window: &Window, cx: &App) -> Pixels {
@@ -418,8 +395,8 @@ pub(crate) fn view_of(bar: &Entity<Scrollbar>, cx: &App) -> Bounds<Pixels> {
 
 /// Scrolls the page `bar` scrolls so `area`, in window coordinates, stands `head` below the
 /// page's top and clear of the player bar by the page's inset, its top first when it is taller
-/// than the room. A page that got shorter is settled back within its reach. A glide an earlier
-/// key set off stops when the part needs no scroll, so it cannot carry the part away.
+/// than the room. A glide an earlier key set off stops when the part needs no scroll, so it
+/// cannot carry the part away.
 pub(crate) fn keep_in_view(
     bar: &Entity<Scrollbar>,
     area: Bounds<Pixels>,
@@ -427,32 +404,8 @@ pub(crate) fn keep_in_view(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let metrics = cx.theme().metrics;
-    let foot = Chrome::bottom(cx) + metrics.inset;
-    bar.update(cx, |bar, _| {
-        let scroll = bar.scroll().clone();
-        let view = scroll.bounds();
-        let shift = into_view(area, view.top() + head, view.bottom() - foot);
-        let scrolled = -scroll.offset().y;
-        let goal = (scrolled + shift)
-            .min(scroll.max_offset().y)
-            .max(Pixels::ZERO);
-        match goal == scrolled {
-            true if bar.gliding() => bar.place(-scrolled),
-            true => {}
-            false => bar.aim(-goal, window),
-        }
-    });
-}
-
-/// How far to scroll down so `area` stands between `top` and `bottom`, all in window
-/// coordinates: its top first when it is taller than the room, nothing when it already fits.
-pub(crate) fn into_view(area: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Pixels {
-    match (area.top() < top, area.bottom() > bottom) {
-        (true, _) => area.top() - top,
-        (false, true) => (area.bottom() - bottom).min(area.top() - top),
-        (false, false) => Pixels::ZERO,
-    }
+    let foot = Chrome::bottom(cx) + cx.theme().metrics.inset;
+    ui::bring_into_view(bar, area, head, foot, window, cx);
 }
 
 #[cfg(test)]

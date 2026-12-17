@@ -1450,8 +1450,8 @@ fn pushed(was: Option<Pixels>, at: Pixels, held: bool) -> Option<Pixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::page::into_view;
     use gpui::{Bounds, point, px, size};
+    use ui::into_view;
 
     #[test]
     fn a_song_added_above_the_focused_review_moves_the_page_by_its_height() {

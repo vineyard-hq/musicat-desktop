@@ -285,7 +285,7 @@ fn credit_row(
     match id {
         Some(id) => opening(
             row.when_some(focus, |row, focus| {
-                row.track_focus(&focus).keyboard_stop(Stop::Link, cx)
+                row.keyboard_stop(Stop::Link, &focus, cx)
             }),
             Destination::Artist(id.text().into()),
             Some(Peek::Artist(id)),

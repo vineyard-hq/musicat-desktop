@@ -47,6 +47,7 @@ mod rail;
 mod region;
 mod response_graph;
 mod response_sketch;
+mod reveal;
 mod roving;
 mod scrollbar;
 mod scroller;
@@ -154,6 +155,7 @@ pub use response_graph::{
     GraphEdit, ResponseAxes, ResponseGraph, ResponseGraphState, ResponseNode, ResponsePoint,
 };
 pub use response_sketch::ResponseSketch;
+pub use reveal::{Bring, bring_into_view, into_view, reached};
 pub use roving::{CHOICES_CONTEXT, Choices, Roving, Step, WalksChoices};
 pub use scrollbar::{MiddleScroll, RowMarker, Scrollbar, scrolled};
 pub use scroller::{MiddleScrolling, Scroller, perch_room, perched, return_to, return_top};

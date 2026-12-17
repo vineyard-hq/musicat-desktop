@@ -244,6 +244,15 @@ impl RenderOnce for OptionCard {
         let reach = Self::ring_reach();
         let overrides = std::mem::take(base.style());
         let fade = window.use_keyed_state((id.clone(), "hover"), cx, |_, _| HoverFade::new(LIGHT));
+        // a reachable card keeps its focus between frames, the caller's or its own
+        let focus = focus.filter(|_| reachable).or_else(|| {
+            reachable.then(|| {
+                window
+                    .use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone()
+            })
+        });
         let lit = match interactive && !selected {
             true => fade.update(cx, |fade, cx| fade.level(window, cx)),
             false => 0.,
@@ -421,9 +430,8 @@ impl RenderOnce for OptionCard {
                         )
                     }),
             )
-            .when(interactive && reachable, |this| {
-                this.when_some(focus, |this, focus| this.track_focus(&focus))
-                    .keyboard_stop(Stop::Press, cx)
+            .when_some(focus.filter(|_| interactive), |this, focus| {
+                this.keyboard_stop(Stop::Press, &focus, cx)
             })
             .when(interactive, |this| {
                 this.when_some(on_click, |this, handler| {

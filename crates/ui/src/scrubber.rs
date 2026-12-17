@@ -296,7 +296,7 @@ impl Styled for Scrubber {
 }
 
 impl RenderOnce for Scrubber {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pad = cx.theme().metrics.pad;
         let pin = thumb(pad);
         let reach = hit(pad);
@@ -331,6 +331,15 @@ impl RenderOnce for Scrubber {
             holds_end,
             focus,
         } = self;
+        // a reachable slider keeps its focus between frames, the caller's or its own
+        let focus = focus.unwrap_or_else(|| {
+            window
+                .use_keyed_state((ElementId::Name(id.clone()), "focus"), cx, |_, cx| {
+                    cx.focus_handle()
+                })
+                .read(cx)
+                .clone()
+        });
         let line = track(pad) * thickness;
         let dot = pin * thumb_scale;
         let knob = move |node: Div| node.size(dot).rounded_full().bg(thumb);
@@ -578,8 +587,7 @@ impl RenderOnce for Scrubber {
                 let (first, last) = (stepped.clone(), stepped.clone());
                 let (back, on) = (stepped.clone(), stepped.clone());
                 let (rise, sink) = (stepped.clone(), stepped.clone());
-                this.when_some(focus, |this, focus| this.track_focus(&focus))
-                    .keyboard_stop(Stop::Keys, cx)
+                this.keyboard_stop(Stop::Keys, &focus, cx)
                     .key_context(SLIDER_CONTEXT)
                     .on_action(move |_: &Home, window, cx| first(-fraction, window, cx))
                     .on_action(move |_: &End, window, cx| {

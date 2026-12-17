@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Div, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, Pixels, SharedString, Size,
+    AnyElement, App, AvailableSpace, Bounds, Div, Element, ElementId, FocusHandle, GlobalElementId,
+    Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, Pixels, SharedString, Size,
     Stateful, Style, StyleRefinement, Window, div, px,
 };
 
@@ -58,6 +58,9 @@ struct Handlers {
     /// The colour of the ring a link the keyboard holds draws, while the links are stops for
     /// Tab, see [`InlineLinks::reachable`].
     ring: Option<Hsla>,
+    /// The focus each link holds while the links are stops for Tab, by its place in the line,
+    /// kept between frames so the keyboard reaching one can bring it into view.
+    focuses: Rc<[FocusHandle]>,
 }
 
 /// A comma-separated line of links, such as a track's artists. A truncated line shows the leading
@@ -163,7 +166,7 @@ impl Styled for InlineLinks {
 }
 
 impl RenderOnce for InlineLinks {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             mut base,
             id,
@@ -180,6 +183,18 @@ impl RenderOnce for InlineLinks {
                 .iter()
                 .map(|item| handlers.pin.as_ref().and_then(|pin| pin(item, cx)))
                 .collect(),
+            focuses: match handlers.ring {
+                Some(_) => (0..items.len())
+                    .map(|index| {
+                        let key = ElementId::NamedInteger(id.clone(), index as u64);
+                        window
+                            .use_keyed_state((key, "focus"), cx, |_, cx| cx.focus_handle())
+                            .read(cx)
+                            .clone()
+                    })
+                    .collect(),
+                None => Rc::from([]),
+            },
             ..handlers
         };
         let overrides = std::mem::take(base.style());
@@ -527,9 +542,13 @@ fn link(
                 let value = value.clone();
                 this.on_hover(move |resting, _, cx| handler(value.clone(), *resting, cx))
             })
-            .when_some(handlers.ring.filter(|_| linking), |this, ring| {
-                this.keyboard_stop_ringed(Stop::Link, ring)
-            })
+            .when_some(
+                handlers
+                    .ring
+                    .zip(handlers.focuses.get(index).cloned())
+                    .filter(|_| linking),
+                |this, (ring, focus)| this.keyboard_stop_ringed(Stop::Link, &focus, ring),
+            )
             .when_some(handlers.click, |this, handler| {
                 this.on_click(move |_, _, cx| {
                     cx.stop_propagation();

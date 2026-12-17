@@ -1338,6 +1338,8 @@ impl Render for ArtistView {
 
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
+        // the artist draws its own scroller, so it says it is the page on show
+        Page::show(&self.scrollbar, cx);
         let span = Page::framed_span(window, cx);
         let width = span.now();
         let resized = self.width.glide(width, span.sliding());

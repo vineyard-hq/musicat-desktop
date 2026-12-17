@@ -21,7 +21,7 @@ use crate::shared::album_grid::CardGrid;
 use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::cards;
 use crate::shared::grid_walk::DeckRow;
-use crate::shared::page::{Span, reveal_on_arrival};
+use crate::shared::page::Span;
 
 const PLATE: Pixels = px(260.);
 const LANES: usize = 5;
@@ -878,18 +878,16 @@ impl RenderOnce for PagedHead {
                     })
                     .read(cx)
                     .clone();
-                let arrival = reveal_on_arrival(part(tag, "more-came", place), &focus, window, cx);
                 div()
                     .id(part(tag, "more", place))
                     .relative()
-                    .track_focus(&focus)
                     .group(MORE)
                     .flex()
                     .items_center()
                     .gap_1()
                     .min_w_0()
                     .link(more)
-                    .keyboard_stop(Stop::Link, cx)
+                    .keyboard_stop(Stop::Link, &focus, cx)
                     .aria_label(t!("common-open-named", name = title.as_ref()))
                     .child(heading)
                     .child(
@@ -902,7 +900,6 @@ impl RenderOnce for PagedHead {
                             .text_color(theme.muted_foreground)
                             .group_hover(MORE, move |style| style.text_color(theme.foreground)),
                     )
-                    .child(arrival)
                     .into_any_element()
             }
         };

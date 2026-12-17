@@ -136,6 +136,8 @@ pub(crate) struct PlayerBar {
     /// over the button where the bar has no room for one beside it.
     rising: RisingVolume,
     over_volume: Option<f32>,
+    /// The focus the playing track's title holds, a link Tab stops on.
+    title_focus: gpui::FocusHandle,
     /// How far the slim seek line has opened on its spring, 0 shut and 1 open with a
     /// little swing past either end, and whether it is headed for open. It opens once the pointer
     /// has rested on the line and shuts when it leaves.
@@ -213,6 +215,7 @@ impl PlayerBar {
             timeline,
             volume: ScrubberState::new("volume"),
             over_volume: None,
+            title_focus: cx.focus_handle(),
             rising: RisingVolume::new("volume-rise", cx),
             seek_open: Sprung::at(0.),
             opening: false,
@@ -419,7 +422,15 @@ impl PlayerBar {
     /// The title and artist block beside the cover.
     fn details(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.playback.read(cx).shown_track(cx);
-        track_details(shown.as_ref(), &self.playback, false, Self::menu_at, cx)
+        let focus = &self.title_focus;
+        track_details(
+            shown.as_ref(),
+            &self.playback,
+            false,
+            Self::menu_at,
+            focus,
+            cx,
+        )
     }
 
     fn menu_at(&mut self, position: Point<Pixels>, _: &mut Window, cx: &mut Context<Self>) {
@@ -1168,6 +1179,7 @@ impl Render for PlayerBar {
                                 &self.playback,
                                 true,
                                 Self::menu_at,
+                                &self.title_focus,
                                 cx,
                             )
                             .w_full();
@@ -1228,6 +1240,7 @@ impl Render for PlayerBar {
                                         &self.playback,
                                         false,
                                         Self::menu_at,
+                                        &self.title_focus,
                                         cx,
                                     )
                                     // The two lines stand flush, so they read as one block

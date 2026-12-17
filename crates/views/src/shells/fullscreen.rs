@@ -191,6 +191,8 @@ pub struct FullscreenView {
     /// The Sessions picker below `Room::Wide`, where the player bar has its own.
     sessions: Entity<SessionsButton>,
     over_volume: Option<f32>,
+    /// The focus the playing track's title holds, a link Tab stops on.
+    title_focus: FocusHandle,
     /// Whether the keyboard was used since the pointer last moved, so the controls show and stay
     /// up while a key walks them, whatever the autohide setting says.
     keyed: bool,
@@ -347,6 +349,7 @@ impl FullscreenView {
             volume_bar: ScrubberState::new("fullscreen-volume"),
             sessions: cx.new(SessionsButton::new),
             over_volume: None,
+            title_focus: cx.focus_handle(),
             keyed: false,
             holds_control: false,
             drawn_asleep: false,
@@ -1090,8 +1093,10 @@ impl FullscreenView {
                 )
             }));
         let cover = PlayerBar::tuck(cover, side, room, window);
-        let details = PlayerBar::shows_track(window)
-            .then(|| track_details(track, &self.playback, false, Self::menu_at, cx));
+        let details = PlayerBar::shows_track(window).then(|| {
+            let focus = &self.title_focus;
+            track_details(track, &self.playback, false, Self::menu_at, focus, cx)
+        });
         let sound = match PlayerBar::volume(window, cx) {
             Volume::Slider(width) => dozing(
                 volume_slider(

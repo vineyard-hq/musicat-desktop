@@ -957,7 +957,22 @@ impl QueuePanel {
                 let scrolled = -state.base_handle.offset().y;
                 start + height > scrolled && start < scrolled + size.item.height - bottom
             },
-            move |place, _, _| reveal.scroll_to_item(place, ScrollStrategy::Nearest),
+            // The list's foot runs under the player bar, so a row further down is brought in
+            // as far as the row that many rows past it, which leaves it standing above the bar.
+            move |place, _, _| {
+                let below = {
+                    let state = reveal.0.borrow();
+                    state.last_item_size.is_none_or(|size| {
+                        let height = (size.contents.height - top) / count.max(1) as f32;
+                        top + height * place as f32 >= -state.base_handle.offset().y
+                    })
+                };
+                let target = match below {
+                    true => (place + under).min(count.saturating_sub(1)),
+                    false => place,
+                };
+                reveal.scroll_to_item(target, ScrollStrategy::Nearest)
+            },
         )
         .keyed({
             let (listing, sections) = (listing.clone(), sections.clone());

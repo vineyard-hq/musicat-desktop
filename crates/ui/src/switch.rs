@@ -169,8 +169,7 @@ impl RenderOnce for Switch {
                 .read(cx)
                 .clone();
             switch = switch
-                .track_focus(&focus)
-                .keyboard_stop(Stop::Press, cx)
+                .keyboard_stop(Stop::Press, &focus, cx)
                 .on_click(handler);
         }
 
