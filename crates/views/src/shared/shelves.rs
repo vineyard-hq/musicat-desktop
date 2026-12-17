@@ -507,9 +507,9 @@ pub(crate) fn lanes(width: Pixels) -> usize {
 
 /// How the `count` cards of a rail stand, `card` wide and `gap` apart past a lead of `inset`:
 /// a card is in view while any of it shows, and one the keys reach glides in clear of the
-/// rail's fades.
+/// rail's fades. The keyboard comes in on the first card wholly in view.
 fn rail_lay(scroll: &RailScroll, count: usize, card: Pixels, gap: Pixels, inset: Pixels) -> Lay {
-    let (seen, aimed) = (scroll.clone(), scroll.clone());
+    let (seen, whole, aimed) = (scroll.clone(), scroll.clone(), scroll.clone());
     let left = move |place: usize| inset + (card + gap) * place as f32;
     Lay::new(
         DeckRow::rail(count),
@@ -534,6 +534,13 @@ fn rail_lay(scroll: &RailScroll, count: usize, card: Pixels, gap: Pixels, inset:
             aimed.glide_to(goal.min(reach).max(Pixels::ZERO), window);
         },
     )
+    .whole(move |place, _, _| {
+        let handle = whole.handle();
+        let depth = -handle.offset().x;
+        let view = handle.bounds().size.width;
+        let left = left(place);
+        view > Pixels::ZERO && left >= depth && left + card <= depth + view
+    })
 }
 
 fn spread(cards: Vec<AnyElement>, lanes: usize) -> Div {

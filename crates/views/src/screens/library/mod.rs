@@ -288,6 +288,9 @@ pub struct LibraryView {
     grid_focus: FocusHandle,
     /// The tile the keys reached in the grid, by the item it stands for.
     grid_keys: grid_walk::Keys<ItemId>,
+    /// Whether the grid held the focus when it was last drawn, to tell when the keyboard comes
+    /// onto it.
+    grid_held: bool,
     /// Where each row of the deck stands, kept with the deck so a frame does not work it out.
     card_layout: grid_walk::Layout,
     card_scrollbar: Entity<Scrollbar>,
@@ -623,6 +626,7 @@ impl LibraryView {
             unqueried: [false; 4],
             album_tiles: Rc::new(RefCell::new(AlbumTiles::new("library-album"))),
             grid_focus: cx.focus_handle().tab_stop(true),
+            grid_held: false,
             grid_keys: grid_walk::Keys::default(),
             card_layout: grid_walk::Layout::default(),
             card_scrollbar,
@@ -1209,7 +1213,7 @@ impl LibraryView {
             .into_any_element()
     }
 
-    fn cards(&mut self, window: &Window, cx: &App) -> AnyElement {
+    fn cards(&mut self, window: &mut Window, cx: &mut App) -> AnyElement {
         let theme = *cx.theme();
         let inset = theme.metrics.inset;
         let layout = CardGrid::layout(Page::framed_span(window, cx), window);
@@ -1272,6 +1276,17 @@ impl LibraryView {
             scroll.set_offset(point(Pixels::ZERO, -(top + height * share + lead)));
         }
         let caret = self.mark_grid(rebuilt, lead, window, cx);
+        // the keyboard came onto the grid, whichever way Tab came, so the tile it marks is
+        // brought wholly into view, as it would be had an arrow reached it
+        let held = self.grid_focus.is_focused(window);
+        if held
+            && !self.grid_held
+            && window.last_input_was_keyboard()
+            && let Some(display) = self.grid_keys.marked()
+        {
+            self.reveal_tile(display, false, window, cx);
+        }
+        self.grid_held = held;
 
         let rows = self.card_rows.clone();
         let section = self.section;

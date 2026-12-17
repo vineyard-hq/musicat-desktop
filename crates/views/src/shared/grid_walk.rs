@@ -113,6 +113,11 @@ impl<K> Default for Keys<K> {
 }
 
 impl<K: PartialEq> Keys<K> {
+    /// The place of the marked tile, if any.
+    pub(crate) fn marked(&self) -> Option<usize> {
+        self.mark.as_ref().map(|mark| mark.display)
+    }
+
     /// Lets the mark go, for a grid shown afresh: another section, a new search, or a return to
     /// the page that starts it at its top.
     pub(crate) fn reset(&mut self) {

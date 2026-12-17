@@ -578,6 +578,7 @@ impl SidebarLeft {
         let pitch = row + ui::snapped(ROW_GAP, window);
         let (top, scrollbar) = (self.pins_top.clone(), self.scrollbar.clone());
         let (seen, bar) = (top.clone(), scrollbar.clone());
+        let (whole, room) = (top.clone(), scrollbar.clone());
         let foot = super::Chrome::bottom(cx);
         let inset = cx.theme().metrics.inset;
         // where the entry at `place` stands, in window coordinates, and the room the rows show in
@@ -618,6 +619,14 @@ impl SidebarLeft {
                 });
             },
         )
+        // the keyboard comes in on the first pin wholly between the sidebar's ends
+        .whole(move |place, _, cx| {
+            let Some(top) = whole.get() else {
+                return false;
+            };
+            let (start, above, below) = place_of(place, top, &room, cx);
+            start >= above && start + row <= below
+        })
         .off_page()
     }
 

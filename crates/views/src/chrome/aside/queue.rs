@@ -944,7 +944,11 @@ impl QueuePanel {
         let count = sections.len() + under + TAIL_ROWS;
         let top = cx.theme().metrics.pad;
         let bottom = self.panel.bottom(cx);
-        let (scroll, reveal) = (self.scroll.clone(), self.scroll.clone());
+        let (scroll, whole, reveal) = (
+            self.scroll.clone(),
+            self.scroll.clone(),
+            self.scroll.clone(),
+        );
         Lay::new(
             rows,
             move |place, _, _| {
@@ -974,6 +978,17 @@ impl QueuePanel {
                 reveal.scroll_to_item(target, ScrollStrategy::Nearest)
             },
         )
+        // the keyboard comes in on the first song wholly above the player bar
+        .whole(move |place, _, _| {
+            let state = whole.0.borrow();
+            let Some(size) = state.last_item_size else {
+                return false;
+            };
+            let height = (size.contents.height - top) / count.max(1) as f32;
+            let start = top + height * place as f32;
+            let scrolled = -state.base_handle.offset().y;
+            start >= scrolled && start + height <= scrolled + size.item.height - bottom
+        })
         .keyed({
             let (listing, sections) = (listing.clone(), sections.clone());
             move |place, cx| match sections.slot(place)? {

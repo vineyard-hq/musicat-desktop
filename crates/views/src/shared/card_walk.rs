@@ -51,6 +51,9 @@ pub(crate) struct CardKeys<K> {
 pub(crate) struct Lay<K = usize> {
     rows: Vec<DeckRow>,
     shown: Shown,
+    /// Whether the card at a place stands wholly in view, which the keyboard prefers to enter
+    /// on, see [`Lay::whole`].
+    whole: Option<Shown>,
     reveal: Reveal,
     /// How much above the set the page also brings into view with it, such as a rail's heading.
     lead: Pixels,
@@ -74,12 +77,21 @@ impl Lay {
         Self {
             rows,
             shown: Box::new(shown),
+            whole: None,
             reveal: Box::new(reveal),
             paged: true,
             lead: Pixels::ZERO,
             item: Box::new(|place, _| Some(place)),
             follows: false,
         }
+    }
+
+    /// Tells which cards stand wholly in view, so the keyboard comes into the set on the first of
+    /// them and takes a card only partly in view only when none is whole, as the library's grid
+    /// does. Without it the first card any of which shows is the one.
+    pub(crate) fn whole(mut self, whole: impl Fn(usize, &Window, &App) -> bool + 'static) -> Self {
+        self.whole = Some(Box::new(whole));
+        self
     }
 
     /// Brings `lead` of what stands above the set into view with it whenever the page scrolls
@@ -96,6 +108,7 @@ impl Lay {
         Lay {
             rows: self.rows,
             shown: self.shown,
+            whole: self.whole,
             reveal: self.reveal,
             paged: self.paged,
             lead: self.lead,
@@ -138,20 +151,20 @@ impl Lay {
                 )
             })
             .collect();
-        let (seen, aimed) = (top.clone(), top.clone());
+        let (seen, whole, aimed) = (top.clone(), top.clone(), top.clone());
         let area = move |place: usize, top: Bounds<Pixels>| {
             let start = top.top() + (tile + gap) * (place / columns) as f32;
             Bounds::new(point(top.left(), start), size(top.size.width, tile))
         };
-        let held = bar.clone();
+        let (held, room) = (bar.clone(), bar.clone());
+        let view = move |bar: &Option<Entity<Scrollbar>>, cx: &App| match bar {
+            Some(bar) => Some(view_of(bar, cx)),
+            None => Page::view(cx),
+        };
         Self::new(
             rows,
             move |place, _, cx| {
-                let view = match &held {
-                    Some(bar) => Some(view_of(bar, cx)),
-                    None => Page::view(cx),
-                };
-                let (Some(top), Some(view)) = (seen.0.get(), view) else {
+                let (Some(top), Some(view)) = (seen.0.get(), view(&held, cx)) else {
                     return false;
                 };
                 let area = area(place, top);
@@ -168,6 +181,13 @@ impl Lay {
                 }
             },
         )
+        .whole(move |place, _, cx| {
+            let (Some(top), Some(view)) = (whole.0.get(), view(&room, cx)) else {
+                return false;
+            };
+            let area = area(place, top);
+            area.top() >= view.top() && area.bottom() <= view.bottom()
+        })
         .off_page()
     }
 }
@@ -181,11 +201,13 @@ impl<K: PartialEq> Lay<K> {
         self
     }
 
-    /// The card the keyboard starts from as it comes into the set: the first in view in reading
-    /// order, or else the first.
+    /// The card the keyboard starts from as it comes into the set: the first wholly in view in
+    /// reading order, else the first any of which shows, or else the first.
     fn entry(&self, window: &Window, cx: &App) -> Option<usize> {
-        tiles(&self.rows)
-            .find(|place| (self.shown)(*place, window, cx))
+        self.whole
+            .as_ref()
+            .and_then(|whole| tiles(&self.rows).find(|place| whole(*place, window, cx)))
+            .or_else(|| tiles(&self.rows).find(|place| (self.shown)(*place, window, cx)))
             .or_else(|| tiles(&self.rows).next())
     }
 
@@ -344,6 +366,7 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
         let (enter, space) = (pressed(self.state.clone()), pressed(self.state.clone()));
         let measured = self.state.clone();
         let lead = lay.lead;
+        let entered = lay.clone();
 
         set.key_context(input::GRID_CONTEXT)
             .track_focus(&focus)
@@ -374,9 +397,16 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
                             state.scrolled = scrolled;
                             came
                         });
-                        // the keyboard came onto the set, which scrolls into the page with
-                        // whatever leads it, either way Tab came
-                        if came && paged && window.last_input_was_keyboard() {
+                        if !came || !window.last_input_was_keyboard() {
+                            return;
+                        }
+                        // the keyboard came onto the set, whichever way Tab came, so the card it
+                        // marks is brought wholly into view, clear of the edges, and a set on the
+                        // page scrolls into it with whatever leads it
+                        if let Some(place) = measured.read(cx).keys.marked() {
+                            (entered.reveal)(place, window, cx);
+                        }
+                        if paged {
                             let area = led(bounds, lead);
                             window.on_next_frame(move |window, cx| Page::reveal(area, window, cx));
                         }
@@ -602,6 +632,106 @@ mod tests {
         assert_eq!(*pressed.borrow(), [0, 1, 3]);
         cx.simulate_keystrokes("home enter");
         assert_eq!(*pressed.borrow(), [0, 1, 3, 0]);
+    }
+
+    /// A grid of six cards two to a row, `tile` tall, in a box `room` tall the test scrolls.
+    struct Tall {
+        pressed: Rc<RefCell<Vec<usize>>>,
+        scroll: gpui::ScrollHandle,
+        bar: Entity<Scrollbar>,
+        tile: Pixels,
+        room: Pixels,
+    }
+
+    impl Render for Tall {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let walk = CardWalk::open("tall-keys", window, cx);
+            let top = walk.top(cx);
+            let lay = Lay::grid_in(6, 2, self.tile, gpui::px(0.), &top, Some(self.bar.clone()));
+            let caret = walk.caret(&lay, window, cx);
+            let tile = self.tile;
+            let rows = (0..3).map(|row| {
+                div().flex().h(tile).children((0..2).map(|column| {
+                    let place = row * 2 + column;
+                    let pressed = self.pressed.clone();
+                    Card::new(("tall", place), format!("Tile {place}"))
+                        .press(move |_, _, _| pressed.borrow_mut().push(place))
+                        .caret(caret == Some(place))
+                }))
+            });
+            let set = div()
+                .id("tall")
+                .relative()
+                .children(rows)
+                .child(top.measure());
+            div()
+                .id("tall-scroller")
+                .h(self.room)
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(walk.walked(set, lay, window, cx))
+        }
+    }
+
+    /// Opens the grid scrolled `scrolled` down, then lets the keyboard come onto it.
+    fn tall(
+        cx: &mut TestAppContext,
+        tile: f32,
+        room: f32,
+        scrolled: f32,
+    ) -> (
+        Rc<RefCell<Vec<usize>>>,
+        Entity<Scrollbar>,
+        &mut gpui::VisualTestContext,
+    ) {
+        bind(cx);
+        let pressed = Rc::new(RefCell::new(Vec::new()));
+        let shown = pressed.clone();
+        let scroll = gpui::ScrollHandle::new();
+        let (view, cx) = cx.add_window_view(|_, cx| Tall {
+            pressed: shown,
+            bar: cx.new(|_| Scrollbar::new(scroll.clone())),
+            scroll: scroll.clone(),
+            tile: gpui::px(tile),
+            room: gpui::px(room),
+        });
+        cx.run_until_parked();
+        scroll.set_offset(point(Pixels::ZERO, gpui::px(-scrolled)));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        // a key pressed before, as Tab is, so the focus comes from the keyboard
+        cx.simulate_keystrokes("x");
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        let bar = view.read_with(cx, |view, _| view.bar.clone());
+        (pressed, bar, cx)
+    }
+
+    #[gpui::test]
+    fn the_keyboard_comes_onto_a_grid_on_the_first_row_wholly_in_view(cx: &mut TestAppContext) {
+        // the first row shows only its foot, the second all of itself
+        let (pressed, _, cx) = tall(cx, 80., 200., 50.);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*pressed.borrow(), [2]);
+    }
+
+    #[gpui::test]
+    fn the_keyboard_coming_onto_a_grid_brings_a_row_only_partly_shown_into_view(
+        cx: &mut TestAppContext,
+    ) {
+        // no row shows whole, so the keyboard takes the first that shows and brings it in
+        let (pressed, bar, cx) = tall(cx, 120., 150., 60.);
+        assert_eq!(
+            cx.update(|_, cx| bar.read(cx).goal()),
+            Pixels::ZERO,
+            "the first row was scrolled back into view"
+        );
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*pressed.borrow(), [0]);
     }
 
     /// A rail of named cards whose order can change under the keyboard's mark, as the queue's
