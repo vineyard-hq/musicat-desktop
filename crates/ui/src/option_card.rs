@@ -1,14 +1,14 @@
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Interactivity, MouseButton, Pixels,
-    SharedString, Stateful, StyleRefinement, Window, div, px, relative, svg,
+    AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, FontWeight, Interactivity,
+    MouseButton, Pixels, SharedString, Stateful, StyleRefinement, Window, div, px, relative, svg,
 };
 
 use std::time::Duration;
 
 use i18n::t;
 
-use crate::button::Button;
+use crate::button::{Button, KeyboardStop as _, Stop};
 use crate::menu::Menu;
 use crate::metrics::Text;
 use crate::motion::{HoverFade, mix};
@@ -66,6 +66,9 @@ pub struct OptionCard {
     on_click: Option<Click>,
     /// The tooltip key and handler of the trash button in the thumbnail's corner.
     delete: Option<(SharedString, Click)>,
+    /// Whether Tab stops on the card, and the handle it holds when a group of choices gave it one.
+    reachable: bool,
+    focus: Option<FocusHandle>,
 }
 
 impl OptionCard {
@@ -86,7 +89,24 @@ impl OptionCard {
             tooltip: None,
             on_click: None,
             delete: None,
+            reachable: false,
+            focus: None,
         }
+    }
+
+    /// Makes the card a stop for Tab of its own, which Enter and Space then press, ringed while
+    /// the keyboard holds it. A press of the pointer still leaves the focus where it was.
+    pub fn reachable(mut self) -> Self {
+        self.reachable = true;
+        self
+    }
+
+    /// Makes the card hold `focus`, a stop for Tab only while its group says so, as a card of a
+    /// group of [`crate::Choices`] does. Enter and Space press it as they press a reachable card.
+    pub fn focus(mut self, focus: FocusHandle) -> Self {
+        self.reachable = true;
+        self.focus = Some(focus);
+        self
     }
 
     /// Space outside the thumbnail that a layout should reserve for the selection ring.
@@ -213,6 +233,8 @@ impl RenderOnce for OptionCard {
             tooltip,
             on_click,
             delete,
+            reachable,
+            focus,
         } = self;
         let tipped = tooltip.is_some();
 
@@ -399,6 +421,10 @@ impl RenderOnce for OptionCard {
                         )
                     }),
             )
+            .when(interactive && reachable, |this| {
+                this.when_some(focus, |this, focus| this.track_focus(&focus))
+                    .keyboard_stop(Stop::Press, cx)
+            })
             .when(interactive, |this| {
                 this.when_some(on_click, |this, handler| {
                     this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

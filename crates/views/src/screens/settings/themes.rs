@@ -4,14 +4,14 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, Pixels, SharedString, div, linear_color_stop, linear_gradient, px,
-    svg,
+    AnyElement, Context, Div, FocusHandle, Pixels, SharedString, Window, div, linear_color_stop,
+    linear_gradient, px, svg,
 };
 use i18n::t;
 use state::ThemeFamily;
 use ui::{
     ActiveTheme as _, Button, Look, Menu, MenuItem, Modal, OptionCard, Picker, Rail, Theme,
-    ThemeKind,
+    ThemeKind, WalksChoices as _,
 };
 
 use super::SettingsView;
@@ -36,7 +36,7 @@ impl SettingsView {
     /// then the card that opens the themes folder. While the adaptive theme is on only the
     /// neutral themes can be chosen, since the tint is laid over those. A saved theme whose file
     /// is gone keeps a card of its own, chosen and disabled, so the page says what became of it.
-    pub(super) fn theme_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn theme_cards(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let (selected, chosen_family, adaptive, families) = {
             let settings = self.settings.read(cx);
@@ -53,17 +53,34 @@ impl SettingsView {
         let missing = !built_in && chosen_family.is_none();
         let count = ThemeKind::ALL.len() + families.len() + usize::from(missing);
 
-        let mut cards = ThemeKind::ALL
+        let entries = ThemeKind::ALL
             .into_iter()
             .map(Entry::Kind)
             .chain(families.into_iter().map(Entry::Family))
+            .collect::<Vec<_>>();
+        let chosen = |entry: &Entry| match entry {
+            Entry::Kind(kind) => kind.id() == selected,
+            Entry::Family(family) => chosen_family.as_ref() == Some(&family.id),
+        };
+        // the keys walk the cards that can be chosen, and Tab enters the rail on the chosen one
+        let usable = |entry: &Entry| !(adaptive && matches!(entry, Entry::Family(_)));
+        self.theme_choices.arrange(
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| usable(entry))
+                .map(|(place, _)| place),
+            entries.iter().position(chosen),
+            window,
+            cx,
+        );
+        let mut cards = entries
+            .into_iter()
             .enumerate()
             .map(|(place, entry)| {
-                let chosen = match &entry {
-                    Entry::Kind(kind) => kind.id() == selected,
-                    Entry::Family(family) => chosen_family.as_ref() == Some(&family.id),
-                };
-                self.theme_card(entry, chosen, adaptive, place, cx)
+                let on = chosen(&entry);
+                let focus = usable(&entry).then(|| self.theme_choices.focus(place, cx));
+                self.theme_card(entry, on, adaptive, place, focus, cx)
             })
             .collect::<Vec<_>>();
 
@@ -83,6 +100,7 @@ impl SettingsView {
 
         let settings = self.settings.clone();
         let open_folder = OptionCard::new("open-theme-folder")
+            .reachable()
             .role(Role::Button)
             .aria_label(t!("settings-open-folder"))
             .w(CARD)
@@ -112,14 +130,17 @@ impl SettingsView {
         // the ring around the chosen card stands outside it, so the rail leaves it room
         let room = theme.metrics.pad;
         // the card that opens the folder is not a theme, so it stands beside the choices
-        Rail::new("theme-cards")
+        let rail = Rail::new("theme-cards")
             .choices(t!("settings-theme"), Some(count))
             .contained()
             .px(OptionCard::ring_reach())
             .py(room)
             .arrows_at(room + THUMB / 2.)
             .children(cards)
-            .beside(open_folder)
+            .beside(open_folder);
+        div()
+            .walks(&self.theme_choices)
+            .child(rail)
             .into_any_element()
     }
 
@@ -132,6 +153,7 @@ impl SettingsView {
         chosen: bool,
         adaptive: bool,
         place: usize,
+        focus: Option<FocusHandle>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let look = self.look(cx);
@@ -145,6 +167,7 @@ impl SettingsView {
                 };
                 OptionCard::new(kind.id())
                     .choice(kind.label(), chosen, place)
+                    .when_some(focus, OptionCard::focus)
                     .w(CARD)
                     .thumb_height(THUMB)
                     .thumb(sliced(&palettes, radius, 1.))
@@ -186,6 +209,7 @@ impl SettingsView {
                 let card =
                     OptionCard::new(SharedString::from(format!("theme-family:{}", family.id)))
                         .choice(SharedString::from(label.clone()), chosen, place)
+                        .when_some(focus, OptionCard::focus)
                         .w(CARD)
                         .thumb_height(THUMB)
                         .thumb(sliced(&palettes, radius, 1.))
@@ -248,12 +272,14 @@ impl SettingsView {
         .detail(t!("settings-theme-delete-detail"))
         .action(
             Button::new("cancel-theme-delete")
+                .reachable()
                 .ghost()
                 .label(t!("common-cancel"))
                 .on_click(cx.listener(|this, _, _, cx| this.close_theme_delete(cx))),
         )
         .action(
             Button::new("apply-theme-delete")
+                .reachable()
                 .destructive()
                 .label(t!("common-delete"))
                 .on_click(cx.listener(|this, _, _, cx| this.delete_theme(cx))),

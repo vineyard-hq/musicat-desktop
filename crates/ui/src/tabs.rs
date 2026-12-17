@@ -102,10 +102,14 @@ impl TabBar {
         pick: impl Fn(&T, &mut Window, &mut App) + 'static,
     ) -> Self {
         let pick: Pick<T> = Rc::new(pick);
+        let mut lit = None;
         let items = options
             .into_iter()
             .enumerate()
             .map(|(index, (option, label))| {
+                if option == chosen {
+                    lit = Some(index);
+                }
                 let pick = pick.clone();
                 Button::new((id, index))
                     .label(label)
@@ -115,7 +119,8 @@ impl TabBar {
                     .on_click(move |_, window, cx| pick(&option, window, cx))
             })
             .collect::<Vec<_>>();
-        Self::new(id).items(items)
+        // a bar the keyboard reaches is entered on the option chosen
+        Self::new(id).items(items).reveal(lit)
     }
 
     /// Names the bar for screen readers, which read it on entering the bar before the option

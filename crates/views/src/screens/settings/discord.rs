@@ -56,6 +56,7 @@ impl SettingsView {
     /// field narrows and the label stays whole.
     pub(super) fn discord_cover_server_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let save = Button::new("discord-cover-server-save")
+            .reachable()
             .flex_none()
             .secondary()
             .small()
@@ -66,6 +67,7 @@ impl SettingsView {
             t!("common-server-address"),
             div().flex_1().min_w_0().flex().justify_end().child(
                 Form::new("settings-discord-cover-server-form")
+                    .flows()
                     .flex_1()
                     .min_w_0()
                     .max_w(Picker::WIDE)
@@ -123,6 +125,7 @@ impl SettingsView {
         let option =
             |id: &'static str, icon: &'static str, key: &'static str, on: bool, cx: &App| {
                 Button::new(id)
+                    .reachable()
                     .icon(icon)
                     .chip(i18n::lookup(key, None), None, on, cx)
                     .tooltip(format!("{key}-detail"))

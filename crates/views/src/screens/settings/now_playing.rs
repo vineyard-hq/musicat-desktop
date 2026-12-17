@@ -53,6 +53,7 @@ impl SettingsView {
         let motion = settings.ambient_motion();
 
         let field = Button::new("ambient")
+            .reachable()
             .icon("icons/palette.svg")
             .chip(
                 t!("settings-ambient-short"),
@@ -66,6 +67,7 @@ impl SettingsView {
                     .update(cx, |settings, cx| settings.set_ambient(!ambient, cx));
             }));
         let drift = Button::new("ambient-motion")
+            .reachable()
             .icon("icons/loader-circle.svg")
             .chip(
                 t!("settings-ambient-motion-short"),

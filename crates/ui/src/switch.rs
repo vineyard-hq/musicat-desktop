@@ -4,6 +4,7 @@ use gpui::{
     Window, div, px,
 };
 
+use crate::button::{KeyboardStop as _, Stop};
 use crate::motion::{Glowing as _, Motion, Motioned as _, Movement, glow_fill};
 use crate::theme::ActiveTheme as _;
 
@@ -158,7 +159,8 @@ impl RenderOnce for Switch {
 
         switch.style().refine(&overrides);
         if !disabled && let Some(handler) = on_click {
-            switch = switch.on_click(handler);
+            // a switch that can be flipped is a stop for Tab, which Space and Enter flip
+            switch = switch.keyboard_stop(Stop::Press, cx).on_click(handler);
         }
 
         let (switch, level) = match disabled {

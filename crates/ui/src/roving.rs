@@ -6,7 +6,14 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use gpui::{App, FocusHandle, Window};
+use gpui::prelude::*;
+use gpui::{App, Entity, FocusHandle, Window};
+
+use crate::{SelectFirst, SelectLast, SelectNext, SelectPrevious};
+
+/// The key context of a set of choices the keyboard walks as one stop, see [`Choices`]: every
+/// arrow moves between its choices and Home and End go to either end.
+pub const CHOICES_CONTEXT: &str = "Choices";
 
 /// One move of the keys through a set of controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +101,62 @@ impl<K: Clone + Eq + Hash> Roving<K> {
     }
 }
 
+/// A radio group of choices, such as a rail of option cards, that is one stop for Tab: Tab enters
+/// it on the chosen one, the arrows move between them, and Enter or Space choose the one the
+/// keys reached, so walking past a choice never picks it. Its owner keeps it, arranges it once a
+/// frame, hands each choice its [`Choices::focus`] and puts [`WalksChoices::walks`] on the group.
+#[derive(Clone)]
+pub struct Choices(Entity<Roving<usize>>);
+
+impl Choices {
+    pub fn new(cx: &mut App) -> Self {
+        Self(cx.new(|_| Roving::default()))
+    }
+
+    /// Sets the choices at `places` that can be chosen this frame, in the order the keys walk
+    /// them, Tab entering the group on `chosen`.
+    pub fn arrange(
+        &self,
+        places: impl IntoIterator<Item = usize>,
+        chosen: Option<usize>,
+        window: &Window,
+        cx: &mut App,
+    ) {
+        let order = places.into_iter().collect();
+        self.0
+            .update(cx, |roving, _| roving.arrange(order, chosen, window));
+    }
+
+    /// The focus handle the choice at `place` holds, a stop for Tab only while it is the one Tab
+    /// enters the group on.
+    pub fn focus(&self, place: usize, cx: &mut App) -> FocusHandle {
+        self.0.update(cx, |roving, cx| roving.focus(&place, cx))
+    }
+}
+
+/// Lets the arrow keys walk a group of [`Choices`] while one of them holds the focus.
+pub trait WalksChoices: InteractiveElement + Sized {
+    fn walks(self, choices: &Choices) -> Self {
+        let step = |step: Step, choices: &Choices| {
+            let roving = choices.0.clone();
+            move |window: &mut Window, cx: &mut App| {
+                if !roving.update(cx, |roving, cx| roving.step(step, window, cx)) {
+                    cx.propagate();
+                }
+            }
+        };
+        let (next, previous) = (step(Step::Next, choices), step(Step::Previous, choices));
+        let (first, last) = (step(Step::First, choices), step(Step::Last, choices));
+        self.key_context(CHOICES_CONTEXT)
+            .on_action(move |_: &SelectNext, window, cx| next(window, cx))
+            .on_action(move |_: &SelectPrevious, window, cx| previous(window, cx))
+            .on_action(move |_: &SelectFirst, window, cx| first(window, cx))
+            .on_action(move |_: &SelectLast, window, cx| last(window, cx))
+    }
+}
+
+impl<E: InteractiveElement> WalksChoices for E {}
+
 /// Where `step` takes the keys from control `at` of `count`: on to its neighbour, staying put at
 /// either end, or to the first or the last. `None` for a set without controls.
 pub fn stepped(count: usize, at: usize, step: Step) -> Option<usize> {
@@ -108,7 +171,6 @@ pub fn stepped(count: usize, at: usize, step: Step) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use gpui::prelude::*;
     use gpui::{Entity, KeyBinding, TestAppContext, VisualTestContext, div};
 
     use super::*;
@@ -250,5 +312,111 @@ mod tests {
         // and coming back, the list is entered on the page on show again
         cx.simulate_keystrokes("shift-tab");
         assert_eq!(row(&page, cx), Some(2));
+    }
+
+    /// A button, a radio group of three choices with the second chosen, and a button after.
+    struct Group {
+        main: FocusHandle,
+        after: FocusHandle,
+        choices: Choices,
+        chosen: usize,
+        presses: usize,
+    }
+
+    impl Render for Group {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.choices.arrange(0..3, Some(self.chosen), window, cx);
+            let cards: Vec<_> = (0..3)
+                .map(|place| {
+                    Button::new(("choice", place))
+                        .label(format!("Choice {place}"))
+                        .reachable()
+                        .focus(&self.choices.focus(place, cx))
+                        .on_click(cx.listener(move |group, _, _, cx| {
+                            group.chosen = place;
+                            group.presses += 1;
+                            cx.notify();
+                        }))
+                })
+                .collect();
+            div()
+                .key_context("Page")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .child(div().walks(&self.choices).children(cards))
+                .child(
+                    Button::new("after")
+                        .label("After")
+                        .reachable()
+                        .focus(&self.after)
+                        .on_click(|_, _, _| {}),
+                )
+        }
+    }
+
+    fn group(cx: &mut TestAppContext) -> (Entity<Group>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::Theme::dark());
+            cx.bind_keys([
+                KeyBinding::new("tab", NextField, Some("Page")),
+                KeyBinding::new("shift-tab", PreviousField, Some("Page")),
+                KeyBinding::new("right", SelectNext, Some(CHOICES_CONTEXT)),
+                KeyBinding::new("down", SelectNext, Some(CHOICES_CONTEXT)),
+                KeyBinding::new("left", SelectPrevious, Some(CHOICES_CONTEXT)),
+                KeyBinding::new("home", SelectFirst, Some(CHOICES_CONTEXT)),
+                KeyBinding::new("end", SelectLast, Some(CHOICES_CONTEXT)),
+                KeyBinding::new("enter", gpui::NoAction, Some(crate::PRESSABLE_CONTEXT)),
+            ])
+        });
+        let (group, cx) = cx.add_window_view(|_, cx| Group {
+            main: cx.focus_handle(),
+            after: cx.focus_handle().tab_stop(true),
+            choices: Choices::new(cx),
+            chosen: 1,
+            presses: 0,
+        });
+        let main = group.read_with(cx, |group, _| group.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        (group, cx)
+    }
+
+    /// Which choice holds the focus, if any.
+    fn choice(group: &Entity<Group>, cx: &mut VisualTestContext) -> Option<usize> {
+        let choices = group.read_with(cx, |group, _| group.choices.clone());
+        let handles: Vec<FocusHandle> =
+            cx.update(|_, cx| (0..3).map(|place| choices.focus(place, cx)).collect());
+        cx.update(|window, _| handles.iter().position(|handle| handle.is_focused(window)))
+    }
+
+    #[gpui::test]
+    fn a_group_of_choices_is_one_stop_entered_on_the_chosen_one(cx: &mut TestAppContext) {
+        let (group, cx) = group(cx);
+        cx.simulate_keystrokes("tab");
+        assert_eq!(choice(&group, cx), Some(1));
+        // the arrows walk without choosing
+        cx.simulate_keystrokes("right");
+        assert_eq!(choice(&group, cx), Some(2));
+        cx.simulate_keystrokes("down");
+        assert_eq!(choice(&group, cx), Some(2));
+        cx.simulate_keystrokes("home");
+        assert_eq!(choice(&group, cx), Some(0));
+        assert_eq!(group.read_with(cx, |group, _| group.presses), 0);
+        // Enter chooses the one the keys reached
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").expect("a keystroke"),
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            group.read_with(cx, |group, _| (group.chosen, group.presses)),
+            (0, 1)
+        );
+        // one Tab leaves the group, and coming back enters it on the new choice
+        cx.simulate_keystrokes("tab");
+        let after = group.read_with(cx, |group, _| group.after.clone());
+        assert!(cx.update(|window, _| after.is_focused(window)));
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(choice(&group, cx), Some(0));
     }
 }

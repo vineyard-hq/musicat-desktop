@@ -1,13 +1,13 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, Pixels, Render, ScrollHandle, SharedString, Subscription, Task, Window, canvas,
-    div, px,
+    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, Focusable, KeyContext,
+    MouseButton, MouseDownEvent, Pixels, Render, ScrollHandle, SharedString, Subscription, Task,
+    Window, canvas, div, px,
 };
 use i18n::{Language, t};
 use input::SEARCH_CONTEXT;
@@ -19,9 +19,9 @@ use state::{
 use ui::FocusAfterFrame as _;
 use ui::InSet as _;
 use ui::{
-    ActiveTheme as _, Button, Card, Cascade, Deck, Dismiss, Dropdown, Input, Label, Lazy, Popovers,
-    Scrollbar, ScrubberState, SelectNext, SelectPrevious, Spin, Submit, Unfold, Vacancy,
-    ease_out_quad, paced, snapped,
+    ActiveTheme as _, Button, Card, Cascade, Choices, Deck, Dismiss, Dropdown, Input, Label, Lazy,
+    Popovers, Roving, Scrollbar, ScrubberState, SelectNext, SelectPrevious, Spin, Submit,
+    TabsWithin as _, Unfold, Vacancy, ease_out_quad, paced, snapped,
 };
 
 use crate::chrome::{Chrome, OutputPicker};
@@ -76,6 +76,10 @@ const TYPEFACES: &str = "typefaces";
 const OPEN_FILTER: &str = "open-filter";
 /// How often the storage section measures the cache and the downloads again while its tab shows.
 const STORAGE_POLL: Duration = Duration::from_secs(2);
+
+/// The key context every settings row sets, naming its slot, so the page knows which row holds
+/// the keyboard.
+const SETTINGS_ROW: &str = "SettingsRow";
 
 /// One setting, named without building anything. Pages list their settings as slots in groups,
 /// a search scores slots by their title and detail, and only visible groups build their rows.
@@ -299,6 +303,8 @@ pub struct SettingsView {
     focus: FocusHandle,
     /// Whether the focus has already been taken for the dialog that is up.
     grabbed: bool,
+    /// What a dialog over the page lies in, so Tab walks that dialog's controls alone.
+    dialog_area: FocusHandle,
     languages: SearchPopup,
     typefaces: SearchPopup,
     typeface_faced: RefCell<HashSet<SharedString>>,
@@ -316,6 +322,18 @@ pub struct SettingsView {
     recording: Option<&'static str>,
     /// Catches every key pressed while a shortcut records, before it does anything else.
     recorder: Option<Subscription>,
+    /// The rails of option cards, each one stop for Tab that the arrows walk.
+    theme_choices: Choices,
+    icon_choices: Choices,
+    corner_choices: Choices,
+    layout_choices: Choices,
+    /// The shortcuts' buttons, one stop for Tab that the arrows walk.
+    keybind_rows: Entity<Roving<keybinds::KeyStop>>,
+    /// Whether the keyboard walks the page, which then builds every group at once so Tab
+    /// reaches the ones below the fold.
+    walking: bool,
+    /// The row the keyboard last brought the focus into, scrolled into view once on arrival.
+    keyboard_row: Cell<Option<Slot>>,
     updates: Entity<Updates>,
     /// Turns the icon of the button that checks for updates while the check runs.
     update_spin: RefCell<Spin>,
@@ -381,6 +399,8 @@ impl SettingsView {
                 .blurred()
                 .clearable()
         });
+        // the search and the cover server's address are stops for Tab like the controls around
+        let _ = search.read(cx).focus_handle(cx).tab_stop(true);
         let filter =
             input::shown(OPEN_FILTER, settings.read(cx).keybinds()).map(SharedString::from);
         search.update(cx, |input, cx| input.set_shortcut(filter, cx));
@@ -403,6 +423,7 @@ impl SettingsView {
 
         let cover_server =
             cx.new(|cx| Input::new("settings-discord-cover-server-hint", cx).compact());
+        let _ = cover_server.read(cx).focus_handle(cx).tab_stop(true);
         let typed = settings.read(cx).discord_cover_server().to_owned();
         cover_server.update(cx, |input, cx| input.set_text(typed, cx));
         // what is typed is kept only once the Save button is pressed, so no cover goes to a
@@ -449,6 +470,7 @@ impl SettingsView {
             deleting_theme: None,
             focus,
             grabbed: false,
+            dialog_area: cx.focus_handle(),
             scrobbling,
             scrobble_first: cx.new(|cx| Input::new("common-api-key", cx)),
             scrobble_second: cx.new(|cx| Input::new("settings-scrobble-secret", cx)),
@@ -465,6 +487,13 @@ impl SettingsView {
             parts: Vec::new(),
             recording: None,
             recorder: None,
+            theme_choices: Choices::new(cx),
+            icon_choices: Choices::new(cx),
+            corner_choices: Choices::new(cx),
+            layout_choices: Choices::new(cx),
+            keybind_rows: cx.new(|_| Roving::default()),
+            walking: false,
+            keyboard_row: Cell::new(None),
         };
         this.poll_storage(cx);
         this
@@ -558,6 +587,7 @@ impl SettingsView {
                 self.typed.clear();
                 self.dismissed = false;
                 self.reveal = None;
+                self.walking = false;
                 self.close_dialog(cx);
                 self.popovers.close();
                 self.scrollbar.update(cx, |bar, _| bar.place(Pixels::ZERO));
@@ -568,6 +598,13 @@ impl SettingsView {
                 self.stop_recording(cx);
             }
         }
+    }
+
+    /// Notes that the keyboard walks the dialog, so every group of the page is built for Tab to
+    /// reach and the row it lands on scrolls into view.
+    pub(crate) fn walk(&mut self, cx: &mut Context<Self>) {
+        self.walking = true;
+        cx.notify();
     }
 
     pub(crate) fn searching(&self) -> bool {
@@ -832,6 +869,7 @@ impl SettingsView {
             "settings-subpage-{}",
             page.id()
         )))
+        .reachable()
         .label(i18n::lookup(page.key(), None))
         .drill(cx)
         .on_click(move |_, _, cx| navigate(Destination::Settings(page), cx))
@@ -1358,7 +1396,7 @@ impl SettingsView {
     fn cards(&self, slot: Slot, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match slot {
             Slot::Scrobbles => self.scrobble_cards(window, cx),
-            Slot::Theme => self.theme_cards(cx),
+            Slot::Theme => self.theme_cards(window, cx),
             Slot::Icons => self.icon_cards(window, cx),
             Slot::Corners => self.corner_cards(window, cx),
             Slot::PlayerBarLayout => self.player_bar_cards(window, cx),
@@ -1390,14 +1428,14 @@ impl SettingsView {
         let cards = cards.map(|slot| {
             let cards = self.cards(slot, window, cx);
             let cards = self.marking(slot, cards, window, cx);
-            self.revealing(slot, cards, cx)
+            self.revealing(slot, cards, window, cx)
         });
         let rows = rows
             .into_iter()
             .map(|slot| {
                 let row = self.slot_element(slot, window, cx);
                 let row = self.marking(slot, row, window, cx);
-                self.revealing(slot, row, cx)
+                self.revealing(slot, row, window, cx)
             })
             .collect::<Vec<_>>();
         // the rows stand together on a surface of their own, a hairline between each two, padded
@@ -1479,10 +1517,70 @@ impl SettingsView {
     /// Wraps `element` so that, while it is what the tab waits to reveal, the tab keeps it just
     /// below the header, clear of the fade. The tab holds it there through content above it arriving late, until
     /// the user scrolls or leaves.
-    fn revealing(&self, slot: Slot, element: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        if self.reveal != Some(slot) {
-            return element;
+    ///
+    /// Every row also scrolls into view, once, when the keyboard brings the focus into it, as
+    /// Tab or the arrows do; the pointer never moves the page that way.
+    fn revealing(
+        &self,
+        slot: Slot,
+        element: AnyElement,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = SharedString::from(format!("{slot:?}"));
+        let mut context = KeyContext::default();
+        context.add(SETTINGS_ROW);
+        context.set(SETTINGS_ROW, name.clone());
+        let inside = window.context_stack().iter().any(|context| {
+            context
+                .get(SETTINGS_ROW)
+                .is_some_and(|row| row.as_ref() == name.as_ref())
+        });
+        let arrived =
+            inside && window.last_input_was_keyboard() && self.keyboard_row.get() != Some(slot);
+        if inside {
+            self.keyboard_row.set(Some(slot));
         }
+        let element = div().key_context(context).child(element);
+        if self.reveal != Some(slot) {
+            if !arrived {
+                return element.into_any_element();
+            }
+            let bar = self.scrollbar.clone();
+            return element
+                .relative()
+                .child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            let lead = Layout::of(window, cx).clear();
+                            let pad = cx.theme().metrics.inset;
+                            window.on_next_frame(move |window, cx| {
+                                bar.update(cx, |bar, _| {
+                                    let scroll = bar.scroll().clone();
+                                    let view = scroll.bounds();
+                                    let shift = crate::shared::page::into_view(
+                                        bounds,
+                                        view.top() + lead,
+                                        view.bottom() - pad,
+                                    );
+                                    let scrolled = -scroll.offset().y;
+                                    let goal = (scrolled + shift)
+                                        .min(scroll.max_offset().y)
+                                        .max(Pixels::ZERO);
+                                    if goal != scrolled {
+                                        bar.aim(-goal, window);
+                                    }
+                                });
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .into_any_element();
+        }
+        let element = element.into_any_element();
         let bar = self.scrollbar.clone();
         let view = cx.entity().downgrade();
 
@@ -1579,9 +1677,10 @@ impl SettingsView {
             .map(|(index, group)| {
                 // A search target must lay out even off screen so its reveal marker
                 // can position the scroll. The other groups keep their cached heights.
-                match self
-                    .reveal
-                    .is_some_and(|reveal| group.slots().any(|slot| reveal == slot))
+                match self.walking
+                    || self
+                        .reveal
+                        .is_some_and(|reveal| group.slots().any(|slot| reveal == slot))
                 {
                     true => self.group(group, level, window, cx),
                     false => self
@@ -1826,6 +1925,17 @@ impl Render for SettingsView {
             _ => {}
         }
 
+        if self.page == SettingsPage::Keybinds {
+            self.arrange_keybinds(window, cx);
+        }
+        // a row loses its claim on the scroll once the keyboard leaves every row
+        if !window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains(SETTINGS_ROW))
+        {
+            self.keyboard_row.set(None);
+        }
         let body = match self.searching() {
             true => self.results(window, cx),
             false => self.tab(window, cx),
@@ -1853,10 +1963,18 @@ impl Render for SettingsView {
                     cx.propagate();
                 }
             }))
+            // while a dialog stands over the page, Tab walks its controls alone
+            .when(dialog, |this| this.tabs_within(&self.dialog_area))
             .when_some(self.scrobble_prompt, |this, service| {
-                this.child(self.scrobble_modal(service, cx).into_any_element())
+                this.child(
+                    div()
+                        .track_focus(&self.dialog_area)
+                        .child(self.scrobble_modal(service, cx)),
+                )
             })
-            .when_some(theme_delete, |this, modal| this.child(modal))
+            .when_some(theme_delete, |this, modal| {
+                this.child(div().track_focus(&self.dialog_area).child(modal))
+            })
     }
 }
 

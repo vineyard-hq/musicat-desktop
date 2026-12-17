@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 
 use gpui::{App, KeyBinding, NoAction, actions};
 use ui::{
-    Activate, Backspace, BackspaceToStart, BackspaceWord, Copy, Cut, Delete, DeleteToEnd,
-    DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT, LINK_CONTEXT, Left,
-    MENU_CONTEXT, MoveRowDown, MoveRowUp, NextField, NextRegion, PRESSABLE_CONTEXT, PageDown,
-    PageUp, Paste, PreviousField, PreviousRegion, REGION_CONTEXT, RedoEdit, Remove, Right,
-    SLIDER_CONTEXT, SelectAll, SelectAllRows, SelectEnd, SelectFirst, SelectHome, SelectLast,
-    SelectLeft, SelectNext, SelectPrevious, SelectRight, SelectWordLeft, SelectWordRight,
-    ShowCharacterPalette, Space, Submit, TAB_STRIP_CONTEXT, TABLE_CONTEXT, UndoEdit, WordLeft,
-    WordRight,
+    Activate, Backspace, BackspaceToStart, BackspaceWord, CHOICES_CONTEXT, Copy, Cut, Delete,
+    DeleteToEnd, DeleteWord, Deselect, Dismiss, End, FORM_CONTEXT, Home, INPUT_CONTEXT,
+    LINK_CONTEXT, Left, MENU_CONTEXT, MoveRowDown, MoveRowUp, NextField, NextRegion,
+    PRESSABLE_CONTEXT, PageDown, PageUp, Paste, PreviousField, PreviousRegion, REGION_CONTEXT,
+    RedoEdit, Remove, Right, SLIDER_CONTEXT, SelectAll, SelectAllRows, SelectEnd, SelectFirst,
+    SelectHome, SelectLast, SelectLeft, SelectNext, SelectPrevious, SelectRight, SelectWordLeft,
+    SelectWordRight, ShowCharacterPalette, Space, Submit, TAB_STRIP_CONTEXT, TABLE_CONTEXT,
+    UndoEdit, WordLeft, WordRight,
 };
 
 mod shortcuts;
@@ -133,6 +133,7 @@ pub fn bindings(overrides: &BTreeMap<String, Vec<String>>, cx: &App) -> Vec<KeyB
     let mut bindings = shortcuts::bindings(overrides, cx);
     bindings.extend(shared());
     bindings.extend(regions());
+    bindings.extend(choices());
     if cfg!(target_os = "macos") {
         bindings.extend(macos());
     }
@@ -360,6 +361,24 @@ fn regions() -> Vec<KeyBinding> {
         KeyBinding::new("right", SelectRight, strip),
         KeyBinding::new("home", SelectFirst, strip),
         KeyBinding::new("end", SelectLast, strip),
+    ]
+}
+
+/// How the keyboard walks a group of choices that is one stop, such as a rail of option cards:
+/// every arrow moves between them, Home and End go to either end, and Tab inside settings walks
+/// the dialog's own controls.
+fn choices() -> Vec<KeyBinding> {
+    let choices = Some(CHOICES_CONTEXT);
+
+    vec![
+        KeyBinding::new("right", SelectNext, choices),
+        KeyBinding::new("down", SelectNext, choices),
+        KeyBinding::new("left", SelectPrevious, choices),
+        KeyBinding::new("up", SelectPrevious, choices),
+        KeyBinding::new("home", SelectFirst, choices),
+        KeyBinding::new("end", SelectLast, choices),
+        KeyBinding::new("tab", NextField, Some(SETTINGS_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousField, Some(SETTINGS_CONTEXT)),
     ]
 }
 

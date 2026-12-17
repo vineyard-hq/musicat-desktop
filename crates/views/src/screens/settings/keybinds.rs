@@ -3,14 +3,52 @@ use std::collections::BTreeMap;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Keystroke, SharedString, Window, div};
 use i18n::t;
-use input::{Section, Shortcut};
+use input::{NAV_LIST_CONTEXT, Section, Shortcut};
 use state::{Outcome, Toasts};
-use ui::{ActiveTheme as _, Button, Kbd};
+use ui::{
+    ActiveTheme as _, Button, Kbd, SelectFirst, SelectLast, SelectNext, SelectPrevious, Step,
+};
 
 use super::Row;
 use super::{Group, SettingsView, Slot};
 
+/// One button of the shortcuts' list for the keyboard, which walks them all as one stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum KeyStop {
+    /// The button that sets the shortcut at this index back to its defaults.
+    Reset(usize),
+    /// The button that shows the shortcut's key and records a new one.
+    Key(usize),
+}
+
 impl SettingsView {
+    /// Lays out the shortcuts' buttons for the keyboard in the order they are drawn: each row's
+    /// reset button, while it has one, then its key.
+    pub(super) fn arrange_keybinds(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let keybinds = self.settings.read(cx).keybinds().clone();
+        let order = input::shortcuts()
+            .enumerate()
+            .flat_map(|(index, shortcut)| {
+                let reset = shortcut.changed(&keybinds).then_some(KeyStop::Reset(index));
+                reset.into_iter().chain([KeyStop::Key(index)])
+            })
+            .collect();
+        self.keybind_rows
+            .update(cx, |rows, _| rows.arrange(order, None, window));
+    }
+
+    /// Moves the keyboard `step` along the shortcuts' buttons.
+    fn step_keybinds(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        let walked = self
+            .keybind_rows
+            .update(cx, |rows, cx| rows.step(step, window, cx));
+        match walked {
+            // the row the keys reached scrolls into view as the page builds again
+            true => cx.notify(),
+            false => cx.propagate(),
+        }
+    }
+
     /// One group per section of shortcuts, then the row that resets them all under no heading.
     pub(super) fn keybinds_groups(&self) -> Vec<Group> {
         let shortcuts: Vec<&Shortcut> = input::shortcuts().collect();
@@ -45,7 +83,15 @@ impl SettingsView {
         let recording = self.recording == Some(id);
 
         let muted = cx.theme().muted_foreground;
+        let (key_focus, reset_focus) = self.keybind_rows.update(cx, |rows, cx| {
+            (
+                rows.focus(&KeyStop::Key(index), cx),
+                rows.focus(&KeyStop::Reset(index), cx),
+            )
+        });
         let key = Button::new(("keybind", index))
+            .reachable()
+            .focus(&key_focus)
             .small()
             .ghost()
             .selected(recording)
@@ -65,6 +111,8 @@ impl SettingsView {
             ));
         let reset = changed.then(|| {
             Button::new(("keybind-reset", index))
+                .reachable()
+                .focus(&reset_focus)
                 .small()
                 .ghost()
                 .icon("icons/undo-2.svg")
@@ -74,7 +122,21 @@ impl SettingsView {
 
         Row::new(
             title,
+            // the arrows walk every shortcut's buttons, Tab leaves the list
             div()
+                .key_context(NAV_LIST_CONTEXT)
+                .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                    this.step_keybinds(Step::Next, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
+                    this.step_keybinds(Step::Previous, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &SelectFirst, window, cx| {
+                    this.step_keybinds(Step::First, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &SelectLast, window, cx| {
+                    this.step_keybinds(Step::Last, window, cx)
+                }))
                 .flex()
                 .items_center()
                 .gap_1()
@@ -90,6 +152,7 @@ impl SettingsView {
         Row::new(
             t!("keybinds-reset-all"),
             Button::new("keybinds-reset-all")
+                .reachable()
                 .small()
                 .secondary()
                 .label(t!("keybinds-reset-all-button"))
@@ -106,14 +169,36 @@ impl SettingsView {
 
     /// Starts listening for the next key pressed anywhere in the app, which becomes the key of
     /// the shortcut `id`. The press goes nowhere else, so it never fires what it was bound to.
+    /// Tab and Shift-Tab stop the recording without a change and move on as they always do, so
+    /// the keyboard can leave a row it started recording on.
     fn record(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        // no field may keep the focus, or the press would type into it as well
-        window.focus(&self.focus, cx);
+        // no field may keep the focus, or the press would type into it as well; a shortcut's own
+        // button the keyboard pressed keeps it, so the keys stay on the row
+        let on_row = input::shortcuts()
+            .position(|shortcut| shortcut.id == id)
+            .is_some_and(|index| {
+                self.keybind_rows
+                    .update(cx, |rows, cx| rows.focus(&KeyStop::Key(index), cx))
+                    .is_focused(window)
+            });
+        if !on_row {
+            window.focus(&self.focus, cx);
+        }
         self.recording = Some(id);
         let view = cx.entity().downgrade();
         self.recorder = Some(cx.intercept_keystrokes(move |event, _, cx| {
-            cx.stop_propagation();
             let keystroke = event.keystroke.clone();
+            let modifiers = keystroke.modifiers;
+            let tab = keystroke.key == "tab"
+                && !(modifiers.control
+                    || modifiers.alt
+                    || modifiers.platform
+                    || modifiers.function);
+            if tab {
+                view.update(cx, |this, cx| this.stop_recording(cx)).ok();
+                return;
+            }
+            cx.stop_propagation();
             view.update(cx, |this, cx| this.recorded(&keystroke, cx))
                 .ok();
         }));

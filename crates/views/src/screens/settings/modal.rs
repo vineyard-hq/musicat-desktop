@@ -5,10 +5,13 @@ use gpui::{
     ScrollHandle, Window, div,
 };
 use i18n::t;
-use input::{NextSettingsTab, PreviousSettingsTab, SETTINGS_CONTEXT};
+use input::{NAV_LIST_CONTEXT, NextSettingsTab, PreviousSettingsTab, SETTINGS_CONTEXT};
 use router::{Destination, SettingsGroup, SettingsPage, SettingsTab, navigate};
 use ui::InSet as _;
-use ui::{ActiveTheme as _, Button, Label, Modal, Scrollbar, Scroller};
+use ui::{
+    ActiveTheme as _, Button, Label, Modal, NextField, PreviousField, Roving, Scrollbar, Scroller,
+    SelectFirst, SelectLast, SelectNext, SelectPrevious, Step, TabsWithin as _,
+};
 
 use super::layout::Nav;
 use super::{Layout, SettingsView};
@@ -41,6 +44,8 @@ pub struct SettingsModal {
     focus: FocusHandle,
     /// Scrolls the categories where the dialog is too short to show them all.
     scrollbar: Entity<Scrollbar>,
+    /// The categories, one stop for Tab that the arrows walk, entered on the one on show.
+    rows: Roving<usize>,
 }
 
 impl SettingsModal {
@@ -60,6 +65,7 @@ impl SettingsModal {
             revealed: None,
             focus: cx.focus_handle(),
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).passive().watching(me)),
+            rows: Roving::default(),
         }
     }
 
@@ -97,11 +103,26 @@ impl SettingsModal {
         navigate(Destination::Settings(adjacent(page, forward)), cx);
     }
 
+    /// Moves the keyboard `step` along the categories, scrolling the one it reaches into view.
+    /// Nothing opens until Enter or Space presses it.
+    fn walk_categories(&mut self, step: Step, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rows.step(step, window, cx) {
+            cx.propagate();
+            return;
+        }
+        if let Some(index) =
+            (0..SettingsTab::ALL.len()).find(|index| self.rows.focus(index, cx).is_focused(window))
+        {
+            self.scrollbar.read(cx).scroll().scroll_to_item(index);
+        }
+        cx.notify();
+    }
+
     /// The categories as buttons, the one on show lit as the app's sidebar lights the page that
     /// is open. A search chooses none, since its results come from all of them. A sidebar sets
     /// each group of categories under its heading, and a rail, too narrow for words, sets the
     /// groups apart by a gap alone.
-    fn categories(&mut self, nav: Nav, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn categories(&mut self, nav: Nav, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = *cx.theme();
         let chosen = match self.view.read(cx).searching() {
             true => None,
@@ -124,6 +145,9 @@ impl SettingsModal {
             }
         }
 
+        // Tab enters the categories on the one on show and the arrows walk them
+        let home = tabs.iter().position(|tab| Some(*tab) == chosen);
+        self.rows.arrange((0..count).collect(), home, window);
         let mut shown = Vec::with_capacity(count);
         for (index, tab) in tabs.into_iter().enumerate() {
             let on = chosen == Some(tab);
@@ -143,6 +167,8 @@ impl SettingsModal {
             // sidebar marks where the app is
             let button = button
                 .tab()
+                .reachable()
+                .focus(&self.rows.focus(&index, cx))
                 .selected(on)
                 .backgroundless()
                 .lit(on, accent)
@@ -197,7 +223,7 @@ impl Render for SettingsModal {
         let search = self
             .view
             .update(cx, |view, cx| view.search_field(window, cx));
-        let categories = self.categories(layout.nav, cx);
+        let categories = self.categories(layout.nav, window, cx);
         // a list cut short by a short dialog fades at the end that has more, so it reads as one
         // that scrolls
         let list = div()
@@ -205,6 +231,19 @@ impl Render for SettingsModal {
             .role(Role::TabList)
             .set_size(SettingsTab::ALL.len())
             .aria_label(t!("nav-settings"))
+            .key_context(NAV_LIST_CONTEXT)
+            .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                this.walk_categories(Step::Next, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
+                this.walk_categories(Step::Previous, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectFirst, window, cx| {
+                this.walk_categories(Step::First, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectLast, window, cx| {
+                this.walk_categories(Step::Last, window, cx)
+            }))
             .relative()
             .flex_1()
             .min_h_0()
@@ -233,6 +272,7 @@ impl Render for SettingsModal {
                 .ghost()
                 .tint(theme.muted_foreground)
                 .tooltip("settings-close")
+                .reachable()
                 .on_click(move |_, _, cx| dismiss(&view, &equalizer, cx))
         };
         // the page stands flush on the main surface, a hairline from the sidebar, with the close
@@ -311,6 +351,15 @@ impl Render for SettingsModal {
                     .size_full()
                     .track_focus(&self.focus)
                     .key_context(SETTINGS_CONTEXT)
+                    // Tab walks the dialog's own controls and wraps round, and the page builds
+                    // every group so it reaches those below the fold
+                    .capture_action(cx.listener(|this, _: &NextField, _, cx| {
+                        this.view.update(cx, |view, cx| view.walk(cx))
+                    }))
+                    .capture_action(cx.listener(|this, _: &PreviousField, _, cx| {
+                        this.view.update(cx, |view, cx| view.walk(cx))
+                    }))
+                    .tabs_within(&self.focus)
                     .on_action(cx.listener(|this, _: &NextSettingsTab, _, cx| this.step(true, cx)))
                     .on_action(
                         cx.listener(|this, _: &PreviousSettingsTab, _, cx| this.step(false, cx)),

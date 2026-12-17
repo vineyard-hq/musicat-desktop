@@ -2245,3 +2245,42 @@ async fn each_region_is_a_named_landmark_and_its_frame_stays_out_of_the_tree(
         "{lines:?}"
     );
 }
+
+#[gpui::test]
+async fn a_walked_choice_keeps_its_radio_role_name_and_state(cx: &mut TestAppContext) {
+    use ui::{Choices, WalksChoices as _};
+    let lines = open_probe(cx, |window, cx| {
+        let choices = Choices::new(cx);
+        choices.arrange(0..2, Some(1), window, cx);
+        let card = OptionCard::new("corner-round")
+            .role(Role::RadioButton)
+            .aria_label("Round")
+            .selected(true)
+            .focus(choices.focus(1, cx))
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let group = div()
+            .id("corners")
+            .role(Role::RadioGroup)
+            .aria_label("Corners")
+            .walks(&choices)
+            .into_element();
+        format!("{}\n{}", snapshot("card", &card), snapshot("group", &group))
+    });
+    let lines = each_snapshot(&lines, "walked choice");
+    assert!(
+        lines.iter().any(|line| line.starts_with("card:")
+            && line.contains("role=RadioButton")
+            && line.contains("\"Round\"")
+            && line.contains("toggled=Some(True)")
+            && line.contains("focus=true")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("group:")
+            && line.contains("role=RadioGroup")
+            && line.contains("\"Corners\"")),
+        "{lines:?}"
+    );
+}

@@ -101,7 +101,8 @@ pub use filters::{
 };
 pub use flight::{Flight, Zoom};
 pub use form::{
-    FORM_CONTEXT, Field, Form, NextField, PreviousField, Submit, TabThroughWindow, step_focus,
+    FORM_CONTEXT, Field, Form, NextField, PreviousField, Submit, TabThroughWindow, TabsWithin,
+    step_focus,
 };
 pub use glass::{BAR_FILL, GLASS_BLUR, GLASS_FILL, Glass, blurring, popover_fill};
 pub use glide::{Glide, ScrollPosition, scrolling};
@@ -152,7 +153,7 @@ pub use response_graph::{
     GraphEdit, ResponseAxes, ResponseGraph, ResponseGraphState, ResponseNode, ResponsePoint,
 };
 pub use response_sketch::ResponseSketch;
-pub use roving::{Roving, Step};
+pub use roving::{CHOICES_CONTEXT, Choices, Roving, Step, WalksChoices};
 pub use scrollbar::{MiddleScroll, RowMarker, Scrollbar, scrolled};
 pub use scroller::{MiddleScrolling, Scroller, perch_room, perched, return_to, return_top};
 pub use scrubber::{SLIDER_CONTEXT, Scrubber, ScrubberState};

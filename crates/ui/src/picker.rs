@@ -277,6 +277,8 @@ impl RenderOnce for Picker {
             .when_some(tint, Button::tint)
             .when_some(status, Button::status)
             .turned(turn)
+            // the trigger is a stop for Tab, which Enter and Space press to open the list
+            .reachable()
             .disabled(disabled);
 
         // A long list stops at the window's edge rather than past it.
