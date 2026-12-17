@@ -338,6 +338,9 @@ pub(crate) struct SearchView {
     /// Whether the results' own stop held the focus when the page last drew, so Tab arriving
     /// on it marks the first result once.
     results_held: bool,
+    /// Whether the page was just reached again through history, so the result the mark stands
+    /// on is brought into view once the results are laid out.
+    returning: bool,
 }
 
 impl SearchView {
@@ -396,6 +399,7 @@ impl SearchView {
             cursor: None,
             columns: 1,
             results_held: false,
+            returning: false,
         }
     }
 
@@ -419,9 +423,28 @@ impl SearchView {
         log::debug!(
             target: "focus",
             "focus: back on the search results, mark on {:?}",
-            self.cursor.is_some()
+            self.cursor
         );
+        // the results held the keyboard as the result opened, so they take it afresh: the mark
+        // stays on that result, or marks the first when it is gone
+        self.results_held = false;
+        self.returning = true;
         window.focus(&self.results_focus, cx);
+        cx.notify();
+    }
+
+    /// Takes the keyboard from the title bar's field once Escape leaves it: the results when
+    /// the mark stands on one of them, and otherwise the page's first stop.
+    pub(crate) fn take_from_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let marked = !self.query(cx).trim().is_empty()
+            && self.cursor.is_some()
+            && self.results_focus.is_rendered(window);
+        log::debug!(target: "focus", "focus: from the search field, results marked {marked}");
+        if marked {
+            window.focus(&self.results_focus, cx);
+        } else if !ui::enter_region(ui::Region::Page, false, window, cx) {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 
@@ -1632,7 +1655,12 @@ impl Render for SearchView {
         if show_filters {
             let columns = self.grid_layout(window, cx).columns.max(1);
             self.columns = columns;
-            self.reconcile_cursor(columns, cx);
+            let marked = self.reconcile_cursor(columns, cx);
+            if std::mem::take(&mut self.returning)
+                && let Some(index) = marked
+            {
+                self.reveal(index, window, cx);
+            }
         } else {
             self.cursor = None;
         }

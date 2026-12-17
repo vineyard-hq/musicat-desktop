@@ -340,7 +340,7 @@ impl Root {
                         if router::trail(cx).read(cx).current() == Destination::Search {
                             this.screens
                                 .search
-                                .update(cx, |search, cx| search.focus(window, cx));
+                                .update(cx, |search, cx| search.take_from_field(window, cx));
                         } else if !ui::enter_region(ui::Region::Page, false, window, cx) {
                             // the page's first stop, or the page itself when it has none
                             ui::FocusFallback::release(window, cx);
@@ -1431,7 +1431,9 @@ impl Root {
         clear_listing(cx);
         // A reconnect refreshes the current page without making it a new visit.
         let arrived = self.screens.beneath.as_ref() != Some(&page);
-        if reset_scroll && arrived {
+        // search reached again through history keeps its place and the result marked there
+        let returning = matches!(self.pending, Some(Focus::Returned));
+        if reset_scroll && arrived && !returning {
             self.reset_page_scroll(&page, cx);
         }
         self.screens.beneath = Some(page.clone());
