@@ -1152,6 +1152,15 @@ impl Values {
     /// The values as they are used, with whatever a hand edit or an older Musicat left settled.
     fn settled(mut self) -> Self {
         self.settle_equalizer();
+        // Search now lives in the title bar. Retire only its old panel id, leaving
+        // Quick Search, the startup screen and unknown custom controls alone.
+        self.hidden_nav.retain(|id| id != "search");
+        self.added_nav.retain(|id| id != "search");
+        if let Some(panels) = &mut self.panels {
+            for items in panels.values_mut() {
+                items.retain(|id| id != "search");
+            }
+        }
         self
     }
 }

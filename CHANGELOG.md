@@ -103,6 +103,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Search from the center of the title bar on any page, replacing the sidebar Search tab.
 - Musicat can check saved lyrics for updates without downloading unchanged lyrics again.
 - Musicat checks older lyrics in the background and keeps the current song's lyrics steady while you listen.
 - More of Musicat is translated into Persian, Spanish, Turkish, Korean, Indonesian, Russian and Traditional Chinese, including folders, playback plans and launch at login.
@@ -183,6 +184,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Word highlighting works on LRCLIB lyrics that supply word starts and a line end.
+- Lyrics distinguish piano, orchestral and other arrangements, and re-recordings labeled with different years.
 - Notifications with buttons, such as a finished playlist import's Review, now close by themselves, and those and any saying something went wrong stay long enough to read. A notification stays while you point at it or move to its buttons with Tab.
 - Screen readers can open and close the sidebar, the pinned list, the page filter, Show all, credits and submenus, as a click does.
 - Screen readers hear the names of playlists, albums and artists in the library's lists.

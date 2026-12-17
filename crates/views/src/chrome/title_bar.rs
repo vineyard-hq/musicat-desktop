@@ -6,6 +6,7 @@ use gpui::{AnyElement, App, SharedString, Window, div, px};
 use gpui::{
     AnyView, Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Pixels, Point, Render,
 };
+use ui::TabThroughWindow as _;
 use ui::TrafficLightControls;
 use ui::WindowControls;
 use ui::WindowDrag as _;
@@ -14,10 +15,11 @@ use ui::{
 };
 use ui::{Landmark as _, Region, Regioned as _};
 
-use crate::chrome::SidebarRight;
 use crate::chrome::downloads::DownloadsButton;
 use crate::chrome::panels;
+use crate::chrome::{Chrome, SidebarRight};
 use crate::shared::confirm::Confirm;
+use crate::shared::powerbar::Powerbar;
 use i18n::t;
 use input::{Refresh, WORKSPACE_CONTEXT};
 use router::{Destination, Navigation, navigate, open_settings};
@@ -86,6 +88,7 @@ pub(crate) enum TitleBarEvent {
 
 pub(crate) struct TitleBar {
     navigation: Entity<Navigation>,
+    search: Entity<Powerbar>,
     settings: Entity<AppSettings>,
     options: TitleBarOptions,
     /// Set by a refresh and dropped once the page has its data or the user moves on, so the
@@ -103,7 +106,9 @@ pub(crate) struct TitleBar {
 impl EventEmitter<TitleBarEvent> for TitleBar {}
 
 impl TitleBar {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(search: Entity<Powerbar>, cx: &mut Context<Self>) -> Self {
+        let chrome = Chrome::entity(cx);
+        cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         let navigation = router::trail(cx);
         let settings = Musicat::global(cx).settings.clone();
 
@@ -122,6 +127,7 @@ impl TitleBar {
         .detach();
         Self {
             navigation,
+            search,
             settings,
             options: TitleBarOptions::default(),
             busy: None,
@@ -130,6 +136,12 @@ impl TitleBar {
             popovers: Popovers::default(),
             context_menu: None,
         }
+    }
+
+    /// Whether both side columns have space for the usual page controls.
+    pub(crate) fn fits_tools(window: &Window, cx: &App) -> bool {
+        let width = Chrome::window_width(window);
+        width - search_span(width, cx.theme().metrics.cover) >= ui::Room::Roomy.least()
     }
 
     /// Turns the refresh button until `busy` says the reloaded page has its data.
@@ -361,6 +373,7 @@ impl Render for TitleBar {
         let theme = *cx.theme();
         let height = ui::snapped(theme.metrics.title_bar, window);
         let navigation = self.options.navigation;
+        let search_width = search_span(Chrome::window_width(window), theme.metrics.cover);
         let sidebar_right = self
             .options
             .sidebar_right
@@ -435,7 +448,7 @@ impl Render for TitleBar {
                 div()
                     .region(Region::TitleBar)
                     .flex()
-                    .flex_none()
+                    .flex_1()
                     .min_w_0()
                     .items_center()
                     .child(
@@ -460,11 +473,36 @@ impl Render for TitleBar {
                             })
                             .when(navigation, |this| this.child(self.toggle(cx))),
                     )
-                    .when(navigation, |this| this.child(start))
+                    .when(navigation, |this| {
+                        let rail = RailScroll::open("title-start", window, cx);
+                        this.child(rail.surface(
+                            div().flex().min_w_0().child(start),
+                            "title-start-scroll",
+                            Pixels::ZERO,
+                        ))
+                    })
                     .when(dev_badge_shown(), |this| {
                         this.child(div().min_w_0().child(dev_badge()))
                     }),
             )
+            // the search field is a stop of the title bar, read between its two sides
+            .when(navigation, |bar| {
+                bar.child(
+                    div()
+                        .region(Region::TitleBar)
+                        .flex_none()
+                        .w(search_width)
+                        .child(
+                            div()
+                                .w_full()
+                                .key_context(input::WORKSPACE_CONTEXT)
+                                .tabs_through_window()
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(self.search.clone()),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -496,7 +534,11 @@ impl Render for TitleBar {
                             .map(|this| match (navigation, content) {
                                 (true, Some(content)) => this
                                     .child(
-                                        div().region(Region::Page).flex().min_w_0().child(content),
+                                        div()
+                                            .region(Region::Page)
+                                            .flex()
+                                            .flex_none()
+                                            .child(content),
                                     )
                                     .child(Self::segment_rule(cx)),
                                 (_, content) => this.when_some(content, |row, tools| {
@@ -504,6 +546,17 @@ impl Render for TitleBar {
                                         div().region(Region::Page).flex().flex_none().child(tools),
                                     )
                                 }),
+                            })
+                            .when(navigation, |this| {
+                                this.child(
+                                    div()
+                                        .region(Region::TitleBar)
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(panels::spacing(window))
+                                        .child(end),
+                                )
                             })
                             .map(|this| match navigation || sidebar_right.is_some() {
                                 true => this.pr_1(),
@@ -527,7 +580,7 @@ impl Render for TitleBar {
                                 .items_center()
                                 .gap_1()
                                 .pr_3()
-                                .when(navigation, |this| this.child(end).child(self.account(cx)))
+                                .when(navigation, |this| this.child(self.account(cx)))
                                 .when_some(sidebar_right, |this, open| {
                                     this.child(self.lyrics_toggle(open, cx))
                                 }),
@@ -551,6 +604,14 @@ impl Render for TitleBar {
             )
             .children(menu)
     }
+}
+
+/// Equal columns flank the field. Keep a Roomy span between them for the controls
+/// until the field reaches a quarter of the window, then let the tools wrap.
+fn search_span(width: Pixels, cover: Pixels) -> Pixels {
+    (width / 3.)
+        .min(cover * 3.)
+        .min((width - ui::Room::Roomy.least()).max(width / 4.))
 }
 
 /// Where AppKit's traffic lights sit for the current settings and a title bar of `height`,
@@ -629,5 +690,28 @@ fn window_controls(leading: bool, traffic_light: Option<bool>) -> AnyElement {
             .reversed(reversed)
             .into_any_element(),
         None => WindowControls::new(leading).into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_grows_without_crowding_out_the_side_controls() {
+        let cover = ui::Metrics::default().cover;
+        let narrow = ui::Room::Snug.least();
+        let wide = ui::Room::Vast.least();
+        let grand = ui::Room::Grand.least();
+        assert_eq!(search_span(narrow, cover), narrow / 4.);
+        assert_eq!(search_span(wide, cover), wide / 3.);
+        assert_eq!(search_span(grand, cover), search_span(grand * 2., cover));
+        for step in 1..=100 {
+            let width = narrow + (grand - narrow) * (step as f32 / 100.);
+            let field = search_span(width, cover);
+            assert!(field >= search_span(narrow, cover));
+            assert!(field <= width / 3.);
+            assert!(width - field >= ui::Room::Roomy.least() || field == width / 4.);
+        }
     }
 }

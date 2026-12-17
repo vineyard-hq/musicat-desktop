@@ -1143,6 +1143,28 @@ japanese = true
     }
 
     #[test]
+    fn saving_retires_search_without_resetting_the_layout_or_startup_page() {
+        let previous = r#"
+[general]
+startup = "search"
+[sidebar]
+hidden = ["search", "songs"]
+added = ["settings", "search"]
+[panels]
+sidebar = ["history", "search", "home"]
+title-end = ["quick-search", "future-tool"]
+"#;
+        let values = read(previous).unwrap().settled();
+        let saved = read(&write(&values, previous).unwrap()).unwrap();
+        assert_eq!(saved.startup, "search");
+        assert_eq!(saved.hidden_nav, ["songs"]);
+        assert_eq!(saved.added_nav, ["settings"]);
+        let panels = saved.panels.unwrap();
+        assert_eq!(panels["sidebar"], ["history", "home"]);
+        assert_eq!(panels["title-end"], ["quick-search", "future-tool"]);
+    }
+
+    #[test]
     fn panels_set_empty_stay_in_the_file() {
         let previous = "[panels]\n";
         let mut values = read(previous).unwrap().settled();

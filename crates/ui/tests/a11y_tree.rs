@@ -396,6 +396,24 @@ async fn input_names_itself_from_hint(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn compact_search_can_join_the_window_tab_order(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (field, cx) = cx.add_window_view(|_, cx| {
+        Input::new("common-search", cx)
+            .name("search-submit")
+            .compact()
+            .tab_stop()
+    });
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window.focus_next(cx);
+        assert!(field.read(cx).focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui::test]
 async fn otp_input_reads_as_a_named_field_with_its_code(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let field = cx.new(|cx| OtpInput::new(6, "common-search", cx).grouped(3));

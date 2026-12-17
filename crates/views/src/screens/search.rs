@@ -405,7 +405,7 @@ impl SearchView {
         cx.notify();
     }
 
-    /// Puts keyboard focus in the in-page search field when the Search tab is opened.
+    /// Focuses the title bar field for an explicit search.
     pub(crate) fn focus_field(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.field
             .update(cx, |field, cx| field.focus_field(window, cx));
@@ -511,7 +511,12 @@ impl SearchView {
             }
     }
 
-    fn select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_next(
+        &mut self,
+        _: &SelectNext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.query(cx).trim().is_empty() || self.failed(true, cx) {
             self.cursor = None;
             return;
@@ -546,7 +551,12 @@ impl SearchView {
         cx.notify();
     }
 
-    fn select_previous(&mut self, _: &SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_previous(
+        &mut self,
+        _: &SelectPrevious,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.query(cx).trim().is_empty() || self.failed(true, cx) {
             self.cursor = None;
             return;
@@ -797,9 +807,8 @@ impl SearchView {
     }
 
     /// The filter pill bar shown above submitted search results.
-    fn filter_bar(&self, gutter: Sides, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.theme();
-        let bar = TabBar::segmented(
+    fn filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        TabBar::segmented(
             "search-filters",
             Filter::ALL
                 .into_iter()
@@ -816,15 +825,8 @@ impl SearchView {
         .name(t!("search-filters"))
         .reveal(Some(self.filter.index()))
         .reachable()
-        .max_w_full();
-
-        div()
-            .flex_none()
-            .flex()
-            .map(|this| gutter.pad(this))
-            .pb(theme.metrics.pad * 2.)
-            .child(bar)
-            .into_any_element()
+        .max_w_full()
+        .into_any_element()
     }
 
     /// The featured best match section on the All tab.
@@ -1614,7 +1616,8 @@ impl Render for SearchView {
         } else {
             self.cursor = None;
         }
-        // Tab coming onto the results marks the first of them, as Down from the field does
+        // Tab coming onto the results marks the first of them, as Down from the title bar's
+        // field does
         let held = show_filters && self.results_focus.is_focused(window);
         if held && !self.results_held && self.cursor.is_none() && window.last_input_was_keyboard() {
             cx.defer_in(window, |this, window, cx| {
@@ -1646,20 +1649,22 @@ impl Render for SearchView {
             .on_action(cx.listener(Self::activate_hit))
             .on_action(cx.listener(Self::queue_hit))
             .on_action(cx.listener(Self::deselect_hit))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .map(|this| gutter.pad(this))
-                    .pb(pad)
-                    .when(asked, |this| {
-                        this.child(
+            .when(asked, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .map(|this| gutter.pad(this))
+                        .pb(pad)
+                        .child(
                             Button::new("search-back-to-browse")
                                 .ghost()
                                 .icon("icons/chevron-left.svg")
-                                .label(t!("search-browse"))
+                                .when(Chrome::room(window, cx).fits(Room::Roomy), |button| {
+                                    button.label(t!("search-browse"))
+                                })
                                 .name(t!("search-back-to-browse"))
                                 .tooltip("search-back-to-browse")
                                 .reachable()
@@ -1667,20 +1672,21 @@ impl Render for SearchView {
                                     this.browse_again(window, cx);
                                 })),
                         )
-                    })
-                    .child(div().min_w_0().flex_1().child(self.field.clone())),
-            )
-            .when(show_filters, |this| this.child(self.filter_bar(gutter, cx)))
+                        .when(show_filters, |row| {
+                            row.child(div().flex().min_w_0().child(self.filter_bar(cx)))
+                        }),
+                )
+            })
             .child(self.results(body, show_filters, cx))
             .when_some(context_menu, |this, menu| this.child(menu))
     }
 }
 
 impl SearchView {
-    /// The results as one stop for Tab, after the field and the filters, once a search has
-    /// any: the arrows walk them from there as they do from the field, and Enter opens the one
-    /// they reached. A press of the pointer gives the focus to the page, as it always has,
-    /// rather than to this stop.
+    /// The results as one stop for Tab, after the back button and the filters, once a search
+    /// has any: the arrows walk them from there as they do from the title bar's field, and Enter
+    /// opens the one they reached. A press of the pointer gives the focus to the page, as it
+    /// always has, rather than to this stop.
     fn results(&self, body: AnyElement, asked: bool, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("search-results")

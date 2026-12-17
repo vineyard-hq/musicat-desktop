@@ -155,6 +155,7 @@ impl RootView {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Focus {
     Search,
     Results,
@@ -199,6 +200,8 @@ pub struct Root {
     view: RootView,
     signing_in: bool,
     toolbar: Option<Entity<Toolbar>>,
+    /// Only opening or closing the page filter changes the space its toolbar needs.
+    toolbar_watch: Option<gpui::Subscription>,
     pending: Option<Focus>,
     /// Where the keyboard stood when settings opened, handed back when they close onto the same
     /// page. `Some(None)` once settings opened with nothing focused.
@@ -253,6 +256,8 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let chrome = Chrome::entity(cx);
+        cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         cx.observe(&session, |this, session, cx| {
             if matches!(session.read(cx).state(), SessionState::SignedOut) {
                 this.navigation_transition = None;
@@ -313,16 +318,34 @@ impl Root {
         let quick = cx.new(searcher);
         let powerbar = Powerbar::entity(quick, window, playback.clone(), cx);
         let field = Powerbar::page(cx.new(searcher), &queries, window, playback.clone(), cx);
-        for entry in [&powerbar, &field] {
-            cx.subscribe(entry, |this, _, event, cx| match event {
-                PowerbarEvent::Search(query) => this.search_for(query, None, cx),
-                PowerbarEvent::Submit { query, quick } => this.search_for(query, Some(quick), cx),
-            })
+        for (entry, focus) in [(&powerbar, Focus::Results), (&field, Focus::Search)] {
+            cx.subscribe_in(
+                entry,
+                window,
+                move |this, _, event, window, cx| match event {
+                    PowerbarEvent::Search(query) => {
+                        this.search_for(query, None, Focus::Results, cx)
+                    }
+                    PowerbarEvent::Submit { query, quick } => {
+                        this.search_for(query, Some(quick), focus, cx)
+                    }
+                    PowerbarEvent::LeaveField => {
+                        if router::trail(cx).read(cx).current() == Destination::Search {
+                            this.screens
+                                .search
+                                .update(cx, |search, cx| search.focus(window, cx));
+                        } else {
+                            ui::FocusFallback::release(window, cx);
+                        }
+                    }
+                },
+            )
             .detach();
         }
         let genres = cx.new(|cx| Genres::new(session.clone(), io.clone(), cx));
-        let search =
-            cx.new(|cx| SearchView::new(queries, field, genres.clone(), playback.clone(), cx));
+        let search = cx.new(|cx| {
+            SearchView::new(queries, field.clone(), genres.clone(), playback.clone(), cx)
+        });
 
         let settings = cx.new(|cx| SettingsView::new(session.clone(), playback.clone(), cx));
         let equalizer = Musicat::global(cx).equalizer.clone();
@@ -349,7 +372,7 @@ impl Root {
         let fullscreen = cx.new(|cx| FullscreenView::new(playback.clone(), queue.clone(), cx));
         let ambient = cx.new(Ambient::new);
 
-        let title_bar = cx.new(TitleBar::new);
+        let title_bar = cx.new(|cx| TitleBar::new(field, cx));
         // A click goes straight to the sidebar rather than through the toggle throttle, which is
         // there for held keys, so an accessibility client pressing twice in a row is heard.
         cx.subscribe(&title_bar, |this, _, event, cx| match event {
@@ -456,6 +479,7 @@ impl Root {
             view: RootView::Workspace,
             signing_in: false,
             toolbar: None,
+            toolbar_watch: None,
             pending: None,
             before_settings: None,
             held_outside: None,
@@ -633,8 +657,7 @@ impl Root {
         (view, detail)
     }
 
-    /// Opens the search page with the keyboard in its field. The shortcut and the sidebar's
-    /// Search entry come here, and nothing else focuses the field on its own.
+    /// Opens the search page with the keyboard in the title bar field.
     fn open_search(&mut self, cx: &mut Context<Self>) {
         if self.signing_in {
             return;
@@ -658,17 +681,25 @@ impl Root {
         navigate(destination, cx);
     }
 
-    /// An empty submission clears the current results. From another page it returns to the
-    /// last search instead.
-    fn search_for(&mut self, query: &str, quick: Option<&Entity<Search>>, cx: &mut Context<Self>) {
-        if !query.is_empty() || matches!(router::trail(cx).read(cx).current(), Destination::Search)
+    /// Empty title bar submissions open Browse. Empty quick searches from other pages
+    /// return to the last results.
+    fn search_for(
+        &mut self,
+        query: &str,
+        quick: Option<&Entity<Search>>,
+        focus: Focus,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(focus, Focus::Search)
+            || !query.is_empty()
+            || matches!(router::trail(cx).read(cx).current(), Destination::Search)
         {
             self.screens
                 .search
                 .update(cx, |search, cx| search.search_for(query, quick, cx));
         }
         navigate(Destination::Search, cx);
-        self.pending = Some(Focus::Results);
+        self.pending = Some(focus);
         cx.notify();
     }
 
@@ -1349,7 +1380,7 @@ impl Root {
                 .update(cx, |detail, cx| detail.set_shown(false, cx));
         }
         let kept = (settings || closing) && self.screens.beneath.as_ref() == Some(&page);
-        // Only `open_search` hands the search field the keyboard, so coming back to the page from
+        // Only explicit search actions focus the field, so coming back to the page from
         // fullscreen or through history leaves the field alone.
         self.pending = Some(match (&destination, self.pending.take()) {
             (_, _) if settings => Focus::Settings,
@@ -1483,6 +1514,16 @@ impl Root {
         {
             toolbar.update(cx, |toolbar, cx| toolbar.rest(cx));
         }
+        self.toolbar_watch = toolbar.as_ref().map(|tools| {
+            let mut filtering = tools.read(cx).filtering();
+            cx.observe(tools, move |_, tools, cx| {
+                let open = tools.read(cx).filtering();
+                if filtering != open {
+                    filtering = open;
+                    cx.notify();
+                }
+            })
+        });
         self.toolbar = toolbar;
 
         self.shells.workspace.update(cx, |workspace, cx| {
@@ -1703,7 +1744,7 @@ impl Render for Root {
         }
         self.follow_os_fullscreen(window, cx);
 
-        let options = match show_sign_in {
+        let mut options = match show_sign_in {
             // The sign-in screen runs under the bar, so the bar keeps only the window controls
             // and its drag area over it.
             true => TitleBarOptions {
@@ -1712,6 +1753,18 @@ impl Render for Root {
                 ..TitleBarOptions::default()
             },
             false => self.options(cx),
+        };
+        // On small pages keep the page tools and their expandable filter in a row of
+        // their own, leaving the title bar for navigation, search and window controls.
+        let filtering = self
+            .toolbar
+            .as_ref()
+            .is_some_and(|tools| tools.read(cx).filtering());
+        let inline = TitleBar::fits_tools(window, cx)
+            && (!filtering || Chrome::room(window, cx).fits(ui::Room::Vast));
+        let tools = match inline {
+            true => None,
+            false => options.content.take(),
         };
         self.title_bar
             .update(cx, |bar, cx| bar.set_options(options, cx));
@@ -2146,6 +2199,26 @@ impl Render for Root {
                     .when(hidden > 0. && grounded, |this| {
                         this.opacity(stacked(hidden, parted.background.a))
                     })
+                    // A closed suggestion list passes its arrow keys on to the results.
+                    .when(
+                        router::trail(cx).read(cx).current() == Destination::Search,
+                        |bar| {
+                            bar.on_action(cx.listener(
+                                |this, action: &ui::SelectNext, window, cx| {
+                                    this.screens.search.update(cx, |view, cx| {
+                                        view.select_next(action, window, cx)
+                                    });
+                                },
+                            ))
+                            .on_action(cx.listener(
+                                |this, action: &ui::SelectPrevious, window, cx| {
+                                    this.screens.search.update(cx, |view, cx| {
+                                        view.select_previous(action, window, cx)
+                                    });
+                                },
+                            ))
+                        },
+                    )
                     .child(
                         self.title_bar.clone().cached(
                             StyleRefinement::default()
@@ -2153,7 +2226,24 @@ impl Render for Root {
                                 .h(ui::snapped(theme.metrics.title_bar, window))
                                 .flex_none(),
                         ),
-                    ),
+                    )
+                    .when_some(tools, |this, tools| {
+                        this.child(
+                            ui::RailScroll::open("page-tools", window, cx).surface(
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_end()
+                                    .h(bar)
+                                    .px(theme.metrics.pad)
+                                    .bg(theme.sidebar)
+                                    .child(tools),
+                                "page-tools-scroll",
+                                Pixels::ZERO,
+                            ),
+                        )
+                    }),
             )
             .when(!show_sign_in, |this| this.child(shell));
         // A closed menu or dialog fades out here, over everything else in the window.
