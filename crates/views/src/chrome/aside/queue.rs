@@ -83,6 +83,8 @@ struct RowLook {
     recommended: bool,
     /// Whether the row is part of the picked selection, which a drag carries together.
     picked: bool,
+    /// Whether the keyboard marks the row in a list that holds the focus.
+    caret: bool,
 }
 
 /// The queue rows picked in the panel, by the row identity of each song, so a pick stays with
@@ -574,7 +576,6 @@ impl QueuePanel {
     fn row(
         track: Track,
         index: usize,
-        caret: bool,
         position: QueuePosition,
         queue_revision: u64,
         (look, listing, group): (RowLook, &state::QueueView, &Rc<[Pin]>),
@@ -653,7 +654,7 @@ impl QueuePanel {
         })
         .tint(title)
         .chosen(look.picked)
-        .caret(caret)
+        .caret(look.caret)
         .when(track.explicit, Card::explicit)
         .when(look.recommended, Card::recommended)
         .when(station, |card| card.fallback("icons/radio.svg").stops())
@@ -1026,6 +1027,7 @@ impl QueuePanel {
                             _ => None,
                         };
                         let look = RowLook {
+                            caret: caret == Some(index),
                             playing: audible && position == QueuePosition::Current,
                             drop_line,
                             queued: sections.kind(position) == Some(state::QueueKind::Queued),
@@ -1041,7 +1043,6 @@ impl QueuePanel {
                         Self::row(
                             track,
                             index,
-                            caret == Some(index),
                             position,
                             revision,
                             (
