@@ -42,8 +42,10 @@ and check that both devices keep the other. Disconnect one device briefly, recon
 then leave and check that its own queue returns.
 
 For a [local test](ARCHITECTURE.md#local-development), use a debug build and a test
-account. Leave `MUSICAT_LISTEN_TOGETHER_URL` unset so Desktop connects to the
-session service for that account.
+account. Desktop uses the WebSocket address returned with each ticket. To test
+a different destination, set `MUSICAT_LISTEN_TOGETHER_URL` before launch. Use
+only a trusted endpoint that accepts the test API’s tickets. Release builds
+ignore this override.
 
 See the [session controls](../crates/state/src/listening/mod.rs) and
 [queue reconciliation](../crates/state/src/listening/mirror.rs).

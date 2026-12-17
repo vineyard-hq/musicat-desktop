@@ -9,6 +9,10 @@ Musicat is a Rust app built with [GPUI](https://github.com/zed-industries/zed).
 See [startup](../crates/desktop/src/main.rs) for how the app fits together and
 [crate layout](../AGENTS.md#crate-layout) for dependency rules.
 
+The [mini player](../crates/views/src/mini_player.rs) shares playback with the
+main window. Closing the [mini player window](../crates/desktop/src/mini_player.rs)
+leaves the song playing.
+
 ## Accounts and search
 
 Sign in to Musicat in your browser. Desktop saves the sign-in in your system keychain.
@@ -43,11 +47,13 @@ Sidebar pins stay on this computer, separate for each account. [Profile edits](.
 last until you quit. Desktop keeps metadata from the retired Musicat catalogue out
 of requests to outside lyrics services.
 
+## Lyrics
+
 Desktop uses only `api.musicat.studio` for online lyrics. A different sign-in API
 disables online lyrics in Desktop. Lookups use `POST /lyrics` and include
-the title, artist, album, duration and YouTube video ID when available. The private
-[lyrics worker](../crates/lyrics-worker) asks lrc.red, KuGou, NetEase, LRCLIB and
-YouTube Music. During a private trial the worker can also ask QQ Music and Kuwo.
+the title, artist, album, duration and YouTube video ID when available. Musicat may
+share these details with lrc.red, KuGou, NetEase, LRCLIB and YouTube Music.
+During the private trial, QQ Music and Kuwo may also receive them.
 Selection is automatic, so older source lists and rankings no longer
 limit which services receive a lookup. Desktop reads embedded lyrics locally. Turn
 off **Look up lyrics for local files** to keep local track metadata out of online
@@ -115,10 +121,18 @@ origin Desktop cannot verify. A seek that needs a separate audio download
 also disables reporting for that load. Retrying sends the same report.
 A report never changes the lyrics automatically.
 
-For local music, **Find covers online** lets Desktop search Deezer, iTunes and
-MusicBrainz by song, artist or album for Discord status. It may fetch artwork from
-the Cover Art Archive. **Upload covers** lets Desktop send a copy of the image to
-Musicat or your chosen host for public display.
+## Discord artwork
+
+Desktop uses public cover links when available. For local files and private
+artwork, two independent options are off by default.
+
+- **Find covers online** searches Deezer, iTunes and MusicBrainz by artist and
+  album or song title. Desktop may fetch the image from the Cover Art Archive.
+- **Upload covers** sends a resized image to your chosen host. Anyone with the
+  link can view it. Enable **Use the official cover server** to send it to Musicat.
+  Without that setting or a custom address, Desktop skips the upload.
+
+If both options are on, Desktop tries the upload first.
 
 ## Playback and history sync
 
@@ -129,7 +143,10 @@ song details when the connection returns.
 affects only this device and leaves existing plays in your account.
 
 - [History](../crates/state/src/history/sync.rs) counts a play once it meets the
-  scrobbling threshold. Desktop syncs up to 5,000 recent YouTube Music plays with
+  [scrobbling threshold](../crates/scrobble/src/lib.rs). Songs under 30 seconds
+  never count. By default, listen to half the song or four minutes, whichever comes
+  first. Seeking ahead adds no listening time.
+  Desktop syncs up to 5,000 recent YouTube Music plays with
   Musicat, including song details and listening times. It retries offline changes
   without uploading earlier local history.
 - [Playback](../crates/state/src/playback/sync.rs) sends Musicat a random device ID,

@@ -7,6 +7,9 @@ profile and an installed build. Record the build and any failures.
 
 - **Sign-in.** Sign in through the browser. Restart and check that your account reopens.
 - **Search.** Search for an artist, filter by song and play a result without a Google account.
+- **Mini player.** Play a song with timed lyrics and press Alt+Shift+O outside a text
+  field. Seek in the main window and check that the lyrics follow. Close the mini
+  player and confirm playback continues.
 - **Playlists.** Import a public SoundCloud set and check the song order. Save a queue
   with a repeated song. Check that a Musicat playlist keeps one copy and a YouTube
   Music playlist keeps both. Neither should include upcoming suggestions.
