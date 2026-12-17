@@ -119,6 +119,17 @@ impl Room {
     }
 }
 
+/// The session's song playback here is held for, as the player's controls show it: they go dim
+/// and say what they wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldSong<'a> {
+    /// The song's name, when this app knows it.
+    pub name: Option<&'a str>,
+    /// Whether moving to another song waits too. Only the host may move the session off a song
+    /// that cannot play here, so for everyone else the whole transport waits.
+    pub moving_on: bool,
+}
+
 /// What the listener asked for: a session of their own, or the one a code names.
 #[derive(Clone)]
 enum Intent {
@@ -327,6 +338,9 @@ struct Applied {
 #[derive(Clone, Debug)]
 struct Held {
     song: TrackId,
+    /// The song's name, as the room or this account's copy gave it, for the controls to say what
+    /// they wait for.
+    name: Option<String>,
     mark: Mark,
     /// The rows queued by hand here, in the order of the hand queue last taken as shared, so
     /// the songs playback here moved past are told apart from edits still waiting to go out.
@@ -693,6 +707,16 @@ impl Listening {
     /// Whether a start or join is on its way.
     pub fn asking(&self) -> bool {
         self.asking && self.room.is_none()
+    }
+
+    /// The session's song playback here is held for, while it cannot play here. Play and pause
+    /// wait for everyone, and moving on waits for everyone but the host.
+    pub fn held(&self) -> Option<HeldSong<'_>> {
+        let held = self.held.as_ref()?;
+        Some(HeldSong {
+            name: held.name.as_deref(),
+            moving_on: !self.room.as_ref().is_some_and(Room::hosting),
+        })
     }
 
     /// Whether the connection dropped and is being made again.
@@ -1434,7 +1458,7 @@ impl Listening {
             self.waited = None;
             self.deferred = None;
             // nothing is held for once the room plays nothing
-            self.held = None;
+            self.release(cx);
             self.stage_unsent(cx);
             if self.rebased.is_some() {
                 shared.upcoming = self.rebased_upcoming(shared.upcoming, cx);
@@ -1517,6 +1541,7 @@ impl Listening {
             Signed::Reread => {
                 // copies read by the account signed in before must not show under this one
                 self.forget_own();
+                cx.notify();
                 let shared = self.mirror.shared();
                 self.read_own(&shared, cx);
                 self.catch_up(cx);
@@ -1740,7 +1765,7 @@ impl Listening {
             self.unplayable.insert(id.clone());
             return self.stay_on(id, cx);
         }
-        self.held = None;
+        self.release(cx);
         if state.playing && self.finishing(&id, cx) {
             self.waiting = Some(state);
             return;
@@ -1979,7 +2004,7 @@ impl Listening {
         }
         if let Some(song) = taking_over {
             log::info!("listening: the host moved the session off {song}, which cannot play here");
-            self.held = None;
+            self.release(cx);
         }
         let entries = self.mirror.queued_entries();
         if let Some(moved_off) = moved_off {
@@ -2099,12 +2124,36 @@ impl Listening {
             }
             (false, rows) => rows.unwrap_or_default(),
         };
+        let name = self.song_name(&song, cx);
         self.held = Some(Held {
             song,
+            name,
             mark: self.mark(cx),
             rows,
             resumed,
         });
+        cx.notify();
+    }
+
+    /// The name of `song`, as the room shows it or this account's copy has it, for the
+    /// controls held for it.
+    fn song_name(&self, song: &TrackId, cx: &App) -> Option<String> {
+        let shared = self.mirror.shared();
+        let named = |track: &Track| (track.id.as_ref() == Some(song)).then(|| track.name.clone());
+        if let Some(name) = shared.track().and_then(named) {
+            return Some(name);
+        }
+        if let Some(Some(copy)) = self.own.get(song) {
+            return Some(copy.name.clone());
+        }
+        self.queue.read(cx).current().and_then(named)
+    }
+
+    /// Lets go of the hold, and tells the controls held for it.
+    fn release(&mut self, cx: &mut Context<Self>) {
+        if self.held.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Takes where playback here moved to while held as shared, with the hand queue last

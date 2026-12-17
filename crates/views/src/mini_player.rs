@@ -218,12 +218,13 @@ impl MiniPlayer {
     pub fn new(resize: Resize, cx: &mut Context<Self>) -> Self {
         let musicat = Musicat::global(cx);
         let playback = musicat.playback.clone();
-        let (library, session, devices, lines, settings) = (
+        let (library, session, devices, lines, settings, listening) = (
             musicat.library.clone(),
             musicat.session.clone(),
             musicat.devices.clone(),
             musicat.lyrics.clone(),
             musicat.settings.clone(),
+            musicat.listening.clone(),
         );
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
@@ -231,6 +232,8 @@ impl MiniPlayer {
         cx.observe(&devices, |_, _, cx| cx.notify()).detach();
         cx.observe(&lines, |_, _, cx| cx.notify()).detach();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        // the transport waits while a listen together session holds playback here
+        cx.observe(&listening, |_, _, cx| cx.notify()).detach();
         let ticks = playback.read(cx).ticks().clone();
         cx.observe(&ticks, |this, _, cx| {
             let second = this.playback.read(cx).shown_time(cx).0.as_secs();

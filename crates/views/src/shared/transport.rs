@@ -1,6 +1,7 @@
 use gpui::accesskit::Toggled;
 use gpui::prelude::*;
-use gpui::{App, Entity, Window, div};
+use gpui::{App, Entity, SharedString, Window, div};
+use i18n::t;
 use music::MediaKind;
 use state::{ListenMode, Musicat, Playback, Repeat, Shelf};
 use ui::{ActiveTheme as _, Button, Side};
@@ -126,10 +127,20 @@ impl Transport {
     }
 }
 
+/// Why the transport is off while a listen together session plays a song that cannot play
+/// here, and whether moving to another song waits too. Only the host may move the session off
+/// such a song, so for everyone else the whole transport waits.
+struct Waiting {
+    said: SharedString,
+    moving_on: bool,
+}
+
 impl RenderOnce for Transport {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let (playback, big) = (&self.playback, self.big);
         let frosted = self.compact || (big && ambient::shown(cx));
+        let waiting = waiting(cx);
+        let moving_on = waiting.as_ref().filter(|waiting| waiting.moving_on);
 
         div()
             .flex()
@@ -138,12 +149,45 @@ impl RenderOnce for Transport {
             .when(!self.compact, |row| {
                 row.child(shuffle(playback, frosted, cx))
             })
-            .child(previous(playback, frosted, cx).when(self.compact, Button::name_only))
-            .child(toggle(playback, big, frosted, cx).when(self.compact, Button::name_only))
-            .child(next(playback, frosted, cx).when(self.compact, Button::name_only))
+            .child(
+                waited(previous(playback, frosted, cx), moving_on)
+                    .when(self.compact, Button::name_only),
+            )
+            .child(
+                // play and pause wait for every member, the host included: the session stays on
+                // the song, and nothing played here would be heard by anyone else
+                waited(toggle(playback, big, frosted, cx), waiting.as_ref())
+                    .when(self.compact, Button::name_only),
+            )
+            .child(
+                waited(next(playback, frosted, cx), moving_on)
+                    .when(self.compact, Button::name_only),
+            )
             .when(!self.compact, |row| {
                 row.child(repeat(playback, frosted, cx))
             })
+    }
+}
+
+/// What the transport waits for while the listen together session plays a song that cannot play
+/// here.
+fn waiting(cx: &App) -> Option<Waiting> {
+    let held = Musicat::global(cx).listening.read(cx).held()?;
+    Some(Waiting {
+        said: match held.name {
+            Some(name) => t!("player-session-held", name = name),
+            None => t!("player-session-held-unnamed"),
+        },
+        moving_on: held.moving_on,
+    })
+}
+
+/// Turns `button` off with what the session waits for as its reason, while `waiting` says it
+/// waits.
+fn waited(button: Button, waiting: Option<&Waiting>) -> Button {
+    match waiting {
+        Some(waiting) => button.disabled(true).reason(waiting.said.clone()),
+        None => button,
     }
 }
 
