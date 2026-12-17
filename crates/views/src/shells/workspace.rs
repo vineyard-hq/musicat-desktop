@@ -186,7 +186,7 @@ impl Workspace {
     /// opened it: the focus stays on that row, as it does on any list of navigation, and Tab or
     /// F6 go on into the page.
     pub fn settle(&self, window: &mut Window, cx: &mut App) {
-        if self.sidebar.read(cx).holds_focus(window) {
+        if self.sidebar.read(cx).holds_focus(window, cx) {
             return;
         }
         self.focus(window, cx);

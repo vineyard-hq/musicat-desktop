@@ -91,6 +91,9 @@ pub(crate) struct SidebarLeft {
     /// Where the pinned entries started, in window coordinates, when they were last drawn, so
     /// the keyboard knows which of them are in view.
     pins_top: Rc<Cell<Option<Pixels>>>,
+    /// The walk of the pinned entries as last drawn, so a page opened from a pin leaves the
+    /// keyboard on it as one opened from a row does.
+    pins_walk: Option<CardWalk<PinMark>>,
 }
 
 /// One row of the sidebar's list of pages for the keyboard: the button of an item in one of
@@ -186,13 +189,19 @@ impl SidebarLeft {
             row_count: 0,
             pins_toggle: cx.focus_handle().tab_stop(true),
             pins_top: Rc::new(Cell::new(None)),
+            pins_walk: None,
         }
     }
 
-    /// Whether a row of the sidebar or the pinned section's toggle holds the focus, which a
-    /// page opened from it leaves there.
-    pub(crate) fn holds_focus(&self, window: &Window) -> bool {
-        self.rows.holds_any(window) || self.pins_toggle.is_focused(window)
+    /// Whether a row of the sidebar, the pinned section's toggle or its entries hold the focus,
+    /// which a page opened from them leaves there.
+    pub(crate) fn holds_focus(&self, window: &Window, cx: &App) -> bool {
+        self.rows.holds_any(window)
+            || self.pins_toggle.is_focused(window)
+            || self
+                .pins_walk
+                .as_ref()
+                .is_some_and(|walk| walk.holds_focus(window, cx))
     }
 
     /// Moves the keyboard `step` along the sidebar's rows.
@@ -1114,6 +1123,7 @@ impl Render for SidebarLeft {
         let mut rows = self.navigation(window, cx);
         let pins = self.pins_toggle.clone();
         let walk = CardWalk::open("sidebar-pins-keys", window, cx);
+        self.pins_walk = Some(walk.clone());
         rows.extend(self.pins(pins, &walk, window, cx));
 
         let overlaid = self.overlays();

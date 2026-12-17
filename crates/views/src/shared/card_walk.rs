@@ -309,6 +309,11 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
         self.state.read(cx).top.clone()
     }
 
+    /// Whether the set holds the focus, as one Tab stop for all its cards.
+    pub(crate) fn holds_focus(&self, window: &Window, cx: &App) -> bool {
+        self.state.read(cx).focus.is_focused(window)
+    }
+
     /// Notes that the marked card is about to go at the keyboard's word, as Delete removes it,
     /// so once it is gone the mark moves to the card that came to stand in its place, or to the
     /// one before it when it was the last, as a table's selection does after a removal.
