@@ -455,6 +455,12 @@ impl Input {
         self
     }
 
+    /// Includes this field in the window's Tab order outside a form.
+    pub fn tab_stop(mut self) -> Self {
+        self.focus_handle = self.focus_handle.tab_stop(true);
+        self
+    }
+
     pub fn compact(mut self) -> Self {
         self.height = Height::Compact;
         self

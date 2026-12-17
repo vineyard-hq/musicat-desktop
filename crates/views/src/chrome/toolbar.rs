@@ -165,6 +165,10 @@ impl Toolbar {
         cx.notify();
     }
 
+    pub(crate) fn filtering(&self) -> bool {
+        self.open
+    }
+
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.apply.is_none() {
             return;

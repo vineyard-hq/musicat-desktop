@@ -89,6 +89,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Search from the center of the title bar on any page, replacing the sidebar Search tab.
 - Musicat can check saved lyrics for updates without downloading unchanged lyrics again.
 - Musicat checks older lyrics in the background and keeps the current song's lyrics steady while you listen.
 - More of Musicat is translated into Persian, Spanish, Turkish, Korean, Indonesian, Russian and Traditional Chinese, including folders, playback plans and launch at login.
