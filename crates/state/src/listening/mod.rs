@@ -2999,12 +2999,15 @@ fn ends_early(at: Duration, total: Duration) -> bool {
 
 /// Whether playback here went from `before` to `now` only by moving on to the next song by
 /// itself: the first song that followed is playing, and what follows it is what followed then,
-/// though the collection's window may have taken in more at its end.
+/// though the collection's window may have taken in more at its end. A song queued by hand at
+/// the end is the listener's edit, never the window's.
 fn moved_on_by_itself(before: &Mark, now: &Mark) -> bool {
     let Some(((next, _), rest)) = before.upcoming.split_first() else {
         return false;
     };
-    now.track.as_ref() == Some(next) && now.upcoming.starts_with(rest)
+    now.track.as_ref() == Some(next)
+        && now.upcoming.starts_with(rest)
+        && now.upcoming[rest.len()..].iter().all(|(_, queued)| !queued)
 }
 
 /// Whether playback held for `held` stays held as the room plays `song` from `at`: it is the
@@ -4064,6 +4067,15 @@ mod tests {
         assert!(!moved_on_by_itself(
             &before,
             &mark("z", true, &[("c", false)])
+        ));
+        // a song queued behind the only song that followed, while the end waited
+        assert!(!moved_on_by_itself(
+            &mark("a", true, &[("y", true)]),
+            &mark("y", true, &[("x", true)])
+        ));
+        assert!(moved_on_by_itself(
+            &mark("a", true, &[("y", true)]),
+            &mark("y", true, &[("c", false)])
         ));
         // nothing followed the song that ended
         assert!(!moved_on_by_itself(
