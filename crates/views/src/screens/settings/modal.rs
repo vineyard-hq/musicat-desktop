@@ -78,6 +78,21 @@ impl SettingsModal {
         }
     }
 
+    /// What takes the keyboard as the dialog opens: the category on show, a stop of its own that
+    /// Tab and the arrows go on from, or the first category while a search chooses none.
+    pub(crate) fn entry_focus(&mut self, cx: &mut App) -> FocusHandle {
+        let chosen = router::trail(cx)
+            .read(cx)
+            .current()
+            .settings_page()
+            .map(SettingsPage::tab);
+        let index = SettingsTab::ALL
+            .iter()
+            .position(|tab| Some(*tab) == chosen)
+            .unwrap_or(0);
+        self.rows.focus(&index, cx)
+    }
+
     /// Returns the category list to its first row each time Settings opens.
     pub(crate) fn reset_scroll(&mut self, cx: &mut Context<Self>) {
         self.calm = None;

@@ -1647,12 +1647,21 @@ impl Render for Root {
                 .update(cx, |fullscreen, cx| fullscreen.focus(window, cx)),
             Some(Focus::Settings) => {
                 // what held focus is kept once per opening, not at every move inside settings
-                if self.before_settings.is_none() {
+                let opening = self.before_settings.is_none();
+                if opening {
                     self.before_settings = window.focused(cx);
                 }
                 // the dialog's page is drawn for the first time in this frame, so it takes the
-                // keyboard once the frame is done, the way every other dialog does
-                let focus = self.screens.settings_modal.read(cx).dialog_focus(cx);
+                // keyboard once the frame is done, the way every other dialog does: on the
+                // category on show as it opens, a stop Tab goes on from, and on the page after
+                // a move inside it
+                let focus = match opening {
+                    true => self
+                        .screens
+                        .settings_modal
+                        .update(cx, |modal, cx| modal.entry_focus(cx)),
+                    false => self.screens.settings_modal.read(cx).dialog_focus(cx),
+                };
                 focus.focus_after_frame(window, cx);
             }
             Some(Focus::Restore) => match self.before_settings.take() {
