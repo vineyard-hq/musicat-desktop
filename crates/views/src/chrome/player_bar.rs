@@ -228,12 +228,16 @@ impl PlayerBar {
     }
 
     /// Follows the pointer onto the bar and off it. Leaving shuts the slim seek line
-    /// and drops the seek bar's hover. Only a floating island is held, so a bar along the
-    /// window's foot never stirs the workspace.
+    /// and drops the seek bar's and the volume slider's hover, since no move inside the bar is
+    /// left to clear them. Only a floating island is held, so a bar along the window's foot
+    /// never stirs the workspace.
     fn hovered(&mut self, hovered: bool, window: &Window, cx: &mut Context<Self>) {
         if !hovered {
             self.aim_seek(false, cx);
             self.timeline.update(cx, |timeline, cx| timeline.leave(cx));
+            if self.over_volume.take().is_some() {
+                cx.notify();
+            }
         }
         let held = hovered && Self::floating(window, cx);
         if self.held != held {
