@@ -7,6 +7,7 @@ use gpui::{
     StyleRefinement, px,
 };
 use gpui::{Window, deferred, div, linear_color_stop, linear_gradient};
+use i18n::t;
 use input::WORKSPACE_CONTEXT;
 use state::{AppSettings, Musicat, Playback, Queue, SideTab};
 use ui::{
@@ -501,7 +502,9 @@ impl Render for Workspace {
         // and leaves it no flex line to grow in.
         div()
             .id("workspace")
-            .role(Role::Main)
+            // the page is the main landmark, and this the group the app's regions stand in
+            .role(Role::Group)
+            .aria_label(t!("common-musicat"))
             .relative()
             .flex()
             .flex_col()
@@ -511,6 +514,22 @@ impl Render for Workspace {
             .min_h_0()
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
+            // from the page's background, as a click there leaves it, Tab goes into the page
+            // and Shift-Tab back to the sidebar
+            .capture_action(cx.listener(|this, _: &ui::NextField, window, cx| {
+                if this.focus.is_focused(window)
+                    && ui::enter_region(Region::Page, false, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &ui::PreviousField, window, cx| {
+                if this.focus.is_focused(window)
+                    && ui::enter_region(Region::Sidebar, true, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .tabs_through_window()
             // a dialog over the page keeps the page's list keys to itself, so a key pressed in
             // settings never walks or plays the rows beneath it

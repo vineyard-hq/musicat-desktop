@@ -2253,7 +2253,7 @@ async fn each_region_is_a_named_landmark_and_its_frame_stays_out_of_the_tree(
     for (region, role, name) in [
         ("TitleBar", "Banner", "Title bar"),
         ("Sidebar", "Navigation", "Sidebar"),
-        ("Page", "Region", "Page"),
+        ("Page", "Main", "Page"),
         ("Panel", "Complementary", "Side panel"),
         ("PlayerBar", "Toolbar", "Player bar"),
         ("Toasts", "Log", "Notifications"),

@@ -71,13 +71,14 @@ impl Region {
         i18n::lookup(self.key(), None)
     }
 
-    /// The landmark role a screen reader hears the region as. The toasts are a log, which
-    /// reads out what is added to it.
+    /// The landmark role a screen reader hears the region as: the page is the window's main
+    /// landmark, and the toasts are a log, which reads out what is added to it.
     pub fn role(self) -> Role {
         match self {
             Self::TitleBar => Role::Banner,
             Self::Sidebar => Role::Navigation,
-            Self::Page => Role::Region,
+            // the window's one main landmark
+            Self::Page => Role::Main,
             Self::Panel => Role::Complementary,
             Self::PlayerBar => Role::Toolbar,
             Self::Toasts => Role::Log,
@@ -176,6 +177,32 @@ fn jump(forward: bool, window: &mut Window, cx: &mut App) {
             Some(held) => window.focus(&held, cx),
             None => window.blur(cx),
         },
+    }
+}
+
+/// Moves the focus to the first stop of `region`, or its last when `last`, answering whether it
+/// holds any. Without one the focus stays where it was.
+pub fn enter_region(region: Region, last: bool, window: &mut Window, cx: &mut App) -> bool {
+    let held = window.focused(cx);
+    let stops = stops(window, cx);
+    let mut inside = stops.iter().filter(|(_, at)| *at == Some(region));
+    let found = match last {
+        true => inside.next_back(),
+        false => inside.next(),
+    };
+    match (found, held) {
+        (Some((stop, _)), _) => {
+            window.focus(stop, cx);
+            true
+        }
+        (None, Some(held)) => {
+            window.focus(&held, cx);
+            false
+        }
+        (None, None) => {
+            window.blur(cx);
+            false
+        }
     }
 }
 
@@ -674,6 +701,21 @@ mod tests {
         assert!(cx.update(|window, cx| {
             gpui::Focusable::focus_handle(field.read(cx), cx).is_focused(window)
         }));
+    }
+
+    #[gpui::test]
+    fn a_region_is_entered_on_its_first_or_last_stop(cx: &mut TestAppContext) {
+        let (view, cx) = window2(cx);
+        let main = view.read_with(cx, |view, _| view.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| super::enter_region(Region::Page, false, window, cx)));
+        assert!(focused2(&view, cx, |view| &view.page));
+        assert!(cx.update(|window, cx| super::enter_region(Region::TitleBar, true, window, cx)));
+        assert!(focused2(&view, cx, |view| &view.after));
+        // a region with no stops leaves the focus where it was
+        assert!(!cx.update(|window, cx| super::enter_region(Region::Panel, false, window, cx)));
+        assert!(focused2(&view, cx, |view| &view.after));
     }
 
     /// A reachable button alone at the window's corner.
