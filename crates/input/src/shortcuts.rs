@@ -5,7 +5,7 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
-use ui::{FORM_CONTEXT, INPUT_CONTEXT, MENU_CONTEXT, TABLE_CONTEXT};
+use ui::{DIALOG_CONTEXT, FORM_CONTEXT, INPUT_CONTEXT, MENU_CONTEXT, TABLE_CONTEXT};
 
 use crate::{
     CycleRepeat, DecreaseFontSize, IncreaseFontSize, MINI_PLAYER_CONTEXT, NavigateBack,
@@ -129,11 +129,25 @@ impl Shortcut {
 
     /// The context `keystroke` is bound in. A key with no command modifier only works away from
     /// text whatever the shortcut's scope, so binding a letter never stops it from typing, and
-    /// away from an open menu, where a letter moves to the row it starts.
+    /// away from an open menu, where a letter moves to the row it starts. Under a dialog neither
+    /// such a key nor any playback shortcut works, so a key a dialog's control has no use for
+    /// never reaches the player behind it.
     fn context(&self, keystroke: &str) -> Option<String> {
         let plain = !keystroke
             .split('-')
             .any(|part| COMMAND_MODIFIERS.contains(&part));
+        let context = self.scoped(plain);
+        match plain || self.section == Section::Playback {
+            true => Some(match context {
+                Some(context) => format!("({context}) && !{DIALOG_CONTEXT}"),
+                None => format!("!{DIALOG_CONTEXT}"),
+            }),
+            false => context,
+        }
+    }
+
+    /// The context the shortcut's scope gives a key, `plain` when it has no command modifier.
+    fn scoped(&self, plain: bool) -> Option<String> {
         match (self.scope, plain) {
             (Scope::Anywhere, false) => None,
             (Scope::PlayerWindows, false) => Some(format!(
@@ -1059,6 +1073,55 @@ mod tests {
             .0
             .iter()
             .any(|binding| binding.action().name() == action.name())
+    }
+
+    #[gpui::test]
+    fn no_key_a_dialogs_control_leaves_alone_reaches_the_player(cx: &mut TestAppContext) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let playback: [&dyn Action; 7] = [
+            &TogglePlayback,
+            &VolumeUp,
+            &VolumeDown,
+            &SeekBack,
+            &SeekForward,
+            &SongNext,
+            &SongPrevious,
+        ];
+        // a switch, a button, a slider and the dialog's own page, as Settings holds them
+        for control in [
+            ui::PRESSABLE_CONTEXT,
+            ui::SLIDER_CONTEXT,
+            ui::CHOICES_CONTEXT,
+            ui::REGION_CONTEXT,
+        ] {
+            let held = [WORKSPACE_CONTEXT, ui::DIALOG_CONTEXT, control];
+            for key in [
+                "up",
+                "down",
+                "left",
+                "right",
+                "space",
+                "home",
+                "end",
+                "pageup",
+                "pagedown",
+                "ctrl-left",
+                "ctrl-right",
+            ] {
+                for action in playback {
+                    assert!(
+                        !follows(&keymap, key, &held, action),
+                        "{key} on a {control} in a dialog reaches {}",
+                        action.name()
+                    );
+                }
+            }
+        }
+        // the page behind no dialog still has them
+        let page = [WORKSPACE_CONTEXT, "Region region=page"];
+        assert!(follows(&keymap, "up", &page, &VolumeUp));
+        assert!(follows(&keymap, "space", &page, &TogglePlayback));
+        assert!(follows(&keymap, "ctrl-right", &page, &SongNext));
     }
 
     #[gpui::test]

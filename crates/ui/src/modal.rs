@@ -38,6 +38,10 @@ const ROUNDING: f32 = 2.;
 /// that room's height.
 const GROWING_TOP: f32 = 0.15;
 
+/// The key context every dialog stands in, so the window's own shortcuts keep their keys off
+/// the controls inside it: a key a dialog's control has no use for reaches nothing behind it.
+pub const DIALOG_CONTEXT: &str = "Dialog";
+
 type Dismiss = Rc<dyn Fn(&(), &mut Window, &mut App)>;
 
 /// Holds a dialog's own focus handle and the handle focused before it opened, restoring focus
@@ -712,11 +716,11 @@ impl RenderOnce for Modal {
                 Linger::new(leaving, panel.rising("modal-rise"))
             });
 
-        let popup = deferred(
+        let popup = div().key_context(DIALOG_CONTEXT).child(deferred(
             anchored()
                 .position(point(Pixels::ZERO, Pixels::ZERO))
                 .child(frame),
-        );
+        ));
         match focus {
             Some(focus) => div()
                 .absolute()

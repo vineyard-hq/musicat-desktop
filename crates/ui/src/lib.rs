@@ -131,7 +131,7 @@ pub use menu::{
     SubmenuState,
 };
 pub use metrics::{LEADING, Metrics, Rounding, RowSize, Text, snapped, text_width, tucked};
-pub use modal::{Modal, ModalFocus, corners};
+pub use modal::{DIALOG_CONTEXT, Modal, ModalFocus, corners};
 pub use motion::{
     Entrance, Fading, Glow, Glowed, Glowing, HoverFade, Motion, Motioned, PRESS_SCALE,
     PRESS_SCALE_CARD, Pace, Pressing, Rising, Springs, Sprung, Stillness, Veiled, css_ease,
