@@ -4,8 +4,7 @@
 
 use gpui::{App, Window};
 use input::{
-    OpenSearch, ToggleComments, ToggleFullscreen, ToggleLyrics, ToggleMembers, TogglePowerbar,
-    ToggleQueue,
+    ToggleComments, ToggleFullscreen, ToggleLyrics, ToggleMembers, TogglePowerbar, ToggleQueue,
 };
 use router::{Destination, LibraryTab, NavEntry, SettingsPage, navigate, open_settings};
 use state::{Item, Musicat, SideTab};
@@ -74,7 +73,6 @@ pub(crate) trait Tool {
 pub(crate) fn tool(item: Item) -> &'static dyn Tool {
     match item {
         Item::Home => &Home,
-        Item::Search => &Search,
         Item::Picks => &Picks,
         Item::Releases => &Releases,
         Item::History => &History,
@@ -111,27 +109,6 @@ impl Tool for Home {
 
     fn route(&self) -> Option<Destination> {
         Some(Destination::Home)
-    }
-}
-
-/// The search page, which opens with its field focused.
-struct Search;
-
-impl Tool for Search {
-    fn label(&self) -> &'static str {
-        NavEntry::Search.key()
-    }
-
-    fn icon(&self) -> &'static str {
-        "icons/search.svg"
-    }
-
-    fn route(&self) -> Option<Destination> {
-        Some(Destination::Search)
-    }
-
-    fn press(&self, window: &mut Window, cx: &mut App) {
-        window.dispatch_action(Box::new(OpenSearch), cx);
     }
 }
 

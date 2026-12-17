@@ -33,7 +33,6 @@ pub enum Variant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Item {
     Home,
-    Search,
     /// The page of what the provider's editors picked as new.
     Picks,
     Releases,
@@ -118,9 +117,8 @@ impl Slot {
 }
 
 impl Item {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 21] = [
         Self::Home,
-        Self::Search,
         Self::Picks,
         Self::Releases,
         Self::History,
@@ -148,7 +146,6 @@ impl Item {
     pub fn id(self) -> &'static str {
         match self {
             Self::Home => "home",
-            Self::Search => "search",
             Self::Picks => "new",
             Self::Releases => "releases",
             Self::History => "history",
@@ -203,7 +200,7 @@ impl Default for Panels {
             slots: [
                 vec![Back, Forward, Refresh],
                 Vec::new(),
-                vec![Home, Search, History],
+                vec![Home, History],
                 vec![Songs, Albums, Artists, Playlists],
                 vec![Sessions, Comments, Lyrics, Queue],
             ],
@@ -370,5 +367,24 @@ fn usual(item: Item) -> Slot {
             Item::Members => Slot::Player,
             _ => Slot::TitleEnd,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_search_leaves_other_controls_in_place() {
+        let mut custom = Panels::default();
+        custom.place(Item::QuickSearch, None, Slot::TitleEnd, 0);
+        custom.place(Item::History, None, Slot::Sidebar, 0);
+        let mut saved = custom.stored();
+        for items in saved.values_mut() {
+            items.insert(0, "search".into());
+        }
+        assert_eq!(Panels::read(&saved), custom);
+        assert_eq!(Panels::seeded(&["search".into()], &[]), Panels::default());
+        assert_eq!(Item::from_id("search"), None);
     }
 }
