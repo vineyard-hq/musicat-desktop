@@ -955,6 +955,7 @@ impl FullscreenView {
                             track.artists.clone(),
                             shared::quiet(&theme),
                         )
+                        .reachable(cx)
                         .text_size(theme.text(Text::Body))
                         .truncate()
                         .when(shadowed, |this| this.text_shadow(shadow)),

@@ -250,12 +250,16 @@ impl SongView {
         let theme = *cx.theme();
         let cover = self.cover(track, cx);
 
-        let mut meta = HeroMetaStrip::new().item(InlineLinks::artists(
-            "song-artists",
-            &track.artist_refs,
-            track.artists.clone(),
-            theme.muted_foreground,
-        ));
+        // the header's links are stops for Tab, as the player bar's are
+        let mut meta = HeroMetaStrip::new().item(
+            InlineLinks::artists(
+                "song-artists",
+                &track.artist_refs,
+                track.artists.clone(),
+                theme.muted_foreground,
+            )
+            .reachable(cx),
+        );
         if let Some(album) = self.album_link(track, cx) {
             meta = meta.item(album);
         }
@@ -362,7 +366,8 @@ impl SongView {
         Some(
             InlineLinks::new("song-album", [link], name, cx.theme().muted_foreground)
                 .on_click(|id, cx| router::navigate(Destination::Album(id), cx))
-                .on_rest(|id, resting, cx| rest(Peek::Album(routed(&id)), Spot::Link, resting, cx)),
+                .on_rest(|id, resting, cx| rest(Peek::Album(routed(&id)), Spot::Link, resting, cx))
+                .reachable(cx),
         )
     }
 

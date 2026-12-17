@@ -615,12 +615,10 @@ impl DetailView {
 
         let mut strip = HeroMetaStrip::new();
         if let Some(artist) = artist {
-            strip = strip.item(InlineLinks::artists(
-                "detail-artist",
-                &artist_refs,
-                artist,
-                muted,
-            ));
+            // the header's links are stops for Tab, as the player bar's are
+            strip = strip.item(
+                InlineLinks::artists("detail-artist", &artist_refs, artist, muted).reachable(cx),
+            );
         }
         if let Some(owner) = owner {
             strip = strip.item(
@@ -631,6 +629,7 @@ impl DetailView {
                     muted,
                 )
                 .on_click(|id, cx| navigate(Destination::User(id), cx))
+                .reachable(cx)
                 .truncate(),
             );
         }
