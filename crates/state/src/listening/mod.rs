@@ -2118,7 +2118,7 @@ impl Listening {
         };
         // only the song that failed is one that cannot play here: another failing while a song
         // that ended early is held keeps the hold, and never silences that song
-        if failed.as_ref() == Some(&song) {
+        if cannot_play(failed.as_ref(), &song) {
             self.unplayable.insert(song.clone());
         }
         // only a start of this very song stays meant to play
@@ -3002,6 +3002,13 @@ fn ends_early(at: Duration, total: Duration) -> bool {
     !total.is_zero() && at + LATE < total
 }
 
+/// Whether the song playback here is held for, `song`, is one that cannot play here, after the
+/// track that `failed`: only when that is the song itself. Another song failing while a song
+/// that ended early is held keeps the hold but never takes that song from later plays.
+fn cannot_play(failed: Option<&TrackId>, song: &TrackId) -> bool {
+    failed == Some(song)
+}
+
 /// Whether playback here went from `before` to `now` only by moving on to the next song by
 /// itself: the first song that followed is playing as the one before did, and what follows it
 /// is what followed then,
@@ -3044,9 +3051,9 @@ mod tests {
     use super::{
         ANSWER, Applied, Changed, END_TRIES, GiveUp, HEARD, Intent, Launch, Look, Mark, OnHold,
         Overdue, PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING,
-        Waits, apply_track_switch, capped, end_due, end_spent, ends_early, give_up, held_for,
-        moved_on_by_itself, moves_on, on_hold, overdue, overflow, own_echo, passed, plays_out,
-        resumed, seat_request, signed, still_over, switches, taken_over, waits_at_end,
+        Waits, apply_track_switch, cannot_play, capped, end_due, end_spent, ends_early, give_up,
+        held_for, moved_on_by_itself, moves_on, on_hold, overdue, overflow, own_echo, passed,
+        plays_out, resumed, seat_request, signed, still_over, switches, taken_over, waits_at_end,
     };
     use crate::listening::mirror::{Local, Mirror, Now};
     use crate::listening::wire::{Op, State, WireEntry, WireTrack};
@@ -4094,5 +4101,21 @@ mod tests {
             &mark("a", true, &[]),
             &mark("a", false, &[])
         ));
+    }
+
+    /// The next song failing while a song that ended early is held keeps the hold on that song
+    /// but never counts it as one that cannot play here; the song that failed itself does.
+    #[test]
+    fn a_next_song_failing_while_held_never_silences_the_held_song() {
+        let (a, b) = (song("a"), song("b"));
+        // b, which the queue here moved on to, failed while a is held after it ended early
+        assert_eq!(
+            held_for(Some(&b), Some(&a), Some(&a), None),
+            Some(a.clone())
+        );
+        assert!(!cannot_play(Some(&b), &a));
+        // a failing itself is one that cannot play here
+        assert!(cannot_play(Some(&a), &a));
+        assert!(!cannot_play(None, &a));
     }
 }
