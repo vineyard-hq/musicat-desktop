@@ -1217,10 +1217,12 @@ impl FullscreenView {
                             theme.foreground.opacity(0.4),
                         )
                         .enabled(seekable)
-                        // a stop for Tab as the player bar's is, Home and End going to either
-                        // end while Left and Right keep seeking by the shortcuts' set time
+                        // a stop for Tab as the player bar's is, Home going to the start
+                        // while Left and Right keep seeking by the shortcuts' set time
                         .reachable()
                         .leaves_arrows()
+                        // End would finish the song and start the next
+                        .holds_end()
                         .when_some(bubble, |this, (at, text)| this.bubble(at, text))
                         .on_move(cx.listener(|this, fraction: &f32, _, cx| {
                             this.pending = Some(*fraction);
