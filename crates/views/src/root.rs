@@ -430,6 +430,9 @@ impl Root {
         // open dialog hands it to another control of the dialog, or in settings to the category
         // on show, since the page behind never hears a key while the dialog is up.
         cx.on_focus_lost(window, |this, window, cx| {
+            // whatever takes the focus here, the window draws again for it, see
+            // `ui::redraw_for_focus`
+            ui::redraw_for_focus(window, cx);
             // a menu that went away while it held the keyboard hands it back to what had it
             if ui::Menu::recover_focus(window, cx) {
                 log::debug!(target: "focus", "focus: lost, a menu took it back: {:?}", window.focused(cx));
@@ -1718,6 +1721,7 @@ impl Render for Root {
         }
         self.follow_focus_fallback(cx);
 
+        let focused = window.focused(cx);
         match self.pending.take() {
             Some(Focus::Search | Focus::Results | Focus::Returned) if show_sign_in => {}
             Some(Focus::Search) => self
@@ -1811,6 +1815,11 @@ impl Render for Root {
                 }
             }
             None => {}
+        }
+        // focus moved here, mid-draw, leaves a cached page replaying its last frame until the
+        // window draws again, with no ring and the accessibility focus elsewhere
+        if window.focused(cx) != focused {
+            ui::redraw_for_focus(window, cx);
         }
         self.follow_os_fullscreen(window, cx);
 

@@ -152,7 +152,7 @@ pub use radio::Radio;
 pub use rail::{Rail, RailScroll};
 pub use region::{
     JumpsRegions, KeyboardSpot, Landmark, NextRegion, PreviousRegion, REGION_CONTEXT, Region,
-    Regioned, enter_region,
+    Regioned, enter_region, redraw_for_focus,
 };
 pub use response_graph::{
     GraphEdit, ResponseAxes, ResponseGraph, ResponseGraphState, ResponseNode, ResponsePoint,

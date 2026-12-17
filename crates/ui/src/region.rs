@@ -180,6 +180,15 @@ fn jump(forward: bool, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Draws every view again once the frame being drawn has finished. A focus moved while the
+/// window draws, from a view's render or a focus-lost listener, asks for no redraw, since gpui
+/// refreshes the window only outside a draw, so a cached view holding the stop the focus moved
+/// to would replay its last frame: no focus ring, and the accessibility tree's focus left off
+/// the stop. Call it after any such move.
+pub fn redraw_for_focus(window: &mut Window, cx: &mut App) {
+    window.defer(cx, |window, _| window.refresh());
+}
+
 /// Moves the focus to the first stop of `region`, or its last when `last`, answering whether it
 /// holds any. Without one the focus stays where it was.
 pub fn enter_region(region: Region, last: bool, window: &mut Window, cx: &mut App) -> bool {
@@ -268,6 +277,7 @@ impl KeyboardSpot {
         if self.is_rendered(window) {
             log::debug!(target: "focus", "focus: gave back {:?}, still drawn", self.held);
             window.focus(&self.held, cx);
+            redraw_for_focus(window, cx);
             return;
         }
         log::debug!(
@@ -276,6 +286,7 @@ impl KeyboardSpot {
             self.held
         );
         window.focus(&self.held, cx);
+        redraw_for_focus(window, cx);
         window.on_next_frame(move |window, cx| {
             if self.held.is_focused(window) && self.is_rendered(window) {
                 log::debug!(target: "focus", "focus: {:?} kept it, drawn again", self.held);
@@ -1235,5 +1246,120 @@ mod tests {
         let after = cx.update(|window, cx| window.focused(cx));
         assert_ne!(after.as_ref(), Some(&main), "the keyboard fell to the root");
         assert_eq!(after, Some(stop));
+    }
+
+    /// A page drawn as a cached view, counting its renders, holding two reachable buttons.
+    struct CountedPage {
+        renders: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Render for CountedPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            div()
+                .region(Region::Page)
+                .child(Button::new("shuffle").label("Shuffle").reachable())
+                .child(Button::new("more").label("More").reachable())
+        }
+    }
+
+    /// A window over a cached page with a dialog Escape closes, giving the keyboard back from
+    /// its own render as the app's root does.
+    struct OverCached {
+        main: FocusHandle,
+        dialog: FocusHandle,
+        page: gpui::Entity<CountedPage>,
+        open: bool,
+        spot: Option<KeyboardSpot>,
+        restore: bool,
+    }
+
+    impl Render for OverCached {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if std::mem::take(&mut self.restore)
+                && let Some(spot) = self.spot.take()
+            {
+                spot.give_back_once_drawn(|_, _| {}, window, cx);
+            }
+            div()
+                .key_context("Shell")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .child(
+                    gpui::AnyView::from(self.page.clone()).cached(gpui::StyleRefinement::default()),
+                )
+                .when(self.open, |this| {
+                    this.child(
+                        div()
+                            .id("dialog")
+                            .key_context("Dialog")
+                            .track_focus(&self.dialog)
+                            .on_action(cx.listener(|this, _: &crate::Dismiss, _, cx| {
+                                this.open = false;
+                                this.restore = true;
+                                cx.notify();
+                            })),
+                    )
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn a_stop_on_a_cached_page_draws_its_ring_and_takes_the_reader_back_as_a_dialog_closes(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::Theme::dark());
+            cx.bind_keys([KeyBinding::new("escape", crate::Dismiss, Some("Dialog"))]);
+        });
+        let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, cx| OverCached {
+            main: cx.focus_handle(),
+            dialog: cx.focus_handle(),
+            page: cx.new(|_| CountedPage {
+                renders: renders.clone(),
+            }),
+            open: false,
+            spot: None,
+            restore: false,
+        });
+        cx.update(|window, _| {
+            window.set_a11y_active_for_test(true);
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| enter_region(Region::Page, false, window, cx)));
+        cx.run_until_parked();
+        let before = cx.update(|window, cx| window.focused(cx));
+        let spot = cx.update(KeyboardSpot::note);
+        let dialog = view.read_with(cx, |view, _| view.dialog.clone());
+        view.update(cx, |view, cx| {
+            view.open = true;
+            view.spot = spot;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.focus(&dialog, cx));
+        cx.run_until_parked();
+        let drawn = renders.get();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), before);
+        // the page was drawn again once the focus came back into it, so its ring shows
+        assert!(
+            renders.get() > drawn,
+            "the cached page replayed its last frame"
+        );
+        // and the reader hears the stop focused, not the window
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a frame drawn with a screen reader connected sends its tree");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+        let focused = tree["gpui_focus"]
+            .as_str()
+            .unwrap_or_else(|| panic!("nothing is focused for the reader: {json}"));
+        assert_eq!(
+            tree["nodes"][focused]["aria"]["label"], "Shuffle",
+            "the reader's focus is elsewhere: {json}"
+        );
     }
 }
