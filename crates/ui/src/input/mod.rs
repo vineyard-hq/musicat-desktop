@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::actions;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    Global, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString,
-    UTF16Selection, Window, point, px,
+    Action, App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle,
+    Focusable, Global, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ShapedLine,
+    SharedString, UTF16Selection, Window, point, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -375,6 +375,9 @@ pub struct Input {
     icon: Option<SharedString>,
     height: Height,
     tucked: bool,
+    /// What Left asks of what holds the field once the caret cannot move further left, see
+    /// [`Input::left_at_start`].
+    left_at_start: Option<Box<dyn Action>>,
     blurred: bool,
     /// Whether the field draws no fill or border of its own, for one that is the whole surface
     /// it sits on.
@@ -425,6 +428,7 @@ impl Input {
             icon: None,
             height: Height::Field,
             tucked: false,
+            left_at_start: None,
             blurred: false,
             bare: false,
             clearable: false,
@@ -474,6 +478,13 @@ impl Input {
 
     pub fn tucked(mut self) -> Self {
         self.tucked = true;
+        self
+    }
+
+    /// Dispatches `action` for Left while the field is empty, or the caret sits at its start
+    /// with nothing selected, as a menu's search does so Left closes its submenu.
+    pub(crate) fn left_at_start(mut self, action: impl Action) -> Self {
+        self.left_at_start = Some(Box::new(action));
         self
     }
 
@@ -708,6 +719,17 @@ impl Input {
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+        let start = match self.right_to_left() {
+            true => self.content.len(),
+            false => 0,
+        };
+        if let Some(action) = self.left_at_start.as_ref()
+            && self.selected_range.is_empty()
+            && self.cursor() == start
+        {
+            window.dispatch_action(action.boxed_clone(), cx);
+            return;
+        }
         match self.right_to_left() {
             true => self.forward(window, cx),
             false => self.back(window, cx),

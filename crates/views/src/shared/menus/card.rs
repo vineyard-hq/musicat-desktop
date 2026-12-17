@@ -14,11 +14,13 @@ pub(crate) struct CardMenu {
     open: Option<Opened>,
 }
 
-/// The item a menu is open on, the playback its entries act through, and where it was asked for.
+/// The item a menu is open on, the playback its entries act through, where it was asked for and
+/// whether a key asked, so no press is waiting to pick a row on its release.
 struct Opened {
     item: Item,
     playback: Entity<Playback>,
     at: Point<Pixels>,
+    by_keys: bool,
 }
 
 struct Installed(Entity<CardMenu>);
@@ -55,15 +57,18 @@ impl CardMenu {
     }
 
     /// The right-click handler a card takes, which opens the menu of `item` where the pointer is.
+    /// The card also calls it for the Menu key and Shift-F10, with a press made up at the card,
+    /// and the menu then opens as a key opens one.
     pub(crate) fn opener(
         item: Item,
         playback: Entity<Playback>,
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-        move |event, _, cx| {
+        move |event, window, cx| {
             let opened = Opened {
                 item: item.clone(),
                 playback: playback.clone(),
                 at: event.position,
+                by_keys: window.last_input_was_keyboard(),
             };
             Self::entity(cx).update(cx, |this, cx| {
                 this.menus.reset(cx);
@@ -89,8 +94,13 @@ impl Render for CardMenu {
             .item
             .menu(&self.menus, open.playback.clone(), false, cx);
 
+        let popup = Popup::new(open.at, menu);
         div().child(
-            Popup::new(open.at, menu).on_close(cx.listener(|this, _, _, cx| {
+            match open.by_keys {
+                true => popup.by_keys(),
+                false => popup,
+            }
+            .on_close(cx.listener(|this, _, _, cx| {
                 this.open = None;
                 cx.notify();
             })),
