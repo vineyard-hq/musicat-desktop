@@ -23,8 +23,8 @@ use ui::InSet as _;
 use ui::{
     ActiveTheme as _, Avatar, Button, Card, ClippedText, Deselect, Dismiss, DraggedPin, Edge,
     Glowing as _, Initials, Label, PREFETCH_REACH, Perch, Pin, PinKind, Pinnable as _, Popup,
-    Scrollbar, Scroller, Spot, Tails as _, Text, drop_gap, drop_marker, picked_gap_sits, prefetch,
-    snapped,
+    Remove, Scrollbar, Scroller, Spot, Tails as _, Text, drop_gap, drop_marker, picked_gap_sits,
+    prefetch, snapped,
 };
 
 use crate::chrome::{Chrome, PlayerBar, section_label};
@@ -933,6 +933,30 @@ impl QueuePanel {
     /// player bar, and one the keys reach scrolls into view. The mark holds on to the occurrence
     /// it reached as playback moves on or the queue is reordered, and is let go once that
     /// occurrence leaves the queue.
+    /// What Delete does on the queue: removes the song the keyboard marks, as its remove button
+    /// and its menu's Remove from queue do. The song playing now stays, as it has no such button.
+    fn remove_marked(
+        &self,
+        listing: &QueueView,
+        sections: &Sections,
+        caret: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&Remove, &mut Window, &mut App) + 'static {
+        let (listing, sections) = (listing.clone(), sections.clone());
+        cx.listener(move |this, _: &Remove, _, cx| {
+            let Some(Slot::Track(position)) = caret.and_then(|index| sections.slot(index)) else {
+                return;
+            };
+            if position == QueuePosition::Current {
+                return;
+            }
+            if let Some(uid) = listing.uid(position, cx) {
+                this.playback
+                    .update(cx, |playback, cx| playback.remove_row(&uid, cx));
+            }
+        })
+    }
+
     fn lay(&self, listing: &QueueView, sections: &Sections, cx: &App) -> Lay<Occurrence> {
         let rows = (0..sections.len())
             .map(|index| match sections.slot(index) {
@@ -1270,7 +1294,12 @@ impl Render for QueuePanel {
                                         walk.walked(
                                             div()
                                                 .id("queue-list")
-                                                .list(t!("queue-title"), Some(sections.tracks())),
+                                                .list(t!("queue-title"), Some(sections.tracks()))
+                                                .when(!remote, |list| {
+                                                    list.on_action(self.remove_marked(
+                                                        &listing, &sections, caret, cx,
+                                                    ))
+                                                }),
                                             lay,
                                             window,
                                             cx,

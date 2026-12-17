@@ -1164,6 +1164,16 @@ mod tests {
                 );
             }
         }
+        // Delete reaches the queue in the panel, which removes the song it marks
+        let queue = [
+            WORKSPACE_CONTEXT,
+            "Region region=panel",
+            crate::GRID_CONTEXT,
+        ];
+        assert_eq!(
+            first(&keymap, "delete", &queue),
+            Some(ui::Remove.name().to_owned())
+        );
         let field = [
             WORKSPACE_CONTEXT,
             "Region region=page",
