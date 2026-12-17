@@ -105,6 +105,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Liked songs play or join the queue at once from their pin or menu once the library has loaded them.
 - Search from the center of the title bar on any page, replacing the sidebar Search tab.
 - Musicat can check saved lyrics for updates without downloading unchanged lyrics again.
 - Musicat checks older lyrics in the background and keeps the current song's lyrics steady while you listen.
@@ -186,6 +187,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Refreshing the library several times in a row no longer starts its whole read over each time, and a refresh no longer waits on a read that has stalled.
 - Search stays centered in the title bar as you switch pages or resize the window.
 - A menu opened with the mouse now takes the keyboard, so the arrows no longer move the song table behind it.
 - A submenu opened by pointing stays open when you press an arrow key without moving the mouse.
@@ -359,6 +361,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The heart on an album no longer shows its old tooltip after you favorite or un-favorite the album.
 - Local releases sort by their full tagged date, not only the year.
 - Editing the tags of the playing song no longer makes it skip or blip, except for a file with several hard links or one another account owns.
+- Leaving Customize panels no longer flashes a remove badge under the pointer.
+- In the fullscreen player, a closing queue or lyrics panel stays blurred under the visualizer instead of flashing sharp over it.
 
 ## [0.52.0] - 2026-12-05
 

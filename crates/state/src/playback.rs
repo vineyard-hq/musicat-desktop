@@ -3711,7 +3711,11 @@ impl Playback {
                     let shelf = origin.shelf();
                     let features = self.features(shelf, cx);
                     let skip_ai = self.skips_ai(cx);
+                    let held = held_favorites(&origin, cx);
                     Box::pin(async move {
+                        if let Some(tracks) = held {
+                            return Ok(Loaded::Collection(Arc::unwrap_or_clone(tracks)));
+                        }
                         origin
                             .load(&*client, &features, skip_ai, true)
                             .await
@@ -3965,14 +3969,21 @@ impl Playback {
         let features = self.features(origin.shelf(), cx);
         let skip_ai = self.skips_ai(cx);
         let include_videos = self.include_music_videos;
+        let held = held_favorites(&origin, cx);
         cx.spawn(async move |this, cx| {
             if !dwell.is_zero() {
                 cx.background_executor().timer(dwell).await;
             }
             let from = origin.clone();
             let loaded = crate::join(io.spawn(async move {
-                from.load(&*client, &features, skip_ai, include_videos)
-                    .await
+                match held {
+                    // the library has every favorite already, so no page is read again
+                    Some(tracks) => Ok((Arc::unwrap_or_clone(tracks), None)),
+                    None => {
+                        from.load(&*client, &features, skip_ai, include_videos)
+                            .await
+                    }
+                }
             }))
             .await;
             this.update(cx, |this, cx| this.collected(origin, token, loaded, cx))
@@ -8864,6 +8875,24 @@ fn offline_collection_tracks(origin: &Origin, cx: &App) -> Option<Vec<Track>> {
         }
         Whence::Artist | Whence::Radio | Whence::CollectionRadio(_) | Whence::Local => None,
     }
+}
+
+/// The favorites the library holds whole, when `origin` is Liked Songs, so playing or queueing
+/// them starts at once instead of reading every page from the provider again.
+fn held_favorites(origin: &Origin, cx: &App) -> Option<Arc<Vec<Track>>> {
+    if !origin.is_saved() {
+        return None;
+    }
+    let tracks = cx
+        .try_global::<Musicat>()?
+        .library
+        .read(cx)
+        .whole_favorites(origin.shelf())?;
+    log::info!(
+        "playback: liked songs start from the {} songs the library holds",
+        tracks.len()
+    );
+    Some(tracks)
 }
 
 /// Test requests only up to the first accepted start, preserving the rest of the queue verbatim.

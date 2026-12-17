@@ -53,6 +53,11 @@ const LOCAL_SYNC_RETRY: Duration = Duration::from_millis(300);
 /// How long a pause in the favorite answers waits before the library announces it, so
 /// favoriting many items at once announces once instead of once per item.
 const SETTLE_PAUSE: Duration = Duration::from_millis(100);
+/// How long a refresh waits on a library load under way before it takes the load for stalled
+/// and starts another. A whole library the provider answers slowly still lands well within it.
+const LOAD_PATIENCE: Duration = Duration::from_secs(60);
+/// How often a refresh waiting on a load looks whether that load has ended.
+const LOAD_CHECK: Duration = Duration::from_millis(250);
 /// The largest cover file read before passing bytes to a managed provider, matching
 /// `music::cover::check_file`'s 40 MiB cap so a huge or growing file fails before any write.
 const MAX_COVER_BYTES: u64 = 40 * 1024 * 1024;
@@ -149,6 +154,11 @@ struct Held {
     /// Whether the favorite songs of a `Shape::Catalog` shelf are still being read.
     starring: bool,
     tasks: Vec<Task<()>>,
+    /// When the last load started, so a refresh can tell a load worth waiting for from one
+    /// that has stalled.
+    started: Option<Instant>,
+    /// The refresh asked for while a load was under way, which runs once that load ends.
+    again: Option<Task<()>>,
     /// A summary overlapped a removal after a hard refresh cleared the visible count.
     retry_listing: bool,
     /// How the provider files the shelf's playlists into folders. Empty for a provider
@@ -186,12 +196,23 @@ impl Held {
             edits: Vec::new(),
             starring: false,
             tasks: Vec::new(),
+            started: None,
+            again: None,
             retry_listing: false,
             outline: Outline::default(),
             outlining: None,
             unlisted: Vec::new(),
             primed_for: None,
         }
+    }
+
+    /// Whether a load is still reading from the provider and young enough to wait for. One
+    /// older than [`LOAD_PATIENCE`] has likely stalled on a dead connection, so a refresh
+    /// replaces it instead.
+    fn loading(&self) -> bool {
+        self.started
+            .is_some_and(|started| started.elapsed() < LOAD_PATIENCE)
+            && self.tasks.iter().any(|task| !task.is_ready())
     }
 
     /// Whether a load that may replace the favorite songs is under way, which is when the
@@ -257,6 +278,31 @@ impl Held {
             && [LibraryPart::Tracks, LibraryPart::Albums]
                 .into_iter()
                 .any(|part| self.awaited.contains(&part) && !self.stale.contains(&part))
+    }
+
+    /// The favorite songs in the provider's order, when all of them are here: this run's once the
+    /// last page is in, or the last run's snapshot until then. `None` while only some have
+    /// arrived, when reading them failed, and when there are none.
+    fn whole_favorites(&self) -> Option<Arc<Vec<Track>>> {
+        let tracks = match self.shape {
+            Shape::Saved => {
+                let ready = self.ready()?;
+                // a snapshot stands whole while this run's pages come in behind it
+                let arriving = self.awaited.contains(&LibraryPart::Tracks)
+                    && !self.stale.contains(&LibraryPart::Tracks);
+                let failed = ready
+                    .problems
+                    .iter()
+                    .any(|problem| problem.part == LibraryPart::Tracks);
+                if arriving || failed {
+                    return None;
+                }
+                &ready.tracks
+            }
+            // the starred songs land whole, from a snapshot or in one read
+            Shape::Catalog(_) => &self.starred.tracks,
+        };
+        (!tracks.is_empty()).then(|| tracks.share())
     }
 
     /// Shared snapshot of this shelf's separate favorite tracks on a `Shape::Catalog` shelf,
@@ -3881,7 +3927,8 @@ impl Library {
             }
             // What was loaded stays up, read through the downloads filter.
             SessionEvent::WentOffline => {}
-            SessionEvent::Reconnected => this.refresh(Shelf::Streaming, cx),
+            // a load begun before the connection came back may hang on the dead one
+            SessionEvent::Reconnected => this.refresh_now(Shelf::Streaming, cx),
             SessionEvent::LocalChanged => {
                 this.local_scan += 1;
                 let roots = session.read(cx).local_roots();
@@ -4585,6 +4632,13 @@ impl Library {
     /// What the shelf's pages list: favorites on a `Saved` shelf, everything on a `Catalog` one.
     pub fn shape(&self, shelf: Shelf) -> Shape {
         self.held(shelf).shape
+    }
+
+    /// The favorite songs of `shelf` in the provider's order, when the library holds all of them.
+    /// Playing the favorites starts from these rather than reading every page from the provider
+    /// again. `None` sends the read to the provider instead.
+    pub(crate) fn whole_favorites(&self, shelf: Shelf) -> Option<Arc<Vec<Track>>> {
+        self.held(shelf).whole_favorites()
     }
 
     /// When the listener favorited an item of `part`, on a catalog shelf whose rows carry the day
@@ -9003,8 +9057,43 @@ impl Library {
 
     /// Loads a shelf again from its provider. A shelf that is showing rows keeps them, each part
     /// until all of its new rows have arrived, and its old problems are dropped so the fresh rows
-    /// can be snapshotted.
+    /// can be snapshotted. Asked while a load is under way, it runs once that load ends, so a
+    /// burst of refreshes reads the provider twice at most.
     pub fn refresh(&mut self, shelf: Shelf, cx: &mut Context<Self>) {
+        if self.held(shelf).loading() {
+            self.refresh_after_load(shelf, cx);
+            return;
+        }
+        self.refresh_now(shelf, cx);
+    }
+
+    /// Refreshes `shelf` once its load under way has ended. Asked again before then, it changes
+    /// nothing. A new load drops the wait, since it reads everything the refresh would, and so
+    /// does clearing the shelf on a sign-out.
+    fn refresh_after_load(&mut self, shelf: Shelf, cx: &mut Context<Self>) {
+        if self.held(shelf).again.is_some() {
+            return;
+        }
+        let wait = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LOAD_CHECK).await;
+                match this.read_with(cx, |this, _| this.held(shelf).loading()) {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(_) => return,
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.held_mut(shelf).again = None;
+                this.refresh_now(shelf, cx);
+            })
+            .ok();
+        });
+        self.held_mut(shelf).again = Some(wait);
+    }
+
+    /// Refreshes `shelf` at once, replacing any load under way.
+    fn refresh_now(&mut self, shelf: Shelf, cx: &mut Context<Self>) {
         if shelf == Shelf::Streaming {
             self.sync_pin_targets(cx);
         }
@@ -9020,7 +9109,15 @@ impl Library {
     /// its loading state until the new rows land. This is the Refresh a user asks for, while
     /// `refresh` is the quiet one that keeps rows on screen. The local shelf is only as fresh as
     /// the last scan, so its folders are scanned again first and the shelf loads once that lands.
+    /// Asked while a load is under way, it becomes a refresh once that load ends rather than a
+    /// second read of the whole library beside it. A rescan goes ahead at once, since it replaces
+    /// the scan under way.
     pub fn reload(&mut self, shelf: Shelf, cx: &mut Context<Self>) {
+        let rescan = shelf == Shelf::Local && !self.session.read(cx).local_paths().is_empty();
+        if !rescan && self.held(shelf).loading() {
+            self.refresh_after_load(shelf, cx);
+            return;
+        }
         self.held_mut(shelf).stale.clear();
         match shelf {
             Shelf::Streaming => self.sync_pin_targets(cx),
@@ -9063,6 +9160,8 @@ impl Library {
         held.retry_listing = false;
         held.shape = shape;
         held.arrival = arrival;
+        held.started = Some(Instant::now());
+        held.again = None;
         held.edits.retain(|(id, _)| asked.contains(id));
         held.awaited = LibraryPart::ALL.to_vec();
         held.starring = shape.is_catalog();
@@ -9446,6 +9545,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
     use music::features::{
@@ -9458,10 +9558,10 @@ mod tests {
     };
 
     use super::{
-        Addition, CoverEdit, Held, HeldQueue, Landed, LibraryEvent, LibraryPart, LibraryState,
-        LocalCoverUpdate, LocalHold, ManagedEdit, ManagedPlaylistOutcome, Membership, Outcome,
-        PartialPlaylistMove, PlaylistAddition, QueuePlan, Stage, adjusted_track_count, bare,
-        distinct, downgrade_provider_cover_if_attempted, extend, keeps_shown,
+        Addition, CoverEdit, Held, HeldQueue, LOAD_PATIENCE, Landed, LibraryEvent, LibraryPart,
+        LibraryState, LocalCoverUpdate, LocalHold, ManagedEdit, ManagedPlaylistOutcome, Membership,
+        Outcome, PartialPlaylistMove, PlaylistAddition, QueuePlan, Stage, adjusted_track_count,
+        bare, distinct, downgrade_provider_cover_if_attempted, extend, keeps_shown,
         managed_edit_done_toast, merged_playlist, needs_removal_count_refresh, partial_cover_toast,
         read_local_cover, reconcile_addition, record_insertions, run_playlist_cover_edit, shed,
         song_ids, star, whole,
@@ -10024,6 +10124,73 @@ mod tests {
             .expect("catalog shelf should share loaded favorite tracks");
         assert_eq!(song_ids(&shared), [favorite]);
         assert!(Arc::ptr_eq(&shared, &catalog.starred.tracks.share()));
+    }
+
+    #[gpui::test]
+    fn a_refresh_waits_only_on_a_young_load_still_reading(cx: &mut gpui::TestAppContext) {
+        let mut held = Held::empty(Shape::Saved);
+        assert!(!held.loading());
+
+        held.started = Some(Instant::now());
+        held.tasks = vec![gpui::Task::ready(())];
+        // a load whose parts have all landed holds nothing up
+        assert!(!held.loading());
+
+        held.tasks
+            .push(cx.executor().spawn(std::future::pending::<()>()));
+        assert!(held.loading());
+
+        // one that has read for longer than anyone waits is taken for stalled
+        held.started = Instant::now().checked_sub(LOAD_PATIENCE + Duration::from_secs(1));
+        assert!(!held.loading());
+
+        held.started = Some(Instant::now());
+        held.clear(Shape::Saved);
+        // a cleared shelf forgets the load and any refresh waiting on it
+        assert!(!held.loading());
+        assert!(held.again.is_none());
+    }
+
+    #[test]
+    fn favorites_start_from_the_library_only_once_held_whole() {
+        let favorite = TrackId::from("fav-1");
+        let mut saved = Held::empty(Shape::Saved);
+        // nothing loaded yet
+        assert!(saved.whole_favorites().is_none());
+
+        saved.state = LibraryState::Ready(super::Ready {
+            tracks: vec![bare(favorite.clone())].into(),
+            ..super::Ready::default()
+        });
+        let whole = saved.whole_favorites().expect("every favorite is in");
+        assert_eq!(song_ids(&whole), std::slice::from_ref(&favorite));
+
+        // a snapshot stands whole while this run's pages arrive behind it
+        saved.awaited = vec![LibraryPart::Tracks];
+        saved.stale = HashSet::from([LibraryPart::Tracks]);
+        assert!(saved.whole_favorites().is_some());
+
+        // pages arriving with no snapshot in their place are only some of the favorites
+        saved.stale.clear();
+        assert!(saved.whole_favorites().is_none());
+
+        saved.awaited.clear();
+        if let LibraryState::Ready(ready) = &mut saved.state {
+            ready.problems.push(super::Problem {
+                part: LibraryPart::Tracks,
+                reason: "offline".into(),
+            });
+        }
+        assert!(saved.whole_favorites().is_none());
+
+        let mut catalog = Held::empty(Shape::Catalog(Catalog::Fixed));
+        assert!(catalog.whole_favorites().is_none());
+        assert!(star(
+            &mut catalog,
+            Landed::Tracks(Ok(vec![bare(favorite.clone())]))
+        ));
+        let starred = catalog.whole_favorites().expect("starred songs land whole");
+        assert_eq!(song_ids(&starred), [favorite]);
     }
 
     #[test]
