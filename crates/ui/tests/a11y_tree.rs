@@ -1956,8 +1956,8 @@ async fn a_list_carries_its_count_and_each_item_its_index_from_zero(cx: &mut Tes
     );
 }
 
-/// A list of three songs, each holding a play button, with a heading laid among them and a
-/// second list whose total is not known.
+/// A list of three songs on two sides, each song holding a play button, with each side's heading
+/// laid among them, and a second list whose total is not known.
 struct SongsWithHeading;
 
 impl Render for SongsWithHeading {
@@ -1970,26 +1970,29 @@ impl Render for SongsWithHeading {
                 .set_index(index)
                 .child(Button::new(("play", index)).label("Play"))
         };
+        let side = |name: &'static str| {
+            div()
+                .id(name)
+                .role(Role::Row)
+                .aria_label(name)
+                .outside_set()
+                .child(
+                    div()
+                        .id("heading")
+                        .role(Role::Heading)
+                        .aria_label(format!("{name} heading")),
+                )
+        };
         div()
             .size_full()
             .child(
                 div()
                     .id("songs")
-                    .list("Songs", Some(3))
-                    .child(
-                        div()
-                            .id("songs-heading-row")
-                            .role(Role::Row)
-                            .aria_label("Side A")
-                            .outside_set()
-                            .child(
-                                div()
-                                    .id("songs-heading")
-                                    .role(Role::Heading)
-                                    .aria_label("Side A heading"),
-                            ),
-                    )
-                    .children((0..3).map(song)),
+                    .list("Songs", None)
+                    .child(side("Side A"))
+                    .child(div().id("side-a").items_of(3).children((0..2).map(song)))
+                    .child(side("Side B"))
+                    .child(div().id("side-b").items_of(3).child(song(2))),
             )
             .child(
                 div().id("more").list("More", None).child(
@@ -2060,16 +2063,70 @@ async fn only_a_lists_items_announce_its_count(cx: &mut TestAppContext) {
             .map(|(_, place, size)| (*place, *size))
             .unwrap_or_else(|| panic!("no node named {label}: {sizes:?}"))
     };
-    // the songs read 1 to 3 of 3
+    // the songs read 1 to 3 of 3, running on across the sides
     assert_eq!(of("Song 0"), (Some(0), Some(3)));
     assert_eq!(of("Song 2"), (Some(2), Some(3)));
     // a button inside a song is not one of the songs
     assert_eq!(of("Play"), (None, None), "{sizes:?}");
-    // nor is a heading among them, once something around it leaves the set
-    assert_eq!(of("Side A heading"), (None, None), "{sizes:?}");
+    // nor is a side's heading row or the heading inside it
+    assert_eq!(of("Side A"), (None, None), "{sizes:?}");
+    assert_eq!(of("Side B heading"), (None, None), "{sizes:?}");
     // a list whose total is not known gives its items a place and no count
     assert_eq!(of("More song"), (Some(4), None));
     assert_eq!(of("Songs"), (None, None));
+    assert_eq!(stray_counts(&sizes), Vec::<&str>::new());
+}
+
+/// The named nodes that are no item, having no place, yet read a count, which a screen reader
+/// would announce as "0 of" that count.
+fn stray_counts(sizes: &[(String, Option<u64>, Option<u64>)]) -> Vec<&str> {
+    sizes
+        .iter()
+        .filter(|(_, place, size)| place.is_none() && size.is_some())
+        .map(|(name, _, _)| name.as_str())
+        .collect()
+}
+
+/// A heading laid among a list's items while the list itself carries their count.
+struct CountedListWithHeading;
+
+impl Render for CountedListWithHeading {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            div()
+                .id("songs")
+                .list("Songs", Some(1))
+                .child(
+                    div()
+                        .id("side")
+                        .role(Role::Heading)
+                        .aria_label("Side A")
+                        .outside_set(),
+                )
+                .child(
+                    div()
+                        .id("song")
+                        .role(Role::ListItem)
+                        .aria_label("Song")
+                        .set_index(0),
+                ),
+        )
+    }
+}
+
+#[gpui::test]
+async fn a_heading_inside_a_counted_list_reads_the_count_even_shielded(cx: &mut TestAppContext) {
+    // Why a heading must stand outside every node that carries a count: the adapters start at
+    // a node's parent, so a size of 0 on the heading itself changes nothing for the heading.
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_view, cx) = cx.add_window_view(|_, _| CountedListWithHeading);
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let sizes = reported_sizes(cx);
+    assert_eq!(stray_counts(&sizes), ["Side A"], "{sizes:?}");
 }
 
 /// A rail of two themes to choose from, with a button after them that is not a theme.

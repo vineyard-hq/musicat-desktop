@@ -639,6 +639,12 @@ impl Detail {
         self.loading
     }
 
+    /// Whether the page is fetched again after it already showed what it holds, as after a song
+    /// was added to the playlist. What it showed stays up meanwhile, an empty list included.
+    pub fn is_reloading(&self) -> bool {
+        self.loading && self.loaded
+    }
+
     /// Whether the page shows a playlist kept from an earlier visit that the provider could not
     /// be asked again for. Its rows are read only and may be out of date.
     pub fn is_stale(&self) -> bool {

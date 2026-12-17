@@ -38,9 +38,21 @@ pub trait InSet: StatefulInteractiveElement {
         self.list(name, count).role(Role::RadioGroup)
     }
 
+    /// Makes the element an unnamed group around a run of the set's items, telling each of
+    /// them, placed with `set_index`, that the whole set holds `count`. A set whose items share
+    /// their parent with headings, or with anything else that is not an item, cannot carry its
+    /// count on that parent, since the adapters would give it to the headings too: the list
+    /// around them takes no count, each run of items between two headings sits in one of these,
+    /// and the headings stand beside the runs. The items keep their places across the runs.
+    fn items_of(self, count: usize) -> Self {
+        self.role(Role::Group).aria_size_of_set(count)
+    }
+
     /// Keeps the nodes inside the element, which are not items of the set around it, from
-    /// announcing that set's count, as a heading or a column header sitting among the items
-    /// would. The element needs an id and a role to be a node at all.
+    /// announcing that set's count, as a column header inside a header row would. The element
+    /// itself still reads the count of the set around it, since the adapters start at a node's
+    /// parent, so a heading or a header row stands outside every node that carries a count, as
+    /// `items_of` arranges. The element needs an id and a role to be a node at all.
     fn outside_set(self) -> Self {
         self.aria_size_of_set(0)
     }

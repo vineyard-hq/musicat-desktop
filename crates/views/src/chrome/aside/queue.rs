@@ -579,7 +579,7 @@ impl QueuePanel {
         position: QueuePosition,
         queue_revision: u64,
         (look, listing, group): (RowLook, &state::QueueView, &Rc<[Pin]>),
-        place: usize,
+        (place, total): (usize, usize),
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let remote = look.remote;
@@ -779,7 +779,7 @@ impl QueuePanel {
             None => this.pin(pin),
         });
 
-        div()
+        let item = div()
             .id(SharedString::from(format!("queue-track-container-{key}")))
             .role(Role::ListItem)
             .set_index(place)
@@ -788,7 +788,14 @@ impl QueuePanel {
             .child(card)
             .when_some(look.drop_line, |this, edge| {
                 this.child(drop_marker(edge, cx))
-            })
+            });
+        // The section headings share the list with the songs, so each song carries the count
+        // of the songs itself and the headings read none.
+        div()
+            .id(SharedString::from(format!("queue-track-{key}")))
+            .items_of(total)
+            .min_w_0()
+            .child(item)
     }
 
     fn menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1130,7 +1137,7 @@ impl QueuePanel {
                                     _ => &group,
                                 },
                             ),
-                            place,
+                            (place, sections.tracks()),
                             cx,
                         )
                         .into_any_element()
@@ -1289,12 +1296,11 @@ impl Render for QueuePanel {
                                         this.fade_edges(over, under)
                                     })
                                     .child(
-                                        // the headings between the sections are not songs, so
-                                        // the count is of the songs alone
+                                        // the songs carry their count themselves, see `row`
                                         walk.walked(
                                             div()
                                                 .id("queue-list")
-                                                .list(t!("queue-title"), Some(sections.tracks()))
+                                                .list(t!("queue-title"), None)
                                                 .when(!remote, |list| {
                                                     list.on_action(self.remove_marked(
                                                         &listing, &sections, caret, cx,

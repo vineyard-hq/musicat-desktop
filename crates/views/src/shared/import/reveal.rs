@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, Div, ElementId, FocusHandle, Window, canvas};
+use gpui::{App, Div, ElementId, FocusHandle, Global, Window, canvas};
 
 use super::entry::Reveal;
 
@@ -15,6 +15,21 @@ use super::entry::Reveal;
 struct Spot {
     held: Rc<RefCell<Option<FocusHandle>>>,
     due: Rc<Cell<bool>>,
+    /// The `Again` count this part last saw.
+    again: Rc<Cell<u64>>,
+}
+
+/// How many times the page asked the part holding the focus to show itself again, as after
+/// the review moved down the page under it.
+#[derive(Default)]
+struct Again(u64);
+
+impl Global for Again {}
+
+/// Asks the part of the review that holds the focus to show itself again from where it is laid
+/// out on the next frame, which scrolls nothing while it is still in view.
+pub(crate) fn reveal_again(cx: &mut App) {
+    cx.default_global::<Again>().0 += 1;
 }
 
 /// Brings a part of the review into view when the keyboard focus moves into it, so Tab never
@@ -93,20 +108,24 @@ fn watch(
         .use_keyed_state(key, cx, |_, _| Spot {
             held: Rc::default(),
             due: Rc::new(Cell::new(false)),
+            again: Rc::default(),
         })
         .read(cx)
         .clone();
-    if arrives(spot.held.borrow().as_ref(), held.as_ref()) {
+    let again = cx.try_global::<Again>().map_or(0, |again| again.0);
+    let asked = spot.again.replace(again) != again;
+    if arrives(spot.held.borrow().as_ref(), held.as_ref()) || (asked && held.is_some()) {
         spot.due.set(true);
     }
     spot.held.replace(held);
     let due = spot.due;
     tracked.relative().child(
         canvas(
-            move |bounds, window, _| {
+            move |bounds, window, cx| {
+                // the page reads its own scroll alongside these bounds, so it can tell how far
+                // it moved by the time it acts on them
                 if due.replace(false) {
-                    let reveal = reveal.clone();
-                    window.on_next_frame(move |window, cx| reveal(bounds, window, cx));
+                    reveal(bounds, window, cx);
                 }
             },
             |_, _, _, _| {},

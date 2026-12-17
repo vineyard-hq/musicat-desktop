@@ -1293,6 +1293,7 @@ impl LibraryView {
         let view = self.me.clone();
         let tiles = self.album_tiles.clone();
         let playback = self.playback.clone();
+        let total = self.tile_count(cx);
 
         Page::new("library-cards", &self.card_scrollbar)
             .pt(lead)
@@ -1365,7 +1366,16 @@ impl LibraryView {
                                         .into_any_element(),
                                 };
 
-                                div().px(inset).child(row).into_any_element()
+                                // The letter headings share the grid with the tiles, so each row
+                                // of tiles carries the count of the tiles and the headings read
+                                // none. A row is named by the first tile it holds.
+                                let first = cards.first().map_or(0, |&(display, _)| display);
+                                div()
+                                    .id(("library-tiles", first))
+                                    .items_of(total)
+                                    .px(inset)
+                                    .child(row)
+                                    .into_any_element()
                             }
                         }
                     }),
@@ -1546,7 +1556,6 @@ impl LibraryView {
             .id("library-grid")
             .role(Role::Group)
             .aria_label(i18n::lookup(self.section.label(), None))
-            .set_size(self.tile_count(cx))
             .key_context(input::GRID_CONTEXT)
             .track_focus(&self.grid_focus)
             .size_full()
