@@ -159,8 +159,19 @@ impl RenderOnce for Switch {
 
         switch.style().refine(&overrides);
         if !disabled && let Some(handler) = on_click {
-            // a switch that can be flipped is a stop for Tab, which Space and Enter flip
-            switch = switch.keyboard_stop(Stop::Press, cx).on_click(handler);
+            // a switch that can be flipped is a stop for Tab, which Space and Enter flip. Its
+            // handle is kept apart from the element, which the flip's motion draws anew under
+            // another id, so the keyboard stays on the switch it flipped
+            let focus = window
+                .use_keyed_state((id.clone(), "focus"), cx, |_, cx| {
+                    cx.focus_handle().tab_stop(true)
+                })
+                .read(cx)
+                .clone();
+            switch = switch
+                .track_focus(&focus)
+                .keyboard_stop(Stop::Press, cx)
+                .on_click(handler);
         }
 
         let (switch, level) = match disabled {
@@ -187,6 +198,63 @@ impl RenderOnce for Switch {
                 )
                 .into_any_element(),
             false => switch.bg(lit(background, hover_is)).into_any_element(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::prelude::*;
+    use gpui::{Context, FocusHandle, TestAppContext, Window, div};
+
+    use super::Switch;
+
+    /// A switch in a page that flips it when pressed.
+    struct Page {
+        main: FocusHandle,
+        on: bool,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().track_focus(&self.main).child(
+                Switch::new("sync", self.on)
+                    .name("Sync")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.on = !this.on;
+                        cx.notify();
+                    })),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn the_keyboard_stays_on_a_switch_it_flipped(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::Theme::dark()));
+        let (view, cx) = cx.add_window_view(|_, cx| Page {
+            main: cx.focus_handle(),
+            on: false,
+        });
+        let main = view.read_with(cx, |view, _| view.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        let switch = cx
+            .update(|window, cx| window.focused(cx))
+            .expect("the switch takes the focus");
+        assert!(switch != main);
+        for flips in 1..=2 {
+            cx.simulate_keystrokes("space");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("space").unwrap(),
+            });
+            cx.run_until_parked();
+            assert_eq!(view.read_with(cx, |view, _| view.on), flips % 2 == 1);
+            assert!(
+                cx.update(|window, _| switch.is_focused(window)),
+                "the focus left the switch after flip {flips}"
+            );
         }
     }
 }
