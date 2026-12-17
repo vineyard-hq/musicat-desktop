@@ -625,6 +625,9 @@ pub struct Listening {
     unplayable: HashSet<TrackId>,
     /// The song playback here is held for while the session plays it.
     held: Option<Held>,
+    /// The room entry whose copy here, shorter than the session's, waits paused at its end for
+    /// the session to move on, told apart from a pause of the listener's.
+    parked: Option<String>,
 }
 
 impl Listening {
@@ -690,6 +693,7 @@ impl Listening {
             failed_in_flight: false,
             unplayable: HashSet::new(),
             held: None,
+            parked: None,
         }
     }
 
@@ -1234,6 +1238,8 @@ impl Listening {
         self.end_sent = None;
         // the seat taken back reads the whole room
         self.resyncing = None;
+        // a wait at the end is taken up again from the room read once the seat is back
+        self.parked = None;
         if self.room.is_none() {
             if self.asking {
                 self.reset(cx);
@@ -1295,6 +1301,7 @@ impl Listening {
         self.end_sent = None;
         self.rebased = None;
         self.applied = None;
+        self.parked = None;
         self.forget_own();
         let hold = self.hold.take();
         self.playback
@@ -1790,10 +1797,12 @@ impl Listening {
         let shown = upcoming_ids(queue.read(cx));
         // the copy here may be shorter than the session's, and over already: it is loaded
         // paused at its end rather than only to end at once, which would play the next song
-        // here ahead of everyone. One already waiting there stays so through a queue edit, while
-        // one playing out on its own is left to.
+        // here ahead of everyone. One already waiting there stays so through a queue edit, and
+        // one that would be sought off its end waits instead, while one playing out on its own
+        // is left to.
         let announces = self.room.as_ref().is_some_and(Room::announces);
-        let waits = switch || !self.playback.read(cx).wants_playing();
+        let here = self.playback.read(cx);
+        let waits = switch || !here.wants_playing() || apart(here.live_position(), at) > DRIFT;
         let over = waits
             && waits_at_end(
                 state.playing,
@@ -1804,6 +1813,7 @@ impl Listening {
         if over {
             log::debug!("listening: the copy here is already over, waiting for the session");
         }
+        self.parked = over.then(|| entry.clone());
         let playing = state.playing && !over;
         let mut refused = false;
         self.playback.update(cx, |playback, cx| {
@@ -2394,12 +2404,22 @@ impl Listening {
         if current != Some(id) || playback.is_loading() {
             return;
         }
+        let entry = state.current.as_ref().map(|(entry, _)| entry.as_str());
+        let parked = self
+            .parked
+            .as_deref()
+            .is_some_and(|parked| Some(parked) == entry)
+            && self.link.is_some()
+            && self.resyncing.is_none()
+            && self.held.is_none();
         let announces = self.room.as_ref().is_some_and(Room::announces);
         // a copy waiting at its end plays it out once this app is the one that says a song
-        // ended, as when the host left, or the session would stand still on it
+        // ended, as when the host left, or the session would stand still on it. A pause of the
+        // listener's is never taken for that wait.
         if plays_out(
             state.playing,
             playback.wants_playing(),
+            parked,
             announces,
             self.unclamped(&state),
             total,
@@ -2407,6 +2427,7 @@ impl Listening {
             log::info!(
                 "listening: the copy here waited at its end, playing it out for the session"
             );
+            self.parked = None;
             self.playback.update(cx, |playback, cx| {
                 playback.locally(cx, |playback, cx| playback.resume(cx))
             });
@@ -2431,6 +2452,7 @@ impl Listening {
             log::info!(
                 "listening: the copy here is shorter than the session's, waiting at its end"
             );
+            self.parked = state.current.as_ref().map(|(entry, _)| entry.clone());
             self.playback.update(cx, |playback, cx| {
                 playback.locally(cx, |playback, cx| playback.pause(cx))
             });
@@ -2911,9 +2933,17 @@ fn waits_at_end(playing: bool, announces: bool, at: Duration, total: Duration) -
 }
 
 /// Whether a copy here that waits paused at its end, while the session plays past it, is now
-/// played out, because this app is the one that says a song ended.
-fn plays_out(playing: bool, here: bool, announces: bool, at: Duration, total: Duration) -> bool {
-    playing && !here && announces && !total.is_zero() && at >= total
+/// played out, because this app is the one that says a song ended. Only a copy `parked` there
+/// by that wait is, never one the listener paused.
+fn plays_out(
+    playing: bool,
+    here: bool,
+    parked: bool,
+    announces: bool,
+    at: Duration,
+    total: Duration,
+) -> bool {
+    playing && !here && parked && announces && !total.is_zero() && at >= total
 }
 
 fn apart(a: Duration, b: Duration) -> Duration {
@@ -3498,23 +3528,25 @@ mod tests {
     }
 
     /// A copy waiting at its end is played out once this app says songs ended, as when the host
-    /// left, so the session never stands still. A copy playing, one not over yet, a paused
-    /// session or a member that does not announce leaves it as it is.
+    /// left, so the session never stands still. A copy the listener paused, one playing, one not
+    /// over yet, a paused session or a member that does not announce leaves it as it is.
     #[test]
     fn a_copy_waiting_at_its_end_plays_out_once_this_app_announces() {
         let (at, total) = (Duration::from_secs(201), Duration::from_secs(200));
-        assert!(plays_out(true, false, true, at, total));
-        assert!(!plays_out(true, false, false, at, total));
-        assert!(!plays_out(true, true, true, at, total));
-        assert!(!plays_out(false, false, true, at, total));
+        assert!(plays_out(true, false, true, true, at, total));
+        assert!(!plays_out(true, false, false, true, at, total));
+        assert!(!plays_out(true, false, true, false, at, total));
+        assert!(!plays_out(true, true, true, true, at, total));
+        assert!(!plays_out(false, false, true, true, at, total));
         assert!(!plays_out(
             true,
             false,
             true,
+            true,
             Duration::from_secs(199),
             total
         ));
-        assert!(!plays_out(true, false, true, at, Duration::ZERO));
+        assert!(!plays_out(true, false, true, true, at, Duration::ZERO));
     }
 
     /// The session moves on from a held song only once it would have played out while playing,
