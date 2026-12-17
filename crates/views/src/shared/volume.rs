@@ -47,7 +47,8 @@ impl RisingVolume {
             over_panel: false,
             held: false,
             slider: ScrubberState::new(id),
-            button: cx.focus_handle(),
+            // the button is a stop for Tab, which leads on from it into the risen slider
+            button: cx.focus_handle().tab_stop(true),
             knob: cx.focus_handle(),
         }
     }
