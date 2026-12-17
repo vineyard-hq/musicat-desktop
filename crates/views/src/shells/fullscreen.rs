@@ -33,7 +33,7 @@ use crate::chrome::{
 use crate::shared::artist_links::ArtistLinks as _;
 use crate::shared::menus::{CardMenu, ItemMenu};
 use crate::shared::now_playing::track_details;
-use crate::shared::seek::{EndClock, SeekTime, clock_ems, moved};
+use crate::shared::seek::{EndClock, SeekDrag, SeekTime, clock_ems, moved};
 use crate::shared::shell_swap::{COVER_FLIGHT, Phase, ShellSwap};
 use crate::shared::transport::{LikeButton, Transport};
 use crate::shared::visualizer::{SpectrumLook, SpectrumView, VisualizerDrive};
@@ -135,7 +135,7 @@ pub struct FullscreenView {
     /// entrance. The pill itself never takes part.
     switch: Option<Sprung>,
     seek: ScrubberState,
-    pending: Option<f32>,
+    pending: SeekDrag,
     over_seek: Option<f32>,
     volume: RisingVolume,
     over_pill: bool,
@@ -310,7 +310,7 @@ impl FullscreenView {
             panel,
             switch: None,
             seek: ScrubberState::new("fullscreen-seek"),
-            pending: None,
+            pending: SeekDrag::default(),
             over_seek: None,
             volume: RisingVolume::new("fullscreen-volume-slider", cx),
             over_pill: false,
@@ -397,7 +397,23 @@ impl FullscreenView {
 
     /// Renders the player again for something it shows, but only while it is the shell on show.
     /// `set_shown` renders it afresh as it opens.
+    /// Whether a listen together session holds this app's own playback for a song that cannot
+    /// play here, which takes seeking with it.
+    fn held(&self, cx: &App) -> bool {
+        Musicat::global(cx)
+            .listening
+            .read(cx)
+            .held_here(self.playback.read(cx), cx)
+            .is_some()
+    }
+
     fn redraw(&mut self, cx: &mut Context<Self>) {
+        // a drag going on when the session holds playback here, whether the hold began or the
+        // playback steered came back here, or when the song changes, is let go without seeking
+        if self.pending.at().is_some() {
+            let held = self.held(cx);
+            self.pending.check(!held, self.playback.read(cx), cx);
+        }
         if self.on_show {
             cx.notify();
         }
@@ -541,7 +557,7 @@ impl FullscreenView {
         (self.inside && parked)
             || (self.keyed && self.holds_control)
             || self.volume.held
-            || self.pending.is_some()
+            || self.pending.at().is_some()
             || self.context_menu.is_some()
             || cx.has_active_drag()
             || CardMenu::open(cx)
@@ -673,7 +689,12 @@ impl FullscreenView {
     }
 
     fn commit_seek(&mut self, cx: &mut Context<Self>) {
-        let Some(fraction) = self.pending.take() else {
+        let dragging = self.pending.at().is_some();
+        let to = self.pending.release(self.playback.read(cx), cx);
+        let Some(fraction) = to.filter(|_| !self.held(cx)) else {
+            if dragging {
+                cx.notify();
+            }
             return;
         };
         self.playback
@@ -1181,16 +1202,16 @@ impl FullscreenView {
         let streaming = playback.shown_listen_mode(cx).live();
         // a listen together session holding playback for a song that cannot play here seeks
         // nowhere either
-        let held = Musicat::global(cx).listening.read(cx).held().is_some();
+        let held = self.held(cx);
         let seekable = playback.has_shown_track(cx) && !streaming && !held;
         let (elapsed, total) = playback.shown_time(cx);
         let time_left = self.settings.read(cx).player_bar_time_left();
-        let time = SeekTime::of(elapsed, total, self.pending, streaming, time_left);
+        let time = SeekTime::of(elapsed, total, self.pending.at(), streaming, time_left);
         let width = text * clock_ems(total, time_left);
 
         let bubble = self
             .over_seek
-            .or(self.pending)
+            .or_else(|| self.pending.at())
             .filter(|_| !streaming)
             .map(|at| (at, clock(total.mul_f32(at))));
 
@@ -1234,8 +1255,9 @@ impl FullscreenView {
                         .holds_end()
                         .when_some(bubble, |this, (at, text)| this.bubble(at, text))
                         .on_move(cx.listener(|this, fraction: &f32, _, cx| {
-                            this.pending = Some(*fraction);
-                            cx.notify();
+                            if this.pending.moved(*fraction, this.playback.read(cx), cx) {
+                                cx.notify();
+                            }
                         }))
                         .on_release(
                             cx.listener(|this, _: &MouseUpEvent, _, cx| this.commit_seek(cx)),

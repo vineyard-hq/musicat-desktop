@@ -268,6 +268,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In Listen together, the player's controls go dim while you wait for the group to move on from a song you cannot play, and say why when you hover them.
 - In Listen together, a song that runs a little shorter for you waits at its end for the group instead of starting the next song early.
 - In Listen together, a host whose version of a song is shorter no longer moves everyone on before the song ends.
+- In Listen together, a drag on the seek bar or a scroll over the mini player no longer seeks while the session waits on a song you can't play, and controls for another device you're steering stay usable.
 - A folder shuffle still loading when a sleep timer ends no longer starts playing.
 - The message about queueing while casting is in Albanian again.
 - Your own YouTube Music uploads in playlists, albums and Liked Songs now play your own file instead of a public recording with the same name.
