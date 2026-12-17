@@ -1076,6 +1076,64 @@ mod tests {
     }
 
     #[gpui::test]
+    fn home_end_and_the_page_keys_on_a_lone_button_walk_nothing(cx: &mut TestAppContext) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let page = "Region region=page";
+        let keys = [
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+            "shift-home",
+            "shift-end",
+            "shift-pageup",
+            "shift-pagedown",
+        ];
+        // a header button, a link, and a button of the import review beside the song list
+        for held in [
+            &[WORKSPACE_CONTEXT, page, ui::PRESSABLE_CONTEXT][..],
+            &[WORKSPACE_CONTEXT, page, ui::LINK_CONTEXT],
+            &[
+                WORKSPACE_CONTEXT,
+                page,
+                crate::REVIEW_CONTEXT,
+                crate::REVIEW_ROW_CONTEXT,
+                ui::PRESSABLE_CONTEXT,
+            ],
+        ] {
+            for key in keys {
+                assert_eq!(first(&keymap, key, held), None, "{key} in {held:?}");
+            }
+        }
+        // a group of buttons that is one stop keeps them
+        let strip = [
+            WORKSPACE_CONTEXT,
+            page,
+            ui::TAB_STRIP_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(
+            first(&keymap, "end", &strip),
+            Some(ui::SelectLast.name().to_owned())
+        );
+        let nav = [
+            WORKSPACE_CONTEXT,
+            "Region region=sidebar",
+            crate::NAV_LIST_CONTEXT,
+            ui::PRESSABLE_CONTEXT,
+        ];
+        assert_eq!(
+            first(&keymap, "home", &nav),
+            Some(ui::SelectFirst.name().to_owned())
+        );
+        // and the page itself still walks its list
+        assert_eq!(
+            first(&keymap, "end", &[WORKSPACE_CONTEXT, page]),
+            Some(ui::SelectLast.name().to_owned())
+        );
+    }
+
+    #[gpui::test]
     fn no_key_a_dialogs_control_leaves_alone_reaches_the_player(cx: &mut TestAppContext) {
         let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
         let playback: [&dyn Action; 7] = [

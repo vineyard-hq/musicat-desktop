@@ -416,6 +416,23 @@ fn regions() -> Vec<KeyBinding> {
         Some(nav.as_str()),
         Some(strip.as_str()),
     );
+    // a lone button or link has no use for Home, End or the page keys, which would otherwise
+    // walk the page's list behind it and take the keyboard there; a group of them that is one
+    // stop, a list, a menu or settings keep theirs
+    let lone = format!(
+        "({PRESSABLE_CONTEXT} || {LINK_CONTEXT}) && !{NAV_LIST_CONTEXT} && !{TAB_STRIP_CONTEXT} && !{CHOICES_CONTEXT} && !{TABLE_CONTEXT} && !{GRID_CONTEXT} && !{MENU_CONTEXT} && !{SETTINGS_CONTEXT} && !{INPUT_CONTEXT}"
+    );
+    let lone_keys = [
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "shift-home",
+        "shift-end",
+        "shift-pageup",
+        "shift-pagedown",
+    ]
+    .map(|key| KeyBinding::new(key, NoAction, Some(lone.as_str())));
 
     vec![
         KeyBinding::new("tab", NextField, region),
@@ -442,6 +459,9 @@ fn regions() -> Vec<KeyBinding> {
         KeyBinding::new("home", SelectFirst, strip),
         KeyBinding::new("end", SelectLast, strip),
     ]
+    .into_iter()
+    .chain(lone_keys)
+    .collect()
 }
 
 /// How the keyboard walks a group of choices that is one stop, such as a rail of option cards:
