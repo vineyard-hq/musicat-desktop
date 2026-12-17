@@ -236,6 +236,10 @@ impl KeyboardSpot {
             }
             None => Vec::new(),
         };
+        log::debug!(
+            "focus: noted {held:?} in {region:?}, {} stop(s) beside it",
+            near.len()
+        );
         Some(Self { held, region, near })
     }
 
@@ -252,15 +256,29 @@ impl KeyboardSpot {
     /// Gives the focus back to the stop, or when it is no longer drawn to the nearest stop beside
     /// it in its region, then to the region's first stop. Answers whether any of them took it.
     pub fn give_back(&self, window: &mut Window, cx: &mut App) -> bool {
-        if let Some(stop) = std::iter::once(&self.held)
-            .chain(&self.near)
-            .find(|stop| stop.is_rendered(window))
-        {
-            window.focus(stop, cx);
-            return true;
+        for (at, stop) in std::iter::once(&self.held).chain(&self.near).enumerate() {
+            let drawn = stop.is_rendered(window);
+            log::debug!(
+                "focus: give back, {} {stop:?} drawn {drawn}",
+                match at {
+                    0 => "the stop",
+                    _ => "its neighbour",
+                }
+            );
+            if drawn {
+                window.focus(stop, cx);
+                return true;
+            }
         }
-        self.region
-            .is_some_and(|region| enter_region(region, false, window, cx))
+        let entered = self
+            .region
+            .is_some_and(|region| enter_region(region, false, window, cx));
+        log::debug!(
+            "focus: give back, first stop of {:?} took it {entered}: {:?}",
+            self.region,
+            window.focused(cx)
+        );
+        entered
     }
 }
 
@@ -991,5 +1009,100 @@ mod tests {
         let (_, _, region, gave) = round_trip(cx, 1, |view| view.filled = false);
         assert!(!gave);
         assert_ne!(region, Some(Region::Page));
+    }
+
+    /// A page drawn as a cached view of its own, as the app's pages are, holding a reachable
+    /// button that keeps its focus under its id.
+    struct CachedPage;
+
+    impl Render for CachedPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .region(Region::Page)
+                .child(Button::new("shuffle").label("Shuffle").reachable())
+                .child(Button::new("more").label("More").reachable())
+        }
+    }
+
+    /// A window over a cached page, with a dialog whose stop holds the keyboard while it is open,
+    /// that gives the keyboard back from its own render as the dialog closes, as the app's root
+    /// does, while a focus-lost fallback takes it to the window's root.
+    struct Over {
+        main: FocusHandle,
+        dialog: FocusHandle,
+        page: gpui::Entity<CachedPage>,
+        open: bool,
+        spot: Option<KeyboardSpot>,
+        restore: bool,
+    }
+
+    impl Render for Over {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if std::mem::take(&mut self.restore)
+                && let Some(spot) = self.spot.take()
+            {
+                spot.give_back(window, cx);
+            }
+            div()
+                .key_context("Shell")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .child(
+                    gpui::AnyView::from(self.page.clone()).cached(gpui::StyleRefinement::default()),
+                )
+                .when(self.open, |this| {
+                    this.child(div().id("dialog").track_focus(&self.dialog))
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn a_stop_on_a_cached_page_takes_the_keyboard_back_as_the_dialog_over_it_closes(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::Theme::dark());
+            cx.bind_keys([KeyBinding::new("tab", NextField, Some("Shell"))]);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Over {
+            main: cx.focus_handle(),
+            dialog: cx.focus_handle(),
+            page: cx.new(|_| CachedPage),
+            open: false,
+            spot: None,
+            restore: false,
+        });
+        let main = view.read_with(cx, |view, _| view.main.clone());
+        cx.update(|window, cx| {
+            window.focus(&main, cx);
+            let fallback = main.clone();
+            view.update(cx, |_, cx| {
+                cx.on_focus_lost(window, move |_, window, cx| window.focus(&fallback, cx))
+                    .detach();
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab tab");
+        let before = cx.update(|window, cx| window.focused(cx));
+        let spot = cx.update(KeyboardSpot::note);
+        let dialog = view.read_with(cx, |view, _| view.dialog.clone());
+        view.update(cx, |view, cx| {
+            view.open = true;
+            view.spot = spot;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.focus(&dialog, cx));
+        cx.run_until_parked();
+        // the dialog goes, taking its focused stop with it, and the root gives the keyboard back
+        // in the same frame
+        view.update(cx, |view, cx| {
+            view.open = false;
+            view.restore = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let after = cx.update(|window, cx| window.focused(cx));
+        assert_ne!(after.as_ref(), Some(&main), "the keyboard fell to the root");
+        assert_eq!(after, before);
     }
 }

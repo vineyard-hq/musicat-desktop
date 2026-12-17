@@ -424,9 +424,14 @@ impl Root {
         cx.on_focus_lost(window, |this, window, cx| {
             // a menu that went away while it held the keyboard hands it back to what had it
             if ui::Menu::recover_focus(window, cx) {
+                log::debug!("focus: lost, a menu took it back: {:?}", window.focused(cx));
                 return;
             }
             if ui::Modal::recover_focus(window, cx) {
+                log::debug!(
+                    "focus: lost, a dialog took it back: {:?}",
+                    window.focused(cx)
+                );
                 return;
             }
             // settings lay out their own controls, so the category on show takes the focus up
@@ -435,10 +440,12 @@ impl Root {
                     .screens
                     .settings_modal
                     .update(cx, |modal, cx| modal.entry_focus(cx));
+                log::debug!("focus: lost in settings, to the category on show");
                 window.focus(&entry, cx);
                 return;
             }
             if let Some(fallback) = ui::FocusFallback::get(cx) {
+                log::debug!("focus: lost, to the fallback {fallback:?}");
                 window.focus(&fallback, cx);
             }
         })
@@ -1667,7 +1674,14 @@ fn parting(
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !ui::Menu::any_open(cx) && !Modal::any_open(window, cx) && !self.screens.settings_open {
+        // settings that close in this frame still hold the keyboard on their own controls, which
+        // go with them, so what the keyboard held outside them is kept until it is handed back
+        let restoring = matches!(self.pending, Some(Focus::Restore));
+        if !ui::Menu::any_open(cx)
+            && !Modal::any_open(window, cx)
+            && !self.screens.settings_open
+            && !restoring
+        {
             self.held_outside = window.focused(cx);
         }
         // An account that could not be reached is still an account, so nothing about a lost
@@ -1712,6 +1726,7 @@ impl Render for Root {
                 // what held focus is kept once per opening, not at every move inside settings
                 let opening = self.before_settings.is_none();
                 if opening {
+                    log::debug!("focus: settings open over {:?}", window.focused(cx));
                     self.before_settings = Some(ui::KeyboardSpot::note(window, cx));
                 }
                 // the dialog's page is drawn for the first time in this frame, so it takes the
@@ -1730,18 +1745,29 @@ impl Render for Root {
             // of those is drawn any more
             Some(Focus::Restore) => {
                 let spot = self.before_settings.take().flatten();
+                log::debug!(
+                    "focus: settings closed, giving back {:?} or {:?} from {:?}",
+                    spot.as_ref().map(ui::KeyboardSpot::held),
+                    self.held_outside,
+                    window.focused(cx)
+                );
                 let held = spot
                     .iter()
                     .map(|spot| spot.held().clone())
                     .chain(self.held_outside.clone())
                     .find(|focus| focus.is_rendered(window));
                 match held {
-                    Some(focus) => window.focus(&focus, cx),
+                    Some(focus) => {
+                        log::debug!("focus: gave back {focus:?}, still drawn");
+                        window.focus(&focus, cx)
+                    }
                     None if spot.is_some_and(|spot| spot.give_back(window, cx)) => {}
-                    None => self
-                        .shells
-                        .workspace
-                        .update(cx, |workspace, cx| workspace.focus(window, cx)),
+                    None => {
+                        log::debug!("focus: nothing to give back is drawn, to the workspace");
+                        self.shells
+                            .workspace
+                            .update(cx, |workspace, cx| workspace.focus(window, cx))
+                    }
                 }
             }
             None => {}
