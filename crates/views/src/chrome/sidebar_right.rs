@@ -6,7 +6,7 @@ use ui::{
     Side, Veiled as _,
 };
 
-use crate::chrome::{Aside, Comments, Members};
+use crate::chrome::{Aside, Comments, KeepsListKeys as _, Members};
 
 const MIN_WIDTH: Pixels = px(240.);
 const MAX_WIDTH: Pixels = px(560.);
@@ -342,6 +342,7 @@ impl Render for SidebarRight {
             .child(
                 div()
                     .region(Region::Panel)
+                    .keeps_list_keys()
                     .relative()
                     .size_full()
                     .min_h_0()

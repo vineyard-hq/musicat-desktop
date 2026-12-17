@@ -151,6 +151,15 @@ fn browsing() -> String {
     )
 }
 
+/// Where the keys that walk a page's list apply: as [`browsing`], and away from the sidebar and
+/// the panel beside the page too, whose lists keep their own walk, so a key pressed in either
+/// never moves through the page's list behind it.
+fn walking() -> String {
+    let sidebar = ui::Region::Sidebar.predicate();
+    let panel = ui::Region::Panel.predicate();
+    format!("{} && !({sidebar}) && !({panel})", browsing())
+}
+
 /// Where a review row's own keys apply: in the row, but not in a text field or on a button
 /// inside it, which keep the arrows, Enter and Space for themselves.
 fn review_row() -> String {
@@ -174,6 +183,7 @@ fn shared() -> Vec<KeyBinding> {
     let search = Some(SEARCH_CONTEXT);
     let filter = Some(FILTER_CONTEXT);
     let browsing = browsing();
+    let walking = walking();
     let results = format!("{SEARCH_CONTEXT} && !{INPUT_CONTEXT}");
     let settings = format!("{SETTINGS_CONTEXT} && !{MENU_CONTEXT}");
     let review_row = review_row();
@@ -198,20 +208,20 @@ fn shared() -> Vec<KeyBinding> {
         KeyBinding::new("escape", Deselect, table),
         KeyBinding::new("alt-up", MoveRowUp, table),
         KeyBinding::new("alt-down", MoveRowDown, table),
-        KeyBinding::new("down", SelectNext, Some(&browsing)),
-        KeyBinding::new("up", SelectPrevious, Some(&browsing)),
-        KeyBinding::new("shift-down", SelectNext, Some(&browsing)),
-        KeyBinding::new("shift-up", SelectPrevious, Some(&browsing)),
-        KeyBinding::new("pagedown", PageDown, Some(&browsing)),
-        KeyBinding::new("pageup", PageUp, Some(&browsing)),
-        KeyBinding::new("shift-pagedown", PageDown, Some(&browsing)),
-        KeyBinding::new("shift-pageup", PageUp, Some(&browsing)),
-        KeyBinding::new("home", SelectFirst, Some(&browsing)),
-        KeyBinding::new("end", SelectLast, Some(&browsing)),
-        KeyBinding::new("shift-home", SelectFirst, Some(&browsing)),
-        KeyBinding::new("shift-end", SelectLast, Some(&browsing)),
-        KeyBinding::new("cmd-a", SelectAllRows, Some(&browsing)),
-        KeyBinding::new("ctrl-a", SelectAllRows, Some(&browsing)),
+        KeyBinding::new("down", SelectNext, Some(&walking)),
+        KeyBinding::new("up", SelectPrevious, Some(&walking)),
+        KeyBinding::new("shift-down", SelectNext, Some(&walking)),
+        KeyBinding::new("shift-up", SelectPrevious, Some(&walking)),
+        KeyBinding::new("pagedown", PageDown, Some(&walking)),
+        KeyBinding::new("pageup", PageUp, Some(&walking)),
+        KeyBinding::new("shift-pagedown", PageDown, Some(&walking)),
+        KeyBinding::new("shift-pageup", PageUp, Some(&walking)),
+        KeyBinding::new("home", SelectFirst, Some(&walking)),
+        KeyBinding::new("end", SelectLast, Some(&walking)),
+        KeyBinding::new("shift-home", SelectFirst, Some(&walking)),
+        KeyBinding::new("shift-end", SelectLast, Some(&walking)),
+        KeyBinding::new("cmd-a", SelectAllRows, Some(&walking)),
+        KeyBinding::new("ctrl-a", SelectAllRows, Some(&walking)),
         KeyBinding::new("enter", Activate, Some(&browsing)),
         KeyBinding::new("delete", Remove, Some(&browsing)),
         KeyBinding::new("escape", Deselect, Some(&browsing)),
@@ -404,7 +414,7 @@ fn choices() -> Vec<KeyBinding> {
 fn macos() -> Vec<KeyBinding> {
     let editing = Some(INPUT_CONTEXT);
     let table = Some(TABLE_CONTEXT);
-    let browsing = browsing();
+    let walking = walking();
 
     vec![
         KeyBinding::new("cmd-w", CloseWindow, None),
@@ -427,10 +437,10 @@ fn macos() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-down", SelectLast, table),
         KeyBinding::new("shift-cmd-up", SelectFirst, table),
         KeyBinding::new("shift-cmd-down", SelectLast, table),
-        KeyBinding::new("cmd-up", SelectFirst, Some(&browsing)),
-        KeyBinding::new("cmd-down", SelectLast, Some(&browsing)),
-        KeyBinding::new("shift-cmd-up", SelectFirst, Some(&browsing)),
-        KeyBinding::new("shift-cmd-down", SelectLast, Some(&browsing)),
+        KeyBinding::new("cmd-up", SelectFirst, Some(&walking)),
+        KeyBinding::new("cmd-down", SelectLast, Some(&walking)),
+        KeyBinding::new("shift-cmd-up", SelectFirst, Some(&walking)),
+        KeyBinding::new("shift-cmd-down", SelectLast, Some(&walking)),
         KeyBinding::new("ctrl-a", Home, editing),
         KeyBinding::new("ctrl-e", End, editing),
         KeyBinding::new("ctrl-b", Left, editing),

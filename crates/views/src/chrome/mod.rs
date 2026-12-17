@@ -1,6 +1,7 @@
 mod aside;
 mod comments;
 mod downloads;
+mod list_keys;
 pub(crate) mod members;
 mod notice;
 mod output_picker;
@@ -22,6 +23,7 @@ pub(crate) mod wallpaper;
 
 pub(crate) use aside::{Aside, PerchMoved, VerseLook, verse, verse_gap, verse_sizes};
 pub(crate) use comments::Comments;
+pub(crate) use list_keys::KeepsListKeys;
 pub(crate) use members::Members;
 pub(crate) use notice::AppNotice;
 pub(crate) use output_picker::OutputPicker;

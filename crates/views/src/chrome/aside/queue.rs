@@ -944,7 +944,8 @@ impl QueuePanel {
         let count = sections.len() + under + TAIL_ROWS;
         let top = cx.theme().metrics.pad;
         let bottom = self.panel.bottom(cx);
-        let (scroll, whole, reveal) = (
+        let (scroll, whole, paged, reveal) = (
+            self.scroll.clone(),
             self.scroll.clone(),
             self.scroll.clone(),
             self.scroll.clone(),
@@ -988,6 +989,15 @@ impl QueuePanel {
             let start = top + height * place as f32;
             let scrolled = -state.base_handle.offset().y;
             start >= scrolled && start + height <= scrolled + size.item.height - bottom
+        })
+        // Page Down and Page Up walk as many songs as show above the player bar
+        .paging(move |_, _| {
+            let state = paged.0.borrow();
+            let Some(size) = state.last_item_size else {
+                return 1;
+            };
+            let height = (size.contents.height - top) / count.max(1) as f32;
+            ((size.item.height - bottom) / height).floor().max(1.) as usize
         })
         .keyed({
             let (listing, sections) = (listing.clone(), sections.clone());

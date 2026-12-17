@@ -26,7 +26,7 @@ use state::{
     Playback, Shelf, Slot, Toast, Toasts, Variant,
 };
 
-use crate::chrome::panels;
+use crate::chrome::{KeepsListKeys as _, panels};
 use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::grid_walk::DeckRow;
 use crate::shared::menus::{ItemMenu, item_menu};
@@ -1197,6 +1197,7 @@ impl Render for SidebarLeft {
                     .flex_1()
                     .min_h_0()
                     .region(Region::Sidebar)
+                    .keeps_list_keys()
                     .child(
                         Scroller::new("sidebar-left-rows", &self.scrollbar)
                             .bottom_inset(bottom)

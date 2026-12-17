@@ -1055,6 +1055,91 @@ mod tests {
     }
 
     #[gpui::test]
+    fn no_key_in_the_sidebar_or_the_panel_walks_the_pages_list(cx: &mut TestAppContext) {
+        let keymap = gpui::Keymap::new(cx.update(|cx| crate::bindings(&BTreeMap::new(), cx)));
+        let page_walk = [
+            ui::SelectNext.name(),
+            ui::SelectPrevious.name(),
+            ui::SelectFirst.name(),
+            ui::SelectLast.name(),
+            ui::PageDown.name(),
+            ui::PageUp.name(),
+            ui::SelectAllRows.name(),
+        ];
+        // every key that walks or selects in the page's list
+        let keys = [
+            "up",
+            "down",
+            "shift-up",
+            "shift-down",
+            "pageup",
+            "pagedown",
+            "shift-pageup",
+            "shift-pagedown",
+            "home",
+            "end",
+            "shift-home",
+            "shift-end",
+            "ctrl-a",
+        ];
+        for region in ["Region region=sidebar", "Region region=panel"] {
+            // a button there walks nothing
+            let button = [WORKSPACE_CONTEXT, region, ui::PRESSABLE_CONTEXT];
+            for key in keys {
+                let action = first(&keymap, key, &button);
+                assert!(
+                    !action
+                        .as_deref()
+                        .is_some_and(|action| page_walk.contains(&action)),
+                    "{key} on a button in {region} walks the page: {action:?}"
+                );
+            }
+            // a set of cards there, as the queue and the pins are, walks only itself: the keys
+            // it binds are its own, and Shift with them walks nothing
+            let cards = [WORKSPACE_CONTEXT, region, crate::GRID_CONTEXT];
+            assert_eq!(
+                first(&keymap, "pagedown", &cards),
+                Some(ui::PageDown.name().to_owned())
+            );
+            for key in keys.iter().filter(|key| key.starts_with("shift-")) {
+                let action = first(&keymap, key, &cards);
+                assert!(
+                    !action
+                        .as_deref()
+                        .is_some_and(|action| page_walk.contains(&action)),
+                    "{key} on the cards in {region} walks the page: {action:?}"
+                );
+            }
+            // a row of a list there takes the arrows, Home and End for its own walk, and
+            // nothing else
+            let row = [
+                WORKSPACE_CONTEXT,
+                region,
+                crate::NAV_LIST_CONTEXT,
+                ui::PRESSABLE_CONTEXT,
+            ];
+            for key in ["pageup", "pagedown", "shift-up", "shift-down", "ctrl-a"] {
+                let action = first(&keymap, key, &row);
+                assert!(
+                    !action
+                        .as_deref()
+                        .is_some_and(|action| page_walk.contains(&action)),
+                    "{key} on a list row in {region} walks the page: {action:?}"
+                );
+            }
+        }
+        // the page still walks its own list
+        let page = [WORKSPACE_CONTEXT, "Region region=page"];
+        for (key, action) in [
+            ("pagedown", ui::PageDown.name()),
+            ("shift-down", ui::SelectNext.name()),
+            ("home", ui::SelectFirst.name()),
+        ] {
+            assert_eq!(first(&keymap, key, &page), Some(action.to_owned()));
+        }
+    }
+
+    #[gpui::test]
     fn the_shells_stops_keep_their_keys_and_leave_the_rest_to_the_shortcuts(
         cx: &mut TestAppContext,
     ) {

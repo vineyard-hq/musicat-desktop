@@ -13,8 +13,8 @@ use gpui::{
 };
 use ui::ActiveTheme as _;
 use ui::{
-    Activate, Scrollbar, SelectFirst, SelectLast, SelectLeft, SelectNext, SelectPrevious,
-    SelectRight,
+    Activate, PageDown, PageUp, Scrollbar, SelectFirst, SelectLast, SelectLeft, SelectNext,
+    SelectPrevious, SelectRight,
 };
 
 use crate::shared::grid_walk::{DeckRow, Keys, Press, Reach, Walk, tiles};
@@ -26,6 +26,8 @@ type Shown = Box<dyn Fn(usize, &Window, &App) -> bool>;
 type Reveal = Box<dyn Fn(usize, &mut Window, &mut App)>;
 /// What the card at a place stands for, which finds it again once the set is laid out anew.
 type Item<K> = Box<dyn Fn(usize, &App) -> Option<K>>;
+/// How many rows of cards Page Down and Page Up walk.
+type Paging = Box<dyn Fn(&Window, &App) -> usize>;
 
 /// The focus and the keyboard's mark of one set of cards, kept between frames in keyed window
 /// state, so a set drawn by an element without a view of its own still keeps them.
@@ -64,6 +66,8 @@ pub(crate) struct Lay<K = usize> {
     /// Whether the mark follows what its card stands for as the set changes, rather than
     /// staying at its place.
     follows: bool,
+    /// How many rows the page keys walk, see [`Lay::paging`].
+    paging: Option<Paging>,
 }
 
 impl Lay {
@@ -83,6 +87,7 @@ impl Lay {
             lead: Pixels::ZERO,
             item: Box::new(|place, _| Some(place)),
             follows: false,
+            paging: None,
         }
     }
 
@@ -91,6 +96,14 @@ impl Lay {
     /// does. Without it the first card any of which shows is the one.
     pub(crate) fn whole(mut self, whole: impl Fn(usize, &Window, &App) -> bool + 'static) -> Self {
         self.whole = Some(Box::new(whole));
+        self
+    }
+
+    /// Lets Page Down and Page Up walk the cards `rows` rows at a time, a screenful. Without it
+    /// the set keeps the page keys to itself and does nothing with them, so they never walk a
+    /// list of the page behind it.
+    pub(crate) fn paging(mut self, rows: impl Fn(&Window, &App) -> usize + 'static) -> Self {
+        self.paging = Some(Box::new(rows));
         self
     }
 
@@ -114,6 +127,7 @@ impl Lay {
             lead: self.lead,
             item: Box::new(item),
             follows: true,
+            paging: self.paging,
         }
     }
 
@@ -156,7 +170,7 @@ impl Lay {
             let start = top.top() + (tile + gap) * (place / columns) as f32;
             Bounds::new(point(top.left(), start), size(top.size.width, tile))
         };
-        let (held, room) = (bar.clone(), bar.clone());
+        let (held, room, paged) = (bar.clone(), bar.clone(), bar.clone());
         let view = move |bar: &Option<Entity<Scrollbar>>, cx: &App| match bar {
             Some(bar) => Some(view_of(bar, cx)),
             None => Page::view(cx),
@@ -187,6 +201,10 @@ impl Lay {
             };
             let area = area(place, top);
             area.top() >= view.top() && area.bottom() <= view.bottom()
+        })
+        .paging(move |_, cx| {
+            let room = view(&paged, cx).map_or(Pixels::ZERO, |view| view.size.height);
+            ((room + gap) / (tile + gap)).floor().max(1.) as usize
         })
         .off_page()
     }
@@ -364,6 +382,23 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
             }
         };
         let (enter, space) = (pressed(self.state.clone()), pressed(self.state.clone()));
+        // the page keys walk a screenful where the set knows one, and are kept from the page
+        // behind it where it does not
+        let page = |down: bool| {
+            let (state, lay) = (self.state.clone(), lay.clone());
+            move |window: &mut Window, cx: &mut App| {
+                let Some(rows) = lay.paging.as_ref().map(|rows| rows(window, cx)) else {
+                    return;
+                };
+                let walk = match down {
+                    true => Walk::PageDown(rows),
+                    false => Walk::PageUp(rows),
+                };
+                self::step(&state, &lay, walk, window, cx);
+                cx.notify(view);
+            }
+        };
+        let (page_down, page_up) = (page(true), page(false));
         let measured = self.state.clone();
         let lead = lay.lead;
         let entered = lay.clone();
@@ -383,6 +418,8 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
             .on_action(move |_: &SelectRight, window, cx| right(window, cx))
             .on_action(move |_: &SelectFirst, window, cx| first(window, cx))
             .on_action(move |_: &SelectLast, window, cx| last(window, cx))
+            .on_action(move |_: &PageDown, window, cx| page_down(window, cx))
+            .on_action(move |_: &PageUp, window, cx| page_up(window, cx))
             .on_action(move |_: &Activate, window, cx| enter(window, cx))
             .on_action(move |_: &ui::Space, window, cx| space(window, cx))
             .child(
@@ -732,6 +769,62 @@ mod tests {
         );
         cx.simulate_keystrokes("enter");
         assert_eq!(*pressed.borrow(), [0]);
+    }
+
+    /// A rail of three cards inside a page that counts the page keys reaching it.
+    struct Leaky {
+        reached: Rc<Cell<usize>>,
+    }
+
+    impl Render for Leaky {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let walk = CardWalk::open("leaky-keys", window, cx);
+            let lay = Lay::still(DeckRow::rail(3));
+            let caret = walk.caret(&lay, window, cx);
+            let cards = (0..3).map(|place| {
+                Card::new(("leaky", place), format!("Card {place}")).caret(caret == Some(place))
+            });
+            let (down, up) = (self.reached.clone(), self.reached.clone());
+            div()
+                .on_action(move |_: &PageDown, _, _| down.set(down.get() + 1))
+                .on_action(move |_: &PageUp, _, _| up.set(up.get() + 1))
+                .child(walk.walked(div().id("leaky").children(cards), lay, window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn the_page_keys_never_leave_a_set_of_cards(cx: &mut TestAppContext) {
+        bind(cx);
+        cx.update(|cx| {
+            let grid = Some(input::GRID_CONTEXT);
+            cx.bind_keys([
+                KeyBinding::new("pagedown", PageDown, grid),
+                KeyBinding::new("pageup", PageUp, grid),
+            ]);
+        });
+        let reached = Rc::new(Cell::new(0));
+        let counted = reached.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Leaky { reached: counted });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("pagedown pageup");
+        assert_eq!(reached.get(), 0, "a page key went on to the page");
+    }
+
+    #[gpui::test]
+    fn page_down_walks_a_grid_a_screenful_at_a_time(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let grid = Some(input::GRID_CONTEXT);
+            cx.bind_keys([KeyBinding::new("pagedown", PageDown, grid)]);
+        });
+        // rows 80 tall in a box 200 tall: two rows show whole, so Page Down goes two rows on
+        let (pressed, _, cx) = tall(cx, 80., 200., 0.);
+        cx.simulate_keystrokes("pagedown enter");
+        assert_eq!(*pressed.borrow(), [4]);
     }
 
     /// A rail of named cards whose order can change under the keyboard's mark, as the queue's
