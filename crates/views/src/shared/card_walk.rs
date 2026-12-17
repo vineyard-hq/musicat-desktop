@@ -398,8 +398,10 @@ fn step<K: Clone + PartialEq + 'static>(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
-    // a set the page scrolled away lets its mark go, and the key starts from the first card
-    if lay.paged && off_page(state, cx) {
+    // a set the page scrolled wholly away lets its mark go, and a key that would mark one of its
+    // cards does nothing, so an arrow never pulls the page back to a set the reader scrolled past
+    let away = lay.paged && off_page(state, cx);
+    if away {
         state.update(cx, |state, _| state.keys.let_go(true));
     }
     let entry = lay.entry(window, cx);
@@ -407,6 +409,10 @@ fn step<K: Clone + PartialEq + 'static>(
     let place = match reach {
         Reach::Pass => return false,
         Reach::Nowhere => return true,
+        Reach::To(_) if away => {
+            state.update(cx, |state, _| state.keys.let_go(true));
+            return true;
+        }
         Reach::To(place) => place,
     };
     let Some(item) = (lay.item)(place, cx) else {
