@@ -3,6 +3,9 @@
 
 use gpui::Pixels;
 
+/// How many frames a marked tile on its way into view is waited for, about a second.
+const ARRIVAL_FRAMES: u32 = 60;
+
 /// One row of a grid of cards as it is laid out: a heading over a group, at the place of the
 /// group's first card, or a row of cards, each by its place in the listing and its row in the
 /// source.
@@ -94,6 +97,9 @@ struct Mark<K> {
     /// How many times the reader had scrolled the grid themselves when the keys reached it. A
     /// scroll of theirs while it is still on its way into view calls it off.
     nudges: u64,
+    /// How many frames it has been drawn on its way into view, which a set that scrolls after
+    /// it draws waits for by asking for more of them.
+    waited: u32,
 }
 
 impl<K> Default for Keys<K> {
@@ -172,7 +178,20 @@ impl<K: PartialEq> Keys<K> {
         }
         mark.shown = now;
         mark.seen |= now;
+        if !mark.seen {
+            mark.waited += 1;
+        }
         (focused && now).then_some(mark.display)
+    }
+
+    /// Whether the marked tile is still on its way into view, so the set draws again until it
+    /// arrives: a list that scrolls to a tile only as it lays out has drawn the tile's ring
+    /// before the scroll, from where it was. A tile that never arrives stops the wait after a
+    /// second or so of frames.
+    pub(crate) fn arriving(&self) -> bool {
+        self.mark
+            .as_ref()
+            .is_some_and(|mark| !mark.seen && mark.waited < ARRIVAL_FRAMES)
     }
 
     /// Where a key that takes `step` leads in `rows`: from the marked tile, or from `entry`, the
@@ -238,6 +257,7 @@ impl<K> Mark<K> {
             shown: false,
             seen: false,
             nudges,
+            waited: 0,
         }
     }
 }
@@ -456,6 +476,37 @@ mod tests {
             DeckRow::Heading(7),
             cards(7..9),
         ]
+    }
+
+    #[test]
+    fn a_tile_end_reaches_off_screen_is_waited_for_and_ringed_once_it_scrolls_in() {
+        let rows = grid();
+        let mut keys: Keys<usize> = Keys::default();
+        let entry = || Some((0, 0));
+        assert_eq!(keys.draw(true, 0, entry, |place| place < 3), Some(0));
+        let Reach::To(last) = keys.reach(&rows, Walk::Last, Some(0)) else {
+            panic!("End reaches the last tile");
+        };
+        keys.mark(last, last, 0);
+        // the list scrolls to it only as it lays out, after this frame drew it out of view
+        assert_eq!(keys.draw(true, 0, entry, |place| place < 3), None);
+        assert!(
+            keys.arriving(),
+            "the set stops drawing before the tile arrives"
+        );
+        // the next frame finds it in view and rings it
+        assert_eq!(keys.draw(true, 0, entry, |place| place >= 6), Some(last));
+        assert!(!keys.arriving());
+    }
+
+    #[test]
+    fn a_tile_that_never_arrives_stops_the_wait() {
+        let mut keys: Keys<usize> = Keys::default();
+        keys.mark(8, 8, 0);
+        for _ in 0..ARRIVAL_FRAMES {
+            assert_eq!(keys.draw(true, 0, || None, |_| false), None);
+        }
+        assert!(!keys.arriving());
     }
 
     #[test]

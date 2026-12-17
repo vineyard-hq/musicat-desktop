@@ -257,6 +257,11 @@ impl<K: Clone + PartialEq + 'static> CardWalk<K> {
             },
             |place| (lay.shown)(place, window, cx),
         );
+        // a set that scrolls as it lays out brings the card in after this frame drew it out of
+        // view, so the ring waits for the next
+        if focused && keys.arriving() {
+            window.request_animation_frame();
+        }
         self.state.update(cx, |state, _| state.keys = keys);
         caret
     }
