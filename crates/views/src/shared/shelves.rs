@@ -18,7 +18,7 @@ use ui::{
 use ui::{KeyboardStop as _, Stop};
 
 use crate::shared::album_grid::CardGrid;
-use crate::shared::card_walk::{CardWalk, Lay, Top};
+use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::cards;
 use crate::shared::grid_walk::DeckRow;
 use crate::shared::page::{Span, reveal_on_arrival};
@@ -338,7 +338,7 @@ pub(crate) fn grid(
     let rows = genres.len().div_ceil(lanes);
     let count = genres.len();
     let walk = CardWalk::open(part(id, "keys", None), window, cx);
-    let top = Top::default();
+    let top = walk.top(cx);
     let lay = Lay::grid_in(count, lanes, row, LANE_GAP, &top, Some(bar.clone()));
     let caret = walk.caret(&lay, window, cx);
 
@@ -396,7 +396,7 @@ pub(crate) fn categories(
     let columns = lanes(width);
     let tile = (width - gap * columns.saturating_sub(1) as f32) / columns as f32;
     let walk = CardWalk::open(part(id, "keys", None), window, cx);
-    let top = Top::default();
+    let top = walk.top(cx);
     let lay = Lay::grid(genres.len(), columns, category_height(cx), gap, &top);
     let caret = walk.caret(&lay, window, cx);
     let mut covers = std::collections::HashMap::new();

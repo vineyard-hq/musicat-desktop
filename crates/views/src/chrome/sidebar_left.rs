@@ -99,6 +99,23 @@ enum Row {
     Pins,
 }
 
+/// The pinned entry the keyboard marked, by the pin's kind and id, which name it however the
+/// list moves.
+#[derive(Clone, Debug, PartialEq)]
+struct PinMark {
+    kind: PinKind,
+    id: String,
+}
+
+impl PinMark {
+    fn of(pin: &Pin) -> Self {
+        Self {
+            kind: pin.kind,
+            id: pin.id.clone(),
+        }
+    }
+}
+
 impl SidebarLeft {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let settings = Musicat::global(cx).settings.clone();
@@ -451,7 +468,7 @@ impl SidebarLeft {
     fn pins(
         &self,
         focus: FocusHandle,
-        walk: &CardWalk,
+        walk: &CardWalk<PinMark>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -470,7 +487,7 @@ impl SidebarLeft {
     /// walked with the arrows; the one the keys reach scrolls into view and Enter opens it.
     fn pin_entries(
         &self,
-        walk: &CardWalk,
+        walk: &CardWalk<PinMark>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -493,7 +510,17 @@ impl SidebarLeft {
             true => ui::Card::glance_size(window, cx),
             false => ui::snapped(cx.theme().metrics.list_row, window),
         };
-        let lay = self.pins_lay(count, row, window, cx);
+        // the mark holds on to the pin it reached as pins come, go or move
+        let lay = self.pins_lay(count, row, window, cx).keyed({
+            let (pinned, rest) = (pinned.clone(), rest.clone());
+            move |place, _| {
+                let pin = match place < held {
+                    true => pinned.get(place),
+                    false => rest.get(place - held),
+                };
+                pin.map(PinMark::of)
+            }
+        });
         let caret = walk.caret(&lay, window, cx);
         // the pins and the library under them are one list, each entry placed across both
         let deck = Deck::new("sidebar-pins-deck")

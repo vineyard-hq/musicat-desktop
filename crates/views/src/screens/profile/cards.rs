@@ -22,7 +22,7 @@ use ui::{
 };
 
 use super::{ProfileView, now};
-use crate::shared::card_walk::{CardWalk, Lay, Top};
+use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::cards;
 
 /// How many rows a list card shows.
@@ -633,7 +633,7 @@ impl Walked {
             window,
             cx,
         );
-        let top = Top::default();
+        let top = walk.top(cx);
         let tall = Card::tile_height(self.tile, window, cx);
         let lay = Lay::grid(tiles.len(), self.columns, tall, tile_gap(cx), &top);
         let caret = walk.caret(&lay, window, cx);

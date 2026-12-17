@@ -121,16 +121,24 @@ impl<K: PartialEq> Keys<K> {
     }
 
     /// Finds the mark again in a deck laid out anew. `find` answers where the tile standing for
-    /// the item at the place given now stands, and what the tile there stands for.
-    pub(crate) fn relocate(&mut self, find: impl FnOnce(&K, usize) -> Option<(K, usize)>) {
+    /// the item at the place given now stands, and what the tile there stands for. Answers
+    /// whether a mark was let go because `find` found nothing.
+    pub(crate) fn relocate(&mut self, find: impl FnOnce(&K, usize) -> Option<(K, usize)>) -> bool {
         let Some(mark) = self.mark.take() else {
-            return;
+            return false;
         };
         self.mark = find(&mark.item, mark.display).map(|(item, display)| Mark {
             item,
             display,
             ..mark
         });
+        self.mark.is_none()
+    }
+
+    /// Waits for a key before marking a tile again, in a grid the keyboard holds whose marked
+    /// tile went away, rather than marking whatever is first in view behind the listener's back.
+    pub(crate) fn park(&mut self, focused: bool) {
+        self.parked = focused;
     }
 
     /// Brings the mark up to date as the grid is drawn, answering the place of the tile a screen

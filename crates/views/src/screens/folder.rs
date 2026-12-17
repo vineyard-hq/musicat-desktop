@@ -13,7 +13,7 @@ use ui::{ActiveTheme as _, Button, Card, Deck, PinKind, Scrollbar, Steady, Vacan
 
 use crate::chrome::Chrome;
 use crate::shared::album_grid::CardGrid;
-use crate::shared::card_walk::{CardWalk, Lay, Top};
+use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::cards;
 use crate::shared::hero::{HeroMetaStrip, PageHero};
 use crate::shared::page::{Page, Span};
@@ -202,7 +202,7 @@ impl FolderView {
         let gap = snapped(window.rem_size() * 1.5, window);
         // the grid is one stop for Tab, its cards walked with the arrows
         let walk = CardWalk::open("folder-keys", window, cx);
-        let top = Top::default();
+        let top = walk.top(cx);
         let lay = Lay::grid(total, columns, tile, gap, &top);
         let caret = walk.caret(&lay, window, cx);
 

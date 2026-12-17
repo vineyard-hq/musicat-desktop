@@ -24,28 +24,38 @@ use crate::shared::page::{Page, keep_in_view, view_of};
 type Shown = Box<dyn Fn(usize, &Window, &App) -> bool>;
 /// Brings the card at a place into view.
 type Reveal = Box<dyn Fn(usize, &mut Window, &mut App)>;
+/// What the card at a place stands for, which finds it again once the set is laid out anew.
+type Item<K> = Box<dyn Fn(usize, &App) -> Option<K>>;
 
 /// The focus and the keyboard's mark of one set of cards, kept between frames in keyed window
 /// state, so a set drawn by an element without a view of its own still keeps them.
-pub(crate) struct CardKeys {
+pub(crate) struct CardKeys<K> {
     focus: FocusHandle,
-    keys: Keys<usize>,
+    keys: Keys<K>,
     /// Where the set stood when it was last drawn, in window coordinates.
     bounds: Option<Bounds<Pixels>>,
     /// Whether the set held the focus when it was last drawn, to tell when the keyboard comes
     /// onto it.
     held: bool,
+    /// Where a grid of the set measured its top when it was last drawn, kept between frames so
+    /// the caret worked out before the next layout still knows which cards are in view.
+    top: Top,
 }
 
 /// How the cards of a set stand, asked as it is drawn and as the keys move: the rows they make,
-/// which of them are in view, and how to bring one into view.
-pub(crate) struct Lay {
+/// which of them are in view, and how to bring one into view. `K` is what a card stands for, by
+/// default its place, see [`Lay::keyed`].
+pub(crate) struct Lay<K = usize> {
     rows: Vec<DeckRow>,
     shown: Shown,
     reveal: Reveal,
     /// Whether the set stands on the page, which scrolls it into view as the keyboard comes
     /// onto it, see [`Lay::off_page`].
     paged: bool,
+    item: Item<K>,
+    /// Whether the mark follows what its card stands for as the set changes, rather than
+    /// staying at its place.
+    follows: bool,
 }
 
 impl Lay {
@@ -61,15 +71,23 @@ impl Lay {
             shown: Box::new(shown),
             reveal: Box::new(reveal),
             paged: true,
+            item: Box::new(|place, _| Some(place)),
+            follows: false,
         }
     }
 
-    /// A set that scrolls its cards into view through `reveal` alone, never by its own bounds:
-    /// one outside the page, in the sidebar or the side panel, or a grid on the page taller than
-    /// the room it shows in.
-    pub(crate) fn off_page(mut self) -> Self {
-        self.paged = false;
-        self
+    /// A set whose cards stand for `item` at each place, such as an occurrence in the queue or
+    /// a pin, so the keyboard's mark stays on what it reached as cards come, go or move, and is
+    /// let go once that is gone. `item` answers `None` for a place without a card.
+    pub(crate) fn keyed<K>(self, item: impl Fn(usize, &App) -> Option<K> + 'static) -> Lay<K> {
+        Lay {
+            rows: self.rows,
+            shown: self.shown,
+            reveal: self.reveal,
+            paged: self.paged,
+            item: Box::new(item),
+            follows: true,
+        }
     }
 
     /// A set whose cards are all in view, such as one page of a deck, that needs no scroll of
@@ -138,6 +156,16 @@ impl Lay {
         )
         .off_page()
     }
+}
+
+impl<K: PartialEq> Lay<K> {
+    /// A set that scrolls its cards into view through `reveal` alone, never by its own bounds:
+    /// one outside the page, in the sidebar or the side panel, or a grid on the page taller than
+    /// the room it shows in.
+    pub(crate) fn off_page(mut self) -> Self {
+        self.paged = false;
+        self
+    }
 
     /// The card the keyboard starts from as it comes into the set: the first in view in reading
     /// order, or else the first.
@@ -145,6 +173,16 @@ impl Lay {
         tiles(&self.rows)
             .find(|place| (self.shown)(*place, window, cx))
             .or_else(|| tiles(&self.rows).next())
+    }
+
+    /// Where the card standing for `key` stands now, asking its old place `was` first, which it
+    /// seldom leaves.
+    fn find(&self, key: &K, was: usize, cx: &App) -> Option<usize> {
+        let holds = |place: usize| (self.item)(place, cx).as_ref() == Some(key);
+        match holds(was) {
+            true => Some(was),
+            false => tiles(&self.rows).find(|place| holds(*place)),
+        }
     }
 }
 
@@ -166,12 +204,19 @@ impl Top {
 
 /// The keyboard's hold on one set of cards. Open it each frame the set is drawn, ask it which
 /// card is marked before drawing the cards, and hand the set's element to [`CardWalk::walked`].
-#[derive(Clone)]
-pub(crate) struct CardWalk {
-    state: Entity<CardKeys>,
+pub(crate) struct CardWalk<K: 'static = usize> {
+    state: Entity<CardKeys<K>>,
 }
 
-impl CardWalk {
+impl<K> Clone for CardWalk<K> {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+        }
+    }
+}
+
+impl<K: Clone + PartialEq + 'static> CardWalk<K> {
     /// The hold kept under `key`, which names the set and starts it over when it changes.
     pub(crate) fn open(key: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> Self {
         let state = window.use_keyed_state(key, cx, |_, cx| CardKeys {
@@ -179,22 +224,37 @@ impl CardWalk {
             keys: Keys::default(),
             bounds: None,
             held: false,
+            top: Top::default(),
         });
         Self { state }
     }
 
+    /// Where a grid of the set measures its top, kept from frame to frame: hand it to
+    /// [`Lay::grid`] and lay [`Top::measure`] over the grid.
+    pub(crate) fn top(&self, cx: &App) -> Top {
+        self.state.read(cx).top.clone()
+    }
+
     /// The place of the card the keyboard marks this frame, which wears the ring through
     /// [`ui::Card::caret`]: none unless the set holds the focus and the card is in view.
-    pub(crate) fn caret(&self, lay: &Lay, window: &Window, cx: &mut App) -> Option<usize> {
+    pub(crate) fn caret(&self, lay: &Lay<K>, window: &Window, cx: &mut App) -> Option<usize> {
         let focused = self.state.read(cx).focus.is_focused(window);
         let mut keys = self
             .state
             .update(cx, |state, _| std::mem::take(&mut state.keys));
-        let entry = lay.entry(window, cx);
+        // the mark stays on what it reached, and is let go once that is gone, so Enter never
+        // presses whatever came to stand in its place
+        if lay.follows && keys.relocate(|key, was| Some((key.clone(), lay.find(key, was, cx)?))) {
+            keys.park(focused);
+        }
+        // the first card in view is looked for only when the keyboard comes in unmarked
         let caret = keys.draw(
             focused,
             0,
-            || entry.map(|place| (place, place)),
+            || {
+                let place = lay.entry(window, cx)?;
+                Some(((lay.item)(place, cx)?, place))
+            },
             |place| (lay.shown)(place, window, cx),
         );
         self.state.update(cx, |state, _| state.keys = keys);
@@ -208,7 +268,7 @@ impl CardWalk {
     pub(crate) fn walked(
         &self,
         set: Stateful<Div>,
-        lay: Lay,
+        lay: Lay<K>,
         window: &Window,
         cx: &App,
     ) -> Stateful<Div> {
@@ -233,7 +293,7 @@ impl CardWalk {
             step(Walk::Last),
         );
         let (clicked, held) = (self.state.clone(), focus.clone());
-        let pressed = |state: Entity<CardKeys>| {
+        let pressed = |state: Entity<CardKeys<K>>| {
             move |window: &mut Window, cx: &mut App| {
                 let open = match state.read(cx).keys.press() {
                     Press::Pass => false,
@@ -295,9 +355,9 @@ impl CardWalk {
 
 /// Takes the keyboard one `walk` through the set and brings the card it reaches into view,
 /// answering false when the key is not the set's, in a set the pointer pressed.
-fn step(
-    state: &Entity<CardKeys>,
-    lay: &Lay,
+fn step<K: Clone + PartialEq + 'static>(
+    state: &Entity<CardKeys<K>>,
+    lay: &Lay<K>,
     walk: Walk,
     window: &mut Window,
     cx: &mut App,
@@ -309,7 +369,10 @@ fn step(
         Reach::Nowhere => return true,
         Reach::To(place) => place,
     };
-    state.update(cx, |state, _| state.keys.mark(place, place, 0));
+    let Some(item) = (lay.item)(place, cx) else {
+        return true;
+    };
+    state.update(cx, |state, _| state.keys.mark(item, place, 0));
     (lay.reveal)(place, window, cx);
     if lay.paged
         && let Some(bounds) = state.read(cx).bounds

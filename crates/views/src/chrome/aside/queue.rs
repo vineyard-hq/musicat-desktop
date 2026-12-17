@@ -930,8 +930,10 @@ impl QueuePanel {
 
     /// The queue's rows as the keyboard walks them, one song to a row: the headings between
     /// the sections are passed over, a song counts as in view while any of it shows above the
-    /// player bar, and one the keys reach scrolls into view.
-    fn lay(&self, sections: &Sections, cx: &App) -> Lay {
+    /// player bar, and one the keys reach scrolls into view. The mark holds on to the occurrence
+    /// it reached as playback moves on or the queue is reordered, and is let go once that
+    /// occurrence leaves the queue.
+    fn lay(&self, listing: &QueueView, sections: &Sections, cx: &App) -> Lay<Occurrence> {
         let rows = (0..sections.len())
             .map(|index| match sections.slot(index) {
                 Some(Slot::Track(_)) => DeckRow::Cards(vec![(index, index)]),
@@ -957,6 +959,16 @@ impl QueuePanel {
             },
             move |place, _, _| reveal.scroll_to_item(place, ScrollStrategy::Nearest),
         )
+        .keyed({
+            let (listing, sections) = (listing.clone(), sections.clone());
+            move |place, cx| match sections.slot(place)? {
+                Slot::Track(position) => Some(match listing.uid(position, cx) {
+                    Some(uid) => Occurrence::Uid(uid),
+                    None => Occurrence::At(position),
+                }),
+                Slot::Header(_) => None,
+            }
+        })
         .off_page()
     }
 
@@ -1103,7 +1115,7 @@ impl Render for QueuePanel {
         // the list is one stop for Tab, its songs walked with the arrows and Enter playing the
         // one marked
         let walk = CardWalk::open("queue-keys", window, cx);
-        let lay = self.lay(&sections, cx);
+        let lay = self.lay(&listing, &sections, cx);
         let caret = walk.caret(&lay, window, cx);
         div()
             .flex()
@@ -1261,6 +1273,14 @@ fn adder(added: &Contributor, theme: &ui::Theme) -> Div {
             None => Initials::new(added.name.clone(), face).into_any_element(),
         })
         .child(t!("queue-added-by", name = added.name.as_str()))
+}
+
+/// Which song of the queue the keyboard marked: the occurrence's own id, or its place in play
+/// order for a queue shown without ids.
+#[derive(Clone, Debug, PartialEq)]
+enum Occurrence {
+    Uid(String),
+    At(QueuePosition),
 }
 
 /// Where the song at `position` stands among every song the queue lists, counted from 0 and
