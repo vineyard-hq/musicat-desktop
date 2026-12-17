@@ -28,6 +28,7 @@ use crate::chrome::{
     Busy, Chrome, PlayerBar, SessionCode, SessionJoin, ThemeInvite, TitleBar, TitleBarEvent,
     TitleBarOptions, ToastStack, Toolbar, Tooled, Wallpaper,
 };
+use crate::page_spots::PageSpots;
 use crate::screens::customize::{self, CustomizeView};
 use crate::screens::search::SearchView;
 use crate::screens::settings::SettingsModal;
@@ -50,8 +51,6 @@ use crate::{
     UserView, WelcomeView,
 };
 
-/// How many pages left from the page region keep where the keyboard stood on them.
-const LEFT_SPOTS: usize = 8;
 /// How much smaller than its size the fullscreen player starts as it opens, zooming up to fill
 /// the window.
 const SHELL_ZOOM: f32 = 0.03;
@@ -221,14 +220,9 @@ pub struct Root {
     held_outside: Option<FocusHandle>,
     /// What held the focus as the fullscreen player opened, given back as it closes.
     before_fullscreen: Option<FocusHandle>,
-    /// Whether the move being shown is one back or forward through history.
-    history_move: bool,
-    /// The page a move just left, whose stop the next frame notes before anything else moves
-    /// the keyboard.
-    leaving: Option<Destination>,
-    /// Where the keyboard stood on the pages last left from the page region, newest last, given
-    /// back when history comes back to one of them.
-    left_spots: Vec<(Destination, ui::KeyboardSpot)>,
+    /// Where the keyboard stood on the pages last left, given back when history comes back to
+    /// one of them.
+    page_spots: PageSpots,
     navigation_transition: Option<Task<()>>,
     /// The entrance the shell plays as the window moves from one shell to another.
     shell_entrance: Option<Entrance>,
@@ -519,9 +513,7 @@ impl Root {
             pending: None,
             before_settings: None,
             before_fullscreen: None,
-            history_move: false,
-            leaving: None,
-            left_spots: Vec::new(),
+            page_spots: PageSpots::default(),
             held_outside: None,
             navigation_transition: None,
             shell_entrance: None,
@@ -726,13 +718,21 @@ impl Root {
     /// Moves back, or forward when `forward`, through history, noting the move so the page it
     /// comes to gives the keyboard back to the stop it was left from.
     fn through_history(&mut self, forward: bool, cx: &mut Context<Self>) {
-        self.history_move = true;
+        let navigation = router::trail(cx).read(cx);
+        let moves = match forward {
+            true => navigation.can_go_forward(),
+            false => navigation.can_go_back(),
+        };
+        // the router reports the move once this returns, so the arrival takes the note, and a
+        // move that goes nowhere makes none
+        if !moves {
+            return;
+        }
+        self.page_spots.through_history();
         match forward {
             true => router::forward(cx),
             false => router::back(cx),
         }
-        // a move that went nowhere leaves the next one to say what it is
-        self.history_move = false;
     }
 
     fn search_for(
@@ -1432,8 +1432,7 @@ impl Root {
                 .update(cx, |detail, cx| detail.set_shown(false, cx));
         }
         let kept = (settings || closing) && self.screens.beneath.as_ref() == Some(&page);
-        let history = std::mem::take(&mut self.history_move);
-        let recalled = history && self.left_spots.iter().any(|(left, _)| *left == page);
+        let recalled = self.page_spots.arrive(&page);
         // Only explicit search actions focus the field, so coming back to the page from
         // fullscreen or through history leaves the field alone.
         self.pending = Some(match (&destination, self.pending.take()) {
@@ -1471,7 +1470,7 @@ impl Root {
             self.reset_page_scroll(&page, cx);
         }
         if arrived {
-            self.leaving = self.screens.beneath.clone();
+            self.page_spots.leave(self.screens.beneath.clone());
         }
         self.screens.beneath = Some(page.clone());
 
@@ -1757,20 +1756,11 @@ impl Render for Root {
 
         // the page just left was drawn in the last frame, so the stop the keyboard left it from,
         // and the stops beside it, are noted before anything moves the keyboard
-        if let Some(left) = self.leaving.take()
-            && matches!(
-                self.pending,
-                Some(Focus::Workspace | Focus::Recall | Focus::Returned)
-            )
-            && let Some(spot) = ui::KeyboardSpot::note(window, cx)
-            && spot.region() == Some(ui::Region::Page)
-        {
-            self.left_spots.retain(|(page, _)| *page != left);
-            self.left_spots.push((left, spot));
-            if self.left_spots.len() > LEFT_SPOTS {
-                self.left_spots.remove(0);
-            }
-        }
+        let noting = matches!(
+            self.pending,
+            Some(Focus::Workspace | Focus::Recall | Focus::Returned)
+        );
+        self.page_spots.note_left(noting, window, cx);
         let focused = window.focused(cx);
         match self.pending.take() {
             Some(Focus::Search | Focus::Results | Focus::Returned) if show_sign_in => {}
@@ -1809,25 +1799,14 @@ impl Render for Root {
             },
             Some(Focus::Recall) => {
                 let page = router::trail(cx).read(cx).current();
-                let at = self.left_spots.iter().position(|(left, _)| *left == page);
-                let spot = at.map(|at| self.left_spots.remove(at).1);
-                log::debug!(
-                    target: "focus",
-                    "focus: back on {page:?}, giving back {:?}",
-                    spot.as_ref().map(ui::KeyboardSpot::held)
-                );
                 let workspace = self.shells.workspace.clone();
                 let otherwise = move |window: &mut Window, cx: &mut App| {
-                    if !ui::enter_region(ui::Region::Page, false, window, cx) {
-                        workspace.update(cx, |workspace, cx| workspace.focus(window, cx))
-                    }
+                    workspace.update(cx, |workspace, cx| workspace.focus(window, cx))
                 };
-                match spot {
-                    Some(spot) => spot.give_back_once_drawn(otherwise, window, cx),
-                    None => self
-                        .shells
+                if !self.page_spots.recall(&page, otherwise, window, cx) {
+                    self.shells
                         .workspace
-                        .update(cx, |workspace, cx| workspace.settle(window, cx)),
+                        .update(cx, |workspace, cx| workspace.settle(window, cx));
                 }
             }
             Some(Focus::Returned) => self

@@ -1,6 +1,7 @@
 mod chrome;
 mod mini_lyrics;
 mod mini_player;
+mod page_spots;
 mod root;
 mod screens;
 mod shared;
