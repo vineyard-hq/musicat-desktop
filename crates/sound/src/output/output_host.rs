@@ -23,6 +23,15 @@ use pulseaudio::protocol::{self, SampleFormat, SinkInfo};
 
 use super::{DeviceOption, Format, Port, Sample, Sink, output_alsa};
 
+/// The application name the sound server shows for Musicat's streams.
+const APPLICATION: &str = "Musicat";
+
+/// The name of Musicat's playback stream, its `media.name`.
+const STREAM: &str = "Playback";
+
+/// The icon `assets/linux/musicat.desktop` names outside a Flatpak.
+const ICON: &str = "musicat";
+
 /// The PulseAudio host every caller shares while its connection to the server holds.
 static SERVER_HOST: Mutex<Option<ServerHost>> = Mutex::new(None);
 
@@ -82,12 +91,47 @@ pub(super) fn host() -> Arc<cpal::Host> {
             }
         }
     }
-    let host = Arc::new(cpal::default_host());
+    let host = Arc::new(named_server().unwrap_or_else(|| {
+        cpal::host_from_id(cpal::HostId::Alsa).expect("cpal always has an ALSA host on Linux")
+    }));
     *shared = is_server(&host).then(|| ServerHost {
         host: host.clone(),
         listing_error: None,
     });
     host
+}
+
+/// A PulseAudio host whose streams carry Musicat's name, icon and a stream name, or `None` when no
+/// server answers. Without them `pipewire-pulse` lists the stream as `cpal-pulseaudio-<pid>` with
+/// no `media.name`, which volume mixers cannot tell apart and Discord's screen share leaves out.
+fn named_server() -> Option<cpal::Host> {
+    use cpal::platform::PulseAudioHost;
+
+    if !PulseAudioHost::is_available() {
+        return None;
+    }
+    let application = cpal::ApplicationInfo {
+        name: APPLICATION.to_owned(),
+        icon_name: Some(icon_name(std::env::var("FLATPAK_ID").ok())),
+    };
+    let mut host = PulseAudioHost::with_application(application)
+        .inspect_err(|error| log::debug!("output: cannot reach the sound server: {error}"))
+        .ok()?;
+    let stream = cpal::StreamMetadata {
+        name: Some(STREAM.to_owned()),
+        // A role would key the server's remembered volume by role, shared with every other player.
+        role: None,
+    };
+    host.set_stream_metadata(stream).ok()?;
+    Some(host.into())
+}
+
+/// The icon the desktop file names. A Flatpak exports it under the app id, which it hands the
+/// sandbox as `FLATPAK_ID`.
+fn icon_name(flatpak_id: Option<String>) -> String {
+    flatpak_id
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| ICON.to_owned())
 }
 
 /// Whether `host` is a sound server, which mixes every app's streams and routes them to its
@@ -342,5 +386,24 @@ fn of(sink: &SinkInfo) -> Sink {
         active: (sink.active_port < ports.len()).then_some(sink.active_port),
         ports,
         format,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_follows_the_flatpak_app_id() {
+        assert_eq!(
+            icon_name(Some("io.example.Musicat".to_owned())),
+            "io.example.Musicat"
+        );
+    }
+
+    #[test]
+    fn icon_outside_a_flatpak_is_the_desktop_files() {
+        assert_eq!(icon_name(None), ICON);
+        assert_eq!(icon_name(Some(String::new())), ICON);
     }
 }
