@@ -334,7 +334,8 @@ impl Root {
                             this.screens
                                 .search
                                 .update(cx, |search, cx| search.focus(window, cx));
-                        } else {
+                        } else if !ui::enter_region(ui::Region::Page, false, window, cx) {
+                            // the page's first stop, or the page itself when it has none
                             ui::FocusFallback::release(window, cx);
                         }
                     }
