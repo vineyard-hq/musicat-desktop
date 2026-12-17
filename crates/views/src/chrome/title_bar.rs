@@ -142,8 +142,7 @@ impl TitleBar {
 
     /// Whether both side columns have space for the usual page controls.
     pub(crate) fn fits_tools(window: &Window, cx: &App) -> bool {
-        let width = Chrome::window_width(window);
-        width - search_span(width, cx.theme().metrics.cover) >= ui::Room::Roomy.least()
+        search_gutter(window, cx.theme().metrics.cover) * 2. >= ui::Room::Roomy.least()
     }
 
     /// Turns the refresh button until `busy` says the reloaded page has its data.
@@ -375,7 +374,7 @@ impl Render for TitleBar {
         let theme = *cx.theme();
         let height = ui::snapped(theme.metrics.title_bar, window);
         let navigation = self.options.navigation;
-        let search_width = search_span(Chrome::window_width(window), theme.metrics.cover);
+        let gutter = navigation.then(|| search_gutter(window, theme.metrics.cover));
         let sidebar_right = self
             .options
             .sidebar_right
@@ -447,12 +446,8 @@ impl Render for TitleBar {
                 }),
             )
             .child(
-                div()
+                title_side(gutter)
                     .region(Region::TitleBar)
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
                     .child(
                         div()
                             .flex()
@@ -490,29 +485,21 @@ impl Render for TitleBar {
             // the search field is a stop of the title bar, read between its two sides
             .when(navigation, |bar| {
                 bar.child(
-                    div()
-                        .region(Region::TitleBar)
-                        .flex_none()
-                        .w(search_width)
-                        .child(
-                            div()
-                                .w_full()
-                                .key_context(input::WORKSPACE_CONTEXT)
-                                .tabs_through_window()
-                                .occlude()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(self.search.clone()),
-                        ),
+                    div().region(Region::TitleBar).flex_1().min_w_0().child(
+                        div()
+                            .w_full()
+                            .key_context(input::WORKSPACE_CONTEXT)
+                            .tabs_through_window()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.search.clone()),
+                    ),
                 )
             })
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
+                title_side(gutter)
                     .h_full()
                     .justify_end()
-                    .items_center()
                     // The row scrolls sideways and so clips at its edges: it stands as tall as
                     // the bar and leaves room at its start, so a tool's focus ring stays whole.
                     .child(
@@ -612,6 +599,25 @@ impl Render for TitleBar {
     }
 }
 
+/// The two runs of controls have the same width when they flank search.
+fn title_side(gutter: Option<Pixels>) -> gpui::Div {
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .map(|row| match gutter {
+            Some(width) => row.flex_none().w(width),
+            None => row.flex_1(),
+        })
+}
+
+/// Snap one margin for both sides of the window. The field takes the remaining
+/// pixels, so neither a page's tools nor rounding an odd width can shift its center.
+fn search_gutter(window: &Window, cover: Pixels) -> Pixels {
+    let width = ui::snapped(Chrome::window_width(window), window);
+    ui::snapped((width - search_span(width, cover)) / 2., window)
+}
+
 /// Equal columns flank the field. Keep a Roomy span between them for the controls
 /// until the field reaches a quarter of the window, then let the tools wrap.
 fn search_span(width: Pixels, cover: Pixels) -> Pixels {
@@ -702,6 +708,43 @@ fn window_controls(leading: bool, traffic_light: Option<bool>) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn search_stays_centered_when_page_tools_change(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let metrics = ui::Metrics::default();
+        for scale in [1., 1.25, 1.5, 2.] {
+            cx.simulate_scale_factor_change(scale);
+            for physical in [480., 740., 827., 1024., 1181., 1920., 2561.] {
+                let size = gpui::size(px(physical / scale), metrics.title_bar);
+                cx.simulate_resize(size);
+                let mut previous = None;
+                for tools in [Pixels::ZERO, metrics.cover, size.width] {
+                    let edges = std::rc::Rc::new(std::cell::Cell::new(None));
+                    let measured = edges.clone();
+                    cx.draw(gpui::Point::default(), size, |window, _| {
+                        let gutter = Some(search_gutter(window, metrics.cover));
+                        div()
+                            .flex()
+                            .size_full()
+                            .child(title_side(gutter).child(div().w(metrics.control)))
+                            .child(div().flex_1().min_w_0())
+                            .child(title_side(gutter).child(div().flex_none().w(tools)))
+                            .on_children_prepainted(move |bounds, _, _| {
+                                measured.set(Some((bounds[1].left(), bounds[1].right())));
+                            })
+                    });
+                    let (left, right) = edges.get().expect("search field laid out");
+                    let left = (f32::from(left) * scale).round();
+                    let right = (f32::from(right) * scale).round();
+                    assert_eq!(left + right, physical);
+                    if let Some(last) = previous.replace((left, right)) {
+                        assert_eq!(last, (left, right));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn search_grows_without_crowding_out_the_side_controls() {

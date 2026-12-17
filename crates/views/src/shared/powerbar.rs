@@ -120,7 +120,7 @@ impl Powerbar {
             let current_status = playback_status(&playback, cx);
             let (hint, name, draft) = match &placement {
                 Placement::Overlay => ("powerbar-label", "powerbar-title", String::new()),
-                Placement::Page { query } => ("common-search", "search-submit", query.clone()),
+                Placement::Page { query } => ("search-placeholder", "search-submit", query.clone()),
             };
             let input = cx.new(|cx| {
                 let mut input = Input::new(hint, cx)
