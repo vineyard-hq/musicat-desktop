@@ -349,7 +349,7 @@ impl FullscreenView {
             volume_bar: ScrubberState::new("fullscreen-volume"),
             sessions: cx.new(SessionsButton::new),
             over_volume: None,
-            title_focus: cx.focus_handle(),
+            title_focus: cx.focus_handle().tab_stop(true),
             keyed: false,
             holds_control: false,
             drawn_asleep: false,

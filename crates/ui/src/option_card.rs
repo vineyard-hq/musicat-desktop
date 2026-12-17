@@ -248,7 +248,9 @@ impl RenderOnce for OptionCard {
         let focus = focus.filter(|_| reachable).or_else(|| {
             reachable.then(|| {
                 window
-                    .use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle())
+                    .use_keyed_state((id.clone(), "focus"), cx, |_, cx| {
+                        cx.focus_handle().tab_stop(true)
+                    })
                     .read(cx)
                     .clone()
             })

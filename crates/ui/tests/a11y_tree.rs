@@ -2197,17 +2197,18 @@ async fn a_walked_deck_hears_its_marked_card_and_a_roving_list_is_one_stop(
 async fn a_keyboard_stop_keeps_its_role_and_name(cx: &mut TestAppContext) {
     use ui::{KeyboardStop as _, Stop};
     let lines = open_probe(cx, |_, cx| {
+        let focus = cx.focus_handle().tab_stop(true);
         let link = div()
             .id("open-artist")
             .role(Role::Link)
             .aria_label("Open artist")
-            .keyboard_stop(Stop::Link, cx);
+            .keyboard_stop(Stop::Link, &focus, cx);
         let pressed = div()
             .id("open-page")
             .role(Role::Button)
             .aria_label("Open page")
             .on_click(|_, _, _| {})
-            .keyboard_stop(Stop::Press, cx);
+            .keyboard_stop(Stop::Press, &focus, cx);
         format!(
             "{}\n{}",
             snapshot("link", &link.into_element()),

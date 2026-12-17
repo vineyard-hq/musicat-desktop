@@ -335,7 +335,7 @@ impl RenderOnce for Scrubber {
         let focus = focus.unwrap_or_else(|| {
             window
                 .use_keyed_state((ElementId::Name(id.clone()), "focus"), cx, |_, cx| {
-                    cx.focus_handle()
+                    cx.focus_handle().tab_stop(true)
                 })
                 .read(cx)
                 .clone()

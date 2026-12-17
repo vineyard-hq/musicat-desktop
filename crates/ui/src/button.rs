@@ -690,7 +690,7 @@ impl RenderOnce for Button {
                 .use_keyed_state(
                     ElementId::NamedChild(Arc::new(id.clone()), "focus".into()),
                     cx,
-                    |_, cx| cx.focus_handle(),
+                    |_, cx| cx.focus_handle().tab_stop(true),
                 )
                 .read(cx)
                 .clone(),

@@ -215,7 +215,7 @@ impl PlayerBar {
             timeline,
             volume: ScrubberState::new("volume"),
             over_volume: None,
-            title_focus: cx.focus_handle(),
+            title_focus: cx.focus_handle().tab_stop(true),
             rising: RisingVolume::new("volume-rise", cx),
             seek_open: Sprung::at(0.),
             opening: false,

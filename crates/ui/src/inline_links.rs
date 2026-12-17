@@ -188,7 +188,9 @@ impl RenderOnce for InlineLinks {
                     .map(|index| {
                         let key = ElementId::NamedInteger(id.clone(), index as u64);
                         window
-                            .use_keyed_state((key, "focus"), cx, |_, cx| cx.focus_handle())
+                            .use_keyed_state((key, "focus"), cx, |_, cx| {
+                                cx.focus_handle().tab_stop(true)
+                            })
                             .read(cx)
                             .clone()
                     })
