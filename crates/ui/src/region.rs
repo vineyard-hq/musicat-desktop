@@ -206,6 +206,64 @@ pub fn enter_region(region: Region, last: bool, window: &mut Window, cx: &mut Ap
     }
 }
 
+/// Where the keyboard stood before a dialog took it: the stop itself, the region it lay in and the
+/// stops on either side of it there, so closing the dialog can give the focus back to that stop
+/// or, once it is no longer drawn, as near it as the window still allows.
+#[derive(Clone, Debug)]
+pub struct KeyboardSpot {
+    held: FocusHandle,
+    region: Option<Region>,
+    /// The stops of the same region after and before it in tab order, nearest first.
+    near: Vec<FocusHandle>,
+}
+
+impl KeyboardSpot {
+    /// Notes the focused stop and its neighbours in its region. The walk moves the focus and puts
+    /// it back where it was, so call it before giving the focus to the dialog.
+    pub fn note(window: &mut Window, cx: &mut App) -> Option<Self> {
+        let held = window.focused(cx)?;
+        let region = Region::focused(window);
+        let stops = stops(window, cx);
+        window.focus(&held, cx);
+        let near = match stops.iter().position(|(stop, _)| *stop == held) {
+            Some(at) => {
+                let same = |(stop, at): &(FocusHandle, Option<Region>)| {
+                    (region.is_some() && *at == region).then(|| stop.clone())
+                };
+                let after = stops[at + 1..].iter().filter_map(same);
+                let before = stops[..at].iter().rev().filter_map(same);
+                after.take(1).chain(before.take(1)).collect()
+            }
+            None => Vec::new(),
+        };
+        Some(Self { held, region, near })
+    }
+
+    /// The stop that held the focus.
+    pub fn held(&self) -> &FocusHandle {
+        &self.held
+    }
+
+    /// Whether the stop that held the focus is still drawn.
+    pub fn is_rendered(&self, window: &Window) -> bool {
+        self.held.is_rendered(window)
+    }
+
+    /// Gives the focus back to the stop, or when it is no longer drawn to the nearest stop beside
+    /// it in its region, then to the region's first stop. Answers whether any of them took it.
+    pub fn give_back(&self, window: &mut Window, cx: &mut App) -> bool {
+        if let Some(stop) = std::iter::once(&self.held)
+            .chain(&self.near)
+            .find(|stop| stop.is_rendered(window))
+        {
+            window.focus(stop, cx);
+            return true;
+        }
+        self.region
+            .is_some_and(|region| enter_region(region, false, window, cx))
+    }
+}
+
 /// Every tab stop of the drawn window in tab order, each with the region it lies in. The walk
 /// starts with nothing focused, which is where the order starts, and stops once it comes round.
 /// The focus moves along the way and the caller puts it where it belongs.
@@ -790,5 +848,148 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert!(!cx.update(|window, _| play.is_focused(window)));
         assert!(cx.update(|window, _| main.is_focused(window)));
+    }
+
+    /// A page whose buttons hold focus handles of their own, kept under their ids, beside a
+    /// player bar, with a dialog that can stand over them while the page goes on redrawing.
+    struct Behind {
+        main: FocusHandle,
+        dialog: FocusHandle,
+        /// Whether the dialog stands over the page.
+        open: bool,
+        /// Bumped to redraw the page's middle button under another id, as a page does that lays
+        /// the stop out afresh while the dialog is up.
+        generation: usize,
+        /// Whether the page draws any button at all.
+        filled: bool,
+        frames: usize,
+    }
+
+    impl Render for Behind {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.frames += 1;
+            let generation = self.generation;
+            div()
+                .key_context("Shell")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .child(div().region(Region::Page).when(self.filled, |page| {
+                    page.child(Button::new("shuffle").label("Shuffle").reachable())
+                        .child(
+                            Button::new(("download", generation))
+                                .label("Download")
+                                .reachable(),
+                        )
+                        .child(Button::new("more").label("More").reachable())
+                }))
+                .child(
+                    div()
+                        .region(Region::PlayerBar)
+                        .child(Button::new("heart").label("Like").reachable()),
+                )
+                .when(self.open, |this| {
+                    this.child(div().id("dialog").track_focus(&self.dialog))
+                })
+        }
+    }
+
+    thread_local! {
+        /// The window's first stop in the last round trip.
+        static FIRST: std::cell::RefCell<Option<FocusHandle>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Tabs to the `count`th stop of the window and opens the dialog over it, noting where the
+    /// keyboard stood, redraws the page a few times, then closes the dialog and gives the focus
+    /// back, answering the focus before the dialog and after it closed, the region it ended in
+    /// and whether any stop took it back.
+    fn round_trip(
+        cx: &mut TestAppContext,
+        count: usize,
+        change: fn(&mut Behind),
+    ) -> (
+        Option<FocusHandle>,
+        Option<FocusHandle>,
+        Option<Region>,
+        bool,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::Theme::dark());
+            cx.bind_keys([KeyBinding::new("tab", NextField, Some("Shell"))]);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Behind {
+            main: cx.focus_handle(),
+            dialog: cx.focus_handle(),
+            open: false,
+            generation: 0,
+            filled: true,
+            frames: 0,
+        });
+        let main = view.read_with(cx, |view, _| view.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        let first = cx.update(|window, cx| window.focused(cx));
+        FIRST.with(|cell| *cell.borrow_mut() = first);
+        for _ in 1..count {
+            cx.simulate_keystrokes("tab");
+        }
+        let before = cx.update(|window, cx| window.focused(cx));
+        let spot = cx.update(|window, cx| KeyboardSpot::note(window, cx));
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), before);
+        let dialog = view.read_with(cx, |view, _| view.dialog.clone());
+        view.update(cx, |view, cx| {
+            view.open = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.focus(&dialog, cx));
+        cx.run_until_parked();
+        for _ in 0..3 {
+            view.update(cx, |view, cx| {
+                change(view);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        assert!(view.read_with(cx, |view, _| view.frames) > 4);
+        view.update(cx, |view, cx| {
+            view.open = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let spot = spot.expect("a stop held the focus");
+        let gave = cx.update(|window, cx| spot.give_back(window, cx));
+        cx.run_until_parked();
+        let after = cx.update(|window, cx| window.focused(cx));
+        let region = cx.update(|window, _| Region::focused(window));
+        (before, after, region, gave)
+    }
+
+    #[gpui::test]
+    fn a_page_stop_a_dialog_opened_from_takes_the_focus_back(cx: &mut TestAppContext) {
+        // the page redraws under the dialog and its buttons keep their ids
+        let (before, after, _, gave) = round_trip(cx, 2, |_| {});
+        assert!(before.is_some() && gave);
+        assert_eq!(before, after);
+    }
+
+    #[gpui::test]
+    fn a_page_stop_drawn_afresh_gives_the_focus_to_its_neighbour(cx: &mut TestAppContext) {
+        // Download, laid out again under a new id, is not the stop it was, so the focus goes to
+        // More beside it, still on the page
+        let (before, after, region, gave) = round_trip(cx, 2, |view| view.generation += 1);
+        assert!(gave);
+        assert_ne!(before, after);
+        // nor to Shuffle, the page's first stop, which only a page with no stop beside it gets
+        assert_ne!(after, FIRST.with(|first| first.borrow().clone()));
+        assert_eq!(region, Some(Region::Page));
+        assert!(after.is_some());
+    }
+
+    #[gpui::test]
+    fn a_page_that_lost_its_stops_hands_the_focus_on_as_it_can(cx: &mut TestAppContext) {
+        // with the page empty nothing of it can take the focus, so the caller falls back
+        let (_, _, region, gave) = round_trip(cx, 1, |view| view.filled = false);
+        assert!(!gave);
+        assert_ne!(region, Some(Region::Page));
     }
 }

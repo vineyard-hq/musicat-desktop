@@ -200,8 +200,9 @@ pub struct Root {
     signing_in: bool,
     toolbar: Option<Entity<Toolbar>>,
     pending: Option<Focus>,
-    /// What held focus when settings opened, handed back when they close onto the same page.
-    before_settings: Option<FocusHandle>,
+    /// Where the keyboard stood when settings opened, handed back when they close onto the same
+    /// page. `Some(None)` once settings opened with nothing focused.
+    before_settings: Option<Option<ui::KeyboardSpot>>,
     /// What last held focus while no menu or dialog stood over the window, such as the button a
     /// menu opened from, handed back when what settings opened from went with its menu.
     held_outside: Option<FocusHandle>,
@@ -1666,34 +1667,38 @@ impl Render for Root {
                 // what held focus is kept once per opening, not at every move inside settings
                 let opening = self.before_settings.is_none();
                 if opening {
-                    self.before_settings = window.focused(cx);
+                    self.before_settings = Some(ui::KeyboardSpot::note(window, cx));
                 }
                 // the dialog's page is drawn for the first time in this frame, so it takes the
                 // keyboard once the frame is done, the way every other dialog does: on the
-                // category on show as it opens, a stop Tab goes on from, and on the page after
-                // a move inside it
-                let focus = match opening {
-                    true => self
-                        .screens
-                        .settings_modal
-                        .update(cx, |modal, cx| modal.entry_focus(cx)),
-                    false => self.screens.settings_modal.read(cx).dialog_focus(cx),
+                // category on show as it opens or after Enter opened it from the categories, a
+                // stop Tab goes on from, and on the page after any other move inside it
+                let modal = self.screens.settings_modal.clone();
+                let focus = match opening || modal.read(cx).holds_category(window) {
+                    true => modal.update(cx, |modal, cx| modal.entry_focus(cx)),
+                    false => modal.read(cx).dialog_focus(cx),
                 };
                 focus.focus_after_frame(window, cx);
             }
             // what settings opened from, or the control its menu opened from when the menu went
-            // with it, and the workspace only when neither is drawn any more
-            Some(Focus::Restore) => match [self.before_settings.take(), self.held_outside.clone()]
-                .into_iter()
-                .flatten()
-                .find(|focus| focus.is_rendered(window))
-            {
-                Some(focus) => window.focus(&focus, cx),
-                None => self
-                    .shells
-                    .workspace
-                    .update(cx, |workspace, cx| workspace.focus(window, cx)),
-            },
+            // with it, then the stop nearest it in its region, and the workspace only when none
+            // of those is drawn any more
+            Some(Focus::Restore) => {
+                let spot = self.before_settings.take().flatten();
+                let held = spot
+                    .iter()
+                    .map(|spot| spot.held().clone())
+                    .chain(self.held_outside.clone())
+                    .find(|focus| focus.is_rendered(window));
+                match held {
+                    Some(focus) => window.focus(&focus, cx),
+                    None if spot.is_some_and(|spot| spot.give_back(window, cx)) => {}
+                    None => self
+                        .shells
+                        .workspace
+                        .update(cx, |workspace, cx| workspace.focus(window, cx)),
+                }
+            }
             None => {}
         }
         self.follow_os_fullscreen(window, cx);
