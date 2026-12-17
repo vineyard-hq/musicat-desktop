@@ -335,6 +335,13 @@ impl Scrollbar {
         true
     }
 
+    /// How far down the viewport the track starts, which is how much of the page's top a
+    /// floating header covers, a pinned page hero and a table head stuck under it included.
+    /// Scrolling something into view keeps it below this.
+    pub fn covered_top(&self) -> Pixels {
+        self.track_top
+    }
+
     pub fn remember_offset(&mut self, offset: Pixels) {
         self.seen = offset;
     }

@@ -5,7 +5,7 @@ use gpui::{App, ClickEvent, Entity, MouseDownEvent, Pixels, SharedString, Window
 use music::{GenreItem, Track};
 use state::Playback;
 use ui::InSet as _;
-use ui::{ActiveTheme as _, Card, Label, snapped};
+use ui::{ActiveTheme as _, Button, Card, Label, snapped};
 
 use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::cards;
@@ -74,6 +74,7 @@ impl Rows {
 pub(crate) struct Picks {
     id: &'static str,
     title: &'static str,
+    action: Option<Button>,
     vacancy: &'static str,
     rows: Rows,
     playback: Entity<Playback>,
@@ -100,6 +101,7 @@ impl Picks {
         Self {
             id,
             title: "",
+            action: None,
             vacancy: "",
             rows: Rows::Tracks(tracks),
             playback,
@@ -128,6 +130,7 @@ impl Picks {
         Self {
             id,
             title: "",
+            action: None,
             vacancy: "",
             rows: Rows::Mixed(items),
             playback,
@@ -142,6 +145,11 @@ impl Picks {
             on_context_menu: None,
             on_start: None,
         }
+    }
+
+    pub(crate) fn action(mut self, action: Option<Button>) -> Self {
+        self.action = action;
+        self
     }
 
     pub(crate) fn title(mut self, key: &'static str) -> Self {
@@ -253,6 +261,7 @@ impl RenderOnce for Picks {
             .child(
                 PagedHead::new(id, i18n::lookup(self.title, None))
                     .reachable()
+                    .action(self.action)
                     .pb_3()
                     .arrows(
                         (empty || page == 0, on_previous),

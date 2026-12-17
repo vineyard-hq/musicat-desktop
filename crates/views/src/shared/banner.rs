@@ -9,15 +9,10 @@ use ui::{Artwork, contrast, effects};
 
 use crate::chrome::{Chrome, SheetTint};
 
-/// The least and the most room a banner adds above the hero, as shares of the cover's edge.
-/// In between, the banner box keeps `BOX_ASPECT` as its aspect, so a narrow page lifts the
-/// hero less.
-const RISE_LEAST: f32 = 0.35;
-const RISE_MOST: f32 = 1.;
-const BOX_ASPECT: f32 = 2.7;
-/// The room above the hero when only a washed picture lies behind it. The wash has no
-/// proportions to keep, so it stays this tall at any width.
-const RISE_WASH: f32 = 0.6;
+/// The room every hero leaves above it for the banner behind it, as a share of the cover's edge.
+/// It is the same with any banner and while the page loads, so covers stand at one height on
+/// every page.
+const RISE: f32 = 0.6;
 /// The aspect the banner picture is drawn at. Spotify's banners are this wide, and the box is
 /// a little wider still, so the picture loses a strip at its top and bottom but never its sides.
 const ASPECT: f32 = 2.33;
@@ -139,15 +134,9 @@ impl Banner {
         self
     }
 
-    /// The room a banner across `span` adds above a hero whose cover is `cover` wide, on a page
-    /// padded by `inset`. A washed or accent banner adds the same room at any width.
-    pub(crate) fn rise(span: Pixels, inset: Pixels, cover: Pixels, washed: bool) -> Pixels {
-        match washed {
-            true => cover * RISE_WASH,
-            false => (span / BOX_ASPECT - inset - cover)
-                .max(cover * RISE_LEAST)
-                .min(cover * RISE_MOST),
-        }
+    /// The room a banner adds above a hero whose cover is `cover` wide.
+    pub(crate) fn rise(cover: Pixels) -> Pixels {
+        cover * RISE
     }
 }
 

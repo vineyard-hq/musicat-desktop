@@ -52,6 +52,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Drag several picked songs to a new place in a playlist at once.
 - Download Musicat songs, albums and playlists, and play downloads or cached songs offline.
 - Press Enter in Search to browse results by song, artist, album or playlist.
+- Keep a compact header with Play in view while you scroll album, playlist, artist, library and history pages.
 - Clear all recent searches with one click.
 - Sign in to Musicat in your browser and stay signed in between launches.
 - Sync recent listening history and resume playback across Musicat devices.

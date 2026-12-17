@@ -30,7 +30,7 @@ use ui::{
 };
 
 use crate::chrome::Chrome;
-use crate::shared::hero::{ACTION_GAP, HeroMetaStrip, PageHero};
+use crate::shared::hero::{HeroMetaStrip, PageHero};
 use crate::shared::page::Page;
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 
@@ -333,26 +333,18 @@ impl ProfileView {
             told = true;
         }
 
-        let actions = div()
-            .flex()
-            .items_center()
-            .gap(ACTION_GAP)
-            .child(
-                Button::new("profile-edit")
-                    .reachable()
-                    .secondary()
-                    .icon("icons/pencil.svg")
-                    .label(t!("profile-edit"))
-                    .on_click(cx.listener(|this, _, window, cx| this.start_edit(window, cx))),
-            )
-            .child(
-                Button::new("profile-customize")
-                    .reachable()
-                    .ghost()
-                    .icon("icons/sliders-horizontal.svg")
-                    .label(t!("profile-customize"))
-                    .on_click(cx.listener(|this, _, _, cx| this.customize(true, cx))),
-            );
+        let edit = Button::new("profile-edit")
+            .reachable()
+            .secondary()
+            .icon("icons/pencil.svg")
+            .label(t!("profile-edit"))
+            .on_click(cx.listener(|this, _, window, cx| this.start_edit(window, cx)));
+        let customize = Button::new("profile-customize")
+            .reachable()
+            .ghost()
+            .icon("icons/sliders-horizontal.svg")
+            .label(t!("profile-customize"))
+            .on_click(cx.listener(|this, _, _, cx| this.customize(true, cx)));
 
         PageHero::new("profile-hero", identity.name)
             .cover(identity.picture)
@@ -361,7 +353,9 @@ impl ProfileView {
             .eyebrow(t!("account-profile"))
             .when_some(identity.bio, PageHero::description)
             .when(told, |hero| hero.meta(strip))
-            .when(!self.customizing, |hero| hero.actions(actions))
+            .when(!self.customizing, |hero| {
+                hero.action(edit).action(customize)
+            })
             .into_any_element()
     }
 
