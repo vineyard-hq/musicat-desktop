@@ -1068,15 +1068,16 @@ pub(crate) fn face(item: Item, slot: Slot, variant: Variant, id: SharedString, c
     }
 }
 
-/// The working button of `item` in `slot`, or `None` while it has nothing to show or its tool
-/// is not pressed through it: a separator, which `rule` draws, or an item its bar draws itself.
+/// The working button of `item` in `slot`, a stop for Tab, or `None` while it has nothing to
+/// show or its tool is not pressed through it: a separator, which `rule` draws, or an item its
+/// bar draws itself.
 pub(crate) fn control(
     item: Item,
     slot: Slot,
     variant: Variant,
     window: &Window,
     cx: &App,
-) -> Option<AnyElement> {
+) -> Option<Button> {
     if !present(item, window, cx) {
         return None;
     }
@@ -1086,9 +1087,15 @@ pub(crate) fn control(
     }
     let id = SharedString::from(format!("{}-{}", slot.id(), item.id()));
     let button = lit(item, slot, face(item, slot, variant, id, cx), cx)
+        .reachable()
         .disabled(!tool.enabled(cx))
         .on_click(move |_, window, cx| tool.press(window, cx));
-    Some(button.into_any_element())
+    Some(button)
+}
+
+/// Whether the page or panel `item` opens is on show, as its button lights.
+pub(crate) fn is_on(item: Item, cx: &App) -> bool {
+    on(item, cx) == Some(true)
 }
 
 /// Whether what `item` opens is on show, or `None` for an item that opens nothing to light it by.

@@ -133,6 +133,24 @@ impl Icon {
         Ok(())
     }
 
+    /// Whether the shell holds the icon now. Windows hands back an icon even when the
+    /// notification area refused it, as when Musicat starts before Explorer is ready or while
+    /// Explorer restarts, so the shell is asked where the icon is. macOS draws every status
+    /// item that was built.
+    pub fn shown(&self) -> bool {
+        #[cfg(windows)]
+        return self.icon.as_ref().is_some_and(|icon| icon.rect().is_some());
+        #[cfg(not(windows))]
+        return self.icon.is_some();
+    }
+
+    /// Takes the icon out and builds it again, for a shell that does not hold it.
+    pub fn renew(&mut self) -> Result<()> {
+        self.icon = None;
+        self.icon = Some(self.build()?);
+        Ok(())
+    }
+
     /// Builds the status item, which puts it in the tray.
     fn build(&self) -> Result<TrayIcon> {
         let builder = TrayIconBuilder::new();

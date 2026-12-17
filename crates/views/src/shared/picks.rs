@@ -7,7 +7,9 @@ use state::Playback;
 use ui::InSet as _;
 use ui::{ActiveTheme as _, Card, Label, snapped};
 
+use crate::shared::card_walk::{CardWalk, Lay};
 use crate::shared::cards;
+use crate::shared::grid_walk::DeckRow;
 use crate::shared::shelves::{PagedHead, PagingClick};
 use crate::shared::track_card::{ContextHandler, StartHandler, TrackCard};
 
@@ -221,6 +223,28 @@ impl RenderOnce for Picks {
         let on_next = self.on_next;
         let on_context_menu = self.on_context_menu;
         let on_start = self.on_start;
+        // the deck's page is one stop for Tab, its rows walked as the grid they stand in: down
+        // a column, and across the columns along a line
+        let shown = if empty {
+            0
+        } else {
+            (rows.len() - start).min(shape.slots())
+        };
+        let lines = (0..depth)
+            .map(|slot| {
+                DeckRow::Cards(
+                    (0..shape.columns)
+                        .map(|column| column * depth + slot)
+                        .filter(|place| *place < shown)
+                        .map(|place| (start + place, start + place))
+                        .collect(),
+                )
+            })
+            .collect();
+        let walk = CardWalk::open(SharedString::from(format!("{id}-keys")), window, cx);
+        let lay = Lay::still(lines);
+        let caret = walk.caret(&lay, window, cx);
+        let walk = Some((walk, lay));
 
         div()
             .w_full()
@@ -228,6 +252,7 @@ impl RenderOnce for Picks {
             .flex_col()
             .child(
                 PagedHead::new(id, i18n::lookup(self.title, None))
+                    .reachable()
                     .pb_3()
                     .arrows(
                         (empty || page == 0, on_previous),
@@ -245,11 +270,15 @@ impl RenderOnce for Picks {
             .when(!barren, |this| {
                 // skeletons are not picks, so a deck still loading declares no count
                 let count = (!empty).then_some(rows.len());
+                let list = div()
+                    .id(SharedString::from(format!("{id}-list")))
+                    .list(i18n::lookup(self.title, None), count);
+                let list = match walk.filter(|_| !empty) {
+                    Some((walk, lay)) => walk.walked(list, lay, window, cx),
+                    None => list,
+                };
                 this.child(
-                    div()
-                        .id(SharedString::from(format!("{id}-list")))
-                        .list(i18n::lookup(self.title, None), count)
-                        .flex()
+                    list.flex()
                         .gap_2()
                         .p_2()
                         .rounded(theme.radius)
@@ -283,6 +312,7 @@ impl RenderOnce for Picks {
                                                     .context(on_context_menu.clone())
                                                     .start(on_start.clone())
                                                     .render(cx)
+                                                    .caret(caret == Some(place))
                                                     .into_any_element()
                                                 }
 
@@ -296,6 +326,7 @@ impl RenderOnce for Picks {
                                                         cx,
                                                     )
                                                     .set_index(place)
+                                                    .caret(caret == Some(place))
                                                     .when_some(context, |card, handler| {
                                                         card.menu(move |event, window, cx| {
                                                             handler(place, event, window, cx)

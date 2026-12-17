@@ -57,6 +57,16 @@ impl Icon {
         }
     }
 
+    /// Whether the item is on the bus, where every host draws it.
+    pub fn shown(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    /// Nothing to renew: a host that comes back picks up the item on the bus by itself.
+    pub fn renew(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Puts the icon in the tray, or takes it out. A host draws every item that is registered, so
     /// leaving the bus is the only way out.
     pub fn place(&mut self, placed: bool) -> Result<()> {

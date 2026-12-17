@@ -10,6 +10,7 @@ use i18n::t;
 use router::{Destination, SettingsPage, navigate};
 use state::{Outcome, SYSTEM_FONT, Toasts};
 use ui::InSet as _;
+use ui::WalksChoices as _;
 use ui::{
     ActiveTheme as _, Button, Label, Look, MAX_FONT, MAX_TRANSPARENCY, MIN_FONT, MenuItem,
     OptionCard, Pace, Picker, Rounding, RowSize, Scrubber, Stillness, Switch, Theme, ThemeKind,
@@ -245,6 +246,7 @@ impl SettingsView {
         let window = ui::WindowBlur::supported(cx).then(|| {
             let overrides = overrides.clone();
             Button::new("blur-window")
+                .reachable()
                 .icon("icons/monitor.svg")
                 .chip(
                     t!("settings-blur-window-short"),
@@ -273,6 +275,7 @@ impl SettingsView {
                 }))
         });
         let interface = Button::new("blur")
+            .reachable()
             .icon("icons/blend.svg")
             .chip(
                 t!("settings-blur-ui-short"),
@@ -357,13 +360,21 @@ impl SettingsView {
         let current = icons::pack(&chosen).unwrap_or_else(icons::active);
         let packs = icons::packs().collect::<Vec<_>>();
         let count = packs.len();
+        self.icon_choices.arrange(
+            0..count,
+            packs.iter().position(|pack| pack.id == current.id),
+            window,
+            cx,
+        );
 
         grid(count as u16, window, cx)
             .id("icon-cards")
             .choices(t!("settings-icons"), Some(count))
+            .walks(&self.icon_choices)
             .children(packs.into_iter().enumerate().map(|(place, pack)| {
                 OptionCard::new(pack.id)
                     .choice(pack.title(), pack.id == current.id, place)
+                    .focus(self.icon_choices.focus(place, cx))
                     .thumb_height(theme.metrics.list_row * 1.1)
                     .thumb(centred(samples(pack, theme.foreground)))
                     .label(pack.title())
@@ -382,9 +393,19 @@ impl SettingsView {
         let look = self.look(cx);
         let overrides = self.settings.read(cx).theme_overrides();
 
+        self.corner_choices.arrange(
+            0..Rounding::ALL.len(),
+            Rounding::ALL
+                .iter()
+                .position(|rounding| *rounding == look.rounding),
+            window,
+            cx,
+        );
+
         grid(Rounding::ALL.len() as u16, window, cx)
             .id("corner-cards")
             .choices(t!("settings-corners"), Some(Rounding::ALL.len()))
+            .walks(&self.corner_choices)
             .children(
                 Rounding::ALL
                     .into_iter()
@@ -393,6 +414,7 @@ impl SettingsView {
                         let overrides = overrides.clone();
                         OptionCard::new(rounding.id())
                             .choice(rounding.label(), look.rounding == rounding, place)
+                            .focus(self.corner_choices.focus(place, cx))
                             .thumb(corner(rounding, cx))
                             .label(rounding.label())
                             .selected(look.rounding == rounding)
@@ -425,6 +447,7 @@ impl SettingsView {
             None => t!("settings-background-image-choose"),
         };
         let choose = Button::new("background-image-choose")
+            .reachable()
             .label(label)
             .small()
             .outline()
@@ -446,6 +469,7 @@ impl SettingsView {
                 )
                 .child(
                     Button::new("background-image-remove")
+                        .reachable()
                         .ghost()
                         .small()
                         .icon("icons/x.svg")
@@ -545,6 +569,7 @@ impl SettingsView {
                     .w(theme.metrics.cover)
                     .child(
                         Scrubber::new(&self.opacity, value)
+                            .reachable()
                             .name(t!("settings-opacity"))
                             .value(t!("unit-percent", value = percent))
                             .colors(theme.progress_bar, theme.muted, theme.foreground)
@@ -652,6 +677,7 @@ impl SettingsView {
     /// The way into the customize page, where the bars are arranged.
     pub(super) fn panels_row(&self, cx: &mut Context<Self>) -> AnyElement {
         Button::new("customize-panels")
+            .reachable()
             .label(t!("panels-customize"))
             .drill(cx)
             .on_click(|_, _, cx| navigate(Destination::Customize, cx))

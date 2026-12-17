@@ -13,6 +13,7 @@ use ui::WindowDrag as _;
 use ui::{
     ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Popup, RailScroll, Spin,
 };
+use ui::{Landmark as _, Region, Regioned as _};
 
 use crate::chrome::downloads::DownloadsButton;
 use crate::chrome::panels;
@@ -20,12 +21,14 @@ use crate::chrome::{Chrome, SidebarRight};
 use crate::shared::confirm::Confirm;
 use crate::shared::powerbar::Powerbar;
 use i18n::t;
-use input::Refresh;
+use input::{Refresh, WORKSPACE_CONTEXT};
 use router::{Destination, Navigation, navigate, open_settings};
 use state::{AppSettings, Item, Musicat, Slot};
 
 /// The rule between the current screen's controls and the account and sidebar segment.
 const SEGMENT_RULE: Pixels = px(1.);
+/// The room the scrolling tools row leaves before its first tool, as wide as a focus ring.
+const TOOLS_RING_ROOM: Pixels = px(2.);
 /// The branch a debug build was compiled from, as `build.rs` found it, or `None` when it found none.
 /// An empty `MUSICAT_BRANCH` set for the build reaches rustc as it is, so it counts as none.
 const BRANCH: Option<&str> = match option_env!("MUSICAT_BRANCH") {
@@ -173,6 +176,7 @@ impl TitleBar {
     fn refresh(&self, slot: Slot, turn: f32, cx: &App) -> AnyElement {
         let id = SharedString::from(format!("{}-refresh", slot.id()));
         panels::face(Item::Refresh, slot, slot.variant(), id, cx)
+            .reachable()
             .turned(turn)
             .disabled(!self.navigation.read(cx).current().refreshes())
             .on_click(|_, window, cx| window.dispatch_action(Box::new(Refresh), cx))
@@ -201,7 +205,8 @@ impl TitleBar {
             .map(|item| {
                 let element = match item {
                     Item::Refresh => Some(self.refresh(slot, turn, cx)),
-                    item => panels::control(item, slot, slot.variant(), window, cx),
+                    item => panels::control(item, slot, slot.variant(), window, cx)
+                        .map(IntoElement::into_any_element),
                 };
                 (item, element)
             })
@@ -278,6 +283,7 @@ impl TitleBar {
                         false => "icons/panel-right-open.svg",
                     })
                     .tooltip("nav-sidebar-right")
+                    .reachable()
                     .reveals(open)
                     .on_click(
                         cx.listener(|_, _, _, cx| cx.emit(TitleBarEvent::ToggleSidebarRight)),
@@ -351,6 +357,7 @@ impl TitleBar {
                     .small()
                     .icon(icon)
                     .tooltip("nav-sidebar")
+                    .reachable()
                     .reveals(self.options.sidebar_open)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TitleBarEvent::ToggleSidebar))),
             )
@@ -402,7 +409,10 @@ impl Render for TitleBar {
 
         div()
             .id("title-bar")
-            .role(Role::Banner)
+            .landmark(Region::TitleBar)
+            // The bar's controls answer the window's shortcuts as the page's do, so Space still
+            // plays and pauses with the keyboard on one of them.
+            .when(navigation, |this| this.key_context(WORKSPACE_CONTEXT))
             .flex()
             .items_center()
             .w_full()
@@ -437,6 +447,7 @@ impl Render for TitleBar {
             )
             .child(
                 title_side(gutter)
+                    .region(Region::TitleBar)
                     .child(
                         div()
                             .flex()
@@ -471,31 +482,38 @@ impl Render for TitleBar {
                         this.child(div().min_w_0().child(dev_badge()))
                     }),
             )
+            // the search field is a stop of the title bar, read between its two sides
             .when(navigation, |bar| {
                 bar.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .key_context(input::WORKSPACE_CONTEXT)
-                        .tabs_through_window()
-                        .occlude()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(self.search.clone()),
+                    div().region(Region::TitleBar).flex_1().min_w_0().child(
+                        div()
+                            .w_full()
+                            .key_context(input::WORKSPACE_CONTEXT)
+                            .tabs_through_window()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.search.clone()),
+                    ),
                 )
             })
             .child(
                 title_side(gutter)
                     .h_full()
                     .justify_end()
+                    // The row scrolls sideways and so clips at its edges: it stands as tall as
+                    // the bar and leaves room at its start, so a tool's focus ring stays whole.
                     .child(
                         div()
                             .flex()
                             .min_w_0()
+                            .h_full()
+                            .pl(TOOLS_RING_ROOM)
                             .items_center()
                             .gap(panels::spacing(window))
                             .when(navigation, |this| {
                                 this.child(
                                     div()
+                                        .region(Region::TitleBar)
                                         .flex_none()
                                         .occlude()
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -504,15 +522,35 @@ impl Render for TitleBar {
                                         .child(self.downloads.clone()),
                                 )
                             })
+                            // The page's own controls stand in the bar, and the keyboard reaches
+                            // them with the page, ahead of what the page shows.
                             .map(|this| match (navigation, content) {
                                 (true, Some(content)) => this
-                                    .child(div().flex().flex_none().child(content))
+                                    .child(
+                                        div()
+                                            .region(Region::Page)
+                                            .flex()
+                                            .flex_none()
+                                            .child(content),
+                                    )
                                     .child(Self::segment_rule(cx)),
                                 (_, content) => this.when_some(content, |row, tools| {
-                                    row.child(div().flex().flex_none().child(tools))
+                                    row.child(
+                                        div().region(Region::Page).flex().flex_none().child(tools),
+                                    )
                                 }),
                             })
-                            .when(navigation, |this| this.child(end))
+                            .when(navigation, |this| {
+                                this.child(
+                                    div()
+                                        .region(Region::TitleBar)
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(panels::spacing(window))
+                                        .child(end),
+                                )
+                            })
                             .map(|this| match navigation || sidebar_right.is_some() {
                                 true => this.pr_1(),
                                 false => this.pr_3(),
@@ -529,6 +567,7 @@ impl Render for TitleBar {
                     .when(navigation || sidebar_right.is_some(), |this| {
                         this.child(
                             div()
+                                .region(Region::TitleBar)
                                 .flex()
                                 .flex_none()
                                 .items_center()

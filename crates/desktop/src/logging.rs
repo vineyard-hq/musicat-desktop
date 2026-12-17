@@ -7,7 +7,7 @@ use env_logger::{Env, Logger, Target};
 use log::{Log, Metadata, Record};
 
 const CONSOLE: &str = "warn,symphonia=error,lofty=error,discord_rich_presence=error";
-const DISK: &str = "warn,symphonia=error,lofty=error,discord_rich_presence=error,musicat=debug,musicat::memory=info,ui=debug,music=debug,sound=debug,engine=debug,youtube=debug,soundcloud=debug,musicat=debug,artwork=debug,identity=debug,state::account=info,local=debug,scrobble=debug,lyrics=debug,lyric_sources=debug,ytmusic=debug,state::ahead=debug,state::potoken=debug,state::lyrics=debug,state::listening=debug,state::playback=debug,state::ai_filter=info,state::imports=info,logic::lyrics=debug,webview=debug,gpui::window=info,gpui::window::a11y=warn";
+const DISK: &str = "warn,symphonia=error,lofty=error,discord_rich_presence=error,musicat=debug,musicat::memory=info,ui=debug,focus=debug,music=debug,sound=debug,engine=debug,youtube=debug,soundcloud=debug,musicat=debug,artwork=debug,identity=debug,state::account=info,local=debug,scrobble=debug,lyrics=debug,lyric_sources=debug,ytmusic=debug,state::ahead=debug,state::potoken=debug,state::lyrics=debug,state::listening=debug,state::playback=debug,state::ai_filter=info,state::imports=info,logic::lyrics=debug,webview=debug,gpui::window=info,gpui::window::a11y=warn";
 const FILTER: &str = "MUSICAT_LOG";
 const PREVIOUS: &str = "musicat.log.1";
 const LIMIT: u64 = 16 * 1024 * 1024;

@@ -23,5 +23,6 @@ pub use entry::{Candidate, EntryId, ReviewEntry, ReviewHandlers, Search, Song};
 pub use find::FindAnother;
 pub(crate) use playlist::PlaylistReview;
 pub(crate) use progress::ImportLine;
+pub(crate) use reveal::reveal_again;
 pub use row::ReviewRow;
 pub use section::ImportReview;

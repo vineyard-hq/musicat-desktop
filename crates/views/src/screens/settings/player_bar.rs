@@ -6,6 +6,7 @@ use gpui::{
 use i18n::t;
 use state::{PlayerBarIsland, PlayerBarLayout};
 use ui::InSet as _;
+use ui::WalksChoices as _;
 use ui::{ActiveTheme as _, OptionCard, Switch};
 
 use super::rows::{Announced as _, grid};
@@ -93,8 +94,23 @@ impl SettingsView {
         let transparent = self.settings.read(cx).player_bar_translucent();
         let island = self.settings.read(cx).player_bar_island() != PlayerBarIsland::Off;
         let height = cx.theme().metrics.list_row * 1.6;
+        // a layout held back by the island cannot be chosen, so the keys pass over it
+        let held = |layout: PlayerBarLayout| island && layout == PlayerBarLayout::Compact;
+        self.layout_choices.arrange(
+            PlayerBarLayout::ALL
+                .iter()
+                .enumerate()
+                .filter(|(_, layout)| !held(**layout))
+                .map(|(place, _)| place),
+            PlayerBarLayout::ALL
+                .iter()
+                .position(|layout| *layout == chosen),
+            window,
+            cx,
+        );
         grid(PlayerBarLayout::ALL.len() as u16, window, cx)
             .id("player-bar-cards")
+            .walks(&self.layout_choices)
             .choices(
                 t!("settings-page-player-bar"),
                 Some(PlayerBarLayout::ALL.len()),
@@ -104,9 +120,12 @@ impl SettingsView {
                     .into_iter()
                     .enumerate()
                     .map(|(place, layout)| {
-                        let held = island && layout == PlayerBarLayout::Compact;
+                        let held = held(layout);
                         OptionCard::new(layout.id())
                             .choice(i18n::lookup(layout.key(), None), layout == chosen, place)
+                            .when(!held, |card| {
+                                card.focus(self.layout_choices.focus(place, cx))
+                            })
                             .thumb_height(height)
                             .thumb(sketch(layout, island && !held, transparent, height, cx))
                             .label(i18n::lookup(layout.key(), None))

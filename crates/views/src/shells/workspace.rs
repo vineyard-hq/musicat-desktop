@@ -7,12 +7,14 @@ use gpui::{
     StyleRefinement, px,
 };
 use gpui::{Window, deferred, div, linear_color_stop, linear_gradient};
+use i18n::t;
 use input::WORKSPACE_CONTEXT;
 use state::{AppSettings, Musicat, Playback, Queue, SideTab};
 use ui::{
-    Activate, ActiveTheme as _, Deselect, Entrance, Listing, PageDown, PageUp, Remove,
-    SelectAllRows, SelectFirst, SelectLast, SelectNext, SelectPrevious, Sprung,
-    TabThroughWindow as _, VeilEdge, VeilRamp, Veiled as _, shown_listing, veil,
+    Activate, ActiveTheme as _, Deselect, Entrance, Landmark as _, Listing, PageDown, PageUp,
+    Region, Regioned as _, Remove, SelectAllRows, SelectFirst, SelectLast, SelectNext,
+    SelectPrevious, Sprung, TabThroughWindow as _, VeilEdge, VeilRamp, Veiled as _, shown_listing,
+    veil,
 };
 
 use crate::chrome::{
@@ -178,6 +180,16 @@ impl Workspace {
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus, cx);
+    }
+
+    /// Hands the keyboard to the page after a move to another page, unless a row of the sidebar
+    /// opened it: the focus stays on that row, as it does on any list of navigation, and Tab or
+    /// F6 go on into the page.
+    pub fn settle(&self, window: &mut Window, cx: &mut App) {
+        if self.sidebar.read(cx).holds_focus(window, cx) {
+            return;
+        }
+        self.focus(window, cx);
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -490,7 +502,9 @@ impl Render for Workspace {
         // and leaves it no flex line to grow in.
         div()
             .id("workspace")
-            .role(Role::Main)
+            // the page is the main landmark, and this the group the app's regions stand in
+            .role(Role::Group)
+            .aria_label(t!("common-musicat"))
             .relative()
             .flex()
             .flex_col()
@@ -500,6 +514,24 @@ impl Render for Workspace {
             .min_h_0()
             .key_context(super::shell_context(WORKSPACE_CONTEXT))
             .track_focus(&self.focus)
+            // from the page's background, as a click there leaves it, Tab goes into the page
+            // and Shift-Tab back to the sidebar, unless a dialog stands over them
+            .capture_action(cx.listener(|this, _: &ui::NextField, window, cx| {
+                if this.focus.is_focused(window)
+                    && !ui::Modal::any_open(window, cx)
+                    && ui::enter_region(Region::Page, false, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &ui::PreviousField, window, cx| {
+                if this.focus.is_focused(window)
+                    && !ui::Modal::any_open(window, cx)
+                    && ui::enter_region(Region::Sidebar, true, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .tabs_through_window()
             // a dialog over the page keeps the page's list keys to itself, so a key pressed in
             // settings never walks or plays the rows beneath it
@@ -579,6 +611,7 @@ impl Render for Workspace {
                                     .when(hidden > 0., |this| this.overflow_hidden())
                                     .child(
                                         div()
+                                            .region(Region::Page)
                                             .absolute()
                                             .map(place)
                                             .top_0()
@@ -589,7 +622,15 @@ impl Render for Workspace {
                                                 true => this.entering(hidden),
                                                 false => this.veiled(hidden),
                                             })
-                                            .child(content),
+                                            .child(
+                                                div()
+                                                    .id("page")
+                                                    .landmark(Region::Page)
+                                                    .flex()
+                                                    .flex_col()
+                                                    .size_full()
+                                                    .child(content),
+                                            ),
                                     )
                                     .when(scrim > 0., |this| {
                                         this.child(
@@ -617,6 +658,7 @@ impl Render for Workspace {
             )
             .child(
                 div()
+                    .region(Region::PlayerBar)
                     .relative()
                     .map(|bar| match (island, underlap) {
                         (Some((left, width)), _) => bar.absolute().bottom_0().left(left).w(width),

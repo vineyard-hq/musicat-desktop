@@ -330,8 +330,17 @@ pub(crate) struct SearchView {
     track_menu: ItemMenu,
     context_menu: Option<(HitMenu, Point<Pixels>)>,
     focus: FocusHandle,
+    /// The results as one stop for Tab, inside the page's own focus, where the arrows walk the
+    /// results as they do from anywhere on the page.
+    results_focus: FocusHandle,
     cursor: Option<String>,
     columns: usize,
+    /// Whether the results' own stop held the focus when the page last drew, so Tab arriving
+    /// on it marks the first result once.
+    results_held: bool,
+    /// Whether the page was just reached again through history, so the result the mark stands
+    /// on is brought into view once the results are laid out.
+    returning: bool,
 }
 
 impl SearchView {
@@ -386,14 +395,56 @@ impl SearchView {
             track_menu: ItemMenu::new(playlist_scrollbar, cx),
             context_menu: None,
             focus: cx.focus_handle(),
+            results_focus: cx.focus_handle().tab_stop(true),
             cursor: None,
             columns: 1,
+            results_held: false,
+            returning: false,
         }
     }
 
     /// Focuses the search page so arrow keys, Enter and Escape walk the results.
     pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Gives the keyboard to the page reached again through history: to the results, where the
+    /// mark stays on the result last opened, or while it browses to the page's first stop once it
+    /// is drawn.
+    pub(crate) fn come_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.query(cx).trim().is_empty() {
+            window.focus(&self.focus, cx);
+            window.on_next_frame(|window, cx| {
+                ui::enter_region(ui::Region::Page, false, window, cx);
+            });
+            return;
+        }
+        log::debug!(
+            target: "focus",
+            "focus: back on the search results, mark on {:?}",
+            self.cursor
+        );
+        // the results held the keyboard as the result opened, so they take it afresh: the mark
+        // stays on that result, or marks the first when it is gone
+        self.results_held = false;
+        self.returning = true;
+        window.focus(&self.results_focus, cx);
+        cx.notify();
+    }
+
+    /// Takes the keyboard from the title bar's field once Escape leaves it: the results when
+    /// the mark stands on one of them, and otherwise the page's first stop.
+    pub(crate) fn take_from_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let marked = !self.query(cx).trim().is_empty()
+            && self.cursor.is_some()
+            && self.results_focus.is_rendered(window);
+        log::debug!(target: "focus", "focus: from the search field, results marked {marked}");
+        if marked {
+            window.focus(&self.results_focus, cx);
+        } else if !ui::enter_region(ui::Region::Page, false, window, cx) {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 
@@ -454,9 +505,10 @@ impl SearchView {
     }
 
     /// Moves focus onto the results container after playback starts so Space pauses playback
-    /// instead of typing into an external input such as the title bar.
+    /// instead of typing into an external input such as the title bar. The results' own stop
+    /// keeps the focus it holds.
     fn take_focus(&self, window: &mut Window, cx: &mut App) {
-        if !self.focus.is_focused(window) {
+        if !self.focus.is_focused(window) && !self.results_focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
     }
@@ -537,7 +589,7 @@ impl SearchView {
             return;
         };
         self.cursor = Some(key);
-        window.focus(&self.focus, cx);
+        self.take_focus(window, cx);
         self.reveal(index, window, cx);
         cx.notify();
     }
@@ -575,7 +627,7 @@ impl SearchView {
                     .and_then(|index| hits.get(index).map(|hit| (index, hit.key())))
             }
         };
-        window.focus(&self.focus, cx);
+        self.take_focus(window, cx);
         match next {
             Some((index, key)) => {
                 self.cursor = Some(key);
@@ -641,7 +693,7 @@ impl SearchView {
         };
         if let Some((index, key)) = next {
             self.cursor = Some(key);
-            window.focus(&self.focus, cx);
+            self.take_focus(window, cx);
             self.reveal(index, window, cx);
             cx.notify();
         }
@@ -806,12 +858,16 @@ impl SearchView {
                 .map(|filter| (filter, filter.label())),
             self.filter,
             cx.listener(|this, filter: &Filter, window, cx| {
-                this.take_focus(window, cx);
+                // a tab chosen with the keys keeps the focus on the strip
+                if !window.last_input_was_keyboard() {
+                    this.take_focus(window, cx);
+                }
                 this.set_filter(*filter, cx);
             }),
         )
         .name(t!("search-filters"))
         .reveal(Some(self.filter.index()))
+        .reachable()
         .max_w_full()
         .into_any_element()
     }
@@ -1520,7 +1576,15 @@ impl SearchView {
                 .map(|this| gutter.pad(this))
                 .into_any_element();
         }
-        let plates = shelves::grid("genre", t!("search-browse"), found, width, window, cx);
+        let plates = shelves::grid(
+            "genre",
+            t!("search-browse"),
+            found,
+            width,
+            &self.browsing,
+            window,
+            cx,
+        );
 
         div()
             .flex()
@@ -1591,10 +1655,24 @@ impl Render for SearchView {
         if show_filters {
             let columns = self.grid_layout(window, cx).columns.max(1);
             self.columns = columns;
-            self.reconcile_cursor(columns, cx);
+            let marked = self.reconcile_cursor(columns, cx);
+            if std::mem::take(&mut self.returning)
+                && let Some(index) = marked
+            {
+                self.reveal(index, window, cx);
+            }
         } else {
             self.cursor = None;
         }
+        // Tab coming onto the results marks the first of them, as Down from the title bar's
+        // field does
+        let held = show_filters && self.results_focus.is_focused(window);
+        if held && !self.results_held && self.cursor.is_none() && window.last_input_was_keyboard() {
+            cx.defer_in(window, |this, window, cx| {
+                this.select_next(&SelectNext, window, cx)
+            });
+        }
+        self.results_held = held;
         let body = match failure {
             Some(failure) => failure,
             None if !asked => self.browse(gutter, window, cx),
@@ -1637,6 +1715,7 @@ impl Render for SearchView {
                                 })
                                 .name(t!("search-back-to-browse"))
                                 .tooltip("search-back-to-browse")
+                                .reachable()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.browse_again(window, cx);
                                 })),
@@ -1646,8 +1725,35 @@ impl Render for SearchView {
                         }),
                 )
             })
-            .child(body)
+            .child(self.results(body, show_filters, cx))
             .when_some(context_menu, |this, menu| this.child(menu))
+    }
+}
+
+impl SearchView {
+    /// The results as one stop for Tab, after the back button and the filters, once a search
+    /// has any: the arrows walk them from there as they do from the title bar's field, and Enter
+    /// opens the one they reached. A press of the pointer gives the focus to the page, as it
+    /// always has, rather than to this stop.
+    fn results(&self, body: AnyElement, asked: bool, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("search-results")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .when(asked, |this| {
+                // a node of its own, so the result the arrows reach reads as the one focused
+                this.role(Role::Group)
+                    .aria_label(t!("search-results"))
+                    .track_focus(&self.results_focus)
+                    .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                        window.prevent_default();
+                        this.take_focus(window, cx);
+                    }))
+            })
+            .child(body)
+            .into_any_element()
     }
 }
 

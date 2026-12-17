@@ -3,6 +3,7 @@ mod layout;
 use std::cell::{Cell as StdCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
@@ -435,6 +436,24 @@ struct Heading {
     section: u32,
 }
 
+/// Where a run of slots stands in the table's body: its top below the table's top and its
+/// height, the head's room included in the top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RunPlace {
+    top: Pixels,
+    height: Pixels,
+}
+
+impl RunPlace {
+    /// The place of `slots`, each a row's height, under a head `head` tall.
+    fn new(slots: Range<usize>, head: Pixels, row_height: Pixels) -> Self {
+        Self {
+            top: head + row_height * slots.start as f32,
+            height: row_height * slots.len() as f32,
+        }
+    }
+}
+
 /// What one slot of the table holds.
 enum Slot {
     /// The heading at this index of the delegate's headings.
@@ -743,6 +762,13 @@ impl<S: TableSource> TableDelegate<S> {
     /// The displayed row at or right after `slot`, so a run of slots maps onto the rows in it.
     fn display_at(&self, slot: usize) -> usize {
         slot - self.headings.partition_point(|heading| heading.slot < slot)
+    }
+
+    /// Which run of rows `slot` falls in: 0 before the first heading, then one more after
+    /// each heading, so the rows under one heading share a number.
+    fn section_at(&self, slot: usize) -> usize {
+        self.headings
+            .partition_point(|heading| heading.slot <= slot)
     }
 
     fn at_slot(&self, slot: usize) -> Slot {
@@ -1213,6 +1239,13 @@ pub struct TableState<S: TableSource> {
     /// What a screen reader calls the table, given by the page that places it.
     name: Option<SharedString>,
     focus: FocusHandle,
+    /// Whether the table held the focus when it was last drawn, to tell when the keyboard comes
+    /// onto it.
+    held: bool,
+    /// The row, by its place in the source, the keyboard came onto while nothing was picked:
+    /// ringed, and where the arrows and Enter start from, without being picked itself. It goes
+    /// as the focus leaves or anything is picked, so passing through picks nothing.
+    entry: Option<usize>,
     scroll: Option<ScrollHandle>,
     /// The scrolling region the table sits in, which a page key glides instead of cutting to.
     bar: Option<Entity<Scrollbar>>,
@@ -1338,6 +1371,8 @@ struct RowLook {
     row_height: Pixels,
     selected: bool,
     caret: bool,
+    /// Whether the row wears the keyboard's ring, as the one the keyboard came onto.
+    ringed: bool,
     playing: bool,
     tail: bool,
     /// The table's bottom corners, which round the last row.
@@ -1382,7 +1417,10 @@ impl<S: TableSource> TableState<S> {
             corners: Corners::default(),
             stuck: Corners::default(),
             name: None,
-            focus: cx.focus_handle(),
+            // a stop for Tab on every page, entered on its picked row or the first in view
+            focus: cx.focus_handle().tab_stop(true),
+            held: false,
+            entry: None,
             scroll: None,
             bar: None,
             context_menu: None,
@@ -1694,6 +1732,9 @@ impl<S: TableSource> TableState<S> {
             cx.notify();
             return;
         }
+        if self.entry.take().is_some() {
+            cx.notify();
+        }
         if self.delegate.selected.is_none() && self.delegate.marked.is_empty() {
             return;
         }
@@ -1702,6 +1743,13 @@ impl<S: TableSource> TableState<S> {
     }
 
     fn activate(&mut self, _: &Activate, _: &mut Window, cx: &mut Context<Self>) {
+        // Enter on the row the keyboard came onto picks it and opens it, as it would once picked
+        if self.delegate.selected.is_none()
+            && let Some(row) = self.entry.take()
+        {
+            self.delegate.pick(row, false, false);
+            cx.notify();
+        }
         self.fire_activate(cx);
     }
 
@@ -1818,7 +1866,8 @@ impl<S: TableSource> TableState<S> {
     }
 
     /// The displayed row a keyboard walk starts from: the one picked, or, while nothing is
-    /// picked, the row that is playing, since that row already stands marked and a walk from
+    /// picked, the row the keyboard came onto, or else the row that is playing, since that row
+    /// already stands marked and a walk from
     /// anywhere else reads as a jump. Only a playing row in view counts, both because a walk
     /// from one the reader cannot see is a jump of its own, and because asking every row of a
     /// long list what it plays costs as much as drawing one.
@@ -1828,6 +1877,9 @@ impl<S: TableSource> TableState<S> {
             .selected
             .and_then(|row| self.delegate.display_of(row))
         {
+            return Some(display);
+        }
+        if let Some(display) = self.entry.and_then(|row| self.delegate.display_of(row)) {
             return Some(display);
         }
 
@@ -1840,6 +1892,27 @@ impl<S: TableSource> TableState<S> {
                     .then_some(display),
                 Slot::Heading(_) => None,
             })
+    }
+
+    /// Rings a row for the keyboard as Tab comes onto a table with none picked: the one playing
+    /// in view, or else the first row in view, so the arrows and Enter start from what the
+    /// reader can see. The row is not picked: only a key that walks or opens picks, so Tab on
+    /// through the table leaves the pick as it was. A table the pointer focused rings nothing,
+    /// and the ring goes once the focus leaves or anything is picked.
+    fn enter(&mut self, window: &Window, cx: &App) {
+        let focused = self.focus.is_focused(window);
+        let came = focused && !self.held;
+        self.held = focused;
+        if !focused || self.delegate.selected.is_some() {
+            self.entry = None;
+        }
+        if !came || !window.last_input_was_keyboard() || self.delegate.selected.is_some() {
+            return;
+        }
+        self.entry = self
+            .caret(Pixels::ZERO, window, cx)
+            .or_else(|| self.edge(1, Pixels::ZERO, window, cx))
+            .map(|display| self.delegate.row(display));
     }
 
     /// How many rows a page key walks: the rows seen through the viewport, less one kept as the
@@ -1919,6 +1992,7 @@ impl<S: TableSource> TableState<S> {
     /// Picks displayed row `display` and brings it into view, as a keyboard walk does. `shift`
     /// held extends the pick, the way a shift-click would.
     fn walk(&mut self, display: usize, glided: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.entry = None;
         self.delegate
             .pick(self.delegate.row(display), window.modifiers().shift, false);
         self.reveal(display, glided, window, cx);
@@ -2528,8 +2602,12 @@ impl<S: TableSource> TableState<S> {
         let last = (first + self.viewport.rows(row_height)).min(self.delegate.slots());
         let bottom = self.corners.bottom_left.max(self.corners.bottom_right);
         // Focus stays on the table while the arrow keys walk its rows, so the row they reached
-        // claims the focus a screen reader reports.
-        let caret = self.delegate.selected;
+        // claims the focus a screen reader reports, as does the row the keyboard came onto
+        let caret = self.delegate.selected.or(self.entry);
+        // that row wears the keyboard's ring until a key picks it
+        let ringed = self
+            .entry
+            .filter(|_| self.focus.is_focused(window) && window.last_input_was_keyboard());
         let moves = self.row_moves(cx);
         let gap = self
             .drop_gap
@@ -2545,11 +2623,18 @@ impl<S: TableSource> TableState<S> {
         let mut fading = false;
 
         let mut rows = Vec::with_capacity(last.saturating_sub(first) + 1);
+        // The rows of each section sit in a group of their own that carries the table's row
+        // count, and the headings between them sit outside every group, so only rows read it.
+        let mut run = Vec::new();
+        let mut run_from = first;
         for slot in first..last {
             let display = match self.delegate.at_slot(slot) {
                 Slot::Row(display) => display,
                 Slot::Heading(ix) => {
+                    let place = RunPlace::new(run_from..slot, head, row_height);
+                    rows.extend(self.row_group(ix, place, mem::take(&mut run)));
                     rows.push(self.heading(ix, slot, head, row_height, cx));
+                    run_from = slot + 1;
                     continue;
                 }
             };
@@ -2569,6 +2654,7 @@ impl<S: TableSource> TableState<S> {
                 row_height,
                 selected,
                 caret: caret == Some(row),
+                ringed: ringed == Some(row),
                 playing: playing.has(row, &self.delegate.source, cx),
                 tail,
                 corners: (self.corners.bottom_left, self.corners.bottom_right),
@@ -2625,9 +2711,12 @@ impl<S: TableSource> TableState<S> {
                 }
                 false => view.cached(place).movable().into_any_element(),
             };
-            rows.extend(ground);
-            rows.push(row);
+            run.extend(ground);
+            run.push(row);
         }
+        let section = self.delegate.section_at(last.saturating_sub(1));
+        let place = RunPlace::new(run_from..last, head, row_height);
+        rows.extend(self.row_group(section, place, run));
         rows.extend(
             self.upcoming(
                 self.delegate.display_at(first)..self.delegate.display_at(last),
@@ -2643,6 +2732,42 @@ impl<S: TableSource> TableState<S> {
             window.on_next_frame(move |_, cx| pulse.update(cx, |_, cx| cx.notify()));
         }
         rows
+    }
+
+    /// The rows of section `section` drawn this frame, as a group that tells each row how many
+    /// the table holds. The group covers only the slots of its own rows, at `place`, since a
+    /// screen reader pointing at the table asks the later groups first and a group's own bounds
+    /// answer once its rows miss: one reaching over another section would take its points. The
+    /// rows inside keep the places the table gives them. None when the section has no row on
+    /// screen.
+    fn row_group(
+        &self,
+        section: usize,
+        place: RunPlace,
+        rows: Vec<AnyElement>,
+    ) -> Option<AnyElement> {
+        if rows.is_empty() {
+            return None;
+        }
+        let group = div()
+            .id(("table-rows", section))
+            .role(gpui::accesskit::Role::RowGroup)
+            .set_size(self.delegate.row_count())
+            .absolute()
+            .top(place.top)
+            .left_0()
+            .right_0()
+            .h(place.height)
+            .child(
+                div()
+                    .absolute()
+                    .top(-place.top)
+                    .left_0()
+                    .right_0()
+                    .h(place.top + place.height)
+                    .children(rows),
+            );
+        Some(group.into_any_element())
     }
 
     /// What the row `view` stands on at `place`: its fill, the light the pointer leaves on it,
@@ -2715,11 +2840,13 @@ impl<S: TableSource> TableState<S> {
             row_height,
             selected,
             caret,
+            ringed,
             ruled,
             marker,
             moves,
             ..
         } = look.clone();
+        let keyed = crate::button::ring(cx.theme().primary, crate::button::FOCUS_RING, true);
         if selected {
             glow.update(cx, |glow, _| glow.cancel_fade());
         }
@@ -2762,6 +2889,7 @@ impl<S: TableSource> TableState<S> {
                 this.aria_label(name)
             })
             .when(caret, |this| this.aria_active_descendant())
+            .when(ringed, |this| this.shadow(vec![keyed]))
             .aria_selected(selected)
             .aria_row_index(display)
             .set_index(display)
@@ -3159,6 +3287,7 @@ impl<S: TableSource> Render for TableState<S> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.delegate.measure(window, cx);
         self.reveal_after_clear(window, cx);
+        self.enter(window, cx);
 
         let metrics = cx.theme().metrics;
         let row = snapped(self.delegate.row_height(metrics), window);
@@ -3239,7 +3368,6 @@ impl<S: TableSource> Render for TableState<S> {
             .role(gpui::accesskit::Role::Table)
             .aria_label(self.name.clone().unwrap_or_else(|| t!("table-songs")))
             .aria_row_count(self.delegate.row_count())
-            .set_size(self.delegate.row_count())
             .aria_column_count(self.delegate.columns.len())
             .key_context(TABLE_CONTEXT)
             .track_focus(&self.focus)
@@ -4524,11 +4652,349 @@ mod tests {
         );
     }
 
+    /// Ten named rows on three discs of four, four and two rows.
+    struct Discs;
+
+    impl TableSource for Discs {
+        type Field = Name;
+
+        fn columns(&self) -> &'static [ColumnSpec<Self::Field>] {
+            COLUMNS
+        }
+
+        fn rows(&self, _cx: &App) -> usize {
+            10
+        }
+
+        fn cell(&self, _cell: Cell<Self::Field>, _cx: &mut App) -> AnyElement {
+            div().into_any_element()
+        }
+
+        fn compare(&self, _field: Self::Field, a: usize, b: usize, _cx: &App) -> Ordering {
+            a.cmp(&b)
+        }
+
+        fn name(&self, row: usize, _cx: &App) -> Option<SharedString> {
+            Some(format!("Row {row}").into())
+        }
+
+        fn section(&self, row: usize, _cx: &App) -> Option<u32> {
+            Some(row as u32 / 4)
+        }
+
+        fn heading(&self, section: u32, _cx: &App) -> SharedString {
+            format!("Disc {section}").into()
+        }
+    }
+
+    /// The place and the set size each named node reports on Windows and Linux: the size is
+    /// AccessKit's `size_of_set_from_container`, the first size met above the node, generic
+    /// containers skipped, with 0 read as none.
+    fn reported_sizes(cx: &mut VisualTestContext) -> Vec<(String, Option<u64>, Option<u64>)> {
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a frame drawn with a screen reader connected sends its tree");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+        let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+        let mut parents = HashMap::new();
+        for (key, node) in nodes {
+            for child in node["children"].as_array().into_iter().flatten() {
+                if let Some(child) = child.as_str() {
+                    parents.insert(child.to_owned(), key.clone());
+                }
+            }
+        }
+        nodes
+            .iter()
+            .filter_map(|(key, node)| {
+                let label = node["aria"]["label"].as_str()?.to_owned();
+                let mut size = None;
+                let mut at = parents.get(key);
+                while let Some(parent) = at {
+                    let above = &nodes[parent.as_str()]["aria"];
+                    if above["role"] != "GenericContainer"
+                        && let Some(found) = above["size_of_set"].as_u64()
+                    {
+                        size = Some(found);
+                        break;
+                    }
+                    at = parents.get(parent);
+                }
+                let place = node["aria"]["position_in_set"].as_u64();
+                Some((label, place, size.filter(|size| *size > 0)))
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    async fn only_the_rows_read_the_row_count(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::dark()));
+        let (_view, cx) = cx.add_window_view(|_, cx| {
+            let mut table = TableState::new(TableDelegate::new(Discs, px(800.), cx), cx);
+            // tall enough to draw every row and heading
+            table.set_viewport(Viewport {
+                height: px(2000.),
+                ..seen_from(px(0.))
+            });
+            table
+        });
+        cx.update(|window, _| {
+            window.set_a11y_active_for_test(true);
+            window.refresh();
+        });
+        cx.run_until_parked();
+        let sizes = reported_sizes(cx);
+        let of = |label: &str| {
+            sizes
+                .iter()
+                .find(|(name, _, _)| name == label)
+                .map(|(_, place, size)| (*place, *size))
+                .unwrap_or_else(|| panic!("no node named {label}: {sizes:?}"))
+        };
+        // the rows run on across the discs, 1 to 10 of 10
+        assert_eq!(of("Row 0"), (Some(0), Some(10)), "{sizes:?}");
+        assert_eq!(of("Row 4"), (Some(4), Some(10)), "{sizes:?}");
+        assert_eq!(of("Row 9"), (Some(9), Some(10)), "{sizes:?}");
+        // the head, the column headers and the disc headings are not rows
+        assert_eq!(of("Disc 1"), (None, None), "{sizes:?}");
+        assert_eq!(of(&t!("table-columns")), (None, None), "{sizes:?}");
+        // whatever is not a row reads no count at all
+        let stray: Vec<_> = sizes
+            .iter()
+            .filter(|(_, place, size)| place.is_none() && size.is_some())
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "nodes that are not rows read a count: {stray:?}"
+        );
+
+        // a screen reader pointing at a row or a heading finds it, not a group over it
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a tree");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+        let groups: Vec<[f64; 4]> = nodes_with(&tree, "RowGroup")
+            .into_iter()
+            .map(|node| bounds(node).expect("a group has bounds"))
+            .collect();
+        assert_eq!(groups.len(), 3, "a group for each disc: {groups:?}");
+        for (ix, a) in groups.iter().enumerate() {
+            for b in &groups[ix + 1..] {
+                assert!(
+                    a[3] <= b[1] || b[3] <= a[1],
+                    "two groups overlap: {a:?} and {b:?}"
+                );
+            }
+        }
+        for label in ["Row 1", "Disc 1", "Row 5", "Disc 2"] {
+            let node = labelled(&tree, label);
+            let at = bounds(node).expect("a labelled node has bounds");
+            let point = ((at[0] + at[2]) / 2., (at[1] + at[3]) / 2.);
+            assert_eq!(
+                hit(&tree, point).and_then(|node| node["aria"]["label"].as_str()),
+                Some(label),
+                "a point on {label} finds another node"
+            );
+        }
+    }
+
+    /// The nodes of `tree` whose role is `role`.
+    fn nodes_with<'a>(tree: &'a serde_json::Value, role: &str) -> Vec<&'a serde_json::Value> {
+        tree["nodes"]
+            .as_object()
+            .expect("the tree lists its nodes")
+            .values()
+            .filter(|node| node["aria"]["role"] == role)
+            .collect()
+    }
+
+    /// The node of `tree` named `label`.
+    fn labelled<'a>(tree: &'a serde_json::Value, label: &str) -> &'a serde_json::Value {
+        tree["nodes"]
+            .as_object()
+            .expect("the tree lists its nodes")
+            .values()
+            .find(|node| node["aria"]["label"] == label)
+            .unwrap_or_else(|| panic!("no node named {label}"))
+    }
+
+    /// A node's bounds as left, top, right and bottom.
+    fn bounds(node: &serde_json::Value) -> Option<[f64; 4]> {
+        let edges: Vec<f64> = node["bounds"]
+            .as_array()?
+            .iter()
+            .filter_map(serde_json::Value::as_f64)
+            .collect();
+        edges.try_into().ok()
+    }
+
+    /// The node a screen reader finds at `point`, as AccessKit's `hit_test` searches: from the
+    /// top, the children last to first, and a node's own bounds only once all of its
+    /// descendants missed.
+    fn hit(tree: &serde_json::Value, point: (f64, f64)) -> Option<&serde_json::Value> {
+        fn visit<'a>(
+            nodes: &'a serde_json::Map<String, serde_json::Value>,
+            key: &str,
+            point: (f64, f64),
+        ) -> Option<&'a serde_json::Value> {
+            let node = &nodes[key];
+            for child in node["children"].as_array().into_iter().flatten().rev() {
+                if let Some(found) = child.as_str().and_then(|child| visit(nodes, child, point)) {
+                    return Some(found);
+                }
+            }
+            bounds(node)
+                .filter(|at| {
+                    at[0] <= point.0 && point.0 < at[2] && at[1] <= point.1 && point.1 < at[3]
+                })
+                .map(|_| node)
+        }
+        let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+        let children: HashSet<&str> = nodes
+            .values()
+            .flat_map(|node| node["children"].as_array().into_iter().flatten())
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        nodes
+            .keys()
+            .filter(|key| !children.contains(key.as_str()))
+            .find_map(|root| visit(nodes, root, point))
+    }
+
     fn seen_from(top: Pixels) -> Viewport {
         Viewport {
             top,
             height: px(400.),
             ..Viewport::default()
         }
+    }
+
+    /// A window laid out as the shell lays it out, drawn out of order: the player bar first, a
+    /// page with a toolbar button over a song table, a sidebar button and a title bar button.
+    struct Shell {
+        main: FocusHandle,
+        table: Entity<TableState<Rows>>,
+        back: FocusHandle,
+        nav: FocusHandle,
+        sort: FocusHandle,
+        play: FocusHandle,
+    }
+
+    impl Render for Shell {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{JumpsRegions as _, Region, Regioned as _, TabThroughWindow as _};
+            let stop = |handle: &FocusHandle| div().track_focus(handle);
+            div()
+                .key_context("Shell")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .jumps_regions()
+                .child(div().region(Region::PlayerBar).child(stop(&self.play)))
+                .child(
+                    div()
+                        .region(Region::Page)
+                        .child(stop(&self.sort))
+                        .child(self.table.clone()),
+                )
+                .child(div().region(Region::Sidebar).child(stop(&self.nav)))
+                .child(div().region(Region::TitleBar).child(stop(&self.back)))
+        }
+    }
+
+    #[gpui::test]
+    async fn tab_stops_on_a_song_table_in_page_order_and_enters_on_its_first_row_in_view(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::KeyBinding;
+        cx.update(|cx| {
+            cx.set_global(Theme::dark());
+            cx.bind_keys([
+                KeyBinding::new("tab", crate::NextField, Some("Shell")),
+                KeyBinding::new("shift-tab", crate::PreviousField, Some("Shell")),
+                KeyBinding::new("f6", crate::NextRegion, Some("Shell")),
+                KeyBinding::new("down", crate::SelectNext, Some(TABLE_CONTEXT)),
+            ])
+        });
+        let (shell, cx) = cx.add_window_view(|_, cx| {
+            let bar = cx.new(|_| Scrollbar::new(ScrollHandle::new()));
+            let table = cx.new(|cx| {
+                let mut table =
+                    TableState::new(TableDelegate::new(Rows::default(), px(800.), cx), cx)
+                        .follow(&bar, cx);
+                table.set_viewport(seen_from(px(0.)));
+                table
+            });
+            Shell {
+                main: cx.focus_handle(),
+                table,
+                back: cx.focus_handle().tab_stop(true),
+                nav: cx.focus_handle().tab_stop(true),
+                sort: cx.focus_handle().tab_stop(true),
+                play: cx.focus_handle().tab_stop(true),
+            }
+        });
+        let main = shell.read_with(cx, |shell, _| shell.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        let table = shell.read_with(cx, |shell, _| shell.table.clone());
+        let focused = |cx: &mut VisualTestContext, pick: fn(&Shell) -> FocusHandle| {
+            let handle = shell.read_with(cx, |shell, _| pick(shell));
+            cx.update(|window, _| handle.is_focused(window))
+        };
+        let on_table = |cx: &mut VisualTestContext| {
+            let handle = table.read_with(cx, |table, _| table.focus.clone());
+            cx.update(|window, _| handle.is_focused(window))
+        };
+
+        // title bar, sidebar, the page's toolbar, then the table, then the player bar
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |shell| shell.back.clone()));
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |shell| shell.nav.clone()));
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |shell| shell.sort.clone()));
+        assert_eq!(
+            table.read_with(cx, |table, _| table.delegate.selected),
+            None
+        );
+        cx.simulate_keystrokes("tab");
+        assert!(on_table(cx));
+        cx.run_until_parked();
+        // coming on from the keyboard rings the first row in view without picking it
+        let picks = |cx: &mut VisualTestContext| {
+            table.read_with(cx, |table, _| {
+                (
+                    table.delegate.selected,
+                    table.delegate.marked.len(),
+                    table.entry,
+                )
+            })
+        };
+        assert_eq!(picks(cx), (None, 0, Some(0)));
+        // and passing on through the table leaves nothing picked behind
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |shell| shell.play.clone()));
+        cx.run_until_parked();
+        assert_eq!(picks(cx), (None, 0, None));
+        cx.simulate_keystrokes("shift-tab");
+        assert!(on_table(cx));
+        cx.run_until_parked();
+        assert_eq!(picks(cx), (None, 0, Some(0)));
+        // the arrows go on from the ringed row and pick as they always have
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            table.read_with(cx, |table, _| table.delegate.selected),
+            Some(1)
+        );
+        cx.simulate_keystrokes("tab");
+        assert!(focused(cx, |shell| shell.play.clone()));
+        // back onto the table, the picked row stays where the keys left it
+        cx.simulate_keystrokes("shift-tab");
+        assert!(on_table(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            table.read_with(cx, |table, _| table.delegate.selected),
+            Some(1)
+        );
     }
 }

@@ -10,7 +10,7 @@ use input::{
 };
 use music::TrackId;
 use music::features::Playcounts;
-use router::{Destination, LibraryTab, NavigationEvent, SettingsPage, back, forward, navigate};
+use router::{Destination, LibraryTab, NavigationEvent, SettingsPage, back, navigate};
 use state::{
     ArtistDetail, BrowsePage, Detail, FolderShuffle, GenreDetails, Genres, HistoryState, Home, Io,
     Library, LibraryPart, LibraryState, Musicat, Network, Playback, Profile, Queue, Reconnected,
@@ -19,14 +19,16 @@ use state::{
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ui::WindowFrame;
 use ui::{
-    ActiveTheme as _, Dismiss, Entrance, FORM_CONTEXT, FocusAfterFrame as _, INPUT_CONTEXT, Look,
-    Modal, Springs, Sprung, Stillness, Theme, ThemeKind, Themed, clear_listing,
+    ActiveTheme as _, Dismiss, Entrance, FORM_CONTEXT, FocusAfterFrame as _, INPUT_CONTEXT,
+    JumpsRegions as _, Look, Modal, Regioned as _, Springs, Sprung, Stillness,
+    TabThroughWindow as _, Theme, ThemeKind, Themed, clear_listing,
 };
 
 use crate::chrome::{
     Busy, Chrome, PlayerBar, SessionCode, SessionJoin, ThemeInvite, TitleBar, TitleBarEvent,
     TitleBarOptions, ToastStack, Toolbar, Tooled, Wallpaper,
 };
+use crate::page_spots::PageSpots;
 use crate::screens::customize::{self, CustomizeView};
 use crate::screens::search::SearchView;
 use crate::screens::settings::SettingsModal;
@@ -162,6 +164,14 @@ enum Focus {
     Fullscreen,
     /// The settings dialog, so keys and Tab stay inside it rather than on the page beneath.
     Settings,
+    /// What held the focus as the fullscreen player opened, for leaving it.
+    Unfold,
+    /// The search page reached through history: its results with the mark where it was, or the
+    /// page's first stop while it browses.
+    Returned,
+    /// Another page reached through history: the stop the keyboard left it from, or the page's
+    /// first stop once that is gone.
+    Recall,
     /// Whatever held focus before settings opened, for settings closing onto the page they
     /// stood over.
     Restore,
@@ -202,8 +212,17 @@ pub struct Root {
     /// Only opening or closing the page filter changes the space its toolbar needs.
     toolbar_watch: Option<gpui::Subscription>,
     pending: Option<Focus>,
-    /// What held focus when settings opened, handed back when they close onto the same page.
-    before_settings: Option<FocusHandle>,
+    /// Where the keyboard stood when settings opened, handed back when they close onto the same
+    /// page. `Some(None)` once settings opened with nothing focused.
+    before_settings: Option<Option<ui::KeyboardSpot>>,
+    /// What last held focus while no menu or dialog stood over the window, such as the button a
+    /// menu opened from, handed back when what settings opened from went with its menu.
+    held_outside: Option<FocusHandle>,
+    /// What held the focus as the fullscreen player opened, given back as it closes.
+    before_fullscreen: Option<FocusHandle>,
+    /// Where the keyboard stood on the pages last left, given back when history comes back to
+    /// one of them.
+    page_spots: PageSpots,
     navigation_transition: Option<Task<()>>,
     /// The entrance the shell plays as the window moves from one shell to another.
     shell_entrance: Option<Entrance>,
@@ -328,8 +347,9 @@ impl Root {
                         if router::trail(cx).read(cx).current() == Destination::Search {
                             this.screens
                                 .search
-                                .update(cx, |search, cx| search.focus(window, cx));
-                        } else {
+                                .update(cx, |search, cx| search.take_from_field(window, cx));
+                        } else if !ui::enter_region(ui::Region::Page, false, window, cx) {
+                            // the page's first stop, or the page itself when it has none
                             ui::FocusFallback::release(window, cx);
                         }
                     }
@@ -413,17 +433,38 @@ impl Root {
         update_focus_for_wake(window, cx);
 
         // A focused element that leaves the page takes the focus with it, and the shell takes it
-        // up again. One that leaves an open dialog hands it to another control of the dialog,
-        // since the page behind never hears a key while the dialog is up.
-        cx.on_focus_lost(window, |_, window, cx| {
+        // up again. A menu that went away hands it back to what had it, and one that leaves an
+        // open dialog hands it to another control of the dialog, or in settings to the category
+        // on show, since the page behind never hears a key while the dialog is up.
+        cx.on_focus_lost(window, |this, window, cx| {
+            // whatever takes the focus here, the window draws again for it, see
+            // `ui::redraw_for_focus`
+            ui::redraw_for_focus(window, cx);
             // a menu that went away while it held the keyboard hands it back to what had it
             if ui::Menu::recover_focus(window, cx) {
+                log::debug!(target: "focus", "focus: lost, a menu took it back: {:?}", window.focused(cx));
                 return;
             }
             if ui::Modal::recover_focus(window, cx) {
+                log::debug!(
+                    target: "focus",
+                    "focus: lost, a dialog took it back: {:?}",
+                    window.focused(cx)
+                );
+                return;
+            }
+            // settings lay out their own controls, so the category on show takes the focus up
+            if this.screens.settings_open {
+                let entry = this
+                    .screens
+                    .settings_modal
+                    .update(cx, |modal, cx| modal.entry_focus(cx));
+                log::debug!(target: "focus", "focus: lost in settings, to the category on show");
+                window.focus(&entry, cx);
                 return;
             }
             if let Some(fallback) = ui::FocusFallback::get(cx) {
+                log::debug!(target: "focus", "focus: lost, to the fallback {fallback:?}");
                 window.focus(&fallback, cx);
             }
         })
@@ -471,6 +512,9 @@ impl Root {
             toolbar_watch: None,
             pending: None,
             before_settings: None,
+            before_fullscreen: None,
+            page_spots: PageSpots::default(),
+            held_outside: None,
             navigation_transition: None,
             shell_entrance: None,
             shell_zoom: None,
@@ -671,6 +715,26 @@ impl Root {
 
     /// Empty title bar submissions open Browse. Empty quick searches from other pages
     /// return to the last results.
+    /// Moves back, or forward when `forward`, through history, noting the move so the page it
+    /// comes to gives the keyboard back to the stop it was left from.
+    fn through_history(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let navigation = router::trail(cx).read(cx);
+        let moves = match forward {
+            true => navigation.can_go_forward(),
+            false => navigation.can_go_back(),
+        };
+        // the router reports the move once this returns, so the arrival takes the note, and a
+        // move that goes nowhere makes none
+        if !moves {
+            return;
+        }
+        self.page_spots.through_history();
+        match forward {
+            true => router::forward(cx),
+            false => router::back(cx),
+        }
+    }
+
     fn search_for(
         &mut self,
         query: &str,
@@ -1368,13 +1432,17 @@ impl Root {
                 .update(cx, |detail, cx| detail.set_shown(false, cx));
         }
         let kept = (settings || closing) && self.screens.beneath.as_ref() == Some(&page);
+        let recalled = self.page_spots.arrive(&page);
         // Only explicit search actions focus the field, so coming back to the page from
         // fullscreen or through history leaves the field alone.
         self.pending = Some(match (&destination, self.pending.take()) {
             (_, _) if settings => Focus::Settings,
             (_, _) if closing && kept => Focus::Restore,
             (Destination::Search, Some(Focus::Search)) => Focus::Search,
-            (Destination::Search, _) => Focus::Results,
+            (_, None | Some(Focus::Workspace)) if shell => Focus::Unfold,
+            (Destination::Search, Some(Focus::Results)) => Focus::Results,
+            (Destination::Search, _) => Focus::Returned,
+            (_, None | Some(Focus::Workspace)) if recalled => Focus::Recall,
             _ => Focus::Workspace,
         });
         if !settings && !(closing && kept) {
@@ -1396,8 +1464,13 @@ impl Root {
         clear_listing(cx);
         // A reconnect refreshes the current page without making it a new visit.
         let arrived = self.screens.beneath.as_ref() != Some(&page);
-        if reset_scroll && arrived {
+        // search reached again through history keeps its place and the result marked there
+        let returning = matches!(self.pending, Some(Focus::Returned | Focus::Recall));
+        if reset_scroll && arrived && !returning {
             self.reset_page_scroll(&page, cx);
+        }
+        if arrived {
+            self.page_spots.leave(self.screens.beneath.clone());
         }
         self.screens.beneath = Some(page.clone());
 
@@ -1651,6 +1724,16 @@ fn parting(
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // settings that close in this frame still hold the keyboard on their own controls, which
+        // go with them, so what the keyboard held outside them is kept until it is handed back
+        let restoring = matches!(self.pending, Some(Focus::Restore));
+        if !ui::Menu::any_open(cx)
+            && !Modal::any_open(window, cx)
+            && !self.screens.settings_open
+            && !restoring
+        {
+            self.held_outside = window.focused(cx);
+        }
         // An account that could not be reached is still an account, so nothing about a lost
         // network puts the sign-in page up: the workspace stays, on what the library kept and
         // on the local files.
@@ -1671,8 +1754,16 @@ impl Render for Root {
         }
         self.follow_focus_fallback(cx);
 
+        // the page just left was drawn in the last frame, so the stop the keyboard left it from,
+        // and the stops beside it, are noted before anything moves the keyboard
+        let noting = matches!(
+            self.pending,
+            Some(Focus::Workspace | Focus::Recall | Focus::Returned)
+        );
+        self.page_spots.note_left(noting, window, cx);
+        let focused = window.focused(cx);
         match self.pending.take() {
-            Some(Focus::Search | Focus::Results) if show_sign_in => {}
+            Some(Focus::Search | Focus::Results | Focus::Returned) if show_sign_in => {}
             Some(Focus::Search) => self
                 .screens
                 .search
@@ -1684,29 +1775,103 @@ impl Render for Root {
             Some(Focus::Workspace) => self
                 .shells
                 .workspace
-                .update(cx, |workspace, cx| workspace.focus(window, cx)),
-            Some(Focus::Fullscreen) => self
-                .shells
-                .fullscreen
-                .update(cx, |fullscreen, cx| fullscreen.focus(window, cx)),
-            Some(Focus::Settings) => {
-                // what held focus is kept once per opening, not at every move inside settings
-                if self.before_settings.is_none() {
-                    self.before_settings = window.focused(cx);
-                }
-                // the dialog's page is drawn for the first time in this frame, so it takes the
-                // keyboard once the frame is done, the way every other dialog does
-                let focus = self.screens.settings_modal.read(cx).dialog_focus(cx);
-                focus.focus_after_frame(window, cx);
+                .update(cx, |workspace, cx| workspace.settle(window, cx)),
+            Some(Focus::Fullscreen) => {
+                // the control that opened the player is focused as it opens, and gets the
+                // keyboard back as it closes
+                self.before_fullscreen = window.focused(cx);
+                log::debug!(target: "focus", "focus: fullscreen open over {:?}", self.before_fullscreen);
+                self.shells
+                    .fullscreen
+                    .update(cx, |fullscreen, cx| fullscreen.focus(window, cx))
             }
-            Some(Focus::Restore) => match self.before_settings.take() {
-                Some(focus) => window.focus(&focus, cx),
+            // the workspace is drawn again in this frame, so what opened the player takes the
+            // keyboard back when it kept its focus while the player stood over it
+            Some(Focus::Unfold) => match self.before_fullscreen.take() {
+                Some(focus) => {
+                    log::debug!(target: "focus", "focus: fullscreen closed, giving back {focus:?}");
+                    window.focus(&focus, cx)
+                }
                 None => self
                     .shells
                     .workspace
-                    .update(cx, |workspace, cx| workspace.focus(window, cx)),
+                    .update(cx, |workspace, cx| workspace.settle(window, cx)),
             },
+            Some(Focus::Recall) => {
+                let page = router::trail(cx).read(cx).current();
+                let workspace = self.shells.workspace.clone();
+                let otherwise = move |window: &mut Window, cx: &mut App| {
+                    workspace.update(cx, |workspace, cx| workspace.focus(window, cx))
+                };
+                if !self.page_spots.recall(&page, otherwise, window, cx) {
+                    self.shells
+                        .workspace
+                        .update(cx, |workspace, cx| workspace.settle(window, cx));
+                }
+            }
+            Some(Focus::Returned) => self
+                .screens
+                .search
+                .update(cx, |search, cx| search.come_back(window, cx)),
+            Some(Focus::Settings) => {
+                // what held focus is kept once per opening, not at every move inside settings
+                let opening = self.before_settings.is_none();
+                if opening {
+                    log::debug!(target: "focus", "focus: settings open over {:?}", window.focused(cx));
+                    self.before_settings = Some(ui::KeyboardSpot::note(window, cx));
+                }
+                // the dialog's page is drawn for the first time in this frame, so it takes the
+                // keyboard once the frame is done, the way every other dialog does: on the
+                // category on show as it opens or after Enter opened it from the categories, a
+                // stop Tab goes on from, and on the page after any other move inside it
+                let modal = self.screens.settings_modal.clone();
+                let focus = match opening || modal.read(cx).holds_category(window) {
+                    true => modal.update(cx, |modal, cx| modal.entry_focus(cx)),
+                    false => modal.read(cx).dialog_focus(cx),
+                };
+                focus.focus_after_frame(window, cx);
+            }
+            // what settings opened from, or the control its menu opened from when the menu went
+            // with it, then the stop nearest it in its region, and the workspace only when none
+            // of those is drawn any more
+            Some(Focus::Restore) => {
+                let spot = self.before_settings.take().flatten();
+                log::debug!(
+                    target: "focus",
+                    "focus: restore begins, settings closed onto {:?}, giving back {:?} or {:?} from {:?}",
+                    router::trail(cx).read(cx).current(),
+                    spot.as_ref().map(ui::KeyboardSpot::held),
+                    self.held_outside,
+                    window.focused(cx)
+                );
+                let workspace = self.shells.workspace.clone();
+                let to_workspace = move |window: &mut Window, cx: &mut App| {
+                    log::debug!(target: "focus", "focus: nothing to give back is drawn, to the workspace");
+                    workspace.update(cx, |workspace, cx| workspace.focus(window, cx))
+                };
+                let outside = self
+                    .held_outside
+                    .clone()
+                    .filter(|focus| focus.is_rendered(window));
+                match (spot, outside) {
+                    (Some(spot), _) if spot.is_rendered(window) => {
+                        spot.give_back_once_drawn(to_workspace, window, cx)
+                    }
+                    (_, Some(outside)) => {
+                        log::debug!(target: "focus", "focus: gave back {outside:?}, still drawn");
+                        window.focus(&outside, cx)
+                    }
+                    // what stood beneath the dialog may be drawn again only in this frame
+                    (Some(spot), None) => spot.give_back_once_drawn(to_workspace, window, cx),
+                    (None, None) => to_workspace(window, cx),
+                }
+            }
             None => {}
+        }
+        // focus moved here, mid-draw, leaves a cached page replaying its last frame until the
+        // window draws again, with no ring and the accessibility focus elsewhere
+        if window.focused(cx) != focused {
+            ui::redraw_for_focus(window, cx);
         }
         self.follow_os_fullscreen(window, cx);
 
@@ -2075,16 +2240,22 @@ impl Render for Root {
             })
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
-                |_, _, cx| back(cx),
+                cx.listener(|this, _, _, cx| this.through_history(false, cx)),
             )
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Forward),
-                |_, _, cx| forward(cx),
+                cx.listener(|this, _, _, cx| this.through_history(true, cx)),
             )
+            // Tab walks the window's stops and F6 its regions from the title bar and the toasts
+            // too, which lie outside the shells.
+            .tabs_through_window()
+            .jumps_regions()
             // A held toggle key would open and close its screen on every repeat.
             .throttle_toggles()
-            .on_action(cx.listener(|_, _: &NavigateBack, _, cx| back(cx)))
-            .on_action(cx.listener(|_, _: &NavigateForward, _, cx| forward(cx)))
+            .on_action(cx.listener(|this, _: &NavigateBack, _, cx| this.through_history(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &NavigateForward, _, cx| this.through_history(true, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenFilter, window, cx| this.open_filter(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSearch, _, cx| this.open_search(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
@@ -2192,20 +2363,25 @@ impl Render for Root {
                                 .flex_none(),
                         ),
                     )
+                    // the page's tools in a row of their own are the page's, as they are in the
+                    // bar: Tab and F6 reach them with the page and the window's keys work there
                     .when_some(tools, |this, tools| {
                         this.child(
-                            ui::RailScroll::open("page-tools", window, cx).surface(
-                                div()
-                                    .flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_end()
-                                    .h(bar)
-                                    .px(theme.metrics.pad)
-                                    .bg(theme.sidebar)
-                                    .child(tools),
-                                "page-tools-scroll",
-                                Pixels::ZERO,
+                            div().region(ui::Region::Page).w_full().child(
+                                ui::RailScroll::open("page-tools", window, cx).surface(
+                                    div()
+                                        .flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_end()
+                                        .h(bar)
+                                        .px(theme.metrics.pad)
+                                        .bg(theme.sidebar)
+                                        .key_context(input::WORKSPACE_CONTEXT)
+                                        .child(tools),
+                                    "page-tools-scroll",
+                                    Pixels::ZERO,
+                                ),
                             ),
                         )
                     }),

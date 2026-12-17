@@ -5,7 +5,7 @@ use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable as _, Hsla,
-    Pixels, Point, Render, ScrollHandle, SharedString, Task, WeakEntity, Window, div,
+    Pixels, Point, Render, ScrollHandle, SharedString, Task, WeakEntity, Window, div, point,
 };
 
 use i18n::t;
@@ -17,8 +17,8 @@ use state::{
     Playback, Progress, Reorder, Shelf, Toasts,
 };
 use ui::{
-    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, NextField,
-    Picker, Popovers, Popup, PreviousField, SortAxis,
+    ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, Picker,
+    Popovers, Popup, SortAxis,
 };
 use ui::{
     ColumnSpec, FilterChange, Listing as _, MIN_CONTENT, Pending, Pin, PinKind, Scrollbar,
@@ -26,7 +26,7 @@ use ui::{
 };
 
 use crate::shared::artist_links::ArtistLinks as _;
-use crate::shared::import::{ImportLine, ImportReview, PlaylistReview};
+use crate::shared::import::{self, ImportLine, PlaylistReview};
 use crate::shared::menus::Item;
 use crate::shared::trouble;
 
@@ -39,7 +39,7 @@ use crate::shared::cover_viewer::CoverViewer;
 use crate::shared::hero::{
     ACTION_GAP, HeroMetaStrip, HeroPlayButton, PageHero, copyright_notices, release_date_label,
 };
-use crate::shared::page::{Page, Span};
+use crate::shared::page::{Page, Span, keep_in_view};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 use crate::shared::shelved::Shelved;
 use crate::shared::shelves::CardRail;
@@ -71,10 +71,13 @@ enum LeftReview {
 
 impl LeftReview {
     /// What the list does, told whether the review held the focus last frame, whether the page
-    /// still draws it, and whether the list holds the focus now.
-    fn of(held: bool, shown: bool, list_focused: bool) -> Option<Self> {
+    /// still draws it, whether the list holds the focus now, and whether the focus still rests
+    /// on a control of the review as it was last drawn (`kept`). A review that went away after
+    /// the focus left it for something else, such as a dialog opened from it, leaves that
+    /// focus where it is.
+    fn of(held: bool, shown: bool, list_focused: bool, kept: bool) -> Option<Self> {
         match (held, shown, list_focused) {
-            (true, false, _) => Some(Self::Focus),
+            (true, false, _) if kept || list_focused => Some(Self::Focus),
             (true, true, true) => Some(Self::Show),
             _ => None,
         }
@@ -91,17 +94,13 @@ impl Tracks for DetailTracks {
     }
 
     /// As many rows as the header says the album or playlist holds, or a screenful when the
-    /// page opened without a header or with a provider that reports no count.
+    /// page opened without a header or with a provider that reports no count. See [`skeletons`].
     fn pending(&self, cx: &App) -> Option<Pending> {
         let detail = self.0.read(cx);
-        if !detail.is_loading() {
-            return None;
-        }
-        Some(
-            match detail.header().map_or(0, |header| header.track_count) {
-                0 => Pending::Screen,
-                count => Pending::Rows(count as usize),
-            },
+        skeletons(
+            detail.is_loading(),
+            detail.is_reloading(),
+            detail.header().map_or(0, |header| header.track_count),
         )
     }
 
@@ -178,9 +177,6 @@ pub(crate) struct DetailView {
     /// Followed over the import review, so the focus returns to the song list when the review's
     /// last song is accepted or skipped and the section goes away.
     review_focus: FocusHandle,
-    /// The empty stop after the import review's last control, which Shift-Tab from the song
-    /// list steps back from into the review.
-    review_end: FocusHandle,
     /// Whether the review held the focus when the page last drew.
     review_held: bool,
     /// Whether the page drew the import review last, so the preview it started ends as the
@@ -446,7 +442,6 @@ impl DetailView {
             sliders: Sliders::default(),
             me: me.downgrade(),
             review_focus: cx.focus_handle(),
-            review_end: cx.focus_handle().tab_stop(true),
             review_held: false,
             review_open: false,
             review_top: Rc::default(),
@@ -619,12 +614,10 @@ impl DetailView {
 
         let mut strip = HeroMetaStrip::new();
         if let Some(artist) = artist {
-            strip = strip.item(InlineLinks::artists(
-                "detail-artist",
-                &artist_refs,
-                artist,
-                muted,
-            ));
+            // the header's links are stops for Tab, as the player bar's are
+            strip = strip.item(
+                InlineLinks::artists("detail-artist", &artist_refs, artist, muted).reachable(cx),
+            );
         }
         if let Some(owner) = owner {
             strip = strip.item(
@@ -635,6 +628,7 @@ impl DetailView {
                     muted,
                 )
                 .on_click(|id, cx| navigate(Destination::User(id), cx))
+                .reachable(cx)
                 .truncate(),
             );
         }
@@ -806,6 +800,7 @@ impl DetailView {
             let empty = detail.read(cx).tracks().is_empty();
             return Some(
                 Button::new("import-soundcloud")
+                    .reachable()
                     .outline()
                     .icon("icons/square-plus.svg")
                     .tooltip("playlist-create-title")
@@ -834,6 +829,7 @@ impl DetailView {
         };
 
         let heart = Button::new("detail-toggle-library")
+            .reachable()
             .outline()
             .icon(match saved {
                 true => "icons/heart-filled.svg",
@@ -907,7 +903,7 @@ impl DetailView {
         let ring = |done: f32, color: Hsla| {
             ArrowRing::new("detail-download-ring", Some(done)).color(color)
         };
-        let button = Button::new("detail-download").outline();
+        let button = Button::new("detail-download").reachable().outline();
         Some(
             match progress {
                 None => button.icon("icons/download.svg").tooltip("menu-download"),
@@ -1141,7 +1137,14 @@ impl Render for DetailView {
         }
         let held = review.is_some() && self.review_focus.contains_focused(window, cx);
         let list = self.table.read(cx).focus_handle(cx);
-        match LeftReview::of(self.review_held, review.is_some(), list.is_focused(window)) {
+        // measured against the page as last drawn, where the review still stands
+        let kept = self.review_focus.contains_focused(window, cx);
+        match LeftReview::of(
+            self.review_held,
+            review.is_some(),
+            list.is_focused(window),
+            kept,
+        ) {
             Some(LeftReview::Focus) => {
                 // the list takes the focus in this frame, since nothing holds it until it does
                 window.focus(&list, cx);
@@ -1165,8 +1168,6 @@ impl Render for DetailView {
         }
         self.review_open = review.is_some();
         let exit = list.clone();
-        let end = self.review_end.clone();
-        let (back_list, back_end) = (list.clone(), end.clone());
         let bar = self.scrollbar.clone();
         let (held_bar, review_top) = (self.scrollbar.clone(), self.review_top.clone());
         let review_focus = self.review_focus.clone();
@@ -1177,14 +1178,10 @@ impl Render for DetailView {
         div()
             .relative()
             .size_full()
+            // the song list, then the review under it, are one stretch of the page's Tab order,
+            // walked as they are drawn and left at either end for the stops around them
             .when(review.is_some(), |this| {
                 this.key_context(input::REVIEW_PAGE_CONTEXT)
-                    .on_action(move |_: &NextField, window, cx| {
-                        ImportReview::step_around(false, &list, &end, window, cx)
-                    })
-                    .on_action(move |_: &PreviousField, window, cx| {
-                        ImportReview::step_around(true, &back_list, &back_end, window, cx)
-                    })
             })
             .child(
                 page
@@ -1211,9 +1208,21 @@ impl Render for DetailView {
                             .child(
                                 PlaylistReview::new("import-review", id)
                                     .exit(exit)
-                                    .end(self.review_end.clone())
                                     .on_reveal(move |area, window, cx| {
-                                        keep_in_view(&bar, area, window, cx)
+                                        // the area is laid out at the scroll of this frame, and
+                                        // the page moves on the next
+                                        let seen = -bar.read(cx).scroll().offset().y;
+                                        let bar = bar.clone();
+                                        window.on_next_frame(move |window, cx| {
+                                            let scrolled = -bar.read(cx).scroll().offset().y;
+                                            keep_in_view(
+                                                &bar,
+                                                since(area, seen, scrolled),
+                                                cx.theme().metrics.header,
+                                                window,
+                                                cx,
+                                            )
+                                        });
                                     }),
                             )
                     }))
@@ -1400,12 +1409,29 @@ fn leave_playlist(id: &ItemId, cx: &mut App) {
     }
 }
 
-/// Moves the page with the import review, whose top is `top` in window coordinates this frame,
-/// when what stands above it changed height while the focus is in it. Accepting a song adds it to
-/// the list above after the next row's control took the focus and was scrolled into view, and
-/// would otherwise push that control down under the player bar. The review's place on the page
-/// is measured apart from the scroll, so the reader's own scrolling never moves it. The move
-/// lands a frame later, and only if the focus is still in the same review by then.
+/// The skeleton rows the song list draws while the page is `loading` and holds no rows yet:
+/// as many as the header's `count`, or a screenful when it reports none. A page fetched again
+/// after it showed its rows (`reloading`) draws none, an empty playlist included, since a
+/// screenful standing in for a moment as its first song is added would push everything below
+/// the list down the page and back.
+fn skeletons(loading: bool, reloading: bool, count: u32) -> Option<Pending> {
+    if !loading || reloading {
+        return None;
+    }
+    Some(match count {
+        0 => Pending::Screen,
+        count => Pending::Rows(count as usize),
+    })
+}
+
+/// Shows the focused part of the import review again, whose top is `top` in window
+/// coordinates this frame, when what stands above it changed height while the focus is in it.
+/// Accepting a song adds it to the list above after the next row's control took the focus, and
+/// could push that control down under the player bar. The part is shown as any reveal shows it,
+/// from where it is laid out next: not at all while it is still in view, and by the least
+/// scroll that brings it back otherwise. The page never follows the review's move by itself, so
+/// a list that grows for a moment as it reloads cannot carry the page away. The review's place
+/// is measured apart from the scroll, so the reader's own scrolling never counts as a move.
 fn hold_place(
     bar: &Entity<Scrollbar>,
     last: &Rc<Cell<Option<Pixels>>>,
@@ -1418,55 +1444,12 @@ fn hold_place(
     let scroll = bar.read(cx).scroll().clone();
     // how far down the page's content the review starts, whatever the page is scrolled to
     let at = top - scroll.bounds().top() - scroll.offset().y;
-    let Some(shift) = pushed(last.replace(Some(at)), at, held) else {
+    if pushed(last.replace(Some(at)), at, held).is_none() {
         return;
-    };
-    // the page measures its new reach once this frame is laid out, so the move waits for it
-    let (bar, last, review) = (bar.clone(), last.clone(), review.clone());
-    window.on_next_frame(move |window, cx| {
-        // A tab out of the review, or a review closed or replaced since, cancels the move: the
-        // place it was measured from is reset or moved by then.
-        if !review.contains_focused(window, cx) || last.get() != Some(at) {
-            return;
-        }
-        bar.update(cx, |bar, _| {
-            let scroll = bar.scroll().clone();
-            let reach = scroll.max_offset().y;
-            let clamp = |goal: Pixels| goal.min(reach).max(Pixels::ZERO);
-            match bar.gliding() {
-                true => {
-                    let goal = clamp(-bar.goal() + shift);
-                    bar.aim(-goal, window);
-                }
-                false => bar.place(-clamp(-scroll.offset().y + shift)),
-            }
-        });
-    });
-}
-
-/// Scrolls the page so `area`, in window coordinates, stands between the song list's sticky
-/// header and the player bar, its top first when it is taller than the room, and clear of the
-/// bar by the page's inset, as a grid tile the keys reach is. A page that got shorter, as when a
-/// review's Find another closes, is settled back within its reach. A glide an earlier key set
-/// off stops when the part needs no scroll.
-fn keep_in_view(bar: &Entity<Scrollbar>, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    let metrics = cx.theme().metrics;
-    let (head, foot) = (metrics.header, Chrome::bottom(cx) + metrics.inset);
-    bar.update(cx, |bar, _| {
-        let scroll = bar.scroll().clone();
-        let view = scroll.bounds();
-        let shift = into_view(area, view.top() + head, view.bottom() - foot);
-        let scrolled = -scroll.offset().y;
-        let goal = (scrolled + shift)
-            .min(scroll.max_offset().y)
-            .max(Pixels::ZERO);
-        match goal == scrolled {
-            // a glide an earlier key set off stops once the part needs no scroll, so it cannot
-            // carry the part away
-            true if bar.gliding() => bar.place(-scrolled),
-            true => {}
-            false => bar.aim(-goal, window),
-        }
+    }
+    window.on_next_frame(|window, cx| {
+        import::reveal_again(cx);
+        window.refresh();
     });
 }
 
@@ -1477,20 +1460,21 @@ fn pushed(was: Option<Pixels>, at: Pixels, held: bool) -> Option<Pixels> {
         .filter(|shift| held && *shift != Pixels::ZERO)
 }
 
-/// How far to scroll down so `area` stands between `top` and `bottom`, all in window
-/// coordinates: its top first when it is taller than the room, nothing when it already fits.
-fn into_view(area: Bounds<Pixels>, top: Pixels, bottom: Pixels) -> Pixels {
-    match (area.top() < top, area.bottom() > bottom) {
-        (true, _) => area.top() - top,
-        (false, true) => (area.bottom() - bottom).min(area.top() - top),
-        (false, false) => Pixels::ZERO,
+/// Where `area`, laid out while the page stood scrolled `seen` down, stands in the window now
+/// that the page stands scrolled `scrolled` down: a glide's step or the review's follow may have
+/// moved the page between the frame that measured the area and the one that acts on it.
+fn since(area: Bounds<Pixels>, seen: Pixels, scrolled: Pixels) -> Bounds<Pixels> {
+    Bounds {
+        origin: point(area.origin.x, area.origin.y - (scrolled - seen)),
+        size: area.size,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{point, px, size};
+    use gpui::{Bounds, point, px, size};
+    use ui::into_view;
 
     #[test]
     fn a_song_added_above_the_focused_review_moves_the_page_by_its_height() {
@@ -1500,6 +1484,97 @@ mod tests {
         assert_eq!(pushed(Some(px(900.)), px(940.), false), None);
         assert_eq!(pushed(Some(px(900.)), px(900.), true), None);
         assert_eq!(pushed(None, px(940.), true), None);
+    }
+
+    #[test]
+    fn a_song_added_above_the_review_asks_for_one_reveal() {
+        // the review measured frame after frame: the song lands, then nothing moves again
+        let mut last = None;
+        let shifts: Vec<_> = [900., 940., 940., 940.]
+            .into_iter()
+            .map(|at| pushed(last.replace(px(at)), px(at), true))
+            .collect();
+        assert_eq!(shifts, [None, Some(px(40.)), None, None]);
+    }
+
+    #[test]
+    fn a_control_in_view_on_a_page_at_its_top_scrolls_nothing() {
+        // the page at its top, the review pushed down 325 by a list that grew as it reloaded:
+        // Find a match stands at 451 to 477 in a room from 133 to 680, so showing it again
+        // leaves the page where it is rather than following the review
+        let find = Bounds::new(point(px(0.), px(451.)), size(px(120.), px(26.)));
+        assert_eq!(
+            into_view(since(find, Pixels::ZERO, Pixels::ZERO), px(133.), px(680.)),
+            Pixels::ZERO
+        );
+        // only a control pushed under the player bar scrolls, and by no more than clears it
+        let pushed_down = Bounds::new(point(px(0.), px(670.)), size(px(120.), px(26.)));
+        assert_eq!(
+            into_view(
+                since(pushed_down, Pixels::ZERO, Pixels::ZERO),
+                px(133.),
+                px(680.)
+            ),
+            px(16.)
+        );
+    }
+
+    #[test]
+    fn an_empty_playlist_fetched_again_draws_no_skeletons() {
+        // the first song added sets the playlist loading again with no rows yet, and the list
+        // stays as it was rather than growing by a screenful until the load lands
+        assert_eq!(skeletons(true, true, 0), None);
+        assert_eq!(skeletons(true, true, 12), None);
+        // a page opening for the first time still stands its rows in
+        assert_eq!(skeletons(true, false, 0), Some(Pending::Screen));
+        assert_eq!(skeletons(true, false, 12), Some(Pending::Rows(12)));
+        assert_eq!(skeletons(false, false, 0), None);
+    }
+
+    #[test]
+    fn the_first_song_added_to_an_empty_playlist_leaves_the_review_control_in_place() {
+        // the page at its top, Find a match at 577 to 603 in a room from 133 to 680
+        let room = (px(133.), px(680.));
+        let before = Bounds::new(point(px(0.), px(577.)), size(px(120.), px(26.)));
+        assert_eq!(into_view(before, room.0, room.1), Pixels::ZERO);
+        // the table takes its first row of 67, and the control, carried down as far, still
+        // stands in the room, so showing it again scrolls nothing
+        let one_row = Bounds::new(point(px(0.), px(644.)), size(px(120.), px(26.)));
+        assert_eq!(
+            into_view(since(one_row, Pixels::ZERO, Pixels::ZERO), room.0, room.1),
+            Pixels::ZERO
+        );
+        // a screenful of skeletons standing in as the playlist loaded again carried it 400
+        // down, and showing it there scrolled the page 323 just before they went
+        let skeletons = Bounds::new(point(px(0.), px(977.)), size(px(120.), px(26.)));
+        assert_eq!(into_view(skeletons, room.0, room.1), px(323.));
+    }
+
+    #[test]
+    fn a_control_already_in_view_scrolls_nothing() {
+        // Skip seen at 550 to 576 in a room from 100 to 700
+        let skip = Bounds::new(point(px(0.), px(550.)), size(px(80.), px(26.)));
+        assert_eq!(
+            into_view(since(skip, px(300.), px(300.)), px(100.), px(700.)),
+            Pixels::ZERO
+        );
+        // nor after the page followed a song added above, by the 40 it moved, which carried
+        // the control as far
+        assert_eq!(
+            into_view(since(skip, px(300.), px(340.)), px(100.), px(700.)),
+            Pixels::ZERO
+        );
+    }
+
+    #[test]
+    fn a_control_measured_before_the_page_moved_is_placed_where_it_stands_now() {
+        // laid out at 650 to 676 with the page 300 down, then a glide carried the page 100
+        // further, so the control stands at 550 and needs no scroll rather than 76
+        let control = Bounds::new(point(px(0.), px(650.)), size(px(80.), px(26.)));
+        let now = since(control, px(300.), px(400.));
+        assert_eq!(now.top(), px(550.));
+        assert_eq!(into_view(now, px(100.), px(700.)), Pixels::ZERO);
+        assert_eq!(into_view(control, px(100.), px(600.)), px(76.));
     }
 
     #[test]
@@ -1518,18 +1593,35 @@ mod tests {
     #[test]
     fn a_review_emptied_under_the_focus_hands_it_to_the_song_list() {
         // the last song left with no note behind it, so the review is no longer drawn
-        assert_eq!(LeftReview::of(true, false, false), Some(LeftReview::Focus));
+        assert_eq!(
+            LeftReview::of(true, false, false, true),
+            Some(LeftReview::Focus)
+        );
+        // also when the section already handed the list the focus as it emptied
+        assert_eq!(
+            LeftReview::of(true, false, true, false),
+            Some(LeftReview::Focus)
+        );
+    }
+
+    #[test]
+    fn a_review_gone_after_a_dialog_took_the_focus_leaves_it_with_the_dialog() {
+        // the dialog's field holds the focus, so the list claims none in the frame it opens
+        assert_eq!(LeftReview::of(true, false, false, false), None);
     }
 
     #[test]
     fn tab_from_the_review_to_the_list_brings_the_list_into_view() {
-        assert_eq!(LeftReview::of(true, true, true), Some(LeftReview::Show));
+        assert_eq!(
+            LeftReview::of(true, true, true, false),
+            Some(LeftReview::Show)
+        );
     }
 
     #[test]
     fn the_list_is_left_alone_while_the_review_did_not_hold_the_focus() {
-        assert_eq!(LeftReview::of(false, false, true), None);
-        assert_eq!(LeftReview::of(false, true, true), None);
-        assert_eq!(LeftReview::of(true, true, false), None);
+        assert_eq!(LeftReview::of(false, false, true, false), None);
+        assert_eq!(LeftReview::of(false, true, true, false), None);
+        assert_eq!(LeftReview::of(true, true, false, true), None);
     }
 }

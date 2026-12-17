@@ -344,6 +344,7 @@ impl HeroPlayButton {
         let playback = self.playback;
 
         Button::new(self.id)
+            .reachable()
             .icon("icons/shuffle.svg")
             .tooltip("player-shuffle")
             .outline()
@@ -372,6 +373,7 @@ impl RenderOnce for HeroPlayButton {
 
         div().flex().child(
             Button::new(self.id)
+                .reachable()
                 .label(label)
                 .reserve(reserve)
                 .icon(icon)

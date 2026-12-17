@@ -1,9 +1,12 @@
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, Pixels, Render, StyleRefinement, Subscription, Window, div, px};
 use state::{AppSettings, Musicat, Playback, Queue, SideTab};
-use ui::{ActiveTheme as _, Entrance, MIN_CONTENT, Panel, Room, Side, Veiled as _};
+use ui::{
+    ActiveTheme as _, Entrance, Landmark as _, MIN_CONTENT, Panel, Region, Regioned as _, Room,
+    Side, Veiled as _,
+};
 
-use crate::chrome::{Aside, Comments, Members};
+use crate::chrome::{Aside, Comments, KeepsListKeys as _, Members};
 
 const MIN_WIDTH: Pixels = px(240.);
 const MAX_WIDTH: Pixels = px(560.);
@@ -338,12 +341,16 @@ impl Render for SidebarRight {
             .border_color(gpui::transparent_black())
             .child(
                 div()
+                    .region(Region::Panel)
+                    .keeps_list_keys()
                     .relative()
                     .size_full()
                     .min_h_0()
                     .when(hidden > 0., |this| this.overflow_hidden())
                     .child(
                         div()
+                            .id("side-panel")
+                            .landmark(Region::Panel)
                             .size_full()
                             // At rest the tab is drawn bare, outside any layer, so whatever
                             // frosts in it keeps its backdrop.

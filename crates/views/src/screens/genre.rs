@@ -223,6 +223,7 @@ impl Render for GenreView {
                 title.clone().unwrap_or_else(|| t!("search-browse")),
                 &categories,
                 width.now(),
+                window,
                 cx,
             )],
             None => self

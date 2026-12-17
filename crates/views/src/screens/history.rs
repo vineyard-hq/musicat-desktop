@@ -180,6 +180,7 @@ impl HistoryView {
             .actions(
                 div().flex().items_center().child(
                     Button::new("clear-history")
+                        .reachable()
                         .outline()
                         .icon("icons/trash-2.svg")
                         .label(t!("history-clear"))
@@ -198,12 +199,14 @@ impl HistoryView {
             .detail(t!("history-clear-confirm"))
             .action(
                 Button::new("cancel-clear-history")
+                    .reachable()
                     .ghost()
                     .label(t!("common-cancel"))
                     .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
             )
             .action(
                 Button::new("apply-clear-history")
+                    .reachable()
                     .destructive()
                     .label(t!("common-delete"))
                     .on_click(cx.listener(|this, _, _, cx| {

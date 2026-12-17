@@ -1091,6 +1091,36 @@ async fn hover_hidden_button_stays_announced_and_clickable(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn reachable_hover_hidden_button_takes_the_focus_on_its_announced_node(
+    cx: &mut TestAppContext,
+) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Button::new("restore")
+            .icon("icons/maximize.svg")
+            .tooltip("play")
+            .reachable()
+            .hidden_until_hover("window", true)
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        snapshot("reachable-hover-hidden", &element)
+    });
+    let lines = rendered(&lines, "reachable-hover-hidden");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [wrapper] = lines[..] else {
+        panic!("expected one announced node: {lines:?}");
+    };
+    // a focus on a node without a role reads as the bare window
+    assert!(
+        wrapper.contains("role=Button")
+            && wrapper.contains("name=Some")
+            && wrapper.contains("focus=true"),
+        "a reachable hover-hidden button takes the focus on a node a screen reader cannot see: \
+         {wrapper}"
+    );
+}
+
+#[gpui::test]
 async fn option_card_reads_as_a_named_radio(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let element = OptionCard::new("theme-dark")
@@ -1926,8 +1956,8 @@ async fn a_list_carries_its_count_and_each_item_its_index_from_zero(cx: &mut Tes
     );
 }
 
-/// A list of three songs, each holding a play button, with a heading laid among them and a
-/// second list whose total is not known.
+/// A list of three songs on two sides, each song holding a play button, with each side's heading
+/// laid among them, and a second list whose total is not known.
 struct SongsWithHeading;
 
 impl Render for SongsWithHeading {
@@ -1940,26 +1970,29 @@ impl Render for SongsWithHeading {
                 .set_index(index)
                 .child(Button::new(("play", index)).label("Play"))
         };
+        let side = |name: &'static str| {
+            div()
+                .id(name)
+                .role(Role::Row)
+                .aria_label(name)
+                .outside_set()
+                .child(
+                    div()
+                        .id("heading")
+                        .role(Role::Heading)
+                        .aria_label(format!("{name} heading")),
+                )
+        };
         div()
             .size_full()
             .child(
                 div()
                     .id("songs")
-                    .list("Songs", Some(3))
-                    .child(
-                        div()
-                            .id("songs-heading-row")
-                            .role(Role::Row)
-                            .aria_label("Side A")
-                            .outside_set()
-                            .child(
-                                div()
-                                    .id("songs-heading")
-                                    .role(Role::Heading)
-                                    .aria_label("Side A heading"),
-                            ),
-                    )
-                    .children((0..3).map(song)),
+                    .list("Songs", None)
+                    .child(side("Side A"))
+                    .child(div().id("side-a").items_of(3).children((0..2).map(song)))
+                    .child(side("Side B"))
+                    .child(div().id("side-b").items_of(3).child(song(2))),
             )
             .child(
                 div().id("more").list("More", None).child(
@@ -2030,16 +2063,70 @@ async fn only_a_lists_items_announce_its_count(cx: &mut TestAppContext) {
             .map(|(_, place, size)| (*place, *size))
             .unwrap_or_else(|| panic!("no node named {label}: {sizes:?}"))
     };
-    // the songs read 1 to 3 of 3
+    // the songs read 1 to 3 of 3, running on across the sides
     assert_eq!(of("Song 0"), (Some(0), Some(3)));
     assert_eq!(of("Song 2"), (Some(2), Some(3)));
     // a button inside a song is not one of the songs
     assert_eq!(of("Play"), (None, None), "{sizes:?}");
-    // nor is a heading among them, once something around it leaves the set
-    assert_eq!(of("Side A heading"), (None, None), "{sizes:?}");
+    // nor is a side's heading row or the heading inside it
+    assert_eq!(of("Side A"), (None, None), "{sizes:?}");
+    assert_eq!(of("Side B heading"), (None, None), "{sizes:?}");
     // a list whose total is not known gives its items a place and no count
     assert_eq!(of("More song"), (Some(4), None));
     assert_eq!(of("Songs"), (None, None));
+    assert_eq!(stray_counts(&sizes), Vec::<&str>::new());
+}
+
+/// The named nodes that are no item, having no place, yet read a count, which a screen reader
+/// would announce as "0 of" that count.
+fn stray_counts(sizes: &[(String, Option<u64>, Option<u64>)]) -> Vec<&str> {
+    sizes
+        .iter()
+        .filter(|(_, place, size)| place.is_none() && size.is_some())
+        .map(|(name, _, _)| name.as_str())
+        .collect()
+}
+
+/// A heading laid among a list's items while the list itself carries their count.
+struct CountedListWithHeading;
+
+impl Render for CountedListWithHeading {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            div()
+                .id("songs")
+                .list("Songs", Some(1))
+                .child(
+                    div()
+                        .id("side")
+                        .role(Role::Heading)
+                        .aria_label("Side A")
+                        .outside_set(),
+                )
+                .child(
+                    div()
+                        .id("song")
+                        .role(Role::ListItem)
+                        .aria_label("Song")
+                        .set_index(0),
+                ),
+        )
+    }
+}
+
+#[gpui::test]
+async fn a_heading_inside_a_counted_list_reads_the_count_even_shielded(cx: &mut TestAppContext) {
+    // Why a heading must stand outside every node that carries a count: the adapters start at
+    // a node's parent, so a size of 0 on the heading itself changes nothing for the heading.
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (_view, cx) = cx.add_window_view(|_, _| CountedListWithHeading);
+    cx.update(|window, _| {
+        window.set_a11y_active_for_test(true);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let sizes = reported_sizes(cx);
+    assert_eq!(stray_counts(&sizes), ["Side A"], "{sizes:?}");
 }
 
 /// A rail of two themes to choose from, with a button after them that is not a theme.
@@ -2094,4 +2181,212 @@ async fn a_rail_of_choices_is_a_named_radio_group_counting_them(cx: &mut TestApp
         .find(|(name, _, _)| name == "Open folder")
         .unwrap_or_else(|| panic!("no button beside the themes: {sizes:?}"));
     assert_eq!((open.1, open.2), (None, None), "{sizes:?}");
+}
+
+/// A deck of three cards that is one stop for Tab with the second card marked by the keys, and
+/// a list of three buttons walked by `Roving`, each button holding a focus handle of its own.
+struct Walked {
+    deck: gpui::FocusHandle,
+    rows: ui::Roving<usize>,
+}
+
+impl Render for Walked {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let held = self.deck.is_focused(window);
+        self.rows.arrange((0..3).collect(), Some(1), window);
+        let rows: Vec<_> = (0..3)
+            .map(|row| {
+                Button::new(("page", row))
+                    .label(format!("Page {row}"))
+                    .reachable()
+                    .focus(&self.rows.focus(&row, cx))
+                    .set_index(row)
+                    .on_click(|_, _, _| {})
+            })
+            .collect();
+        div()
+            .child(
+                div()
+                    .id("deck")
+                    .list("Picks", Some(3))
+                    .track_focus(&self.deck)
+                    .children((0..3).map(|place| {
+                        Card::new(("pick", place), format!("Pick {place}"))
+                            .press(|_, _, _| {})
+                            .set_index(place)
+                            .caret(held && place == 1)
+                    })),
+            )
+            .child(div().id("pages").list("Pages", Some(3)).children(rows))
+    }
+}
+
+#[gpui::test]
+async fn a_walked_deck_hears_its_marked_card_and_a_roving_list_is_one_stop(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_global(Theme::dark()));
+    let (view, cx) = cx.add_window_view(|_, cx| Walked {
+        deck: cx.focus_handle().tab_stop(true),
+        rows: ui::Roving::default(),
+    });
+    let deck = view.read_with(cx, |view, _| view.deck.clone());
+    cx.update(|window, cx| {
+        window.set_a11y_active_for_test(true);
+        window.focus(&deck, cx);
+        window.refresh();
+    });
+    cx.run_until_parked();
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a frame drawn with a screen reader connected sends its tree");
+    let tree: serde_json::Value = serde_json::from_str(&json).expect("the tree is JSON");
+    let nodes = tree["nodes"].as_object().expect("the tree lists its nodes");
+    let named = |name: &str| {
+        nodes
+            .iter()
+            .find(|(_, node)| node["aria"]["label"].as_str() == Some(name))
+            .map(|(key, _)| key.clone())
+            .unwrap_or_else(|| panic!("no node named {name}: {json}"))
+    };
+    // the deck holds the focus and the screen reader hears the marked card as focused
+    assert_eq!(
+        tree["active_descendant_focus"].as_str(),
+        Some(named("Pick 1").as_str()),
+        "the marked card is not the active descendant: {json}"
+    );
+    let sizes = reported_sizes(cx);
+    // places count from nothing, as `set_index` gives them
+    for (name, place) in [("Pick 1", 1), ("Page 2", 2)] {
+        let found = sizes
+            .iter()
+            .find(|(label, _, _)| label == name)
+            .unwrap_or_else(|| panic!("no {name}: {sizes:?}"));
+        assert_eq!((found.1, found.2), (Some(place), Some(3)), "{sizes:?}");
+    }
+    // the deck and the list are a stop each, however many cards and buttons they hold
+    assert_eq!(tree["frame"]["tab_stop_count"].as_u64(), Some(2), "{json}");
+}
+
+#[gpui::test]
+async fn a_keyboard_stop_keeps_its_role_and_name(cx: &mut TestAppContext) {
+    use ui::{KeyboardStop as _, Stop};
+    let lines = open_probe(cx, |_, cx| {
+        let focus = cx.focus_handle().tab_stop(true);
+        let link = div()
+            .id("open-artist")
+            .role(Role::Link)
+            .aria_label("Open artist")
+            .keyboard_stop(Stop::Link, &focus, cx);
+        let pressed = div()
+            .id("open-page")
+            .role(Role::Button)
+            .aria_label("Open page")
+            .on_click(|_, _, _| {})
+            .keyboard_stop(Stop::Press, &focus, cx);
+        format!(
+            "{}\n{}",
+            snapshot("link", &link.into_element()),
+            snapshot("press", &pressed.into_element())
+        )
+    });
+    let lines = each_snapshot(&lines, "keyboard stop");
+    assert!(
+        lines.iter().any(|line| line.starts_with("link:")
+            && line.contains("role=Link")
+            && line.contains("\"Open artist\"")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("press:")
+            && line.contains("role=Button")
+            && line.contains("\"Open page\"")),
+        "{lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn each_region_is_a_named_landmark_and_its_frame_stays_out_of_the_tree(
+    cx: &mut TestAppContext,
+) {
+    use ui::{Landmark as _, Region, Regioned as _};
+    let lines = open_probe(cx, |_, _| {
+        let mut lines: Vec<String> = Region::ORDER
+            .into_iter()
+            .map(|region| {
+                let landmark = div().id(format!("{region:?}")).landmark(region);
+                snapshot(&format!("{region:?}"), &landmark.into_element())
+            })
+            .collect();
+        // the frame that places the region's stops in the tab order holds no node of its own
+        lines.push(snapshot(
+            "frame",
+            &div().region(Region::Page).into_element(),
+        ));
+        lines.join("\n")
+    });
+    let lines = each_snapshot(&lines, "region landmarks");
+    for (region, role, name) in [
+        ("TitleBar", "Banner", "Title bar"),
+        ("Sidebar", "Navigation", "Sidebar"),
+        ("Page", "Main", "Page"),
+        ("Panel", "Complementary", "Side panel"),
+        ("PlayerBar", "Toolbar", "Player bar"),
+        ("Toasts", "Log", "Notifications"),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("{region}:"))
+                    && line.contains(&format!("role={role} "))
+                    && line.contains(&format!("name=Some(\"{name}\")"))
+                    && line.contains("focus=false")),
+            "{region}: {lines:?}"
+        );
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("frame:") && line.contains("NO NODE")),
+        "{lines:?}"
+    );
+}
+
+#[gpui::test]
+async fn a_walked_choice_keeps_its_radio_role_name_and_state(cx: &mut TestAppContext) {
+    use ui::{Choices, WalksChoices as _};
+    let lines = open_probe(cx, |window, cx| {
+        let choices = Choices::new(cx);
+        choices.arrange(0..2, Some(1), window, cx);
+        let card = OptionCard::new("corner-round")
+            .role(Role::RadioButton)
+            .aria_label("Round")
+            .selected(true)
+            .focus(choices.focus(1, cx))
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        let group = div()
+            .id("corners")
+            .role(Role::RadioGroup)
+            .aria_label("Corners")
+            .walks(&choices)
+            .into_element();
+        format!("{}\n{}", snapshot("card", &card), snapshot("group", &group))
+    });
+    let lines = each_snapshot(&lines, "walked choice");
+    assert!(
+        lines.iter().any(|line| line.starts_with("card:")
+            && line.contains("role=RadioButton")
+            && line.contains("\"Round\"")
+            && line.contains("toggled=Some(True)")
+            && line.contains("focus=true")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.starts_with("group:")
+            && line.contains("role=RadioGroup")
+            && line.contains("\"Corners\"")),
+        "{lines:?}"
+    );
 }

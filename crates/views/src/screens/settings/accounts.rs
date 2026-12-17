@@ -61,6 +61,7 @@ impl SettingsView {
         Row::new(
             t!("settings-account-log-out"),
             Button::new("account-sign-out")
+                .reachable()
                 .outline()
                 .small()
                 .icon("icons/log-out.svg")
@@ -77,6 +78,7 @@ impl SettingsView {
         Row::new(
             t!("settings-account-manage"),
             Button::new("account-manage")
+                .reachable()
                 .outline()
                 .small()
                 .label(t!("settings-account-manage-open"))
@@ -172,6 +174,7 @@ impl SettingsView {
         };
 
         Button::new("music-folders")
+            .reachable()
             .drill_with_status(t!("settings-local-music-folders"), value, cx)
             .on_click(|_, _, cx| navigate(Destination::Settings(SettingsPage::MusicFolders), cx))
             .into_any_element()
@@ -205,6 +208,7 @@ impl SettingsView {
         let rescan = (!paths.is_empty()).then(|| {
             [
                 Button::new("update-local-metadata")
+                    .reachable()
                     .label(t!("settings-update-metadata"))
                     .icon("icons/file-music.svg")
                     .tooltip("settings-update-metadata-tooltip")
@@ -215,6 +219,7 @@ impl SettingsView {
                         this.rescan_local_folder(ScanDepth::Changed, cx)
                     })),
                 Button::new("rescan-local-folder")
+                    .reachable()
                     .label(t!("settings-rescan"))
                     .icon("icons/refresh-cw.svg")
                     .tooltip("settings-rescan-tooltip")
@@ -308,6 +313,7 @@ impl SettingsView {
                     )
                     .child(
                         Button::new(SharedString::from(format!("open-local-folder-{path}")))
+                            .reachable()
                             .ghost()
                             .icon("icons/folder-open.svg")
                             .size_8()
@@ -327,6 +333,7 @@ impl SettingsView {
             )
             .child(
                 Button::new(SharedString::from(format!("remove-local-folder-{path}")))
+                    .reachable()
                     .ghost()
                     .icon("icons/trash-2.svg")
                     .size_8()

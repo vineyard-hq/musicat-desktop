@@ -142,6 +142,7 @@ impl SettingsView {
                         .gap_2()
                         .child(
                             Button::new(SharedString::from(format!("scrobble-unlink-{service}")))
+                                .reachable()
                                 .ghost()
                                 .icon("icons/log-out.svg")
                                 .tooltip("settings-scrobble-disconnect")
@@ -175,6 +176,7 @@ impl SettingsView {
             (false, true) => (
                 Offer::Cancel(
                     Button::new(SharedString::from(format!("scrobble-cancel-{service}")))
+                        .reachable()
                         .label(t!("common-cancel"))
                         .small()
                         .outline()
@@ -354,6 +356,7 @@ impl SettingsView {
         .detail(i18n::lookup(&format!("settings-{service}-detail"), None))
         .child(
             Form::new("settings-scrobble-form")
+                .flows()
                 .field(ui::Field::new(&self.scrobble_first, cx))
                 .field(ui::Field::new(&self.scrobble_second, cx))
                 .on_submit(cx.listener(move |this, _, _, cx| this.link_scrobble(service, link, cx)))
@@ -362,6 +365,7 @@ impl SettingsView {
         .when_some(signup, |this, url| {
             this.action(
                 Button::new("settings-scrobble-request")
+                    .reachable()
                     .ghost()
                     .label(i18n::lookup(request, None))
                     .on_click(move |_, _, cx| cx.open_url(url)),
@@ -369,12 +373,14 @@ impl SettingsView {
         })
         .action(
             Button::new("settings-scrobble-cancel")
+                .reachable()
                 .ghost()
                 .label(t!("common-cancel"))
                 .on_click(cx.listener(|this, _, _, cx| this.close_scrobble(cx))),
         )
         .action(
             Button::new("settings-scrobble-submit")
+                .reachable()
                 .primary()
                 .label(t!("settings-scrobble-connect"))
                 .on_click(cx.listener(move |this, _, _, cx| this.link_scrobble(service, link, cx))),
