@@ -4607,4 +4607,52 @@ mod tests {
 
         assert_eq!(upcoming_names(&order), ["2", "1", "s1", "s2"]);
     }
+
+    /// Six songs queued in order, three of them played before shuffle came on and lined them up
+    /// again.
+    fn reshuffled_after_three() -> super::Order<()> {
+        let mut order = super::Order::new(false);
+        order.start(
+            (0..6).map(|index| track(&index.to_string())).collect(),
+            0,
+            None,
+        );
+        for _ in 0..3 {
+            order.advance();
+        }
+        order.set_shuffle(true);
+        order
+    }
+
+    /// The names of every song the order holds, sorted.
+    fn held_names(order: &super::Order<()>) -> Vec<String> {
+        let mut names: Vec<String> = order
+            .past()
+            .chain(order.current())
+            .chain(order.upcoming())
+            .map(|track| track.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_restart_keeps_each_song_of_a_reshuffled_queue_once() {
+        let saved = reshuffled_after_three().record("local").unwrap();
+        let mut order = super::Order::new(true);
+
+        order.revive(saved);
+        order.reset();
+
+        assert_eq!(held_names(&order), ["0", "1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn repeat_all_plays_a_reshuffled_song_once() {
+        let mut order = reshuffled_after_three();
+
+        order.rewind();
+
+        assert_eq!(held_names(&order), ["0", "1", "2", "3", "4", "5"]);
+    }
 }

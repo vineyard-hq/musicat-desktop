@@ -259,6 +259,31 @@ impl Held {
                 .any(|part| self.awaited.contains(&part) && !self.stale.contains(&part))
     }
 
+    /// The favorite songs in the provider's order, when all of them are here: this run's once the
+    /// last page is in, or the last run's snapshot until then. `None` while only some have
+    /// arrived, when reading them failed, and when there are none.
+    fn whole_favorites(&self) -> Option<Arc<Vec<Track>>> {
+        let tracks = match self.shape {
+            Shape::Saved => {
+                let ready = self.ready()?;
+                // a snapshot stands whole while this run's pages come in behind it
+                let arriving = self.awaited.contains(&LibraryPart::Tracks)
+                    && !self.stale.contains(&LibraryPart::Tracks);
+                let failed = ready
+                    .problems
+                    .iter()
+                    .any(|problem| problem.part == LibraryPart::Tracks);
+                if arriving || failed {
+                    return None;
+                }
+                &ready.tracks
+            }
+            // the starred songs land whole, from a snapshot or in one read
+            Shape::Catalog(_) => &self.starred.tracks,
+        };
+        (!tracks.is_empty()).then(|| tracks.share())
+    }
+
     /// Shared snapshot of this shelf's separate favorite tracks on a `Shape::Catalog` shelf,
     /// when any are loaded. Returns `None` on `Shape::Saved` shelves where `state` already holds
     /// the favorites.
@@ -4585,6 +4610,13 @@ impl Library {
     /// What the shelf's pages list: favorites on a `Saved` shelf, everything on a `Catalog` one.
     pub fn shape(&self, shelf: Shelf) -> Shape {
         self.held(shelf).shape
+    }
+
+    /// The favorite songs of `shelf` in the provider's order, when the library holds all of them.
+    /// Playing the favorites starts from these rather than reading every page from the provider
+    /// again. `None` sends the read to the provider instead.
+    pub(crate) fn whole_favorites(&self, shelf: Shelf) -> Option<Arc<Vec<Track>>> {
+        self.held(shelf).whole_favorites()
     }
 
     /// When the listener favorited an item of `part`, on a catalog shelf whose rows carry the day
@@ -10024,6 +10056,48 @@ mod tests {
             .expect("catalog shelf should share loaded favorite tracks");
         assert_eq!(song_ids(&shared), [favorite]);
         assert!(Arc::ptr_eq(&shared, &catalog.starred.tracks.share()));
+    }
+
+    #[test]
+    fn favorites_start_from_the_library_only_once_held_whole() {
+        let favorite = TrackId::from("fav-1");
+        let mut saved = Held::empty(Shape::Saved);
+        // nothing loaded yet
+        assert!(saved.whole_favorites().is_none());
+
+        saved.state = LibraryState::Ready(super::Ready {
+            tracks: vec![bare(favorite.clone())].into(),
+            ..super::Ready::default()
+        });
+        let whole = saved.whole_favorites().expect("every favorite is in");
+        assert_eq!(song_ids(&whole), std::slice::from_ref(&favorite));
+
+        // a snapshot stands whole while this run's pages arrive behind it
+        saved.awaited = vec![LibraryPart::Tracks];
+        saved.stale = HashSet::from([LibraryPart::Tracks]);
+        assert!(saved.whole_favorites().is_some());
+
+        // pages arriving with no snapshot in their place are only some of the favorites
+        saved.stale.clear();
+        assert!(saved.whole_favorites().is_none());
+
+        saved.awaited.clear();
+        if let LibraryState::Ready(ready) = &mut saved.state {
+            ready.problems.push(super::Problem {
+                part: LibraryPart::Tracks,
+                reason: "offline".into(),
+            });
+        }
+        assert!(saved.whole_favorites().is_none());
+
+        let mut catalog = Held::empty(Shape::Catalog(Catalog::Fixed));
+        assert!(catalog.whole_favorites().is_none());
+        assert!(star(
+            &mut catalog,
+            Landed::Tracks(Ok(vec![bare(favorite.clone())]))
+        ));
+        let starred = catalog.whole_favorites().expect("starred songs land whole");
+        assert_eq!(song_ids(&starred), [favorite]);
     }
 
     #[test]
