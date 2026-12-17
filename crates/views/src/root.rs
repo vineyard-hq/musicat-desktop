@@ -20,8 +20,8 @@ use state::{
 use ui::WindowFrame;
 use ui::{
     ActiveTheme as _, Dismiss, Entrance, FORM_CONTEXT, FocusAfterFrame as _, INPUT_CONTEXT,
-    JumpsRegions as _, Look, Modal, Springs, Sprung, Stillness, TabThroughWindow as _, Theme,
-    ThemeKind, Themed, clear_listing,
+    JumpsRegions as _, Look, Modal, Regioned as _, Springs, Sprung, Stillness,
+    TabThroughWindow as _, Theme, ThemeKind, Themed, clear_listing,
 };
 
 use crate::chrome::{
@@ -2260,20 +2260,25 @@ impl Render for Root {
                                 .flex_none(),
                         ),
                     )
+                    // the page's tools in a row of their own are the page's, as they are in the
+                    // bar: Tab and F6 reach them with the page and the window's keys work there
                     .when_some(tools, |this, tools| {
                         this.child(
-                            ui::RailScroll::open("page-tools", window, cx).surface(
-                                div()
-                                    .flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_end()
-                                    .h(bar)
-                                    .px(theme.metrics.pad)
-                                    .bg(theme.sidebar)
-                                    .child(tools),
-                                "page-tools-scroll",
-                                Pixels::ZERO,
+                            div().region(ui::Region::Page).w_full().child(
+                                ui::RailScroll::open("page-tools", window, cx).surface(
+                                    div()
+                                        .flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_end()
+                                        .h(bar)
+                                        .px(theme.metrics.pad)
+                                        .bg(theme.sidebar)
+                                        .key_context(input::WORKSPACE_CONTEXT)
+                                        .child(tools),
+                                    "page-tools-scroll",
+                                    Pixels::ZERO,
+                                ),
                             ),
                         )
                     }),
