@@ -91,6 +91,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Liked songs play or join the queue at once from their pin or menu once the library has loaded them.
 - Search from the center of the title bar on any page, replacing the sidebar Search tab.
 - Musicat can check saved lyrics for updates without downloading unchanged lyrics again.
 - Musicat checks older lyrics in the background and keeps the current song's lyrics steady while you listen.
