@@ -405,6 +405,25 @@ impl SearchView {
         cx.notify();
     }
 
+    /// Gives the keyboard to the page reached again through history: to the results, where the
+    /// mark stays on the result last opened, or while it browses to the page's first stop once it
+    /// is drawn.
+    pub(crate) fn come_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.query(cx).trim().is_empty() {
+            window.focus(&self.focus, cx);
+            window.on_next_frame(|window, cx| {
+                ui::enter_region(ui::Region::Page, false, window, cx);
+            });
+            return;
+        }
+        log::debug!(
+            "focus: back on the search results, mark on {:?}",
+            self.cursor.is_some()
+        );
+        window.focus(&self.results_focus, cx);
+        cx.notify();
+    }
+
     /// Focuses the title bar field for an explicit search.
     pub(crate) fn focus_field(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.field

@@ -142,6 +142,9 @@ pub(crate) struct PlayerBar {
     over_volume: Option<f32>,
     /// The focus the playing track's title holds, a link Tab stops on.
     title_focus: gpui::FocusHandle,
+    /// The focus of the button that opens the fullscreen player. The bar is not drawn while the
+    /// player stands over it, so the bar keeps it for leaving the player to give the keyboard back.
+    fullscreen_focus: gpui::FocusHandle,
     /// How far the slim seek line has opened on its spring, 0 shut and 1 open with a
     /// little swing past either end, and whether it is headed for open. It opens once the pointer
     /// has rested on the line and shuts when it leaves.
@@ -221,6 +224,7 @@ impl PlayerBar {
             volume: ScrubberState::new("volume"),
             over_volume: None,
             title_focus: cx.focus_handle().tab_stop(true),
+            fullscreen_focus: cx.focus_handle().tab_stop(true),
             rising: RisingVolume::new("volume-rise", cx),
             seek_open: Sprung::at(0.),
             opening: false,
@@ -395,6 +399,7 @@ impl PlayerBar {
             .icon("icons/maximize.svg")
             .tooltip_above("player-fullscreen")
             .reachable()
+            .focus(&self.fullscreen_focus)
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleFullscreen), cx));
         ShellSwap::global(cx).handoff(button, Phase::Closing)
     }

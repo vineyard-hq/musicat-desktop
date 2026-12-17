@@ -163,6 +163,11 @@ enum Focus {
     Fullscreen,
     /// The settings dialog, so keys and Tab stay inside it rather than on the page beneath.
     Settings,
+    /// What held the focus as the fullscreen player opened, for leaving it.
+    Unfold,
+    /// The search page reached through history: its results with the mark where it was, or the
+    /// page's first stop while it browses.
+    Returned,
     /// Whatever held focus before settings opened, for settings closing onto the page they
     /// stood over.
     Restore,
@@ -209,6 +214,8 @@ pub struct Root {
     /// What last held focus while no menu or dialog stood over the window, such as the button a
     /// menu opened from, handed back when what settings opened from went with its menu.
     held_outside: Option<FocusHandle>,
+    /// What held the focus as the fullscreen player opened, given back as it closes.
+    before_fullscreen: Option<FocusHandle>,
     navigation_transition: Option<Task<()>>,
     /// The entrance the shell plays as the window moves from one shell to another.
     shell_entrance: Option<Entrance>,
@@ -494,6 +501,7 @@ impl Root {
             toolbar_watch: None,
             pending: None,
             before_settings: None,
+            before_fullscreen: None,
             held_outside: None,
             navigation_transition: None,
             shell_entrance: None,
@@ -1398,7 +1406,9 @@ impl Root {
             (_, _) if settings => Focus::Settings,
             (_, _) if closing && kept => Focus::Restore,
             (Destination::Search, Some(Focus::Search)) => Focus::Search,
-            (Destination::Search, _) => Focus::Results,
+            (_, None | Some(Focus::Workspace)) if shell => Focus::Unfold,
+            (Destination::Search, Some(Focus::Results)) => Focus::Results,
+            (Destination::Search, _) => Focus::Returned,
             _ => Focus::Workspace,
         });
         if !settings && !(closing && kept) {
@@ -1706,7 +1716,7 @@ impl Render for Root {
         self.follow_focus_fallback(cx);
 
         match self.pending.take() {
-            Some(Focus::Search | Focus::Results) if show_sign_in => {}
+            Some(Focus::Search | Focus::Results | Focus::Returned) if show_sign_in => {}
             Some(Focus::Search) => self
                 .screens
                 .search
@@ -1719,10 +1729,31 @@ impl Render for Root {
                 .shells
                 .workspace
                 .update(cx, |workspace, cx| workspace.settle(window, cx)),
-            Some(Focus::Fullscreen) => self
-                .shells
-                .fullscreen
-                .update(cx, |fullscreen, cx| fullscreen.focus(window, cx)),
+            Some(Focus::Fullscreen) => {
+                // the control that opened the player is focused as it opens, and gets the
+                // keyboard back as it closes
+                self.before_fullscreen = window.focused(cx);
+                log::debug!("focus: fullscreen open over {:?}", self.before_fullscreen);
+                self.shells
+                    .fullscreen
+                    .update(cx, |fullscreen, cx| fullscreen.focus(window, cx))
+            }
+            // the workspace is drawn again in this frame, so what opened the player takes the
+            // keyboard back when it kept its focus while the player stood over it
+            Some(Focus::Unfold) => match self.before_fullscreen.take() {
+                Some(focus) => {
+                    log::debug!("focus: fullscreen closed, giving back {focus:?}");
+                    window.focus(&focus, cx)
+                }
+                None => self
+                    .shells
+                    .workspace
+                    .update(cx, |workspace, cx| workspace.settle(window, cx)),
+            },
+            Some(Focus::Returned) => self
+                .screens
+                .search
+                .update(cx, |search, cx| search.come_back(window, cx)),
             Some(Focus::Settings) => {
                 // what held focus is kept once per opening, not at every move inside settings
                 let opening = self.before_settings.is_none();
