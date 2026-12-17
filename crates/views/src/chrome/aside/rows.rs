@@ -49,9 +49,11 @@ pub(super) struct RowLook {
 
 /// A settled line of a sheet drawn as a view of its own, which the sheet embeds cached while the
 /// line stands still and builds through [`LyricsSheet::verse_line`] when it renders.
-struct VerseRow {
+pub(super) struct VerseRow {
     sheet: WeakEntity<LyricsSheet>,
     look: RowLook,
+    /// Whether the look changed since the row last rendered.
+    fresh: bool,
 }
 
 /// The row views of a sheet, kept from one frame to the next while their lines stay settled.
@@ -156,13 +158,30 @@ impl VerseRows {
 
 impl VerseRow {
     /// The row of `sheet` that `look` describes, not rendered yet.
-    fn new(sheet: WeakEntity<LyricsSheet>, look: &RowLook) -> Self {
-        Self { sheet, look: *look }
+    pub(super) fn new(sheet: WeakEntity<LyricsSheet>, look: &RowLook) -> Self {
+        Self {
+            sheet,
+            look: *look,
+            fresh: true,
+        }
+    }
+
+    /// Whether the row has something new to draw since it last rendered.
+    pub(super) fn fresh(&self) -> bool {
+        self.fresh
+    }
+
+    /// Hands the row what to draw, and answers whether that changed since it last rendered.
+    pub(super) fn set_look(&mut self, look: &RowLook) -> bool {
+        self.fresh |= self.look != *look;
+        self.look = *look;
+        self.fresh
     }
 }
 
 impl Render for VerseRow {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        self.fresh = false;
         let Some(sheet) = self.sheet.upgrade() else {
             return gpui::Empty.into_any_element();
         };

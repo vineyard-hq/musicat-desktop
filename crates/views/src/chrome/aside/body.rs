@@ -1,9 +1,37 @@
-//! Layout and content for a lyrics sheet.
-use super::sheet::Touch;
-use gpui::{Pixels, SharedString};
+//! The scroller of a synced lyrics sheet as a view of its own. The sheet works out every frame
+//! what each of its rows shows, and the body builds the rows from that only when it changed. While
+//! only the sung rows move, the body replays and those rows redraw alone inside it.
+
 use std::time::Duration;
 
+use gpui::prelude::*;
+
+use gpui::{Context, Pixels, Point, SharedString, WeakEntity, Window};
+
+use super::rows::RowLook;
+use super::sheet::{LyricsSheet, Touch};
+
+/// Draws the scroller of a synced sheet from what the sheet last worked out for it.
+pub(super) struct SheetBody {
+    pub(super) sheet: WeakEntity<LyricsSheet>,
+}
+
+/// What the scroller of a synced sheet holds and how it scrolls, worked out by the sheet each
+/// frame. Two equal plans draw the same scroller, and two that differ only in where the sung rows
+/// stand in their song draw it alike but for those rows.
+#[derive(Clone, PartialEq)]
+pub(super) struct BodyPlan {
+    pub(super) rows: Vec<Item>,
+    pub(super) scroller: ScrollerLook,
+    /// Where the scroll stood and how far the scroller was presented away from it.
+    pub(super) scroll: (Point<Pixels>, Pixels, Point<Pixels>),
+    /// Whether anything in the sheet moves on its own this frame besides the sung rows, which has
+    /// the body draw again whatever it holds.
+    pub(super) moving: bool,
+}
+
 /// How the scroller of a sheet is set up around its rows.
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct ScrollerLook {
     /// Whether the sheet holds synced lines, which it scrolls itself.
     pub(super) synced: bool,
@@ -28,7 +56,21 @@ pub(super) struct ScrollerLook {
     pub(super) resolving: Option<u64>,
 }
 
+/// One row of a synced sheet.
+#[derive(Clone, PartialEq)]
+pub(super) enum Item {
+    /// A row far off screen, which only takes its height.
+    Spare(Pixels),
+    /// The melody break before a line.
+    Break(BreakItem),
+    /// A synced line, boxed since it is by far the largest row.
+    Verse(Box<VerseItem>),
+    /// The credit under the lines.
+    Credit(CreditItem),
+}
+
 /// The melody break before the line `index`, standing at `row` of the sheet.
+#[derive(Clone, PartialEq)]
 pub(super) struct BreakItem {
     pub(super) index: usize,
     pub(super) row: usize,
@@ -45,10 +87,56 @@ pub(super) struct BreakItem {
     pub(super) translation: Pixels,
 }
 
+/// A synced line of the sheet.
+#[derive(Clone, PartialEq)]
+pub(super) struct VerseItem {
+    pub(super) look: RowLook,
+    pub(super) translation: Pixels,
+    /// Whether the voice changed from the line before, which sets the line off by a margin.
+    pub(super) traded: bool,
+    /// The height a row that stood still last frame was laid out at, which it replays at.
+    pub(super) height: Option<Pixels>,
+    /// Whether the row is sung, so it redraws alone as the song moves while the rest of the body
+    /// replays. Such a row has its height from last frame too.
+    pub(super) live: bool,
+}
+
 /// The credit under the lines of a sheet.
+#[derive(Clone, PartialEq)]
 pub(super) struct CreditItem {
     pub(super) from: SharedString,
     pub(super) link: Option<&'static str>,
     pub(super) by: Option<SharedString>,
     pub(super) translation: Pixels,
+}
+
+impl BodyPlan {
+    /// Whether the body drawn from `self` can stand for one drawn from `next`, but for the sung
+    /// rows of both, which redraw on their own.
+    pub(super) fn alike(&self, next: &Self) -> bool {
+        !next.moving
+            && self.scroller == next.scroller
+            && self.scroll == next.scroll
+            && self.rows.len() == next.rows.len()
+            && self.rows.iter().zip(&next.rows).all(|pair| match pair {
+                (Item::Verse(was), Item::Verse(now)) if was.live && now.live => {
+                    let mut moved = was.look;
+                    moved.position = now.look.position;
+                    moved == now.look
+                        && was.translation == now.translation
+                        && was.traded == now.traded
+                        && was.height == now.height
+                }
+                (was, now) => was == now,
+            })
+    }
+}
+
+impl Render for SheetBody {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.sheet.upgrade() {
+            Some(sheet) => sheet.update(cx, |sheet, cx| sheet.build_body(window, cx)),
+            None => gpui::Empty.into_any_element(),
+        }
+    }
 }

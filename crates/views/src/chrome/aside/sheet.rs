@@ -11,8 +11,8 @@ use gpui::prelude::*;
 use gpui::accesskit::Role;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, Context, Div, Entity, Font, FontWeight,
-    MouseUpEvent, Pixels, Render, ScrollHandle, SharedString, Size, SpringState, Stateful, Task,
-    Window, canvas, div, ease_in_out, px,
+    MouseUpEvent, Pixels, Render, ScrollHandle, SharedString, Size, SpringState, Stateful,
+    StyleRefinement, Task, Window, canvas, div, ease_in_out, px,
 };
 use i18n::t;
 use music::{LyricsLine, TrackId};
@@ -29,9 +29,9 @@ use ui::{
 use crate::chrome::{Chrome, PlayerBar};
 use crate::shared::{effects, quiet};
 
-use super::body::{BreakItem, CreditItem, ScrollerLook};
+use super::body::{BodyPlan, BreakItem, CreditItem, Item, ScrollerLook, SheetBody, VerseItem};
 use super::placed::Placed;
-use super::rows::{RowLook, VerseRows};
+use super::rows::{RowLook, VerseRow, VerseRows};
 use super::verse::{
     Drag, Haze as _, LaidRows, RowSlot, Wrapped, active_instrumental, active_lyrics_row,
     active_verse_size, adrift, anchored_lyrics_offset, background_line_singing, elapsed,
@@ -286,6 +286,16 @@ pub(crate) struct LyricsSheet {
     /// Where each row stood among the scroller's children last frame, which the bounds the
     /// scroll handle holds are read through.
     row_slots: Vec<RowSlot>,
+    /// The view the scroller of a synced sheet is drawn through, which replays while only the
+    /// sung rows move.
+    body_view: Entity<SheetBody>,
+    /// What the scroller of a synced sheet holds this frame, `None` for any other sheet.
+    body: Option<BodyPlan>,
+    /// The views the sung rows are drawn through, which redraw alone inside the body, by line.
+    live_rows: HashMap<usize, Entity<VerseRow>>,
+    /// When the sheet last came in on a new answer, which the body draws along with while it
+    /// resolves.
+    resolved: Instant,
     /// Whether the sheet was pinned when a view outside it last drew its follow button, `None`
     /// until one has. The sheet tells that view
     /// with [`PerchMoved`] when the button comes or goes.
@@ -351,6 +361,8 @@ impl LyricsSheet {
         cx.observe(&settings, |this, _, cx| this.panel.redraw(cx))
             .detach();
         let me = cx.entity_id();
+        let sheet = cx.entity().downgrade();
+        let body_view = cx.new(|_| SheetBody { sheet });
         let verse_bar = cx.new(|_| {
             Scrollbar::new(ScrollHandle::new())
                 .spring(Springs::LYRICS_SCROLL)
@@ -417,6 +429,10 @@ impl LyricsSheet {
             row_slots: Vec::new(),
             perch_drawn: Cell::new(None),
             tuning: Tuning::default(),
+            body_view,
+            body: None,
+            live_rows: HashMap::new(),
+            resolved: Instant::now(),
         }
     }
 
@@ -814,6 +830,7 @@ impl LyricsSheet {
             // Nothing was on screen before, so there is no change to play: the
             // sheet is simply put up.
             self.resolving = self.showed;
+            self.resolved = Instant::now();
             self.forget_verse();
             self.anchor_verse();
         }
@@ -908,10 +925,10 @@ impl LyricsSheet {
         self.settled.clear();
 
         let mut drifting = false;
+        // The rows of a synced sheet, which its body builds.
+        let mut items: Vec<Item> = Vec::new();
         let mut body = match (&lines, &state) {
             (Some(lines), _) => {
-                let mut placed = Placed::new(phrase_gap, window);
-                let sheet = cx.entity().downgrade();
                 let active_line = clock.and_then(|at| sung_line(lines, at));
                 if singing
                     && clock.is_some()
@@ -966,7 +983,7 @@ impl LyricsSheet {
                     };
                     if gap >= INSTRUMENTAL_BREAK {
                         let notes_touch = self.touch(Warm::Break(index), sharpen, sink);
-                        let notes_row = placed.row();
+                        let notes_row = items.len();
                         let breaking = instrumental_line == Some(index);
                         self.settled.push(false);
                         if singing && breaking {
@@ -983,7 +1000,7 @@ impl LyricsSheet {
                             ),
                             false => 0.,
                         };
-                        let notes = BreakItem {
+                        items.push(Item::Break(BreakItem {
                             index,
                             row: notes_row,
                             at: instrumental_start,
@@ -993,11 +1010,10 @@ impl LyricsSheet {
                             breaking,
                             softness,
                             translation: notes_translation,
-                        };
-                        placed.push(self.break_row(&notes, verse, verse_pad, &theme, window, cx));
+                        }));
                     }
 
-                    let row = placed.row();
+                    let row = items.len();
                     let along = laid_rows.along(row, view, drag.downward);
                     let drift = self.dragged(row, along, drag);
                     drifting |= drift.is_some();
@@ -1032,7 +1048,7 @@ impl LyricsSheet {
                         });
                     self.settled.push(settled);
                     if let Some(place) = spared {
-                        placed.spare(place.height);
+                        items.push(Item::Spare(place.height));
                         continue;
                     }
                     let verse_touch = self.touch(Warm::Verse(index), sharpen, sink);
@@ -1166,19 +1182,43 @@ impl LyricsSheet {
                         .then(|| laid_rows.row(row))
                         .flatten()
                         .map(|bounds| bounds.size.height);
-                    let cached = height
-                        .and_then(|height| self.verse_rows.place(&look, height, sheet.clone(), cx));
-                    match cached {
-                        Some(element) => placed.push(element),
-                        None => {
-                            let line = self
-                                .verse_line(&look, window, cx)
-                                .when(traded, |this| this.mt(phrase_gap * 0.5));
-                            placed.push(adrift(line, translation, traded, window));
-                        }
-                    }
+                    // A sung row standing still, laid out last frame at the size it has now, with
+                    // the same lanes and with nothing of it animating then, redraws alone as the
+                    // song moves while the body around it replays.
+                    let laid_alike = self.body.as_ref().is_some_and(|body| {
+                        matches!(
+                            body.rows.get(row),
+                            Some(Item::Verse(was))
+                                if was.look.index == index
+                                    && was.look.size == look.size
+                                    && !was.look.growing
+                                    && !was.look.shrinking
+                                    && was.look.fade.is_none_or(|(_, _, animated)| !animated)
+                                    && was.look.fade.is_some() == look.fade.is_some()
+                        )
+                    });
+                    let live_height = (look.position.is_some()
+                        && measured
+                        && laid_alike
+                        && !traded
+                        && translation == px(0.)
+                        && !look.growing
+                        && !look.shrinking
+                        && look.fade.is_none_or(|(_, _, animated)| !animated)
+                        && verse_touch == Touch::default())
+                    .then(|| laid_rows.row(row))
+                    .flatten()
+                    .map(|bounds| bounds.size.height);
+                    items.push(Item::Verse(Box::new(VerseItem {
+                        look,
+                        translation,
+                        traded,
+                        height: live_height.or(height),
+                        live: live_height.is_some(),
+                    })));
                 }
-                placed
+
+                Placed::new(phrase_gap, window)
             }
             (None, LyricsState::Ready) => {
                 match self.lyrics.read(cx).current().map(|hit| &hit.lyrics) {
@@ -1214,7 +1254,10 @@ impl LyricsSheet {
             && let Some(Credit { from, link, by, .. }) = &self.credit
         {
             let (from, link, by) = (from.clone(), *link, by.clone());
-            let credit = body.row();
+            let credit = match lines.is_some() {
+                true => items.len(),
+                false => body.row(),
+            };
             let along = laid_rows.along(credit, scroll.bounds(), drag.downward);
             let drift = self.dragged(credit, along, drag);
             drifting |= drift.is_some();
@@ -1228,7 +1271,10 @@ impl LyricsSheet {
                 by,
                 translation,
             };
-            body.push(Self::credit_note(item, verse_pad, &theme, window));
+            match lines.is_some() {
+                true => items.push(Item::Credit(item)),
+                false => body.push(Self::credit_note(&item, verse_pad, &theme, window)),
+            }
         }
         if drifting {
             window.request_animation_frame();
@@ -1257,8 +1303,121 @@ impl LyricsSheet {
             verse,
             resolving: (self.resolving && ui::motion::animates(cx)).then_some(self.verse_take),
         };
+        if lines.is_some() {
+            // The body builds the rows, and puts in the slots it built them in.
+            self.row_slots = slots;
+            let bar = self.verse_bar.read(cx);
+            let resolving =
+                look.resolving.is_some() && self.resolved.elapsed() < Motion::Base.span() * 2;
+            let moving = drifting || rewrapped || resolving || self.aiming || bar.gliding();
+            let scroll = (scroll.offset(), scroll.max_offset().y, bar.presentation());
+            return self.plan_body(items, look, scroll, moving, window, cx);
+        }
+        self.body = None;
+        self.live_rows.clear();
         self.verse_rows.finish();
         let body = body.finish();
+        self.row_slots = body.slots;
+        self.scroller(body.children, body.keys, look, cx)
+    }
+
+    /// Settles what the body of a synced sheet holds this frame and answers the body. It replays
+    /// when nothing but its sung rows changed since it last drew, and those redraw alone.
+    fn plan_body(
+        &mut self,
+        rows: Vec<Item>,
+        scroller: ScrollerLook,
+        scroll: (gpui::Point<Pixels>, Pixels, gpui::Point<Pixels>),
+        moving: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let plan = BodyPlan {
+            rows,
+            scroller,
+            scroll,
+            moving,
+        };
+        let mut stale = self.body.as_ref().is_none_or(|was| !was.alike(&plan));
+        let sheet = cx.entity().downgrade();
+        let mut live = HashMap::new();
+        for item in &plan.rows {
+            let Item::Verse(verse) = item else {
+                continue;
+            };
+            if !verse.live {
+                continue;
+            }
+            let index = verse.look.index;
+            let view = self
+                .live_rows
+                .remove(&index)
+                .unwrap_or_else(|| cx.new(|_| VerseRow::new(sheet.clone(), &verse.look)));
+            let changed = view.update(cx, |row, _| row.set_look(&verse.look));
+            if changed && !stale && !window.redraw_island_now(view.entity_id()) {
+                stale = true;
+            }
+            live.insert(index, view);
+        }
+        self.live_rows = live;
+        self.body = Some(plan);
+        self.body_view
+            .clone()
+            .cached(StyleRefinement::default().relative().size_full().min_h_0())
+            .stale(stale)
+            .into_any_element()
+    }
+
+    /// Builds the scroller of a synced sheet from what the sheet settled for it this frame.
+    pub(super) fn build_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(plan) = self.body.clone() else {
+            return gpui::Empty.into_any_element();
+        };
+        let theme = *cx.theme();
+        let sheet = cx.entity().downgrade();
+        let look = plan.scroller;
+        let verse_pad = look.verse * VERSE_SIDE_PADDING;
+        let mut placed = Placed::new(look.gap, window);
+        for item in &plan.rows {
+            match item {
+                Item::Spare(height) => placed.spare(*height),
+                Item::Break(notes) => {
+                    let notes = self.break_row(notes, look.verse, verse_pad, &theme, window, cx);
+                    placed.push(notes);
+                }
+                Item::Verse(row) => {
+                    let replayed = match (row.live, row.height) {
+                        (true, Some(height)) => self.live_rows.get(&row.look.index).map(|view| {
+                            let fresh = view.read(cx).fresh();
+                            view.clone()
+                                .cached(StyleRefinement::default().flex_none().w_full().h(height))
+                                .island()
+                                .stale(fresh)
+                                .into_any_element()
+                        }),
+                        (false, Some(height)) => {
+                            self.verse_rows.place(&row.look, height, sheet.clone(), cx)
+                        }
+                        _ => None,
+                    };
+                    let element = match replayed {
+                        Some(element) => element,
+                        None => {
+                            let verse_line = self
+                                .verse_line(&row.look, window, cx)
+                                .when(row.traded, |this| this.mt(look.gap * 0.5));
+                            adrift(verse_line, row.translation, row.traded, window)
+                        }
+                    };
+                    placed.push(element);
+                }
+                Item::Credit(credit) => {
+                    placed.push(Self::credit_note(credit, verse_pad, &theme, window))
+                }
+            }
+        }
+        self.verse_rows.finish();
+        let body = placed.finish();
         self.row_slots = body.slots;
         self.scroller(body.children, body.keys, look, cx)
     }
@@ -1294,7 +1453,7 @@ impl LyricsSheet {
 
     /// The credit under the lines of a sheet.
     fn credit_note(
-        credit: CreditItem,
+        credit: &CreditItem,
         verse_pad: Pixels,
         theme: &ui::Theme,
         window: &Window,
@@ -1304,7 +1463,7 @@ impl LyricsSheet {
             link,
             by,
             translation,
-        } = credit;
+        } = credit.clone();
         let note = div()
             .w_full()
             .px(verse_pad)
