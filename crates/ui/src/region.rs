@@ -237,6 +237,7 @@ impl KeyboardSpot {
             None => Vec::new(),
         };
         log::debug!(
+            target: "focus",
             "focus: noted {held:?} in {region:?}, {} stop(s) beside it",
             near.len()
         );
@@ -253,12 +254,47 @@ impl KeyboardSpot {
         self.held.is_rendered(window)
     }
 
+    /// Gives the focus back as [`KeyboardSpot::give_back`] does, for a dialog closing in this
+    /// frame, which still stood over the page in the last one. A stop not drawn then is focused
+    /// all the same, since it keeps the focus if it is drawn again in this frame, and once the
+    /// frame is drawn its neighbours and its region's first stop are tried when it did not.
+    /// `otherwise` runs when nothing of the spot took the focus.
+    pub fn give_back_once_drawn(
+        self,
+        otherwise: impl FnOnce(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.is_rendered(window) {
+            log::debug!(target: "focus", "focus: gave back {:?}, still drawn", self.held);
+            window.focus(&self.held, cx);
+            return;
+        }
+        log::debug!(
+            target: "focus",
+            "focus: {:?} was not drawn under the dialog, focused for this frame",
+            self.held
+        );
+        window.focus(&self.held, cx);
+        window.on_next_frame(move |window, cx| {
+            if self.held.is_focused(window) && self.is_rendered(window) {
+                log::debug!(target: "focus", "focus: {:?} kept it, drawn again", self.held);
+                return;
+            }
+            if !self.give_back(window, cx) {
+                log::debug!(target: "focus", "focus: nothing of the spot is drawn, falling back");
+                otherwise(window, cx);
+            }
+        });
+    }
+
     /// Gives the focus back to the stop, or when it is no longer drawn to the nearest stop beside
     /// it in its region, then to the region's first stop. Answers whether any of them took it.
     pub fn give_back(&self, window: &mut Window, cx: &mut App) -> bool {
         for (at, stop) in std::iter::once(&self.held).chain(&self.near).enumerate() {
             let drawn = stop.is_rendered(window);
             log::debug!(
+                target: "focus",
                 "focus: give back, {} {stop:?} drawn {drawn}",
                 match at {
                     0 => "the stop",
@@ -274,6 +310,7 @@ impl KeyboardSpot {
             .region
             .is_some_and(|region| enter_region(region, false, window, cx));
         log::debug!(
+            target: "focus",
             "focus: give back, first stop of {:?} took it {entered}: {:?}",
             self.region,
             window.focused(cx)
@@ -1104,5 +1141,99 @@ mod tests {
         let after = cx.update(|window, cx| window.focused(cx));
         assert_ne!(after.as_ref(), Some(&main), "the keyboard fell to the root");
         assert_eq!(after, before);
+    }
+
+    /// A window whose page is drawn only while no dialog stands over it, its one stop holding a
+    /// focus of its own, and a dialog that Escape closes, giving the keyboard back as the app's
+    /// root does.
+    struct Covered {
+        main: FocusHandle,
+        stop: FocusHandle,
+        dialog: FocusHandle,
+        open: bool,
+        spot: Option<KeyboardSpot>,
+        restore: bool,
+    }
+
+    impl Render for Covered {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if std::mem::take(&mut self.restore)
+                && let Some(spot) = self.spot.take()
+            {
+                spot.give_back_once_drawn(|_, _| {}, window, cx);
+            }
+            div()
+                .key_context("Shell")
+                .track_focus(&self.main)
+                .tabs_through_window()
+                .when(!self.open, |this| {
+                    this.child(
+                        div().region(Region::Page).child(
+                            Button::new("shuffle")
+                                .label("Shuffle")
+                                .reachable()
+                                .focus(&self.stop),
+                        ),
+                    )
+                })
+                .when(self.open, |this| {
+                    this.child(
+                        div()
+                            .id("dialog")
+                            .key_context("Dialog")
+                            .track_focus(&self.dialog)
+                            .on_action(cx.listener(|this, _: &crate::Dismiss, _, cx| {
+                                this.open = false;
+                                this.restore = true;
+                                cx.notify();
+                            })),
+                    )
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn escape_closing_a_dialog_gives_the_keyboard_back_to_the_page_stop_it_covered(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::Theme::dark());
+            cx.bind_keys([KeyBinding::new("escape", crate::Dismiss, Some("Dialog"))]);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Covered {
+            main: cx.focus_handle(),
+            stop: cx.focus_handle().tab_stop(true),
+            dialog: cx.focus_handle(),
+            open: false,
+            spot: None,
+            restore: false,
+        });
+        let (main, stop, dialog) = view.read_with(cx, |view, _| {
+            (view.main.clone(), view.stop.clone(), view.dialog.clone())
+        });
+        cx.update(|window, cx| {
+            window.focus(&stop, cx);
+            let fallback = main.clone();
+            view.update(cx, |_, cx| {
+                cx.on_focus_lost(window, move |_, window, cx| window.focus(&fallback, cx))
+                    .detach();
+            });
+        });
+        cx.run_until_parked();
+        let spot = cx.update(KeyboardSpot::note);
+        view.update(cx, |view, cx| {
+            view.open = true;
+            view.spot = spot;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.focus(&dialog, cx));
+        cx.run_until_parked();
+        // the page comes back in the frame the dialog leaves, so its stop is not drawn yet as
+        // the dialog closes
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        let after = cx.update(|window, cx| window.focused(cx));
+        assert_ne!(after.as_ref(), Some(&main), "the keyboard fell to the root");
+        assert_eq!(after, Some(stop));
     }
 }

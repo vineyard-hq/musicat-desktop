@@ -417,6 +417,7 @@ impl SearchView {
             return;
         }
         log::debug!(
+            target: "focus",
             "focus: back on the search results, mark on {:?}",
             self.cursor.is_some()
         );

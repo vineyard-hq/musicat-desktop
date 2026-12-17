@@ -432,11 +432,12 @@ impl Root {
         cx.on_focus_lost(window, |this, window, cx| {
             // a menu that went away while it held the keyboard hands it back to what had it
             if ui::Menu::recover_focus(window, cx) {
-                log::debug!("focus: lost, a menu took it back: {:?}", window.focused(cx));
+                log::debug!(target: "focus", "focus: lost, a menu took it back: {:?}", window.focused(cx));
                 return;
             }
             if ui::Modal::recover_focus(window, cx) {
                 log::debug!(
+                    target: "focus",
                     "focus: lost, a dialog took it back: {:?}",
                     window.focused(cx)
                 );
@@ -448,12 +449,12 @@ impl Root {
                     .screens
                     .settings_modal
                     .update(cx, |modal, cx| modal.entry_focus(cx));
-                log::debug!("focus: lost in settings, to the category on show");
+                log::debug!(target: "focus", "focus: lost in settings, to the category on show");
                 window.focus(&entry, cx);
                 return;
             }
             if let Some(fallback) = ui::FocusFallback::get(cx) {
-                log::debug!("focus: lost, to the fallback {fallback:?}");
+                log::debug!(target: "focus", "focus: lost, to the fallback {fallback:?}");
                 window.focus(&fallback, cx);
             }
         })
@@ -1733,7 +1734,7 @@ impl Render for Root {
                 // the control that opened the player is focused as it opens, and gets the
                 // keyboard back as it closes
                 self.before_fullscreen = window.focused(cx);
-                log::debug!("focus: fullscreen open over {:?}", self.before_fullscreen);
+                log::debug!(target: "focus", "focus: fullscreen open over {:?}", self.before_fullscreen);
                 self.shells
                     .fullscreen
                     .update(cx, |fullscreen, cx| fullscreen.focus(window, cx))
@@ -1742,7 +1743,7 @@ impl Render for Root {
             // keyboard back when it kept its focus while the player stood over it
             Some(Focus::Unfold) => match self.before_fullscreen.take() {
                 Some(focus) => {
-                    log::debug!("focus: fullscreen closed, giving back {focus:?}");
+                    log::debug!(target: "focus", "focus: fullscreen closed, giving back {focus:?}");
                     window.focus(&focus, cx)
                 }
                 None => self
@@ -1758,7 +1759,7 @@ impl Render for Root {
                 // what held focus is kept once per opening, not at every move inside settings
                 let opening = self.before_settings.is_none();
                 if opening {
-                    log::debug!("focus: settings open over {:?}", window.focused(cx));
+                    log::debug!(target: "focus", "focus: settings open over {:?}", window.focused(cx));
                     self.before_settings = Some(ui::KeyboardSpot::note(window, cx));
                 }
                 // the dialog's page is drawn for the first time in this frame, so it takes the
@@ -1778,28 +1779,33 @@ impl Render for Root {
             Some(Focus::Restore) => {
                 let spot = self.before_settings.take().flatten();
                 log::debug!(
-                    "focus: settings closed, giving back {:?} or {:?} from {:?}",
+                    target: "focus",
+                    "focus: restore begins, settings closed onto {:?}, giving back {:?} or {:?} from {:?}",
+                    router::trail(cx).read(cx).current(),
                     spot.as_ref().map(ui::KeyboardSpot::held),
                     self.held_outside,
                     window.focused(cx)
                 );
-                let held = spot
-                    .iter()
-                    .map(|spot| spot.held().clone())
-                    .chain(self.held_outside.clone())
-                    .find(|focus| focus.is_rendered(window));
-                match held {
-                    Some(focus) => {
-                        log::debug!("focus: gave back {focus:?}, still drawn");
-                        window.focus(&focus, cx)
+                let workspace = self.shells.workspace.clone();
+                let to_workspace = move |window: &mut Window, cx: &mut App| {
+                    log::debug!(target: "focus", "focus: nothing to give back is drawn, to the workspace");
+                    workspace.update(cx, |workspace, cx| workspace.focus(window, cx))
+                };
+                let outside = self
+                    .held_outside
+                    .clone()
+                    .filter(|focus| focus.is_rendered(window));
+                match (spot, outside) {
+                    (Some(spot), _) if spot.is_rendered(window) => {
+                        spot.give_back_once_drawn(to_workspace, window, cx)
                     }
-                    None if spot.is_some_and(|spot| spot.give_back(window, cx)) => {}
-                    None => {
-                        log::debug!("focus: nothing to give back is drawn, to the workspace");
-                        self.shells
-                            .workspace
-                            .update(cx, |workspace, cx| workspace.focus(window, cx))
+                    (_, Some(outside)) => {
+                        log::debug!(target: "focus", "focus: gave back {outside:?}, still drawn");
+                        window.focus(&outside, cx)
                     }
+                    // what stood beneath the dialog may be drawn again only in this frame
+                    (Some(spot), None) => spot.give_back_once_drawn(to_workspace, window, cx),
+                    (None, None) => to_workspace(window, cx),
                 }
             }
             None => {}

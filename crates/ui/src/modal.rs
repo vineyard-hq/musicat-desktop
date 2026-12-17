@@ -391,9 +391,12 @@ impl Modal {
             return false;
         };
         let drawn = drawn.read(cx);
+        // a dialog that closed in the frame just drawn is still listed until another opens, and
+        // its controls, drawn no more, would leave the keyboard on nothing
         let next = heir(drawn.held, drawn.order.len())
             .and_then(|place| drawn.order.get(place))
             .or(drawn.focus.as_ref())
+            .filter(|next| next.is_rendered(window))
             .cloned();
         match next {
             Some(next) => {

@@ -294,7 +294,7 @@ impl Render for SettingsModal {
                 .tint(theme.muted_foreground)
                 .tooltip("settings-close")
                 .reachable()
-                .on_click(move |_, _, cx| dismiss(&view, &equalizer, cx))
+                .on_click(move |_, _, cx| dismiss(&view, &equalizer, "the close button", cx))
         };
         // the page stands flush on the main surface, a hairline from the sidebar, with the close
         // button at the end of the line the title and the search share
@@ -387,7 +387,9 @@ impl Render for SettingsModal {
                     )
                     .child(body),
             )
-            .on_dismiss(cx.listener(|this, _, _, cx| dismiss(&this.view, &this.equalizer, cx)))
+            .on_dismiss(
+                cx.listener(|this, _, _, cx| dismiss(&this.view, &this.equalizer, "a dismiss", cx)),
+            )
             .on_escape(cx.listener(|this, _, window, cx| {
                 // The modal intercepts Escape before the field's own form can handle it.
                 // Leave the keyboard in Settings when cancelling a numeric or address edit.
@@ -415,7 +417,7 @@ impl Render for SettingsModal {
                     }
                     _ => {}
                 }
-                dismiss(&this.view, &this.equalizer, cx);
+                dismiss(&this.view, &this.equalizer, "escape", cx);
             }))
             .w(layout.dialog.width)
             .h(layout.dialog.height)
@@ -424,8 +426,8 @@ impl Render for SettingsModal {
 
 /// Steps out of whatever is open in the page on show, a dialog, a menu, the search or a shortcut
 /// being recorded, and closes settings once nothing is. The equalizer's own menus go first, then
-/// the search the dialog shares across its pages.
-fn dismiss(view: &Entity<SettingsView>, equalizer: &Entity<EqualizerView>, cx: &mut App) {
+/// the search the dialog shares across its pages. `by` names what closed them, for the log.
+fn dismiss(view: &Entity<SettingsView>, equalizer: &Entity<EqualizerView>, by: &str, cx: &mut App) {
     let equalized = match router::trail(cx).read(cx).current() {
         Destination::Equalizer => equalizer.update(cx, |view, cx| {
             let stepped = view.escape();
@@ -438,6 +440,7 @@ fn dismiss(view: &Entity<SettingsView>, equalizer: &Entity<EqualizerView>, cx: &
     };
     let stepped = equalized || view.update(cx, |view, cx| view.escape(cx));
     if !stepped {
+        log::debug!(target: "focus", "focus: {by} closes settings");
         router::close_settings(cx);
     }
 }
