@@ -33,6 +33,7 @@ toast-playlist-import-empty = هیچ‌کدام از آهنگ‌های { $name }
 toast-playlist-folder-unscanned = { $name } یکی از پوشه‌های موسیقی شما نیست
 toast-playlist-exported = لیست پخش صادر شد
 toast-file-dialog-failed = پنجره انتخاب فایل باز نشد
+toast-background-image-failed = این تصویر به‌عنوان پس‌زمینه نمایش داده نشد
 toast-queued-track = { $name } به صف پخش اضافه شد
 toast-next-track = { $name } بعدی پخش می‌شود
 toast-last-track = { $name } در آخر پخش می‌شود
@@ -139,6 +140,7 @@ toast-output-direct-failed = نمی‌توان مستقیم روی دستگاه 
 toast-output-rate-failed = نمی‌توان نرخ نمونه‌برداری دستگاه را تغییر داد
 toast-library-pin-failed = سنجاق به‌روز نشد.
 toast-session-needs-provider = برای شروع Session، وارد یک سرویس پخش شوید.
+toast-session-join-needs-provider = برای پیوستن به Session، وارد یک سرویس پخش شوید.
 toast-session-not-found = هیچ Sessionای با این کد وجود ندارد.
 toast-session-provider = این Session از { $name } پخش می‌شود. برای پیوستن به آن وارد { $name } شوید.
 toast-session-full = این Session پر است.
@@ -182,6 +184,7 @@ toast-downloads-cancelled =
        *[other] دانلود { $count } قطعه لغو شد
     }
 toast-settings-broken = برای ذخیره تغییرات، خط { $name } از settings.toml را اصلاح کنید
+toast-settings-unmoved = { $name } را اصلاح کنید و Musicat را دوباره راه‌اندازی کنید تا تنظیمات شما حفظ شود
 toast-tray-unavailable = سینی سیستمی برای قرار دادن آیکن وجود ندارد
 toast-autostart-failed = تغییر باز شدن Musicat هنگام ورود ممکن نشد
 toast-link-copied = پیوند کپی شد

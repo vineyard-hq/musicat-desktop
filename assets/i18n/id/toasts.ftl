@@ -28,6 +28,7 @@ toast-playlist-imported-partly = { $name } berhasil diimpor tanpa { $count ->
 toast-playlist-import-empty = Tidak ada lagu dari { $name } yang ada di koleksi Anda
 toast-playlist-exported = Playlist berhasil diekspor
 toast-file-dialog-failed = Dialog file tidak dapat dibuka
+toast-background-image-failed = Tidak dapat menampilkan gambar tersebut sebagai latar
 toast-queued-track = { $name } ditambahkan ke antrean
 toast-next-track = { $name } akan diputar berikutnya
 toast-last-track = { $name } akan diputar terakhir
@@ -117,6 +118,7 @@ toast-output-direct-failed = Tidak dapat memutar langsung di perangkat
 toast-output-rate-failed = Tidak dapat mengganti sample rate perangkat
 toast-library-pin-failed = Gagal memperbarui sematan.
 toast-session-needs-provider = Masuk ke layanan streaming untuk memulai Sesi.
+toast-session-join-needs-provider = Masuk ke layanan streaming untuk bergabung dengan Sesi.
 toast-session-not-found = Tidak ada Sesi yang mengikuti kode tersebut.
 toast-session-provider = Sesi ini diputar dari { $name }. Masuk ke { $name } untuk bergabung.
 toast-session-full = Sesi itu sudah penuh.
@@ -154,6 +156,7 @@ toast-downloads-cancelled = { $count ->
    *[other] Unduhan { $count } lagu dibatalkan
 }
 toast-settings-broken = Perbaiki baris { $name } di settings.toml untuk menyimpan perubahan
+toast-settings-unmoved = Perbaiki { $name } lalu mulai ulang Musicat agar pengaturan Anda tetap tersimpan
 toast-tray-unavailable = Tidak ada baki sistem untuk menampilkan ikon
 toast-link-copied = Tautan disalin
 toast-share-failed = Server tidak dapat membuat tautan berbagi

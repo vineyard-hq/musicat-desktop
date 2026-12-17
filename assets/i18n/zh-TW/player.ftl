@@ -62,6 +62,44 @@ play-resume = 繼續播放
 signal-path-codec-alac = ALAC
 signal-path-codec-pcm = PCM
 signal-path-codec-other = 其他編解碼器
+comments-title = 留言
+comments-nothing = 播放歌曲即可閱讀聽眾的留言
+comments-unsupported = 這首歌的服務不提供留言
+comments-failed = 無法載入留言
+comments-empty = 還沒有人留言
+comments-loading = 正在載入更多留言…
+comments-row = { $name }：{ $text }
+comments-row-at = { $name }（{ $time }）：{ $text }
+comments-play-from = 從 { $time } 開始播放
+comments-artist = 藝人
+comments-replies = { $count ->
+   *[other] { $count } 則回覆
+}
+comments-replies-hide = 隱藏回覆
+comments-replies-more = 更多回覆
+comments-read-more = 顯示更多
+comments-loading-replies = 正在載入回覆…
+comments-likes = { $count ->
+   *[other] { $count } 個喜歡
+}
+comments-age-minutes = { $count ->
+   *[other] { $count } 分鐘前
+}
+comments-age-hours = { $count ->
+   *[other] { $count } 小時前
+}
+comments-age-days = { $count ->
+   *[other] { $count } 天前
+}
+comments-age-weeks = { $count ->
+   *[other] { $count } 週前
+}
+comments-age-months = { $count ->
+   *[other] { $count } 個月前
+}
+comments-age-years = { $count ->
+   *[other] { $count } 年前
+}
 
 # lyrics
 lyrics-title = 歌詞

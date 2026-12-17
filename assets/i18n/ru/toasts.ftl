@@ -150,6 +150,7 @@ toast-output-direct-failed = Не удалось играть напрямую �
 toast-output-rate-failed = Не удалось сменить частоту дискретизации устройства
 toast-library-pin-failed = Не удалось изменить закрепление.
 toast-session-needs-provider = Войдите в стриминговый сервис, чтобы начать сессию.
+toast-session-join-needs-provider = Войдите в стриминговый сервис, чтобы присоединиться к сессии.
 toast-session-not-found = Сессии с таким кодом нет.
 toast-session-provider = Эта сессия играет из { $name }. Войдите в { $name }, чтобы присоединиться.
 toast-session-full = В этой сессии нет мест.
