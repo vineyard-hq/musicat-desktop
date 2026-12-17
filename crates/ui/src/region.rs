@@ -662,4 +662,52 @@ mod tests {
         cx.simulate_keystrokes("f6");
         assert!(focused2(&view, cx, |view| &view.after));
     }
+
+    /// A reachable button alone at the window's corner.
+    struct Lone {
+        main: FocusHandle,
+        button: FocusHandle,
+        presses: usize,
+    }
+
+    impl Render for Lone {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().track_focus(&self.main).child(
+                Button::new("lone")
+                    .label("Mute")
+                    .reachable()
+                    .focus(&self.button)
+                    .on_click(cx.listener(|this, _, _, _| this.presses += 1)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn no_press_of_any_pointer_button_gives_a_reachable_button_the_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::Theme::dark()));
+        let (view, cx) = cx.add_window_view(|_, cx| Lone {
+            main: cx.focus_handle(),
+            button: cx.focus_handle().tab_stop(true),
+            presses: 0,
+        });
+        let main = view.read_with(cx, |view, _| view.main.clone());
+        cx.update(|window, cx| window.focus(&main, cx));
+        cx.run_until_parked();
+        let on = gpui::point(gpui::px(4.), gpui::px(4.));
+        for button in [
+            gpui::MouseButton::Right,
+            gpui::MouseButton::Middle,
+            gpui::MouseButton::Left,
+        ] {
+            cx.simulate_mouse_down(on, button, gpui::Modifiers::none());
+            cx.simulate_mouse_up(on, button, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                cx.update(|window, _| main.is_focused(window)),
+                "{button:?} left the focus where it was"
+            );
+        }
+        // the left button still presses it
+        assert_eq!(view.read_with(cx, |view, _| view.presses), 1);
+    }
 }

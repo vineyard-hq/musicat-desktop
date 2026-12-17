@@ -1249,6 +1249,14 @@ impl RenderOnce for Button {
                 .key_context(PRESSABLE_CONTEXT)
                 .tab_stop(true)
                 .focus_visible(move |style| style.shadow(rings))
+                // gpui hands the focus to a pressed element whatever the button, so a press of
+                // the pointer's other buttons is kept from doing so here, as the left one's is
+                // by the click below, and Space after a right-click still plays and pauses
+                .on_any_mouse_down(|event, window, _| {
+                    if event.button != MouseButton::Left {
+                        window.prevent_default();
+                    }
+                })
             })
             .when(interactive, |this| {
                 this.when_some(on_click.filter(|_| !pointerless), |this, handler| {
