@@ -667,6 +667,21 @@ impl RenderOnce for Button {
         // A button that sizes itself to an icon, a label and a trailing icon springs to its new
         // width as the label changes. One the caller sizes, or with parts of its own, keeps to
         // plain layout.
+        // A reachable button hidden until hover is a stop on the wrapper that carries its node,
+        // since the focus on a node with no role reads as the bare window, and it shows while
+        // the keyboard holds it.
+        let wrapped_stop =
+            (!disabled && reachable && hidden_until_hover.is_some()).then(|| match &focus {
+                Some(handle) => handle.clone(),
+                None => window
+                    .use_keyed_state(
+                        ElementId::NamedChild(Arc::new(id.clone()), "stop".into()),
+                        cx,
+                        |_, cx| cx.focus_handle().tab_stop(true),
+                    )
+                    .read(cx)
+                    .clone(),
+            });
         let fits = label.is_some()
             && reserve.is_empty()
             && leading.is_none()
@@ -963,6 +978,8 @@ impl RenderOnce for Button {
             ) as SharedClick
         });
         let spoken_click = on_click.clone().filter(|_| interactive);
+        let keyed_click = spoken_click.clone().filter(|_| wrapped_stop.is_some());
+        let ring_color = theme.primary;
         // A screen reader's click runs the handler itself rather than a pointer press at the
         // node's middle, which lands on whatever covers a button scrolled under the player bar
         // or out of view. A hidden button hears it on the wrapper below instead.
@@ -1231,7 +1248,7 @@ impl RenderOnce for Button {
                     .inset_0(),
                 )
             })
-            .when(interactive && reachable, |this| {
+            .when(interactive && reachable && wrapped_stop.is_none(), |this| {
                 // A button filled with the ring's colour gets a band of the page's colour
                 // between its edge and the ring, the later shadow drawn over the earlier, so the
                 // ring reads as a ring rather than as the button grown wider.
@@ -1311,8 +1328,34 @@ impl RenderOnce for Button {
             .when_some(spoken_click, |this, handler| {
                 spoken_press(this, handler, expanded)
             })
+            .when_some(wrapped_stop.clone(), |this, handle| {
+                let rings = vec![ring(ring_color, FOCUS_RING, false)];
+                this.track_focus(&handle)
+                    .key_context(PRESSABLE_CONTEXT)
+                    .tab_stop(true)
+                    .rounded(radius)
+                    .focus_visible(move |style| style.shadow(rings))
+                    .on_any_mouse_down(|event, window, _| {
+                        if event.button != MouseButton::Left {
+                            window.prevent_default();
+                        }
+                    })
+                    // Enter and Space press the stop itself; the pointer's click lands on the
+                    // button inside
+                    .when_some(keyed_click, |this, handler| {
+                        this.on_click(move |event, window, cx| {
+                            if event.is_keyboard() {
+                                handler(event, window, cx)
+                            }
+                        })
+                    })
+            })
             .child(button.when(hidden, |this| {
-                this.invisible().group_hover(group, |style| style.visible())
+                let shown = wrapped_stop.is_some_and(|handle| handle.is_focused(window));
+                match shown {
+                    true => this,
+                    false => this.invisible().group_hover(group, |style| style.visible()),
+                }
             }))
     }
 }

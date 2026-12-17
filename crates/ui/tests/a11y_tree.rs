@@ -1073,6 +1073,36 @@ async fn hover_hidden_button_stays_announced_and_clickable(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn reachable_hover_hidden_button_takes_the_focus_on_its_announced_node(
+    cx: &mut TestAppContext,
+) {
+    let lines = open_probe(cx, |window, cx| {
+        let element = Button::new("restore")
+            .icon("icons/maximize.svg")
+            .tooltip("play")
+            .reachable()
+            .hidden_until_hover("window", true)
+            .on_click(|_, _, _| {})
+            .render(window, cx)
+            .into_element();
+        snapshot("reachable-hover-hidden", &element)
+    });
+    let lines = rendered(&lines, "reachable-hover-hidden");
+    let lines: Vec<&str> = lines.iter().flat_map(|line| line.lines()).collect();
+    let [wrapper] = lines[..] else {
+        panic!("expected one announced node: {lines:?}");
+    };
+    // a focus on a node without a role reads as the bare window
+    assert!(
+        wrapper.contains("role=Button")
+            && wrapper.contains("name=Some")
+            && wrapper.contains("focus=true"),
+        "a reachable hover-hidden button takes the focus on a node a screen reader cannot see: \
+         {wrapper}"
+    );
+}
+
+#[gpui::test]
 async fn option_card_reads_as_a_named_radio(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let element = OptionCard::new("theme-dark")
