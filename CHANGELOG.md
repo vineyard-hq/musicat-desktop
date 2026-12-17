@@ -256,6 +256,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Starting a radio during a short outage of the music video check waits up to about 15 seconds for it instead of saying nothing is available.
 - A radio still waiting out that outage no longer replaces a song you queue meanwhile, nor Next, Previous or a command-line play while another device has playback, and it waits about 15 seconds in all rather than on every page.
 - A song that fails to load for one listener no longer skips it for everyone in Listen together.
+- In Listen together, a song that runs a little shorter for you waits at its end for the group instead of starting the next song early.
 - A folder shuffle still loading when a sleep timer ends no longer starts playing.
 - The message about queueing while casting is in Albanian again.
 - Your own YouTube Music uploads in playlists, albums and Liked Songs now play your own file instead of a public recording with the same name.

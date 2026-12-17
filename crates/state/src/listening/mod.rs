@@ -1763,7 +1763,21 @@ impl Listening {
         let next = state.upcoming.clone();
         let upcoming = ids(&next);
         let shown = upcoming_ids(queue.read(cx));
-        let playing = state.playing;
+        // the copy here may be shorter than the session's, and over already: it is loaded
+        // paused at its end rather than only to end at once, which would play the next song
+        // here ahead of everyone
+        let announces = self.room.as_ref().is_some_and(Room::announces);
+        let over = switch
+            && waits_at_end(
+                state.playing,
+                announces,
+                self.unclamped(&state),
+                track.duration,
+            );
+        if over {
+            log::debug!("listening: the copy here is already over, waiting for the session");
+        }
+        let playing = state.playing && !over;
         let mut refused = false;
         self.playback.update(cx, |playback, cx| {
             playback.locally(cx, |playback, cx| {
@@ -2322,11 +2336,9 @@ impl Listening {
         let Some(id) = state.track_id() else {
             return;
         };
-        let current = self
-            .queue
-            .read(cx)
-            .current()
-            .and_then(|track| track.id.as_ref());
+        let current = self.queue.read(cx).current();
+        let total = current.map_or(Duration::ZERO, |track| track.duration);
+        let current = current.and_then(|track| track.id.as_ref());
         let playback = self.playback.read(cx);
         if current != Some(id) || playback.is_loading() || playback.wants_playing() != state.playing
         {
@@ -2340,6 +2352,19 @@ impl Listening {
         let drift = apart(playback.live_position(), at);
         if drift <= tolerance {
             return;
+        }
+        // the copy here may be shorter than the session's, and seeking off its end would play
+        // the next song here ahead of everyone, so it waits paused for the session to move on.
+        // A copy playing out on its own is left to, so its last moments are never cut.
+        let announces = self.room.as_ref().is_some_and(Room::announces);
+        if waits_at_end(state.playing, announces, self.unclamped(&state), total) {
+            log::info!(
+                "listening: the copy here is shorter than the session's, waiting at its end"
+            );
+            self.playback.update(cx, |playback, cx| {
+                playback.locally(cx, |playback, cx| playback.pause(cx))
+            });
+            return self.settle_baseline(cx);
         }
         log::info!("listening: {drift:?} out of step, seeking to {at:?}");
         self.playback.update(cx, |playback, cx| {
@@ -2806,6 +2831,15 @@ fn moves_on(held: &TrackId, playing: Option<&TrackId>, running: bool, over: bool
     playing == Some(held) && running && over
 }
 
+/// Whether playback here waits paused at the end of its copy of the session's song, `total`
+/// long, rather than play or seek it, while the session, `playing`, stands `at` in the song: the
+/// copy here is shorter than the session's and over already. The member that `announces` ends
+/// plays its copy out instead, since its end is what moves the session on, and holding it would
+/// keep everyone on the song.
+fn waits_at_end(playing: bool, announces: bool, at: Duration, total: Duration) -> bool {
+    playing && !announces && !total.is_zero() && at >= total
+}
+
 fn apart(a: Duration, b: Duration) -> Duration {
     a.abs_diff(b)
 }
@@ -2823,7 +2857,7 @@ mod tests {
         Overdue, PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING,
         Waits, apply_track_switch, capped, end_due, end_spent, give_up, held_for, moves_on,
         on_hold, overdue, overflow, own_echo, passed, resumed, seat_request, signed, switches,
-        taken_over,
+        taken_over, waits_at_end,
     };
     use crate::listening::mirror::{Local, Mirror, Now};
     use crate::listening::wire::{Op, State, WireEntry, WireTrack};
@@ -3371,6 +3405,20 @@ mod tests {
             baseline.look(Some(&a), &after_file, (0, 1), false, true),
             Look::Changed(changed, Some(_)) if changed.track && !changed.ended
         ));
+    }
+
+    /// A member whose copy of the session's song is shorter waits at its end once the session
+    /// is past it, but the one that announces ends plays it out, or nobody would move the
+    /// session on. A paused session, a copy of unknown length or one not over yet plays as usual.
+    #[test]
+    fn only_a_member_that_does_not_announce_waits_at_the_end_of_a_shorter_copy() {
+        let (at, total) = (Duration::from_secs(201), Duration::from_secs(200));
+        assert!(waits_at_end(true, false, at, total));
+        assert!(waits_at_end(true, false, total, total));
+        assert!(!waits_at_end(true, true, at, total));
+        assert!(!waits_at_end(false, false, at, total));
+        assert!(!waits_at_end(true, false, at, Duration::ZERO));
+        assert!(!waits_at_end(true, false, Duration::from_secs(199), total));
     }
 
     /// The session moves on from a held song only once it would have played out while playing,
