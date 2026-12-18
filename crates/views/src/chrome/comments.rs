@@ -118,23 +118,44 @@ impl Comments {
 impl Render for Comments {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
+        let thread = Musicat::global(cx).comments.read(cx);
+        // comments a song's page asked for name their song, since it is not the one playing
+        let chosen = (!thread.of_playing())
+            .then(|| {
+                thread
+                    .song()
+                    .map(|song| SharedString::from(song.name.clone()))
+            })
+            .flatten();
         let header = div()
             .flex()
             .flex_none()
             .items_center()
+            .gap_2()
             .h(snapped(theme.metrics.header, window))
             // The title starts where the queue's section labels do.
             .pl_4()
             .pr_2()
             .child(
                 div()
-                    .min_w_0()
-                    .truncate()
+                    .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(theme.text(Text::Body))
                     .child(t!("comments-title")),
-            );
-        let thread = Musicat::global(cx).comments.read(cx);
+            )
+            .when_some(chosen, |this, song| {
+                this.child(
+                    div()
+                        .id("comments-song")
+                        .role(Role::Label)
+                        .aria_value(song.clone())
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme.text(Text::Small))
+                        .text_color(theme.muted_foreground)
+                        .child(song),
+                )
+            });
         let state = thread.state().clone();
         let empty = thread.comments().is_empty();
         let vacancy = match state {
@@ -489,8 +510,16 @@ impl CommentList {
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.foreground)
             .child(name);
+        // comments of a song a page chose, not the one playing, start that song from the moment
+        let chosen = {
+            let thread = Musicat::global(cx).comments.read(cx);
+            (!thread.of_playing())
+                .then(|| thread.song().cloned())
+                .flatten()
+        };
         let moment = comment.at.map(|at| {
             let playback = self.playback.clone();
+            let chosen = chosen.clone();
             let (me, played) = (me.clone(), comment.clone());
             let time = clock(at);
             // reads as the time beside the name, set like the player's clock, and only shows it
@@ -500,7 +529,10 @@ impl CommentList {
                     .name(t!("comments-play-from", time = time.as_ref()))
                     .label(time)
                     .on_click(move |_, _, cx| {
-                        playback.update(cx, |playback, cx| playback.seek(at, cx));
+                        playback.update(cx, |playback, cx| match chosen.clone() {
+                            Some(song) => playback.start_from(song, at, cx),
+                            None => playback.seek(at, cx),
+                        });
                         me.update(cx, |_, cx| cx.emit(ListEvent::Played(played.clone())));
                     }),
                 cx,
@@ -1141,7 +1173,8 @@ impl Pops {
     /// in place of whatever was up, the pressed one always among them. A seek passes no comment,
     /// so they would not come up otherwise.
     fn show(&mut self, comment: Comment, cx: &mut Context<Self>) {
-        if comment.at.is_none() {
+        // a song a page chose pops nothing up until it plays, which the next check sees
+        if comment.at.is_none() || !Musicat::global(cx).comments.read(cx).of_playing() {
             return;
         }
         self.renew(cx);
@@ -1251,8 +1284,8 @@ impl Pops {
         self.renew(cx);
         let musicat = Musicat::global(cx);
         let thread = musicat.comments.read(cx);
-        // the comments pop up only while the panel shows them
-        if !thread.wanted() || *thread.state() != CommentsState::Ready {
+        // the comments pop up only while the panel shows them, for the song playing
+        if !thread.wanted() || !thread.of_playing() || *thread.state() != CommentsState::Ready {
             self.cue.reset();
             if !self.stack.pops.is_empty() {
                 self.stack.pops.clear();

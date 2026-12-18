@@ -20,7 +20,7 @@ use gpui::{
     Point, Render, SharedString, WeakEntity, Window, div, relative, rems,
 };
 use i18n::t;
-use input::ToggleComments;
+use input::ShowComments;
 use music::features::{ArtistBios, Radio};
 use music::{ArtistProfile, Lyrics, Track, TrackId};
 use router::Destination;
@@ -43,7 +43,7 @@ use self::place::Place;
 use self::rail::Rail;
 use self::waveform::Waveform;
 use self::yours::Yours;
-use crate::chrome::Chrome;
+use crate::chrome::{Chrome, SidebarRight};
 use crate::shared::about::{AboutArtist, about_modal};
 use crate::shared::ahead::rest;
 use crate::shared::artist_links::ArtistLinks as _;
@@ -727,24 +727,30 @@ impl SongView {
     }
 
     /// The first comments on the song. Their button opens the comments panel with all of
-    /// them, which follows the song playing, so it is offered while this song plays and the
-    /// panel is closed.
-    fn comments(&self, track: &Track, cx: &Context<Self>) -> Option<CommentsPreview> {
+    /// them, offered while the window has room for the panel and it does not show this song's
+    /// already.
+    fn comments(
+        &self,
+        track: &Track,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<CommentsPreview> {
         let preview = CommentsPreview::of(self.detail.read(cx))?;
         let (playback, played) = (self.playback.clone(), track.clone());
         let preview = preview.on_moment(move |at, cx| play_from(&playback, &played, at, cx));
-        let playing = self
-            .playback
-            .read(cx)
-            .track()
-            .is_some_and(|playing| playing.id.is_some() && playing.id == track.id);
-        let wanted = Musicat::global(cx).comments.read(cx).wanted();
-        match playing && !wanted {
-            true => Some(preview.on_open(|_, window, cx| {
-                window.dispatch_action(Box::new(ToggleComments), cx);
-            })),
-            false => Some(preview),
+        let thread = Musicat::global(cx).comments.clone();
+        let shown = {
+            let thread = thread.read(cx);
+            thread.wanted() && track.id.is_some() && thread.track() == track.id.as_ref()
+        };
+        if shown || !SidebarRight::available(window) {
+            return Some(preview);
         }
+        let song = track.clone();
+        Some(preview.on_open(move |_, window, cx| {
+            thread.update(cx, |thread, cx| thread.choose(song.clone(), cx));
+            window.dispatch_action(Box::new(ShowComments), cx);
+        }))
     }
 
     /// The page while its song is still being read: the hero and a few rows as skeletons, where
@@ -979,7 +985,8 @@ impl Render for SongView {
                         let main: Vec<AnyElement> = [
                             place.map(IntoElement::into_any_element),
                             about.map(IntoElement::into_any_element),
-                            self.comments(&track, cx).map(IntoElement::into_any_element),
+                            self.comments(&track, window, cx)
+                                .map(IntoElement::into_any_element),
                             leading.map(IntoElement::into_any_element),
                         ]
                         .into_iter()
