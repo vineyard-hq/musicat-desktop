@@ -44,6 +44,14 @@ pub(crate) struct WireTrack {
     pub artwork_url: Option<String>,
     pub(super) user: Option<WireUser>,
     pub genre: Option<String>,
+    /// What the uploader wrote about the track, as plain text or, on older uploads, a little
+    /// HTML.
+    pub description: Option<String>,
+    /// The uploader's tags, separated by spaces, a tag of several words in double quotes.
+    pub tag_list: Option<String>,
+    pub comment_count: Option<u64>,
+    /// Where the levels the web player draws under the track are kept.
+    pub waveform_url: Option<String>,
     pub release_date: Option<String>,
     pub display_date: Option<String>,
     pub created_at: Option<String>,
@@ -547,6 +555,17 @@ pub(super) fn shelve_track(track: &mut Track, album: &Album, position: usize) {
 
 /// Upgrades a SoundCloud CDN artwork or avatar URL to the `-t500x500` square variant.
 pub(super) fn artwork_url(raw: Option<&str>) -> Option<String> {
+    sized(raw, ARTWORK_SUFFIX)
+}
+
+/// A SoundCloud CDN artwork or avatar URL at the square `size`, such as `t120x120`, for a
+/// picture shown small.
+pub(super) fn sized_artwork_url(raw: &str, size: &str) -> Option<String> {
+    sized(Some(raw), &format!("-{size}"))
+}
+
+/// A SoundCloud CDN picture at the variant `suffix` names, or `None` for any other address.
+fn sized(raw: Option<&str>, suffix: &str) -> Option<String> {
     let raw = trimmed(raw)?;
     let mut url = Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "https" | "http") {
@@ -556,7 +575,7 @@ pub(super) fn artwork_url(raw: Option<&str>) -> Option<String> {
     if !is_sndcdn_host(url.host_str()) || !crate::trusted(&url, url.host_str()?) {
         return None;
     }
-    if let Some(rewritten) = rewrite_artwork_path(url.path()) {
+    if let Some(rewritten) = rewrite_artwork_path(url.path(), suffix) {
         url.set_path(&rewritten);
     }
     Some(url.into())
@@ -660,7 +679,7 @@ fn is_sndcdn_host(host: Option<&str>) -> bool {
     host.eq_ignore_ascii_case("sndcdn.com") || host.to_ascii_lowercase().ends_with(".sndcdn.com")
 }
 
-fn rewrite_artwork_path(path: &str) -> Option<String> {
+fn rewrite_artwork_path(path: &str, suffix: &str) -> Option<String> {
     let (stem, ext) = path.rsplit_once('.')?;
     if ext.is_empty() || ext.len() > 5 || !ext.bytes().all(|byte| byte.is_ascii_alphabetic()) {
         return None;
@@ -669,7 +688,7 @@ fn rewrite_artwork_path(path: &str) -> Option<String> {
     if variant.contains('/') || !is_artwork_variant(variant) {
         return None;
     }
-    Some(format!("{prefix}{ARTWORK_SUFFIX}.{ext}"))
+    Some(format!("{prefix}{suffix}.{ext}"))
 }
 
 fn is_artwork_variant(variant: &str) -> bool {

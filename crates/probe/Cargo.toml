@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 fastrand.workspace = true
+futures.workspace = true
 identity.workspace = true
 image.workspace = true
 import-sources.workspace = true
