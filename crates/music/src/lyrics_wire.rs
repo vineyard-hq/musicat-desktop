@@ -48,7 +48,8 @@ pub fn answers(source: &str, found: bool) -> bool {
     found || SOURCES.contains(&source)
 }
 
-/// Only recording metadata crosses the network. Local paths and account identifiers stay local.
+/// The lookup body contains recording metadata only. The Musicat client handles
+/// optional account authorization separately in the request headers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {

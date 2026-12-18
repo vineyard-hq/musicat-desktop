@@ -14,7 +14,7 @@ use music::{
 };
 use tokio::sync::oneshot;
 
-use crate::api::CoverStore;
+use crate::api::{CoverStore, LookupAccount};
 
 /// Makes the public catalog session the Musicat account browses through.
 type Catalog = Arc<dyn Fn() -> ProviderSession + Send + Sync>;
@@ -45,6 +45,7 @@ pub struct BrowserProvider {
     /// private playlist covers are purged immediately and also drop on their own when the final
     /// session reference ends.
     covers: CoverSlot,
+    lyrics: LookupAccount,
 }
 
 /// Holds a weak handle to the active session's cover cache so dropping the final session
@@ -144,6 +145,7 @@ impl BrowserProvider {
             active: Mutex::default(),
             library_sync: AtomicBool::new(false),
             covers: CoverSlot::default(),
+            lyrics: LookupAccount::default(),
         }
     }
 
@@ -151,6 +153,12 @@ impl BrowserProvider {
     pub fn with_soundcloud_search(mut self, include: Arc<AtomicBool>) -> Self {
         self.soundcloud_search = include;
         self
+    }
+
+    /// Only the built-in Musicat API receives online lyrics traffic.
+    pub fn online_lyrics(&self) -> Option<crate::OnlineLyrics> {
+        (self.config.api == identity::API)
+            .then(|| crate::OnlineLyrics::for_account(self.lyrics.clone()))
     }
 
     fn pending(&self) -> MutexGuard<'_, Pending> {
@@ -180,6 +188,7 @@ impl BrowserProvider {
         crate::api::session(
             account,
             self.config.clone(),
+            &self.lyrics,
             (self.catalog)(),
             playback,
             covers,
@@ -271,6 +280,7 @@ impl MusicProvider for BrowserProvider {
         match account {
             Some(account) => Ok(Some(self.start_session(account))),
             None => {
+                self.lyrics.clear();
                 self.purge_covers();
                 Ok(None)
             }
@@ -334,6 +344,7 @@ impl MusicProvider for BrowserProvider {
             return;
         }
         self.library_sync.store(false, Ordering::Release);
+        self.lyrics.clear();
         let forgotten = Account::forget(&self.config);
         self.purge_covers();
         if let Err(error) = forgotten {
@@ -350,6 +361,7 @@ impl MusicProvider for BrowserProvider {
     /// Session has already journaled the exact audio owners. Do not select them again
     /// from the keychain or let an audio retry prevent credential removal.
     fn try_sign_out(&self) -> Result<()> {
+        self.lyrics.clear();
         self.library_sync.store(false, Ordering::Release);
         {
             let mut active = self.active();

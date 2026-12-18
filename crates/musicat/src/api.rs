@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -110,6 +110,7 @@ impl CoverStore {
 pub(crate) fn session(
     account: identity::Account,
     config: identity::Config,
+    lyrics: &LookupAccount,
     catalog: ProviderSession,
     playback: Arc<dyn PlaybackFactory>,
     covers: Arc<CoverStore>,
@@ -124,6 +125,7 @@ pub(crate) fn session(
     let managed_playlist_covers =
         supports_playlist_covers(account.playlist_management, account.playlist_covers);
     let client = ApiClient::new(account, config.api);
+    lyrics.attach(&client);
     let api = Arc::new(AccountApi(Arc::new(Inner {
         client: client.clone(),
         guest: catalog.features.get::<dyn GuestCatalog>(),
@@ -209,6 +211,36 @@ pub(super) fn register_track_classification(features: Features, client: &ApiClie
 /// credential-rejection flag across playlists, library and cross-device sync.
 #[derive(Clone)]
 pub(super) struct ApiClient(Arc<ClientInner>);
+
+/// Lyrics outlive individual sessions. A weak link lets each lookup use the current
+/// account without keeping a signed-out session or a copy of its token alive.
+#[derive(Clone, Default)]
+pub(super) struct LookupAccount(Arc<Mutex<Weak<ClientInner>>>);
+
+impl LookupAccount {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Weak<ClientInner>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(super) fn attach(&self, client: &ApiClient) {
+        *self.slot() = Arc::downgrade(&client.0);
+    }
+
+    pub(super) fn clear(&self) {
+        *self.slot() = Weak::new();
+    }
+
+    /// Fall back to guest access if the account changes during a refresh.
+    pub(super) async fn token(&self, endpoint: &str) -> Option<String> {
+        let session = self.slot().clone();
+        let client = ApiClient(session.upgrade()?);
+        if !client.alive() || endpoint != client.url("/lyrics") {
+            return None;
+        }
+        let token = client.access_token().await.ok()?;
+        (client.alive() && self.slot().ptr_eq(&session)).then_some(token)
+    }
+}
 
 /// Marks transport failures after obtaining credentials for the actual API request.
 #[derive(Debug)]

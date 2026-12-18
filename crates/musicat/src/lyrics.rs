@@ -14,7 +14,7 @@ use reqwest::header::{
 use reqwest::{Response, StatusCode};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
-use crate::{NAME, SLUG};
+use crate::{NAME, SLUG, api::LookupAccount};
 
 type Batch = (&'static str, Vec<LyricsHit>);
 /// The whole budget of one lyrics report, connection included.
@@ -50,8 +50,9 @@ impl LyricsProvider for MusicatLyrics {
     }
 }
 
-/// All public lookups use the configured Musicat API, without account tokens or redirects.
+/// Lookups may use the current Musicat account. Reports remain anonymous.
 pub struct OnlineLyrics {
+    account: LookupAccount,
     endpoint: String,
     http: reqwest::Result<reqwest::Client>,
     /// Conditional checks read the exact bytes the tag was computed over, so this client never
@@ -78,6 +79,14 @@ enum Refusal {
 }
 
 impl OnlineLyrics {
+    pub(super) fn for_account(account: LookupAccount) -> Self {
+        Self {
+            account,
+            ..Self::new(identity::API)
+        }
+    }
+
+    /// Standalone clients always use the guest allowance.
     pub fn new(api: &str) -> Self {
         let client = || {
             music::tls::preconfigure(reqwest::Client::builder())
@@ -87,6 +96,7 @@ impl OnlineLyrics {
         };
         Self {
             endpoint: format!("{api}/lyrics"),
+            account: LookupAccount::default(),
             http: client().build(),
             check: client().no_gzip().build(),
             reports: format!("{api}/lyrics/reports"),
@@ -97,6 +107,13 @@ impl OnlineLyrics {
                 .retry(reqwest::retry::never())
                 .no_gzip()
                 .build(),
+        }
+    }
+
+    async fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.account.token(&self.endpoint).await {
+            Some(token) => request.bearer_auth(token),
+            None => request,
         }
     }
 
@@ -122,7 +139,9 @@ impl OnlineLyrics {
         if background {
             post = post.header(BACKGROUND_HEADER, "1");
         }
-        let mut response = post
+        let mut response = self
+            .authorize(post)
+            .await
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("cannot fetch lyrics"))?;
@@ -191,7 +210,12 @@ impl OnlineLyrics {
         if background {
             get = get.header(BACKGROUND_HEADER, "1");
         }
-        let response = get.send().await.map_err(|_| Refusal::Recover)?;
+        let response = self
+            .authorize(get)
+            .await
+            .send()
+            .await
+            .map_err(|_| Refusal::Recover)?;
         let status = response.status();
         match status {
             StatusCode::NOT_MODIFIED => {
@@ -888,6 +912,72 @@ mod tests {
         fn discovery(handle: Option<&str>, words: Option<&'static str>) -> Vec<u8> {
             let headers: Vec<_> = handle.map(|handle| (HANDLE, handle)).into_iter().collect();
             http("200 OK", &headers, &body(words))
+        }
+
+        #[tokio::test]
+        async fn lookups_follow_the_live_session_but_reports_stay_anonymous() {
+            use crate::api::ApiClient;
+
+            let prior = revision(HANDLE_A, Some("held"));
+            let tag = prior.etag().to_owned();
+            let (base, log) = serve(move |seen| match seen.path.as_str() {
+                "/lyrics/reports" => http("204 No Content", &[], b""),
+                _ if seen.method == "GET" => http("304 Not Modified", &[("etag", &tag)], b""),
+                _ => discovery(Some(HANDLE_A), Some("held")),
+            })
+            .await;
+            let online = OnlineLyrics::new(&base);
+            online.search(&query()).await.unwrap();
+            let first = ApiClient::for_test(base.clone(), "first", false);
+            online.account.attach(&first);
+            online.search(&query()).await.unwrap();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            online.revalidate(&query(), tx, Some(prior)).await.unwrap();
+            online.report(&report()).await.unwrap();
+            let second = ApiClient::for_test(base.clone(), "second", false);
+            online.account.attach(&second);
+            online.search(&query()).await.unwrap();
+            online.account.clear();
+            online.search(&query()).await.unwrap();
+            online.account.attach(&first);
+            first.mark_rejected();
+            online.search(&query()).await.unwrap();
+            let other = ApiClient::for_test(format!("{base}/other"), "other", false);
+            online.account.attach(&other);
+            online.search(&query()).await.unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(
+                log.iter()
+                    .map(|seen| seen.header("authorization"))
+                    .collect::<Vec<_>>(),
+                [
+                    None,
+                    Some("Bearer first"),
+                    Some("Bearer first"),
+                    None,
+                    Some("Bearer second"),
+                    None,
+                    None,
+                    None
+                ]
+            );
+            assert_eq!(log[2].method, "GET");
+        }
+
+        #[tokio::test]
+        async fn a_signed_lookup_never_follows_a_redirect() {
+            let (target, redirected) = serve(|_| http("204 No Content", &[], b"")).await;
+            let (base, log) =
+                serve(move |_| http("307 Temporary Redirect", &[("location", &target)], b"")).await;
+            let online = OnlineLyrics::new(&base);
+            let client = crate::api::ApiClient::for_test(base, "fixture", false);
+            online.account.attach(&client);
+            assert!(online.search(&query()).await.is_err());
+            assert_eq!(
+                log.lock().unwrap()[0].header("authorization"),
+                Some("Bearer fixture")
+            );
+            assert!(redirected.lock().unwrap().is_empty());
         }
 
         #[tokio::test]
@@ -1630,6 +1720,8 @@ mod tests {
             let candidate = prior.hits().unwrap().remove(0).candidate.unwrap();
             let (base, log) = serve(|_| http("404 Not Found", &[], b"")).await;
             let online = OnlineLyrics::new(&base);
+            let client = crate::api::ApiClient::for_test(base, "fixture", false);
+            online.account.attach(&client);
             online
                 .replay_for_report(&prior, Candidate::of_line(b"foreign", 0).unwrap())
                 .await;
