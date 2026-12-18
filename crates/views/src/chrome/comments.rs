@@ -751,7 +751,7 @@ impl CommentList {
 }
 
 /// A comment row and a timed pop-up show the same initials when the network is off.
-fn author_face(comment: &Comment, size: Pixels, cx: &App) -> AnyElement {
+pub(crate) fn author_face(comment: &Comment, size: Pixels, cx: &App) -> AnyElement {
     let author = &comment.author;
     portrait(
         &author.id,
@@ -785,7 +785,7 @@ fn meta(comment: &Comment, cx: &App) -> impl IntoElement {
 
 /// How many listeners liked the comment, as a heart and the count beside it. `None` while
 /// nobody liked it, or where the service does not count.
-fn like_count(comment: &Comment, cx: &App) -> Option<AnyElement> {
+pub(crate) fn like_count(comment: &Comment, cx: &App) -> Option<AnyElement> {
     let theme = cx.theme();
     let likes = comment.likes.filter(|likes| *likes > 0)?;
     Some(
@@ -812,7 +812,7 @@ fn like_count(comment: &Comment, cx: &App) -> Option<AnyElement> {
 
 /// A button set as a word among the small muted text around it: no taller than that text, and
 /// filled only under the pointer.
-fn inline(button: Button, cx: &App) -> Button {
+pub(crate) fn inline(button: Button, cx: &App) -> Button {
     let theme = cx.theme();
     button
         .ghost()
@@ -1569,7 +1569,7 @@ fn said(comment: &Comment, answered: Option<&Comment>) -> SharedString {
 
 /// How long ago a comment was written, the way comment lists put it. A service that only tells
 /// the age roughly is shown no more precisely than it told it.
-fn age(posted: Option<i64>) -> SharedString {
+pub(crate) fn age(posted: Option<i64>) -> SharedString {
     let Some(posted) = posted else {
         return SharedString::default();
     };

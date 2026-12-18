@@ -49,6 +49,9 @@ use crate::shared::unfold::unfold;
 
 const SECTION: &str = "artist";
 const RELEASE_ROWS: usize = 2;
+/// How many rows from the end of an expanded release grid the next page of releases is read,
+/// where the provider lists more.
+const READ_ON_ROWS: usize = 2;
 const LISTED: usize = 5;
 const LISTED_MAX: usize = 10;
 /// The favorites dialog gives two song columns enough room for titles and controls.
@@ -723,6 +726,9 @@ impl ArtistView {
                 let height = Card::tile_height(grid.card, window, cx);
                 let card = grid.card;
                 let opened = cx.entity().downgrade();
+                // an expanded grid reads on once its last rows come into view, where the
+                // provider lists more releases than were read
+                let reads_on = self.releases_expanded && detail.has_more_releases();
                 let lead = self.release_lead.clone();
                 let count = shown.len();
                 // the grid is one stop for Tab, its releases walked with the arrows
@@ -739,6 +745,12 @@ impl ArtistView {
                         let Some(view) = opened.upgrade() else {
                             return div().into_any_element();
                         };
+                        if reads_on && row + READ_ON_ROWS >= rows {
+                            let detail = view.read(cx).detail.clone();
+                            cx.defer(move |cx| {
+                                detail.update(cx, |detail, cx| detail.more_releases(cx));
+                            });
+                        }
                         let start = row * columns;
                         let end = (start + columns).min(shown.len());
                         // The cards are built straight off the shelf's albums. A row is
@@ -817,15 +829,17 @@ impl ArtistView {
         )
     }
 
+    /// The button that shows every release or folds them back. It shows while the grid holds
+    /// more than its folded rows, or the provider lists releases past those read, which showing
+    /// all of them goes on to read.
     fn release_toggle(&self, columns: usize, cx: &mut Context<Self>) -> Option<Button> {
-        let count = self
-            .detail
-            .read(cx)
+        let detail = self.detail.read(cx);
+        let count = detail
             .albums()
             .iter()
             .filter(|album| self.release_filter.matches(album.release_type))
             .count();
-        if count <= columns * RELEASE_ROWS {
+        if count <= columns * RELEASE_ROWS && !detail.has_more_releases() {
             return None;
         }
         let expanded = self.releases_expanded;
@@ -833,6 +847,10 @@ impl ArtistView {
         Some(
             unfold("artist-releases-more", expanded).on_click(cx.listener(
                 move |this, _, window, cx| {
+                    if !expanded {
+                        this.detail
+                            .update(cx, |detail, cx| detail.more_releases(cx));
+                    }
                     this.set_release_view(this.release_filter, !expanded, columns, window, cx);
                 },
             )),
@@ -846,39 +864,62 @@ impl ArtistView {
         let detail = self.detail.read(cx);
         let filling = detail.is_filling();
         let appears = detail.appears_on().len();
+        let playlists = detail.playlists().len();
+        // lists the artist made themselves, where their provider lists them
+        let made = (playlists > 0).then(|| {
+            let opened = self.me.clone();
+            CardRail::new(
+                "artist-playlists",
+                1,
+                t!("artist-playlists"),
+                self.span(window, cx),
+            )
+            .subject(&self.artist_id)
+            .cards(playlists, move |index, _, cx| {
+                let view = opened.upgrade()?;
+                let held = view.read(cx);
+                let playlist = held.detail.read(cx).playlists().get(index)?;
+                let id = SharedString::from(format!("artist-playlist-{}", playlist.id));
+                Some(cards::playlist_card(id, playlist, &held.playback, cx))
+            })
+            .into_any_element()
+        });
 
-        vec![match appears {
-            0 if filling => Some(
-                CardRail::new(
-                    "artist-appears",
-                    0,
-                    t!("artist-appears-on"),
-                    self.span(window, cx),
-                )
-                .into_any_element(),
-            ),
-            0 => None,
-            _ => {
-                let opened = self.me.clone();
-                Some(
+        vec![
+            made,
+            match appears {
+                0 if filling => Some(
                     CardRail::new(
                         "artist-appears",
                         0,
                         t!("artist-appears-on"),
                         self.span(window, cx),
                     )
-                    .subject(&self.artist_id)
-                    .cards(appears, move |index, _, cx| {
-                        let view = opened.upgrade()?;
-                        let held = view.read(cx);
-                        let album = held.detail.read(cx).appears_on().get(index)?;
-                        let id = SharedString::from(format!("artist-appears-{}", album.id));
-                        Some(cards::album_card(id, album, &held.playback, cx))
-                    })
                     .into_any_element(),
-                )
-            }
-        }]
+                ),
+                0 => None,
+                _ => {
+                    let opened = self.me.clone();
+                    Some(
+                        CardRail::new(
+                            "artist-appears",
+                            0,
+                            t!("artist-appears-on"),
+                            self.span(window, cx),
+                        )
+                        .subject(&self.artist_id)
+                        .cards(appears, move |index, _, cx| {
+                            let view = opened.upgrade()?;
+                            let held = view.read(cx);
+                            let album = held.detail.read(cx).appears_on().get(index)?;
+                            let id = SharedString::from(format!("artist-appears-{}", album.id));
+                            Some(cards::album_card(id, album, &held.playback, cx))
+                        })
+                        .into_any_element(),
+                    )
+                }
+            },
+        ]
         .into_iter()
         .flatten()
         .map(|rail| div().pt_6().mx(-inset).child(rail).into_any_element())

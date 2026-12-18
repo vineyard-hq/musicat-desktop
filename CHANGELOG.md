@@ -25,6 +25,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Hear notifications and a playlist import's progress announced by your screen reader as they appear.
 - Search and play SoundCloud alongside YouTube Music and import public sets or likes into Musicat playlists.
 - Read listeners' comments on SoundCloud and YouTube Music songs in the Comments panel, with long comments folded behind Read more and timed comments popping up in the lower third as the song plays.
+- Seek through a SoundCloud song from the waveform on its page by clicking, dragging or using the arrow keys, with commenters' faces along it.
+- Read a SoundCloud song's description, tags, first comments and top fans on its page, and jump to the times its description and comments mention.
+- Browse a SoundCloud artist's own playlists and all of their releases on their page.
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
 - Move through the library's albums, playlists and artists with the arrow keys, Home, End and the page keys, and open the marked tile with Enter or Space.
