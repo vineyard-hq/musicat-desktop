@@ -42,6 +42,8 @@ const TOP_FANS: &str = "query TopFans($trackUrn: ID!) {
 pub(crate) struct Noted {
     notes: SongNotes,
     waveform: Option<Url>,
+    /// Whether the notes were handed out already.
+    notes_taken: bool,
 }
 
 impl Noted {
@@ -54,6 +56,7 @@ impl Noted {
                 comments: track.comment_count,
             },
             waveform: track.waveform_url.as_deref().and_then(waveform_address),
+            notes_taken: false,
         }
     }
 
@@ -68,8 +71,9 @@ impl Noted {
     }
 }
 
-/// The notes of the tracks lately read one by one, by track number, each handed out once so a
-/// page opened again reads its counts afresh.
+/// What the tracks lately read one by one noted for their pages, by track number. Their notes
+/// are handed out once, so a page opened again reads its counts afresh, while where a waveform
+/// is kept stays for as long as the track does.
 #[derive(Default)]
 pub(crate) struct Notes {
     noted: HashMap<u64, Noted>,
@@ -89,17 +93,33 @@ impl Notes {
         }
     }
 
-    /// What `track` noted, which a later ask has to read again.
-    fn take(&mut self, track: u64) -> Option<Noted> {
-        let noted = self.noted.remove(&track)?;
-        self.order.retain(|kept| *kept != track);
-        Some(noted)
+    /// The notes of `track`, which a later ask has to read again.
+    fn take(&mut self, track: u64) -> Option<SongNotes> {
+        let noted = self.noted.get_mut(&track)?;
+        // what was read once is gone, and a later ask reads the track afresh
+        if noted.notes_taken {
+            return None;
+        }
+        noted.notes_taken = true;
+        Some(std::mem::take(&mut noted.notes))
     }
 
-    /// What `track` noted, kept for the next ask.
-    fn peek(&self, track: u64) -> Option<&Noted> {
-        self.noted.get(&track)
+    /// Where the waveform of `track` is kept, when the track is.
+    fn waveform(&self, track: u64) -> Option<Option<Url>> {
+        self.noted.get(&track).map(|noted| noted.waveform.clone())
     }
+}
+
+/// What a tag a description holds does to its text.
+enum Tag {
+    /// starts a new line
+    Break,
+    /// changes only how the words look
+    Quiet,
+    /// opens a link to the web address, when it names a safe one
+    Link(Option<String>),
+    /// closes a link
+    Unlink,
 }
 
 #[async_trait]
@@ -108,14 +128,14 @@ impl SongPages for Client {
         let id = number(track)?;
         let kept = self.notes().take(id);
         match kept {
-            Some(noted) => Ok(noted.notes),
+            Some(notes) => Ok(notes),
             None => Ok(self.noted(id).await?.notes),
         }
     }
 
     async fn waveform(&self, track: &Track) -> Result<Option<Vec<f32>>> {
         let id = number(track)?;
-        let kept = self.notes().peek(id).map(|noted| noted.waveform.clone());
+        let kept = self.notes().waveform(id);
         let address = match kept {
             Some(address) => address,
             None => self.noted(id).await?.waveform,
@@ -149,7 +169,8 @@ impl Client {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Reads the track `id` for what its page shows, keeping it for the ask that follows.
+    /// Reads the track `id` for what its page shows. What it read is not kept, so notes handed
+    /// out from here never come back from the store on a later ask.
     async fn noted(&self, id: u64) -> Result<Noted> {
         let wire: WireTrack = fetch(self, &format!("/tracks/{id}"), &[])
             .await
@@ -158,9 +179,7 @@ impl Client {
             wire.numeric_id() == Some(id),
             "unexpected soundcloud recording"
         );
-        let noted = Noted::of(&wire);
-        self.notes().keep(id, noted.clone());
-        Ok(noted)
+        Ok(Noted::of(&wire))
     }
 }
 
@@ -281,13 +300,29 @@ fn tags(list: &str) -> Vec<String> {
 fn plain(description: &str) -> Option<String> {
     let mut text = String::with_capacity(description.len());
     let mut rest = description;
+    // the web address of the link being read, and where its words start in `text`
+    let mut link: Option<(String, usize)> = None;
     while let Some(open) = rest.find('<') {
         text.push_str(&rest[..open]);
         let tag = &rest[open..];
         match markup(tag) {
-            Some((len, broken)) => {
-                if broken {
-                    text.push('\n');
+            Some((len, kind)) => {
+                match kind {
+                    Tag::Break => text.push('\n'),
+                    Tag::Quiet => {}
+                    Tag::Link(address) => link = address.map(|address| (address, text.len())),
+                    Tag::Unlink => {
+                        if let Some((address, start)) = link.take() {
+                            let words = entities(&text[start..]);
+                            let words = words.trim();
+                            let same = words == address
+                                || Url::parse(words).is_ok_and(|words| words.as_str() == address);
+                            if !same {
+                                // escaped, since the whole text is decoded once it is read
+                                text.push_str(&format!(" ({})", address.replace('&', "&amp;")));
+                            }
+                        }
+                    }
                 }
                 rest = &tag[len..];
             }
@@ -303,22 +338,39 @@ fn plain(description: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// How long the HTML tag `tag` starts with is, and whether it breaks the line, for the few
+/// How long the HTML tag `tag` starts with is, and what it does to the text, for the few
 /// tags a description holds. Anything else is text, such as `<3`.
-fn markup(tag: &str) -> Option<(usize, bool)> {
+fn markup(tag: &str) -> Option<(usize, Tag)> {
     let end = tag.find('>')?;
     let inner = tag[1..end].trim().trim_end_matches('/').trim();
+    let closing = inner.starts_with('/');
     let name = inner.trim_start_matches('/');
     let name = name
         .split(|letter: char| letter.is_whitespace())
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    match name.as_str() {
-        "br" | "p" => Some((end + 1, true)),
-        "a" | "b" | "i" | "em" | "strong" | "span" | "u" => Some((end + 1, false)),
-        _ => None,
-    }
+    let kind = match (name.as_str(), closing) {
+        ("br" | "p", _) => Tag::Break,
+        ("a", false) => Tag::Link(destination(inner)),
+        ("a", true) => Tag::Unlink,
+        ("b" | "i" | "em" | "strong" | "span" | "u", _) => Tag::Quiet,
+        _ => return None,
+    };
+    Some((end + 1, kind))
+}
+
+/// The web address an anchor's `href` names, when it is an http or https one. Any other
+/// scheme, such as `javascript:`, is dropped.
+fn destination(anchor: &str) -> Option<String> {
+    let at = anchor.to_ascii_lowercase().find("href=")? + "href=".len();
+    let value = &anchor[at..];
+    let value = match value.chars().next()? {
+        quote @ ('"' | '\'') => value[1..].split(quote).next()?,
+        _ => value.split(|letter: char| letter.is_whitespace()).next()?,
+    };
+    let address = Url::parse(entities(value).trim()).ok()?;
+    matches!(address.scheme(), "http" | "https").then(|| address.to_string())
 }
 
 /// `text` with the character references HTML spells, named or numbered, as characters.
@@ -411,6 +463,25 @@ mod tests {
     }
 
     #[test]
+    fn a_link_keeps_its_web_address() {
+        assert_eq!(
+            plain("Get it <a href='https://example.com/buy?a=1&amp;b=2' rel=nofollow>here</a>!")
+                .as_deref(),
+            Some("Get it here (https://example.com/buy?a=1&b=2)!")
+        );
+        assert_eq!(
+            plain("<a href=\"https://example.com\">https://example.com</a>").as_deref(),
+            Some("https://example.com")
+        );
+        // only web addresses are kept
+        assert_eq!(
+            plain("<a href=\"javascript:alert(1)\">click</a> <A HREF=mailto:x@y.z>mail</A>")
+                .as_deref(),
+            Some("click mail")
+        );
+    }
+
+    #[test]
     fn fans_read_both_boards_with_their_pages() {
         let board = json!({
             "firstPeriodDays": 7,
@@ -457,10 +528,12 @@ mod tests {
         for track in 0..(NOTED as u64 + 3) {
             notes.keep(track, Noted::default());
         }
-        assert!(notes.peek(0).is_none());
-        assert!(notes.peek(NOTED as u64 + 2).is_some());
+        assert!(notes.waveform(0).is_none());
+        assert!(notes.waveform(NOTED as u64 + 2).is_some());
         assert!(notes.take(NOTED as u64 + 2).is_some());
         assert!(notes.take(NOTED as u64 + 2).is_none());
+        // the waveform's address outlives the notes handed out
+        assert!(notes.waveform(NOTED as u64 + 2).is_some());
         assert_eq!(notes.noted.len(), notes.order.len());
     }
 }

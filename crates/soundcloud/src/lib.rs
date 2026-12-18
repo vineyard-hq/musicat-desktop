@@ -454,7 +454,11 @@ impl Client {
             self.application.served(&id);
             let mut answer: serde_json::Value =
                 serde_json::from_slice(&data).context("cannot read soundcloud's answer")?;
-            let data = answer["data"].take();
+            // an answer that is not an object holds no data, and indexing it mutably would panic
+            let data = answer
+                .get_mut("data")
+                .map(serde_json::Value::take)
+                .unwrap_or_default();
             if data.is_null() {
                 let reason = answer["errors"][0]["message"].as_str().unwrap_or("no data");
                 bail!("soundcloud's graphql refused {name}: {reason}");
