@@ -2167,6 +2167,20 @@ impl Playback {
         self.load_after(track, Start::Pick, cx);
     }
 
+    /// Plays `track` alone from `at`, as pressing a moment of a song that is not the one playing
+    /// asks, such as a point of its waveform or a time its description names. A device this one
+    /// steers and a listen-together session start it the usual way from its start, since only
+    /// this device's own engine takes a starting point.
+    pub fn start_from(&mut self, track: Track, at: Duration, cx: &mut Context<Self>) {
+        if !track.playable {
+            return self.unavailable(Some(&track), cx);
+        }
+        if self.together || at.is_zero() || self.steering(cx).is_some() {
+            return self.start(vec![track], 0, None, cx);
+        }
+        self.start_at(vec![track], 0, None, at, None, cx);
+    }
+
     /// Plays `track` on its own from its start as a preview, as the import review offers its
     /// songs. The queue stays as it is, and what was loaded is put aside with its place and
     /// whether it played, to come back when [`Self::stop_preview`] is called or the preview ends.
