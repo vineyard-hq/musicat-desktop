@@ -856,7 +856,11 @@ impl ArtistDetail {
                         this.absorb(&catalogue);
                         this.open_releases(&id, cx);
                     }
-                    Err(error) => log::warn!("artist: cannot fill the page: {error:#}"),
+                    Err(error) => {
+                        log::warn!("artist: cannot fill the page: {error:#}");
+                        // the releases past the overview are read apart, so they still open
+                        this.open_releases(&id, cx);
+                    }
                 }
                 cx.notify();
             })

@@ -175,7 +175,8 @@ enum Read {
 }
 
 /// The next page of `pages` that holds any release, and the listing to read on from, which is
-/// gone once it ended. A few empty pages in a row end it, since a provider may filter a page bare.
+/// gone once it ended. A provider may filter a page bare, so after a few empty pages in a row it
+/// answers none and keeps the listing for the next read.
 async fn next_page(mut pages: ReleasePages) -> anyhow::Result<(Option<ReleasePages>, Vec<Album>)> {
     const BARREN: usize = 3;
     for _ in 0..BARREN {
@@ -185,7 +186,7 @@ async fn next_page(mut pages: ReleasePages) -> anyhow::Result<(Option<ReleasePag
             Some(page) => return Ok((Some(pages), page.items)),
         }
     }
-    Ok((None, Vec::new()))
+    Ok((Some(pages), Vec::new()))
 }
 
 #[cfg(test)]
@@ -236,6 +237,21 @@ mod tests {
             futures::executor::block_on(next_page(pages(vec![Ok(Vec::new())]))).unwrap();
         assert!(albums.is_empty());
         assert!(rest.is_none());
+    }
+
+    #[test]
+    fn a_run_of_empty_pages_keeps_the_listing_for_the_next_read() {
+        let (rest, albums) = futures::executor::block_on(next_page(pages(vec![
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            Ok(vec![album("4")]),
+        ])))
+        .unwrap();
+        assert!(albums.is_empty());
+        let (rest, albums) = futures::executor::block_on(next_page(rest.unwrap())).unwrap();
+        assert_eq!(albums[0].id, ItemId::soundcloud("4"));
+        assert!(rest.is_some());
     }
 
     #[test]

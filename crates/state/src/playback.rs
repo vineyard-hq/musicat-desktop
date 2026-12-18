@@ -2002,6 +2002,15 @@ impl Playback {
         }
     }
 
+    /// Whether the shown track is playing: the other device's while one is steered, else
+    /// whether this app's own is.
+    pub fn shown_playing(&self, cx: &App) -> bool {
+        match self.steered(cx) {
+            Some(remote) => remote.state.playing,
+            None => self.state == PlaybackState::Playing,
+        }
+    }
+
     /// The volume the controls show and change, on the other device while one is steered.
     pub fn shown_volume(&self, cx: &App) -> f32 {
         if let Some(slide) = &self.sliding {
@@ -2989,6 +2998,9 @@ impl Playback {
             self.queue
                 .update(cx, |queue, cx| queue.set_shuffle(shuffle, cx));
         }
+        // like any start, this one outdates what earlier starts still have on their way
+        self.start_classification = None;
+        self.starts += 1;
         self.fetch = None;
         self.sought = None;
         let Some(track) = self
