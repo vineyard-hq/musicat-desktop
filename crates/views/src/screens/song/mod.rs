@@ -25,8 +25,8 @@ use music::features::{ArtistBios, Radio};
 use music::{ArtistProfile, Lyrics, Track, TrackId};
 use router::Destination;
 use state::{
-    LyricsState, Musicat, Origin, Outcome, Peek, Playback, PlaybackState, Shelf, SongDetail,
-    SongPageChanged, Spot, Toasts,
+    LyricsState, Musicat, Origin, Outcome, Peek, Playback, Shelf, SongDetail, SongPageChanged,
+    Spot, Toasts,
 };
 use ui::{
     ActiveTheme as _, Button, Card, InlineLink, InlineLinks, Menu, MenuItem, Picker, Popovers,
@@ -1074,17 +1074,17 @@ fn columns(main: Vec<AnyElement>, side: Vec<AnyElement>, wide: bool) -> Option<D
     }
 }
 
-/// Plays `song` from `at`: a seek while it is the song playing, which also takes it off a
-/// pause, and a start from there otherwise.
+/// Plays `song` from `at`: a seek while it is the song the player shows, on whichever device
+/// it steers, which also takes it off a pause, and a start from there otherwise.
 fn play_from(playback: &Entity<Playback>, song: &Track, at: Duration, cx: &mut App) {
     playback.update(cx, |playback, cx| {
-        let playing = playback
-            .track()
-            .is_some_and(|playing| playing.id.is_some() && playing.id == song.id);
-        match playing {
+        let shown = playback
+            .shown_track(cx)
+            .is_some_and(|shown| shown.id.is_some() && shown.id == song.id);
+        match shown {
             true => {
                 playback.seek(at, cx);
-                if *playback.state() == PlaybackState::Paused {
+                if !playback.shown_playing(cx) {
                     playback.resume(cx);
                 }
             }

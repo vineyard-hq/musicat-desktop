@@ -14,7 +14,7 @@ use gpui::{
 };
 use i18n::t;
 use music::{Comment, Track};
-use state::{Comments, Musicat, Playback, PlaybackState, SongDetail};
+use state::{Comments, Musicat, Playback, SongDetail};
 use ui::{
     ActiveTheme as _, End, Glass as _, Home, KeyboardStop as _, Left, Motion, Motioned as _, Right,
     SLIDER_CONTEXT, Stop, Text, clock,
@@ -80,6 +80,9 @@ const POP_NAME: f32 = 9.;
 const POP_PAD: f32 = 0.25;
 const RIM: Pixels = px(1.);
 
+/// Levels whose bars rose, when they started to and the range they are spread over.
+type Risen = (Rc<Vec<f32>>, Instant, (f32, f32));
+
 /// The waveform of the open song: its bars, which fill as it plays and play it from wherever
 /// they are pressed, over the faces of the listeners who commented at those moments. As
 /// playback reaches a comment, what it says comes up beside its face. It follows the position
@@ -102,9 +105,10 @@ pub(crate) struct Waveform {
     shown: Option<f32>,
     /// The fill on its way to where playback jumped.
     glide: Option<Glide>,
-    /// The levels whose bars have risen, and when they started to. Holding them tells the
-    /// same song loaded again from the one that never left the page.
-    risen: Option<(Rc<Vec<f32>>, Instant)>,
+    /// The levels whose bars have risen, when they started to and the range they are spread
+    /// over, worked out once. Holding them tells the same song loaded again from the one that
+    /// never left the page.
+    risen: Option<Risen>,
     /// Whether the bars stood waiting for the waveform that is drawn or to come, so they grow
     /// out of where they waited rather than from nothing.
     waited: bool,
@@ -193,7 +197,7 @@ impl Waveform {
     /// Looks at a playing song a few times a second, since its position reports come too
     /// rarely for a fill that flows. Nothing waits while the song rests or motion is reduced.
     fn keep_time(&mut self, cx: &mut Context<Self>) {
-        let playing = *self.playback.read(cx).state() == PlaybackState::Playing;
+        let playing = self.playback.read(cx).shown_playing(cx);
         if !playing || self.position(cx).is_none() || !ui::motion::animates(cx) {
             self.beat = None;
             return;
@@ -219,11 +223,11 @@ impl Waveform {
         let detail = self.detail.read(cx);
         let track = detail.track()?;
         detail.waveform()?;
-        let playing = playback.track()?;
-        if playing.id != track.id || track.duration.is_zero() {
+        let shown = playback.shown_track(cx)?;
+        if shown.id != track.id || track.duration.is_zero() {
             return None;
         }
-        Some((playback.live_position(), track.duration))
+        Some((playback.shown_live_position(cx), track.duration))
     }
 
     /// How far through the open song playback is, from 0 to 1, while it is the song playing.
@@ -320,9 +324,9 @@ impl Waveform {
         if self
             .risen
             .as_ref()
-            .is_none_or(|(risen, _)| !Rc::ptr_eq(risen, levels))
+            .is_none_or(|(risen, ..)| !Rc::ptr_eq(risen, levels))
         {
-            self.risen = Some((levels.clone(), Instant::now()));
+            self.risen = Some((levels.clone(), Instant::now(), range(levels)));
             (self.over, self.shown, self.glide, self.held) = (None, None, None, None);
             (self.pop, self.leaving, self.hovered) = (None, None, None);
         }
@@ -479,8 +483,13 @@ impl Waveform {
                         cx.notify();
                     }))
                     .when(track.playable, |this| {
+                        let (spoken, spoken_song) = (playback.clone(), song.clone());
+                        // a screen reader presses a face as the pointer does
                         this.cursor_pointer()
                             .on_click(move |_, _, cx| play_from(&playback, &song, at, cx))
+                            .on_a11y_action(gpui::accesskit::Action::Click, move |_, _, cx| {
+                                play_from(&spoken, &spoken_song, at, cx)
+                            })
                     })
                     .child(author_face(comment, face, cx))
                     .into_any_element(),
@@ -524,7 +533,7 @@ impl Render for Waveform {
         let faces = self.faces(&pinned, &track, width, face, cx);
         let pops = self.pops(&pinned, &track, width, face, window, cx);
 
-        let range = range(&levels);
+        let range = self.risen.as_ref().map_or((0., 0.), |(_, _, range)| *range);
         let (bounds, drawn) = (self.bounds.clone(), self.drawn.clone());
         let (filled, passed, rest) = (
             theme.progress_bar,
