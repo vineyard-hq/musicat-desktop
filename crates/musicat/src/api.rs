@@ -18,9 +18,10 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
-    CollectionRadio, DownloadGap, Downloads, GuestCatalog, HistorySync, Keeps,
+    ArtistReleases, CollectionRadio, DownloadGap, Downloads, GuestCatalog, HistorySync, Keeps,
     ManagedPlaylistCovers, OutsideInPlaylists, Placed, Placement, PlaybackSync, PlaylistManagement,
-    PlaylistOrder, PlaylistPatch, Radio, ServerShares, SongFavorites, TrackClassification,
+    PlaylistOrder, PlaylistPatch, Radio, ReleasePages, ServerShares, SongFavorites,
+    TrackClassification,
 };
 use music::import::Stopped;
 use music::{
@@ -147,6 +148,7 @@ pub(crate) fn session(
                         api.clone()
                     })
                     .with_if::<dyn ServerShares>(api.0.guest.is_some(), || api.clone())
+                    .with_if::<dyn ArtistReleases>(api.0.guest.is_some(), || api.clone())
                     .with::<dyn OutsideInPlaylists>(api.clone())
                     .with::<dyn music::features::PlaylistImport>(api.clone())
                     .with::<dyn PlaylistOrder>(api.clone())
@@ -712,6 +714,18 @@ impl ApiClient {
     }
 }
 
+/// The account's catalogue lists every release of its own artists at once, so only the public
+/// catalogue's artists read more of theirs a page at a time.
+#[async_trait]
+impl ArtistReleases for AccountApi {
+    async fn artist_releases(&self, id: &ItemId, listed: usize) -> Result<Option<ReleasePages>> {
+        match id.soundcloud_id() {
+            Some(raw) => self.guest()?.artist_releases(raw, listed).await,
+            None => Ok(None),
+        }
+    }
+}
+
 impl AccountApi {
     fn guest(&self) -> Result<&dyn GuestCatalog> {
         self.0
@@ -1102,8 +1116,8 @@ impl MusicApi for AccountApi {
     }
 
     async fn artist_catalogue(&self, artist_id: &str, known: &[Track]) -> Result<ArtistCatalogue> {
-        if ItemId::read(artist_id).soundcloud_id().is_some() {
-            return Ok(ArtistCatalogue::default());
+        if let Some(id) = ItemId::read(artist_id).soundcloud_id() {
+            return self.guest()?.artist_catalogue(id).await;
         }
         self.0.catalog.artist_catalogue(artist_id, known).await
     }
@@ -1114,8 +1128,8 @@ impl MusicApi for AccountApi {
         known: &[Track],
         preview: Sender<ArtistCatalogue>,
     ) -> Result<ArtistCatalogue> {
-        if ItemId::read(artist_id).soundcloud_id().is_some() {
-            return Ok(ArtistCatalogue::default());
+        if let Some(id) = ItemId::read(artist_id).soundcloud_id() {
+            return self.guest()?.artist_catalogue(id).await;
         }
         self.0
             .catalog

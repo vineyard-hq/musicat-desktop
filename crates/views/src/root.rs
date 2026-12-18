@@ -4,9 +4,9 @@ use gpui::{FocusHandle, KeyContext, Pixels, Window, deferred, div};
 use input::{
     COVER_VIEWER_CONTEXT, CloseWindow, MinimizeWindow, NavigateBack, NavigateForward, OpenAlbums,
     OpenArtists, OpenFilter, OpenHistory, OpenHome, OpenPlaylists, OpenSearch, OpenSettings,
-    OpenSongs, POWERBAR_CONTEXT, Refresh, SETTINGS_CONTEXT, ShowMembers, Throttle as _,
-    ToggleComments, ToggleFullscreen, ToggleLyrics, ToggleMembers, TogglePowerbar, ToggleQueue,
-    ToggleSidebar, ToggleWindowFullscreen, ZoomWindow,
+    OpenSongs, POWERBAR_CONTEXT, Refresh, SETTINGS_CONTEXT, ShowComments, ShowMembers,
+    Throttle as _, ToggleComments, ToggleFullscreen, ToggleLyrics, ToggleMembers, TogglePowerbar,
+    ToggleQueue, ToggleSidebar, ToggleWindowFullscreen, ZoomWindow,
 };
 use music::TrackId;
 use music::features::Playcounts;
@@ -2299,6 +2299,11 @@ impl Render for Root {
             }))
             .on_action(
                 cx.listener(|this, _: &ShowMembers, _, cx| this.reveal_side(SideTab::Members, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowComments, _, cx| {
+                    this.reveal_side(SideTab::Comments, cx)
+                }),
             )
             .on_action(
                 cx.listener(|this, _: &ToggleMembers, _, cx| this.show_side(SideTab::Members, cx)),

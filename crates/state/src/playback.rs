@@ -2002,6 +2002,15 @@ impl Playback {
         }
     }
 
+    /// Whether the shown track is playing: the other device's while one is steered, else
+    /// whether this app's own is.
+    pub fn shown_playing(&self, cx: &App) -> bool {
+        match self.steered(cx) {
+            Some(remote) => remote.state.playing,
+            None => self.state == PlaybackState::Playing,
+        }
+    }
+
     /// The volume the controls show and change, on the other device while one is steered.
     pub fn shown_volume(&self, cx: &App) -> f32 {
         if let Some(slide) = &self.sliding {
@@ -2165,6 +2174,20 @@ impl Playback {
     /// Plays a track the user picked, from its start.
     pub fn play(&mut self, track: &Track, cx: &mut Context<Self>) {
         self.load_after(track, Start::Pick, cx);
+    }
+
+    /// Plays `track` alone from `at`, as pressing a moment of a song that is not the one playing
+    /// asks, such as a point of its waveform or a time its description names. A device this one
+    /// steers and a listen-together session start it the usual way from its start, since only
+    /// this device's own engine takes a starting point.
+    pub fn start_from(&mut self, track: Track, at: Duration, cx: &mut Context<Self>) {
+        if !track.playable {
+            return self.unavailable(Some(&track), cx);
+        }
+        if self.together || at.is_zero() || self.steering(cx).is_some() {
+            return self.start(vec![track], 0, None, cx);
+        }
+        self.start_at(vec![track], 0, None, at, None, cx);
     }
 
     /// Plays `track` on its own from its start as a preview, as the import review offers its
@@ -2975,6 +2998,9 @@ impl Playback {
             self.queue
                 .update(cx, |queue, cx| queue.set_shuffle(shuffle, cx));
         }
+        // like any start, this one outdates what earlier starts still have on their way
+        self.start_classification = None;
+        self.starts += 1;
         self.fetch = None;
         self.sought = None;
         let Some(track) = self

@@ -6,6 +6,7 @@
 
 mod comments;
 mod links;
+mod page;
 mod uploads;
 mod wire;
 
@@ -17,16 +18,18 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use futures::{StreamExt as _, TryStreamExt as _};
-use music::features::{Comments, GuestCatalog};
+use music::features::{Comments, GuestCatalog, ReleasePages, SongPages};
 use music::{
-    Album, AlbumDetail, Artist, ArtistRef, Found, ItemId, MediaKind, PlaybackFactory, Playlist,
-    PlaylistDetail, SavedArtist, Track, calendar, share_text,
+    Album, AlbumDetail, Artist, ArtistCatalogue, ArtistRef, Found, ItemId, MediaKind, Page,
+    PlaybackFactory, Playlist, PlaylistDetail, SavedArtist, Track, calendar, share_text,
 };
 use reqwest::Url;
 use serde::de::DeserializeOwned;
 
 use crate::Client;
 use links::{CanonicalLink, LinkKind, ParsedLink};
+use page::Noted;
+pub(crate) use page::Notes;
 pub(crate) use wire::WireTrack;
 use wire::{WireCollection, WireLikeEntry, WireSet, WireUser};
 
@@ -35,6 +38,12 @@ const SEARCH_COLLECTION_LIMIT: &str = "20";
 const ARTIST_TOP_LIMIT: &str = "20";
 const ARTIST_TRACK_LIMIT: &str = "50";
 const ARTIST_ALBUM_LIMIT: &str = "50";
+/// How many pages of an artist's releases the page reads beyond its overview at most.
+const ARTIST_RELEASE_PAGES: usize = 20;
+/// How many playlists an artist page lists, and how many pages it reads at most to find them.
+/// SoundCloud leaves the albums out of a page after filling it, so a page can come back short.
+const ARTIST_PLAYLISTS: usize = 50;
+const ARTIST_PLAYLIST_PAGES: usize = 5;
 const RELATED_LIMIT: &str = "25";
 const FEED_PAGE_SIZE: &str = "200";
 /// Bound requests even if a broken cursor keeps returning only unavailable rows. Reaching it
@@ -159,6 +168,8 @@ trait Transport: Send + Sync {
     async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<serde_json::Value>;
     async fn expand_short_url(&self, url: Url) -> Result<Url>;
     fn remember_share_url(&self, key: ShareKey, url: String);
+    /// Keeps what a track read one by one noted for its page, which reads it next.
+    fn remember_page(&self, _track: u64, _noted: Noted) {}
     /// Waits for SoundCloud's spacing alone, before a request sent inside a turn its caller
     /// already holds, which may not take a second slot.
     async fn space(&self) {}
@@ -197,6 +208,13 @@ impl Transport for Client {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, url);
+    }
+
+    fn remember_page(&self, track: u64, noted: Noted) {
+        self.notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keep(track, noted);
     }
 }
 
@@ -256,6 +274,19 @@ impl GuestCatalog for Client {
 
     fn comments(&self) -> Option<Arc<dyn Comments>> {
         Some(Arc::new(self.clone()))
+    }
+
+    fn song_pages(&self) -> Option<Arc<dyn SongPages>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    async fn artist_catalogue(&self, id: &str) -> Result<ArtistCatalogue> {
+        artist_catalogue(self, id).await
+    }
+
+    async fn artist_releases(&self, id: &str, listed: usize) -> Result<Option<ReleasePages>> {
+        let user_id = parse_numeric_id(id, "artist")?;
+        Ok(Some(release_pages(Arc::new(self.clone()), user_id, listed)))
     }
 }
 
@@ -527,6 +558,7 @@ async fn track(transport: &(impl Transport + ?Sized), id: &str) -> Result<Track>
         .to_track()
         .context("unavailable soundcloud track")?;
     remember_track(transport, &wire_track);
+    transport.remember_page(track_id, Noted::of(&wire_track));
     Ok(mapped)
 }
 
@@ -612,6 +644,157 @@ async fn artist(transport: &(impl Transport + ?Sized), id: &str) -> Result<Artis
         albums,
         upcoming_release: None,
     })
+}
+
+/// What an artist page fills in behind the overview: the playlists the artist put together,
+/// read a page at a time until `ARTIST_PLAYLISTS` are found or the listing ends. A page that
+/// breaks after the first leaves the playlists read so far.
+async fn artist_catalogue(
+    transport: &(impl Transport + ?Sized),
+    id: &str,
+) -> Result<ArtistCatalogue> {
+    let user_id = parse_numeric_id(id, "artist")?;
+    let path = format!("/users/{user_id}/playlists_without_albums");
+    let mut playlists = Vec::new();
+    let mut next: Option<String> = None;
+    let mut seen = HashSet::new();
+    for read in 0..ARTIST_PLAYLIST_PAGES {
+        let page = match next.as_deref() {
+            None => {
+                fetch_collection(
+                    transport,
+                    &path,
+                    &[("limit", ARTIST_ALBUM_LIMIT), ("linked_partitioning", "1")],
+                )
+                .await
+            }
+            Some(next) => fetch_collection(transport, next, &[]).await,
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(error) if read == 0 => {
+                return Err(error.context("cannot load SoundCloud artist playlists"));
+            }
+            Err(error) => {
+                log::warn!(
+                    "soundcloud: cannot read more artist playlists: {}",
+                    music::trouble::log_category(&error)
+                );
+                break;
+            }
+        };
+        for set in page
+            .collection
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<WireSet>(item).ok())
+            .filter(|set| set.is_public() && set.has_potentially_playable_tracks())
+        {
+            let Some(playlist) = set.to_playlist(None, None) else {
+                continue;
+            };
+            if seen.insert(playlist.id.clone()) {
+                remember_set(transport, &set, None, false);
+                playlists.push(playlist);
+            }
+        }
+        next = page
+            .next_href
+            .as_deref()
+            .and_then(|href| links::validate_next_href(href, &path));
+        if next.is_none() || playlists.len() >= ARTIST_PLAYLISTS {
+            break;
+        }
+    }
+    playlists.truncate(ARTIST_PLAYLISTS);
+    Ok(ArtistCatalogue {
+        playlists,
+        ..ArtistCatalogue::default()
+    })
+}
+
+/// Where a read of an artist's releases has got to, between the pages its reader asks for.
+struct Releases<T: ?Sized> {
+    transport: Arc<T>,
+    path: String,
+    /// How many releases the overview listed, where the first page starts.
+    listed: usize,
+    /// The page to ask for next: `None` before the first, then the cursor the last one ended on.
+    next: Option<String>,
+    read: usize,
+    done: bool,
+}
+
+/// The releases of `user_id` past the `listed` ones the overview holds, a page at a time. A page
+/// is read only when the reader asks for it, so nothing is fetched ahead, and dropping the pages
+/// drops the request on its way.
+fn release_pages<T: Transport + ?Sized + 'static>(
+    transport: Arc<T>,
+    user_id: u64,
+    listed: usize,
+) -> ReleasePages {
+    let releases = Releases {
+        transport,
+        path: format!("/users/{user_id}/albums"),
+        listed,
+        next: None,
+        read: 0,
+        done: false,
+    };
+    futures::stream::unfold(releases, |mut releases| async move {
+        let page = releases.page().await?;
+        Some((page, releases))
+    })
+    .boxed()
+}
+
+impl<T: Transport + ?Sized> Releases<T> {
+    /// Reads the next page, or `None` once the listing ended or broke.
+    async fn page(&mut self) -> Option<Result<Page<Album>>> {
+        if self.done || self.read >= ARTIST_RELEASE_PAGES {
+            return None;
+        }
+        self.read += 1;
+        let offset = self.listed.to_string();
+        let answer = match self.next.as_deref() {
+            None => {
+                let query = [
+                    ("limit", ARTIST_ALBUM_LIMIT),
+                    ("offset", offset.as_str()),
+                    ("linked_partitioning", "1"),
+                ];
+                fetch_collection(self.transport.as_ref(), &self.path, &query).await
+            }
+            Some(next) => fetch_collection(self.transport.as_ref(), next, &[]).await,
+        };
+        let page = match answer {
+            Ok(page) => page,
+            Err(error) => {
+                self.done = true;
+                return Some(Err(error.context("cannot load more SoundCloud releases")));
+            }
+        };
+        let items = page
+            .collection
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<WireSet>(item).ok())
+            .filter(|set| set.is_public() && set.has_potentially_playable_tracks())
+            .filter_map(|set| {
+                let album = set.to_album(None, None)?;
+                remember_set(self.transport.as_ref(), &set, None, true);
+                let credited = set.user.as_ref().and_then(WireUser::artist_ref);
+                Some(match credited {
+                    Some(artist) => album.credit(&artist),
+                    None => album,
+                })
+            })
+            .collect();
+        self.next = page
+            .next_href
+            .as_deref()
+            .and_then(|href| links::validate_next_href(href, &self.path));
+        self.done = self.next.is_none();
+        Some(Ok(Page { total: None, items }))
+    }
 }
 
 async fn album(transport: &(impl Transport + ?Sized), id: &str) -> Result<AlbumDetail> {
@@ -1660,6 +1843,112 @@ mod tests {
             detail.albums[0].artist_refs[0].id,
             Some(ItemId::soundcloud("183"))
         );
+    }
+
+    fn public_set(id: u64, title: &str, set_type: &str) -> Value {
+        json!({
+            "id": id,
+            "title": title,
+            "is_album": !set_type.is_empty(),
+            "set_type": set_type,
+            "public": true,
+            "sharing": "public",
+            "track_count": 3,
+            "user": { "id": 183, "username": "Forss" },
+            "tracks": []
+        })
+    }
+
+    #[tokio::test]
+    async fn artist_playlists_read_on_and_keep_what_earlier_pages_found() {
+        const NEXT: &str =
+            "https://api-v2.soundcloud.com/users/183/playlists_without_albums?offset=50&limit=50";
+        let transport = StubTransport::new(|path, query| match path {
+            "/users/183/playlists_without_albums" => {
+                assert!(query.contains(&("linked_partitioning", "1")));
+                Ok(json!({
+                    "collection": [public_set(2050462, "Ecclesia Inspiration", "")],
+                    "next_href": NEXT
+                }))
+            }
+            NEXT => Err(anyhow!("soundcloud returned 503")),
+            other => Err(anyhow!("unexpected path: {other}")),
+        });
+        let catalogue = artist_catalogue(&transport, "183").await.unwrap();
+        let names: Vec<&str> = catalogue
+            .playlists
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, ["Ecclesia Inspiration"]);
+        assert_eq!(catalogue.playlists[0].id, ItemId::soundcloud("2050462"));
+        assert!(catalogue.albums.is_empty() && catalogue.top_tracks.is_empty());
+
+        let refused = StubTransport::new(|_, _| Err(anyhow!("soundcloud returned 503")));
+        assert!(artist_catalogue(&refused, "183").await.is_err());
+        assert!(artist_catalogue(&refused, "not-a-number").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn releases_start_after_the_overview_and_follow_the_cursor() {
+        const NEXT: &str = "https://api-v2.soundcloud.com/users/183/albums?offset=100&limit=50";
+        const AWAY: &str = "https://example.com/users/183/albums?offset=150&limit=50";
+        let transport = Arc::new(StubTransport::new(|path, query| match path {
+            "/users/183/albums" => {
+                assert!(query.contains(&("offset", "50")));
+                Ok(json!({
+                    "collection": [public_set(18, "Soulhack", "single")],
+                    "next_href": NEXT
+                }))
+            }
+            NEXT => Ok(json!({
+                "collection": [public_set(19, "Ecclesia", "album")],
+                "next_href": AWAY
+            })),
+            other => Err(anyhow!("unexpected path: {other}")),
+        }));
+        let mut pages = release_pages(transport.clone(), 183, 50);
+        // nothing is asked before the first page is awaited
+        assert!(transport.recorded().is_empty());
+        let first = pages.next().await.unwrap().unwrap();
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].release_type, ReleaseType::Single);
+        assert_eq!(
+            first.items[0].artist_refs[0].id,
+            Some(ItemId::soundcloud("183"))
+        );
+        let second = pages.next().await.unwrap().unwrap();
+        assert_eq!(second.items[0].id, ItemId::soundcloud("19"));
+        // a cursor that leaves SoundCloud's api ends the listing
+        assert!(pages.next().await.is_none());
+        assert_eq!(transport.recorded().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_broken_release_page_ends_the_listing_with_its_error() {
+        let transport = Arc::new(StubTransport::new(|_, _| {
+            Err(anyhow!("soundcloud returned 503"))
+        }));
+        let mut pages = release_pages(transport, 183, 50);
+        assert!(pages.next().await.unwrap().is_err());
+        assert!(pages.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reading_a_track_notes_its_page() {
+        let mut full = clear_track(293, "Flickermood", 183, "Forss");
+        full["description"] = json!("From the Soulhack album");
+        full["tag_list"] = json!("downtempo \"deep house\"");
+        full["comment_count"] = json!(403);
+        full["waveform_url"] = json!("https://wave.sndcdn.com/cWHNerOLlkUq_m.json");
+        let noted = Noted::of(&serde_json::from_value::<WireTrack>(full).unwrap());
+        let expected = music::SongNotes {
+            description: Some("From the Soulhack album".to_owned()),
+            tags: vec!["downtempo".to_owned(), "deep house".to_owned()],
+            comments: Some(403),
+        };
+        assert_eq!(noted.notes(), &expected);
+        assert!(noted.has_waveform());
     }
 
     #[tokio::test]

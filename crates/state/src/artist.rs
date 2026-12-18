@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gpui::{App, Context, Entity, EventEmitter, Task};
 use music::features::{ArtistDossier, ArtistProfiles, Attributed, OutsideArtist};
 use music::link::{self, Linked};
-use music::{Album, Artist, ArtistCatalogue, ItemId, Track};
+use music::{Album, Artist, ArtistCatalogue, ItemId, Playlist, Track};
 use serde::{Deserialize, Serialize};
 use tokio::task::AbortHandle;
 
@@ -16,6 +16,8 @@ use crate::{
     Io, Library, LibraryEvent, Musicat, Network, Outcome, Session, SessionEvent, Shelf, Toasts,
     join,
 };
+
+mod more;
 
 /// How many artists' profiles, and pages on their own services, are kept in memory for going
 /// back to them. More are kept on disk by `artist_cache`.
@@ -62,6 +64,10 @@ pub struct ArtistDetail {
     opened_as: Option<ItemId>,
     artist: Option<Arc<Artist>>,
     appears_on: Vec<Album>,
+    /// Lists the artist made themselves, filled in behind the overview.
+    playlists: Vec<Playlist>,
+    /// The releases past those the overview listed, for a provider that pages them.
+    more: more::More,
     loading: bool,
     error: Option<String>,
     session: Entity<Session>,
@@ -179,6 +185,8 @@ impl ArtistDetail {
             opened_as: None,
             artist: None,
             appears_on: Vec::new(),
+            playlists: Vec::new(),
+            more: more::More::default(),
             loading: false,
             error: None,
             session,
@@ -321,6 +329,11 @@ impl ArtistDetail {
     /// What the artist guests on, filled in behind the overview.
     pub fn appears_on(&self) -> &[Album] {
         &self.appears_on
+    }
+
+    /// Lists the artist made themselves, filled in behind the overview.
+    pub fn playlists(&self) -> &[Playlist] {
+        &self.playlists
     }
 
     pub fn is_loading(&self) -> bool {
@@ -716,6 +729,10 @@ impl ArtistDetail {
                             Ok(catalogue) => this.absorb(&catalogue),
                             Err(error) => log::warn!("artist: cannot fill the page: {error:#}"),
                         }
+                        // The new overview replaced the releases read past the old one.
+                        if let Some(id) = this.id.clone() {
+                            this.open_releases(&id, cx);
+                        }
                     }
                     Err(error) => log::warn!("artist: cannot reload a release: {error:#}"),
                 }
@@ -798,6 +815,7 @@ impl ArtistDetail {
         };
         if let Some(catalogue) = catalog.peek_artist_catalogue(id.as_str()) {
             self.absorb(&catalogue);
+            self.open_releases(id, cx);
             return;
         }
 
@@ -834,8 +852,15 @@ impl ArtistDetail {
                 this.filling = false;
                 this.filling_request = None;
                 match filled {
-                    Ok(catalogue) => this.absorb(&catalogue),
-                    Err(error) => log::warn!("artist: cannot fill the page: {error:#}"),
+                    Ok(catalogue) => {
+                        this.absorb(&catalogue);
+                        this.open_releases(&id, cx);
+                    }
+                    Err(error) => {
+                        log::warn!("artist: cannot fill the page: {error:#}");
+                        // the releases past the overview are read apart, so they still open
+                        this.open_releases(&id, cx);
+                    }
                 }
                 cx.notify();
             })
@@ -861,6 +886,9 @@ impl ArtistDetail {
         }
         if !catalogue.appears_on.is_empty() {
             self.appears_on = catalogue.appears_on.clone();
+        }
+        if !catalogue.playlists.is_empty() {
+            self.playlists = catalogue.playlists.clone();
         }
     }
 
@@ -1107,6 +1135,7 @@ impl ArtistDetail {
         };
         self.stop_outside();
         self.stop_dossier();
+        self.stop_releases();
         self.task = None;
         self.fill = None;
         self.release = None;
@@ -1146,6 +1175,7 @@ impl ArtistDetail {
         if stopped.outside {
             self.ask_outside(&id, false, cx);
         }
+        self.resume_releases(cx);
         cx.notify();
     }
 
@@ -1175,6 +1205,8 @@ impl ArtistDetail {
         self.opened_as = None;
         self.artist = None;
         self.appears_on.clear();
+        self.playlists.clear();
+        self.clear_releases();
         self.loading = false;
         self.filling = false;
         self.stopped = Stopped::default();

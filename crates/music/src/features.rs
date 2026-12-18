@@ -64,6 +64,22 @@ pub trait GuestCatalog: Send + Sync {
     fn comments(&self) -> Option<Arc<dyn Comments>> {
         None
     }
+    /// Reads what the service's own page of a song shows beside it, where it keeps any: what
+    /// its uploader wrote, its waveform and its top fans. The songs it is asked about carry
+    /// outside ids.
+    fn song_pages(&self) -> Option<Arc<dyn SongPages>> {
+        None
+    }
+    /// What an artist page fills in behind the overview of `artist`, such as the playlists the
+    /// artist put together. A service with nothing more to add answers an empty catalogue.
+    async fn artist_catalogue(&self, _artist: &str) -> Result<crate::ArtistCatalogue> {
+        Ok(crate::ArtistCatalogue::default())
+    }
+    /// The releases of `artist` past the `listed` ones [`Self::artist`] already answered with, a
+    /// page at a time. `None` where the overview holds every release the service lists.
+    async fn artist_releases(&self, _artist: &str, _listed: usize) -> Result<Option<ReleasePages>> {
+        Ok(None)
+    }
     /// The list `id` read whole for an import: every row in its place, one the service cannot
     /// play kept with `playable` false, and `track_count` as the service states it. A catalog
     /// whose lists never leave a row out answers as [`Self::playlist`] does.
@@ -101,6 +117,37 @@ pub trait Comments: Send + Sync {
         anyhow::bail!("this service lists replies among the comments")
     }
 }
+
+/// An artist's releases a page at a time. It is lazy: a page is asked of the service only when
+/// the next one is awaited, and dropping it, or the read awaiting it, stops a request on its way.
+pub type ReleasePages = futures::stream::BoxStream<'static, Result<crate::Page<crate::Album>>>;
+
+/// What a service's own page of a song shows beside the song: what its uploader wrote about it,
+/// how loud it is along its length and who played it the most. Only reading is offered, and a
+/// read asks for no credentials.
+#[async_trait]
+pub trait SongPages: Send + Sync {
+    /// What the uploader wrote about `track`, its tags and how many comments it has.
+    async fn notes(&self, track: &Track) -> Result<crate::SongNotes>;
+
+    /// How loud `track` is at evenly spaced moments from its start to its end, each from 0 to
+    /// 1, or `None` where the service draws no waveform for it.
+    async fn waveform(&self, track: &Track) -> Result<Option<Vec<f32>>>;
+
+    /// Who played `track` the most, or `None` where its artist hides them or nobody is ranked.
+    async fn fans(&self, track: &Track) -> Result<Option<crate::Fans>>;
+}
+
+/// An artist page reads the releases its overview left out a page at a time, as the listener
+/// asks for more of them.
+#[async_trait]
+pub trait ArtistReleases: Send + Sync {
+    /// The releases of the artist `id` past the `listed` ones its overview holds, or `None`
+    /// where the overview holds every release the provider lists for that artist.
+    async fn artist_releases(&self, id: &ItemId, listed: usize) -> Result<Option<ReleasePages>>;
+}
+
+impl Feature for dyn ArtistReleases {}
 
 /// The features of one signed-in provider, keyed by type. The set is fixed when the provider
 /// signs in, and an empty one means nothing beyond listing and playing.
