@@ -55,6 +55,11 @@ const SECTIONS: &[Section] = &[
         open: false,
     },
     Section {
+        table: "youtube",
+        comment: "The YouTube account connected beside your Musicat account",
+        open: false,
+    },
+    Section {
         table: "appearance",
         comment: "Theme, icons and the shape of the interface",
         open: false,
@@ -175,6 +180,8 @@ const PLACES: &[(&str, &str)] = &[
     ("auto_update", "updates.install"),
     ("update_channel", "updates.channel"),
     ("playback_sync", "account.sync_playback"),
+    ("linked_library", "youtube.show_library"),
+    ("linked_sign_out", "youtube.sign_out_with_musicat"),
     ("appearance.theme", "appearance.theme"),
     ("appearance.adaptive_theme", "appearance.adaptive_theme"),
     ("appearance.ambient", "appearance.ambient"),
