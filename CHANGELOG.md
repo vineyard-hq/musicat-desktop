@@ -386,6 +386,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Leaving Customize panels no longer flashes a remove badge under the pointer.
 - In the fullscreen player, a closing queue or lyrics panel stays blurred under the visualizer instead of flashing sharp over it.
 - Plain lyrics scroll smoothly instead of a pixel at a time.
+- The header on album, playlist, artist, library and history pages no longer stops half folded: a scroll that ends partway carries on until the header is fully open or fully compact.
 
 ## [0.52.0] - 2026-12-05
 

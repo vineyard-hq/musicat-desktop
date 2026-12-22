@@ -114,7 +114,9 @@ pub fn bring_into_view(
             true => {}
             false => bar.aim(-goal, window),
         }
-        point(Pixels::ZERO, scrolled - goal)
+        // The bar carries a glide that would end inside a band it snaps past on to the band's
+        // end, so the area moves by where the glide is headed rather than by what was asked.
+        point(Pixels::ZERO, scrolled + bar.goal())
     })
 }
 
@@ -134,6 +136,8 @@ mod tests {
         Context, KeyBinding, ScrollHandle, TestAppContext, VisualTestContext, div, px, size,
     };
 
+    use std::ops::Range;
+
     use super::*;
     use crate::theme::ActiveTheme as _;
     use crate::{Button, NextField, PreviousField, Scroller, TabThroughWindow as _};
@@ -144,6 +148,9 @@ mod tests {
         above: FocusHandle,
         below: FocusHandle,
         bar: Entity<Scrollbar>,
+        /// The offsets the scroller never rests in, with room under the lower button to
+        /// scroll through them.
+        band: Option<Range<Pixels>>,
     }
 
     impl Render for Tall {
@@ -168,13 +175,23 @@ mod tests {
                                     .label("Below")
                                     .reachable()
                                     .focus(&self.below),
-                            ),
+                            )
+                            .when_some(self.band.clone(), |scroller, band| {
+                                scroller.child(div().h(px(1000.))).snap_past(band)
+                            }),
                     ),
                 )
         }
     }
 
     fn tall(cx: &mut TestAppContext) -> (Entity<Tall>, &mut VisualTestContext) {
+        tall_with(None, cx)
+    }
+
+    fn tall_with(
+        band: Option<Range<Pixels>>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Tall>, &mut VisualTestContext) {
         cx.update(|cx| {
             cx.set_global(crate::Theme::dark());
             cx.bind_keys([
@@ -187,6 +204,7 @@ mod tests {
             above: cx.focus_handle().tab_stop(true),
             below: cx.focus_handle().tab_stop(true),
             bar: cx.new(|_| Scrollbar::new(ScrollHandle::new())),
+            band,
         });
         cx.run_until_parked();
         (view, cx)
@@ -221,6 +239,26 @@ mod tests {
         cx.simulate_keystrokes("shift-tab");
         cx.run_until_parked();
         assert!(cx.update(|window, _| above.is_focused(window)));
+        assert_eq!(headed(&view, cx), px(0.));
+    }
+
+    #[gpui::test]
+    fn a_reveal_that_would_end_inside_a_snap_band_goes_on_through_it(cx: &mut TestAppContext) {
+        // bringing the lower button in would leave the scroller a little past 800px down
+        let (view, cx) = tall_with(Some(px(600.)..px(1100.)), cx);
+        let above = view.read_with(cx, |view, _| view.above.clone());
+        cx.update(|window, cx| window.focus(&above, cx));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        let below = view.read_with(cx, |view, _| view.below.clone());
+        assert!(cx.update(|window, _| below.is_focused(window)));
+        assert_eq!(headed(&view, cx), px(1100.));
+
+        // the way back up ends at the top, clear of the band, and is left as it is
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
         assert_eq!(headed(&view, cx), px(0.));
     }
 
