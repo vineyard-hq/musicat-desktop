@@ -242,10 +242,26 @@ mod tests {
         assert_eq!(headed(&view, cx), px(0.));
     }
 
+    /// Where the lower button stands below the top of the scroller's room once any glide lands.
+    fn lands(view: &Entity<Tall>, cx: &mut VisualTestContext) -> Range<Pixels> {
+        let bar = view.read_with(cx, |view, _| view.bar.clone());
+        bar.read_with(cx, |bar, _| {
+            let scroll = bar.scroll();
+            let button = scroll
+                .bounds_for_item(2)
+                .expect("the lower button is laid out");
+            let room = scroll.bounds();
+            let moves = bar.goal() - scroll.offset().y;
+            button.top() - room.top() + moves..button.bottom() - room.top() + moves
+        })
+    }
+
     #[gpui::test]
     fn a_reveal_that_would_end_inside_a_snap_band_goes_on_through_it(cx: &mut TestAppContext) {
-        // bringing the lower button in would leave the scroller a little past 800px down
-        let (view, cx) = tall_with(Some(px(600.)..px(1100.)), cx);
+        // The band is the one a page has: the 1000px a header pinned over the top folds away
+        // across, with the lower button the first thing below it. Bringing that button in would
+        // leave the scroller a little past 800px down, inside the band.
+        let (view, cx) = tall_with(Some(px(0.)..px(1000.)), cx);
         let above = view.read_with(cx, |view, _| view.above.clone());
         cx.update(|window, cx| window.focus(&above, cx));
         cx.run_until_parked();
@@ -254,7 +270,10 @@ mod tests {
         cx.run_until_parked();
         let below = view.read_with(cx, |view, _| view.below.clone());
         assert!(cx.update(|window, _| below.is_focused(window)));
-        assert_eq!(headed(&view, cx), px(1100.));
+        assert_eq!(headed(&view, cx), px(1000.));
+        // and the button it went there for still stands whole inside the 200px room
+        let lands = lands(&view, cx);
+        assert!(lands.start >= px(0.) && lands.end <= px(200.), "{lands:?}");
 
         // the way back up ends at the top, clear of the band, and is left as it is
         cx.simulate_keystrokes("shift-tab");

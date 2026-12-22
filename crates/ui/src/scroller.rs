@@ -223,7 +223,8 @@ impl Scroller {
 
     /// Keeps the region from standing inside the offsets of `band`, in the positive pixels
     /// `Scrollbar::offset` reports. A scroll that would land inside it, by whatever input, glides
-    /// on through to the end it was heading for, in the same motion.
+    /// on through to the end it was heading for, in the same motion. See [`Scrollbar::snap_past`]
+    /// for what a band has to be so that a stop the keyboard reaches stays in view.
     pub fn snap_past(mut self, band: Range<Pixels>) -> Self {
         self.snap_past = Some(band);
         self

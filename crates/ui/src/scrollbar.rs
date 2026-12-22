@@ -428,8 +428,9 @@ impl Scrollbar {
     }
 
     /// Glides the region to `to`, in gpui's negative offset. A glide that would end inside the
-    /// snap band goes on to the band's end the way it is heading, so whatever it brings into view
-    /// stays in view while the region clears the band in the one motion.
+    /// snap band goes on to the band's end the way it is heading, where the region would come to
+    /// rest anyway, so it clears the band in the one motion. What it brings into view stays in
+    /// view there for the kind of band [`Self::snap_past`] describes.
     pub fn aim(&mut self, to: Pixels, window: &mut Window) {
         self.taken_over();
         let to = self
@@ -532,6 +533,10 @@ impl Scrollbar {
     /// Keeps the region from standing inside the offsets of `band`. A scroll that would land
     /// inside it, by whatever input, glides on through to the end it was heading for, in the same
     /// motion. A region that cannot scroll as far as the band's end may rest at its foot.
+    ///
+    /// The band is for the offsets across which something pinned over the region's top folds
+    /// away as fast as the region scrolls, as a page's hero does, with the content starting below
+    /// it. Only then does what a reveal brought into view stay in view at the band's end.
     pub fn snap_past(&mut self, band: Option<Range<Pixels>>) {
         self.snap_band = band;
     }
