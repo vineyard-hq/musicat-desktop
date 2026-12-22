@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::Result;
 use gpui::{App, Context, Entity, Subscription, Task};
 use i18n::t;
+use music::Track;
 use music::output::{self, DeviceInfo, DeviceOption, Failure, Opened, OutputId, Sink};
 
 use crate::{AppSettings, Io, Outcome, Playback, Toasts, join};
@@ -15,6 +16,11 @@ const SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// TODO: Investigate if we should use a signal instead of a duration.
 /// Perhaps rearchitect SHARED
 const HANDOVER: Duration = Duration::from_secs(2);
+
+/// What the stream was last called on a sound server, or `None` for the neutral name it opens
+/// with, so a playback change that keeps the song renames nothing.
+#[derive(Default)]
+struct StreamName(Option<String>);
 
 /// The output devices the system offers, the one chosen, and what the stream Musicat plays into
 /// runs at. The list is read off the main thread, since that opens devices on some platforms, and
@@ -55,9 +61,21 @@ pub struct Outputs {
     rate_failure: Option<String>,
     /// Lets the device go when the app quits, so it is not left at a track's rate.
     _quit: Subscription,
-    /// What the stream was last called, so a playback change that keeps the song renames nothing.
-    stream_name: Option<String>,
+    stream_name: StreamName,
     _playing: Subscription,
+}
+
+impl StreamName {
+    /// Follows what plays, and returns the name to give the stream when it changes: the song's
+    /// while `track` plays, and `None`, the neutral one, once no track is left.
+    fn follow(&mut self, track: Option<&Track>) -> Option<Option<&str>> {
+        let name = track.map(stream_name);
+        if self.0 == name {
+            return None;
+        }
+        self.0 = name;
+        Some(self.0.as_deref())
+    }
 }
 
 impl Outputs {
@@ -117,33 +135,21 @@ impl Outputs {
             rate_failure: output::rate_failure(),
             _quit: quit,
             _watch: watch,
-            stream_name: None,
+            stream_name: StreamName::default(),
             _playing: playing,
         };
         outputs.refresh(cx);
         outputs
     }
 
-    /// Names the stream after the playing song, which volume mixers show under Musicat. Once
-    /// nothing plays it keeps the last song's name until the next one starts.
+    /// Names the stream after the playing song, which volume mixers show under Musicat, and
+    /// gives it back its neutral name once no track is left: after a sign-out that took the
+    /// account's song with it, or a queue that ended.
     fn name_stream(&mut self, cx: &mut Context<Self>) {
-        let Some(track) = self.playback.read(cx).track() else {
-            return;
-        };
-        let name = match track.artists.is_empty() {
-            true => t!("output-stream-title", title = track.name.as_str()),
-            false => t!(
-                "output-stream-track",
-                title = track.name.as_str(),
-                artists = &*track.artists
-            ),
+        let track = self.playback.read(cx).track();
+        if let Some(name) = self.stream_name.follow(track) {
+            output::name_stream(name);
         }
-        .to_string();
-        if self.stream_name.as_ref() == Some(&name) {
-            return;
-        }
-        output::name_stream(name.clone());
-        self.stream_name = Some(name);
     }
 
     pub fn devices(&self) -> &[DeviceOption] {
@@ -502,5 +508,92 @@ impl Outputs {
             })
             .ok();
         }));
+    }
+}
+
+/// What a volume mixer shows for the stream while `track` plays: the title and artists the
+/// media controls show too, under the app's name.
+fn stream_name(track: &Track) -> String {
+    match track.artists.is_empty() {
+        true => t!("output-stream-title", title = track.name.as_str()),
+        false => t!(
+            "output-stream-track",
+            title = track.name.as_str(),
+            artists = &*track.artists
+        ),
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(name: &str, artists: &str) -> Track {
+        Track {
+            name: name.to_owned(),
+            artists: artists.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_stream_is_named_after_the_song_and_its_artists() {
+        let named = stream_name(&song("Song", "First, Second"));
+        assert!(named.contains("Song"), "{named}");
+        assert!(named.contains("First, Second"), "{named}");
+        assert!(named.starts_with(crate::APP_NAME), "{named}");
+    }
+
+    #[test]
+    fn a_song_without_artists_is_named_by_its_title_alone() {
+        let named = stream_name(&song("Song", ""));
+        assert!(named.ends_with("Song"), "{named}");
+    }
+
+    #[test]
+    fn a_stream_is_renamed_only_when_the_song_changes() {
+        let mut named = StreamName::default();
+        let first = song("First", "Artist");
+        assert_eq!(
+            named.follow(Some(&first)),
+            Some(Some(stream_name(&first).as_str()))
+        );
+        assert_eq!(named.follow(Some(&first)), None);
+
+        let second = song("Second", "Artist");
+        assert_eq!(
+            named.follow(Some(&second)),
+            Some(Some(stream_name(&second).as_str()))
+        );
+    }
+
+    /// Signing out forgets the account's track, which must not stay in the mixer after it.
+    #[test]
+    fn a_stream_loses_the_song_when_sign_out_forgets_the_track() {
+        let mut named = StreamName::default();
+        named.follow(Some(&song("Song", "Artist")));
+
+        assert_eq!(named.follow(None), Some(None));
+        // nothing more to say while nothing plays
+        assert_eq!(named.follow(None), None);
+    }
+
+    #[test]
+    fn a_stream_is_named_again_after_playback_ended_and_started_anew() {
+        let mut named = StreamName::default();
+        let track = song("Song", "Artist");
+        named.follow(Some(&track));
+        named.follow(None);
+
+        assert_eq!(
+            named.follow(Some(&track)),
+            Some(Some(stream_name(&track).as_str()))
+        );
+    }
+
+    #[test]
+    fn a_stream_never_named_is_left_alone_while_nothing_plays() {
+        assert_eq!(StreamName::default().follow(None), None);
     }
 }

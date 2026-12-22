@@ -21,13 +21,10 @@ use cpal::traits::{DeviceTrait as _, HostTrait as _};
 use pulseaudio::protocol::port_info::PortAvailable;
 use pulseaudio::protocol::{self, SampleFormat, SinkInfo};
 
-use super::{DeviceOption, Format, Port, Sample, Sink, output_alsa};
+use super::{DeviceOption, Format, NEUTRAL_STREAM, Port, Sample, Sink, output_alsa};
 
 /// The application name the sound server shows for Musicat's streams.
 const APPLICATION: &str = "Musicat";
-
-/// The name of Musicat's playback stream, its `media.name`.
-const STREAM: &str = "Playback";
 
 /// The icon `assets/linux/musicat.desktop` names outside a Flatpak.
 const ICON: &str = "musicat";
@@ -118,7 +115,7 @@ fn named_server() -> Option<cpal::Host> {
         .inspect_err(|error| log::debug!("output: cannot reach the sound server: {error}"))
         .ok()?;
     let stream = cpal::StreamMetadata {
-        name: Some(STREAM.to_owned()),
+        name: Some(NEUTRAL_STREAM.to_owned()),
         // A role would key the server's remembered volume by role, shared with every other player.
         role: None,
     };
