@@ -187,7 +187,7 @@ async fn guest_playback_switches_sources_and_resumes_after_a_scrub() -> Result<(
         .find(|id| id != &first)
         .context("missing second video")?;
     let outside = music::outside::route(music::SOUNDCLOUD, guest.playback());
-    let eq = EqualizerWriter::new(true, Curve::bands(&[0.; 10]));
+    let eq = EqualizerWriter::new(true, false, Curve::bands(&[0.; 10]));
     let start = |factory: &dyn PlaybackFactory| {
         factory.start(PlaybackConfig {
             tuning: music::Tuning {

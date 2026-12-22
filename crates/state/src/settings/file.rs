@@ -242,6 +242,7 @@ const PLACES: &[(&str, &str)] = &[
     ("output_buffer", "output.buffer"),
     ("output_match_rate", "output.match_rate"),
     ("equalizer", "equalizer.enabled"),
+    ("equalizer_limiter", "equalizer.limiter"),
     ("equalizer_advanced", "equalizer.advanced"),
     ("equalizer_bass", "equalizer.bass"),
     ("equalizer_treble", "equalizer.treble"),
@@ -1013,8 +1014,10 @@ mod tests {
         values.appearance.visualizer_screens.set(None, false);
         values.lyrics_providers = vec!["LrcLib".to_owned()];
         values.equalizer_bass = 2.5;
+        values.equalizer_limiter = true;
         let text = write(&values, "").unwrap();
         assert!(text.starts_with(HEADER));
+        assert!(text.contains("\nlimiter = true\n"), "{text}");
         assert!(text.contains("[discord]\npresence = true"), "{text}");
         assert!(text.contains("[window]\ntransparent = true"), "{text}");
         assert!(

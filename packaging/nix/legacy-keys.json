@@ -64,6 +64,7 @@
   "output_buffer": "output.buffer",
   "output_match_rate": "output.match_rate",
   "equalizer": "equalizer.enabled",
+  "equalizer_limiter": "equalizer.limiter",
   "equalizer_advanced": "equalizer.advanced",
   "equalizer_bass": "equalizer.bass",
   "equalizer_treble": "equalizer.treble",
