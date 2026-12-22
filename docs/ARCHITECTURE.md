@@ -20,7 +20,8 @@ Desktop connects to YouTube Music and SoundCloud as a guest. Neither receives yo
 
 You can connect a YouTube account beside your Musicat account in **Settings → Account**.
 [The connection](../crates/youtube/src/linked.rs) keeps its own cookies in the instance's
-accounts folder, apart from any other sign-in, and they never leave this device. It belongs to
+accounts folder, apart from any other sign-in. They are sent to YouTube with each request made
+as that account, and Musicat never uploads them to its own service or syncs them. It belongs to
 the Musicat account that made it: another Musicat account on the same device never sees it, and
 signing in as one removes it. Desktop only reads through it and songs keep streaming as a guest.
 Signing out of Musicat keeps the connection for the next sign-in to the same account unless

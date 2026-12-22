@@ -1290,6 +1290,8 @@ pub enum SignInProblem {
     Blocked,
     Cancelled,
     Refused,
+    /// The cookies handed over for a cookie sign-in are not those of a signed-in account.
+    Cookies,
 }
 
 /// A provider refusing for now because too much was asked of it too quickly. Whoever asked can
@@ -1503,6 +1505,7 @@ impl std::fmt::Display for SignInFailure {
             SignInProblem::Blocked => "the provider refuses requests from this network",
             SignInProblem::Cancelled => "authorization was cancelled in the browser",
             SignInProblem::Refused => "the service refused the session",
+            SignInProblem::Cookies => "the cookies are not those of a signed-in account",
         };
         write!(f, "{reason}")
     }

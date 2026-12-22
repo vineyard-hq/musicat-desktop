@@ -1603,7 +1603,11 @@ impl Session {
         if ends_linked(self.providers[index].is_musicat_account(), together)
             && let Some(linked) = self.linked()
         {
-            linked.library.disconnect();
+            // after the sign-out's own event has cleared the account's toasts, or the one that
+            // says the sign-in could not be removed would go with them
+            cx.defer(move |cx| {
+                crate::linked::end(&linked, cx).ok();
+            });
         }
         let mut purges: Vec<Purge> = Vec::new();
         for account in accounts {

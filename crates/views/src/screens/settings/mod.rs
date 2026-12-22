@@ -499,7 +499,8 @@ impl SettingsView {
             cover_server,
             scrobble_prompt: None,
             linked,
-            linked_secret: cx.new(|cx| Input::new("login-cookie-hint", cx)),
+            // the cookies are a sign-in, so they draw as dots and are never read out or copied
+            linked_secret: cx.new(|cx| Input::new("login-cookie-hint", cx).masked()),
             linked_choosing: false,
             linked_pasting: false,
             languages,

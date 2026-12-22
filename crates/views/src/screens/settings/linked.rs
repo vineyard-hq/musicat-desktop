@@ -5,7 +5,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, SharedString, div};
 use i18n::t;
 use music::SignInPrompt;
-use state::LinkedStatus;
+use state::{Failure, LinkedStatus};
 use ui::InSet as _;
 use ui::{Button, Modal, Switch};
 
@@ -78,7 +78,17 @@ impl SettingsView {
     pub(super) fn linked_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let linked = self.linked.read(cx);
         let status = linked.status().clone();
-        let error = linked.error().cloned();
+        // A failure the service or the sign-in named is said in the listener's language. One
+        // of the app's own, such as a file that cannot be written, is in the log, and the card
+        // only says that something went wrong here.
+        let error = linked.error().map(|failure| match failure.problem {
+            Some(_) => failure.clone(),
+            None => Failure {
+                problem: None,
+                summary: t!("settings-youtube-failed").to_string(),
+                detail: None,
+            },
+        });
         let kind = linked.kind().unwrap_or_default();
         let (line, alert) = self.linked_status(cx);
         let name = t!("settings-youtube");

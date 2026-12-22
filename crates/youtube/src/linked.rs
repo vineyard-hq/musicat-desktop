@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::SystemTime;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use music::linked::{Link, LinkedLibrary, Stored};
 use music::{
@@ -15,6 +15,7 @@ use music::{
     WebSignIn, credentials,
 };
 use serde::{Deserialize, Serialize};
+use tokio::task::AbortHandle;
 use ytmusic::YtMusic;
 
 use crate::{accounts, auth, wire};
@@ -29,9 +30,14 @@ const SERVICE: &str = "youtube";
 /// bring back a file nothing reads.
 const STORE_PREFIX: &str = "cookies-";
 const STORE_SUFFIX: &str = ".json";
+/// The file that marks a connection as ended while something of it could not be removed. With
+/// it in the folder nothing there is read, and the next launch tries the removal again.
+const ENDING: &str = "ending";
 
 /// Writes one of the connection's files, as [`credentials::write`] does.
 type Write = fn(&Path, &[u8]) -> Result<()>;
+/// Removes one of the connection's files, as [`credentials::try_remove`] does.
+type Remove = fn(&Path) -> Result<()>;
 
 /// What a connection keeps on disk. It is never printed, since it holds the cookies.
 #[derive(Serialize, Deserialize)]
@@ -75,21 +81,36 @@ impl Drop for Live {
 
 #[derive(Default)]
 struct State {
-    /// Counts what ends or replaces a connection, so a connect or restore overtaken by one of
-    /// those keeps nothing.
+    /// Counts what ends or replaces a connection, so a sign-in or restore overtaken by one of
+    /// those keeps nothing and asks YouTube nothing more.
     serial: u64,
+    /// What the last sign-in found, held in memory until the app takes it with `keep`.
+    staged: Option<(u64, Record)>,
     live: Option<Arc<Live>>,
     /// Every client opened in this run that something may still hold.
     opened: Vec<Weak<Live>>,
+    /// The loop that rotates the live connection's cookies, stopped with the connection.
+    rotation: Option<AbortHandle>,
+    /// Whether the connection was ended in this run. Whatever could not be removed then is
+    /// never read again.
+    ended: bool,
 }
 
 impl State {
     /// Ends every client opened so far, the live one included.
     fn retire(&mut self) {
+        self.stop_rotation();
         for live in self.opened.drain(..).filter_map(|live| live.upgrade()) {
             live.left.store(true, Ordering::Release);
         }
         self.live = None;
+    }
+
+    /// Stops the rotation loop, in the middle of a request when it is in one.
+    fn stop_rotation(&mut self) {
+        if let Some(rotation) = self.rotation.take() {
+            rotation.abort();
+        }
     }
 }
 
@@ -98,20 +119,34 @@ impl State {
 pub(crate) struct Linked {
     folder: PathBuf,
     write: Write,
+    remove: Remove,
     state: Mutex<State>,
 }
 
 impl Linked {
     pub(crate) fn new() -> Self {
-        Self::at(credentials::dir(FOLDER).join(SERVICE), credentials::write)
+        Self::at(
+            credentials::dir(FOLDER).join(SERVICE),
+            credentials::write,
+            credentials::try_remove,
+        )
     }
 
-    fn at(folder: PathBuf, write: Write) -> Self {
-        Self {
+    /// The connection kept in `folder`. One an earlier run ended but could not remove is removed
+    /// now, before anything can read it.
+    fn at(folder: PathBuf, write: Write, remove: Remove) -> Self {
+        let linked = Self {
             folder,
             write,
+            remove,
             state: Mutex::default(),
+        };
+        if linked.ending_file().exists()
+            && let Err(error) = linked.purge()
+        {
+            log::warn!("youtube: {error:#}");
         }
+        linked
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -122,8 +157,16 @@ impl Linked {
         self.folder.join(credentials::FILE)
     }
 
-    /// The stored record, or nothing when there is none or it cannot be trusted.
+    fn ending_file(&self) -> PathBuf {
+        self.folder.join(ENDING)
+    }
+
+    /// The stored record, or nothing when there is none, it cannot be trusted, or the connection
+    /// was ended and is only still on disk because it could not be removed.
     fn record(&self) -> Option<Record> {
+        if self.ending_file().exists() {
+            return None;
+        }
         let body = std::fs::read(self.record_file()).ok()?;
         match serde_json::from_slice::<Record>(&body) {
             Ok(record) if is_store(&record.store) => Some(record),
@@ -161,42 +204,108 @@ impl Linked {
         live
     }
 
-    /// Starts a connect and answers the serial it has to finish under.
+    /// Starts a sign-in and answers the serial it has to finish under. What an earlier one
+    /// found and nobody took is dropped.
     fn begin(&self) -> u64 {
         let mut state = self.state();
         state.serial += 1;
+        state.staged = None;
         state.serial
     }
 
-    /// Keeps `record` and goes live on it, in place of whatever was connected, unless the connect
-    /// that began at `serial` has been overtaken. Must run on the tokio runtime.
-    fn install(&self, serial: u64, record: &Record) -> Result<()> {
+    /// Holds what the sign-in that began at `serial` found, for `keep` to store, unless it has
+    /// been overtaken.
+    fn stage(&self, serial: u64, record: Record) -> Result<()> {
         let mut state = self.state();
         if state.serial != serial {
-            bail!("the connection was cancelled");
+            return Err(failure(SignInProblem::Cancelled));
         }
+        state.staged = Some((serial, record));
+        Ok(())
+    }
+
+    /// Stores `record` and goes live on it, in place of whatever was connected. The record is
+    /// written before the old connection ends, so a failure leaves that one as it was. Must run
+    /// inside the tokio runtime.
+    fn install(&self, state: &mut State, record: &Record) -> Result<()> {
         let body =
             serde_json::to_vec_pretty(record).context("cannot encode the youtube connection")?;
-        // written before the old connection ends, so a failure leaves that one as it was
+        // the mark of a connection ended earlier would hide this one from the next launch
+        (self.remove)(&self.ending_file()).context("cannot store the youtube connection")?;
         (self.write)(&self.record_file(), &body).context("cannot store the youtube connection")?;
+        state.ended = false;
         state.retire();
-        self.sweep(Some(&record.store));
-        let live = self.open(&mut state, record);
-        keep_fresh(Arc::downgrade(&live), SystemTime::now());
+        if let Err(error) = self.sweep(Some(&record.store)) {
+            log::warn!("youtube: an earlier connection's cookies are still on disk: {error:#}");
+        }
+        let live = self.open(state, record);
+        state.rotation = Some(keep_fresh(Arc::downgrade(&live), SystemTime::now()));
         state.live = Some(live);
         Ok(())
     }
 
-    /// Removes every cookie store in the folder but `keep`, the one the record names.
-    fn sweep(&self, keep: Option<&str>) {
-        let Ok(entries) = std::fs::read_dir(&self.folder) else {
-            return;
+    /// Whether the work that began at `serial` over `live` may still ask YouTube anything: no
+    /// sign-out, disconnect or newer sign-in has overtaken it.
+    fn current(&self, serial: u64, live: &Live) -> bool {
+        self.state().serial == serial && !live.left()
+    }
+
+    /// Removes every cookie store in the folder but `keep`, the one the record names, and
+    /// answers whether all of them are gone.
+    fn sweep(&self, keep: Option<&str>) -> Result<()> {
+        let entries = match std::fs::read_dir(&self.folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => bail!("cannot list the connection's folder: {}", error.kind()),
         };
-        entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| is_store(name) && Some(name.as_str()) != keep)
-            .for_each(|name| credentials::remove(&self.folder.join(name)));
+        let mut swept = Ok(());
+        for entry in entries {
+            let name = match entry.map(|entry| entry.file_name().into_string()) {
+                Ok(Ok(name)) => name,
+                Ok(Err(_)) => continue,
+                Err(error) => {
+                    swept = Err(anyhow!(
+                        "cannot list the connection's folder: {}",
+                        error.kind()
+                    ));
+                    continue;
+                }
+            };
+            if is_store(&name)
+                && Some(name.as_str()) != keep
+                && let Err(error) = (self.remove)(&self.folder.join(name))
+            {
+                swept = Err(error);
+            }
+        }
+        swept
+    }
+
+    /// Removes everything the connection stored and answers whether it is all gone. The folder
+    /// is marked first, so that whatever cannot be removed now is never read again, by this run
+    /// or a later one, and the next launch tries the removal again.
+    fn purge(&self) -> Result<()> {
+        if !self.folder.exists() {
+            return Ok(());
+        }
+        let marked = (self.write)(&self.ending_file(), b"");
+        // both are tried, so one that is stuck does not leave the other behind
+        let record = (self.remove)(&self.record_file());
+        let stores = self.sweep(None);
+        let removed = record.and(stores);
+        match (removed, marked) {
+            (Ok(()), _) => {
+                if let Err(error) = (self.remove)(&self.ending_file()) {
+                    log::debug!("youtube: the ended connection's mark stays: {error:#}");
+                }
+                Ok(())
+            }
+            (Err(error), Ok(())) => Err(error.context("cannot remove the youtube connection")),
+            (Err(error), Err(mark)) => {
+                log::warn!("youtube: cannot mark the connection as ended: {mark:#}");
+                Err(error.context("cannot remove the youtube connection"))
+            }
+        }
     }
 }
 
@@ -222,14 +331,25 @@ impl LinkedLibrary for Linked {
         }
         let serial = self.begin();
         prompt(SignInPrompt::Secret);
-        let cookies = input.recv().await.context("sign-in was cancelled")?;
-        let cookies = auth::header(&cookies)?;
+        let Some(cookies) = input.recv().await else {
+            return Err(failure(SignInProblem::Cancelled));
+        };
+        let cookies = auth::header(&cookies)
+            .map_err(|error| error.context(SignInFailure(SignInProblem::Cookies)))?;
 
-        let found = accounts::list(&cookies).await;
+        // Only a refusal says the cookies are no good. Anything else YouTube answers with, or
+        // no answer at all, leaves them untried.
+        let found = match accounts::discover(&cookies).await {
+            Ok(found) => found,
+            Err(error) if auth::rejected(&error) => Vec::new(),
+            Err(error) => return Err(out_of_reach(error)),
+        };
         let account = match found.len() {
-            0 => bail!("cookies were not accepted; sign in to the browser first"),
+            0 => return Err(failure(SignInProblem::Cookies)),
             1 => &found[0],
-            _ => crate::pick(&found, &prompt, &mut input).await?,
+            _ => crate::pick(&found, &prompt, &mut input)
+                .await
+                .map_err(|error| error.context(SignInFailure(SignInProblem::Cancelled)))?,
         };
         let profile = wire::profile(account.identity.profile.clone());
         let record = Record {
@@ -240,39 +360,65 @@ impl LinkedLibrary for Linked {
             name: profile.display_name.clone(),
             store: fresh_store(),
         };
-        self.install(serial, &record)?;
-        log::debug!("youtube: connected an account beside the app's own");
+        self.stage(serial, record)?;
         Ok(profile)
     }
 
+    fn keep(&self) -> Result<()> {
+        let mut state = self.state();
+        let Some((serial, record)) = state.staged.take() else {
+            return Err(failure(SignInProblem::Cancelled));
+        };
+        if state.serial != serial {
+            return Err(failure(SignInProblem::Cancelled));
+        }
+        self.install(&mut state, &record)?;
+        log::debug!("youtube: connected an account beside the app's own");
+        Ok(())
+    }
+
     fn abandon(&self) {
-        self.state().serial += 1;
+        let mut state = self.state();
+        state.serial += 1;
+        state.staged = None;
     }
 
     async fn restore(&self, owner: &str) -> Result<Link> {
         let (live, serial, rotated) = {
             let mut state = self.state();
+            if state.ended {
+                return Ok(Link::Absent);
+            }
             let Some(record) = self.record() else {
-                self.sweep(None);
                 return Ok(Link::Absent);
             };
             if record.owner != owner {
                 return Ok(Link::Absent);
             }
-            self.sweep(Some(&record.store));
+            if let Err(error) = self.sweep(Some(&record.store)) {
+                log::warn!("youtube: an earlier connection's cookies are still on disk: {error:#}");
+            }
             let rotated = std::fs::metadata(self.folder.join(&record.store))
                 .and_then(|meta| meta.modified())
                 .ok()
                 .filter(|at| at.elapsed().is_ok_and(|elapsed| elapsed < crate::ROTATION));
             (self.open(&mut state, &record), state.serial, rotated)
         };
-        if rotated.is_none()
-            && let Err(error) = live.api.rotate_cookies().await
-        {
-            log::warn!(
-                "youtube: cannot rotate the connected account's cookies: {}",
-                music::trouble::log_category(error)
-            );
+        // A sign-out or disconnect may land while a request is out. Nothing more is asked of
+        // YouTube with these cookies once it has.
+        if rotated.is_none() {
+            if !self.current(serial, &live) {
+                return Ok(Link::Absent);
+            }
+            if let Err(error) = live.api.rotate_cookies().await {
+                log::warn!(
+                    "youtube: cannot rotate the connected account's cookies: {}",
+                    music::trouble::log_category(error)
+                );
+            }
+        }
+        if !self.current(serial, &live) {
+            return Ok(Link::Absent);
         }
         match live.api.profile().await {
             Ok(profile) => {
@@ -280,48 +426,66 @@ impl LinkedLibrary for Linked {
                 if state.serial != serial || live.left() {
                     return Ok(Link::Absent);
                 }
-                keep_fresh(
+                state.stop_rotation();
+                state.rotation = Some(keep_fresh(
                     Arc::downgrade(&live),
                     rotated.unwrap_or_else(SystemTime::now),
-                );
+                ));
                 state.live = Some(live);
                 log::debug!("youtube: restored the connected account");
                 Ok(Link::Connected(wire::profile(profile)))
             }
-            Err(error) if music::trouble::offline(&format!("{error:#}")) => Err(error),
-            Err(error) if error.is::<ytmusic::NetworkBlocked>() => {
-                Err(error.context(SignInFailure(SignInProblem::Blocked)))
-            }
-            Err(error) => {
-                log::warn!(
-                    "youtube: the connected account no longer answers: {}",
-                    music::trouble::log_category(error)
-                );
+            // Only a refusal of the cookies means the sign-in is over. A busy or broken
+            // answer, like no answer, says nothing about it.
+            Err(error) if auth::rejected(&error) => {
+                log::warn!("youtube: the connected account's sign-in is no longer accepted");
                 Ok(Link::Stale)
             }
+            Err(error) => Err(out_of_reach(error)),
         }
     }
 
     fn release(&self) {
         let mut state = self.state();
         state.serial += 1;
+        state.staged = None;
+        state.stop_rotation();
         state.live = None;
     }
 
-    fn disconnect(&self) {
+    fn disconnect(&self) -> Result<()> {
         let mut state = self.state();
         state.serial += 1;
+        state.staged = None;
         state.retire();
-        credentials::remove(&self.record_file());
-        self.sweep(None);
+        state.ended = true;
+        self.purge()
     }
 
     fn stored(&self) -> Option<Stored> {
+        if self.state().ended {
+            return None;
+        }
         self.record().map(|record| Stored {
             owner: record.owner,
             name: record.name,
         })
     }
+}
+
+/// A sign-in that ended for the reason `problem` names.
+fn failure(problem: SignInProblem) -> anyhow::Error {
+    anyhow::Error::new(SignInFailure(problem))
+}
+
+/// A request YouTube did not answer in a way that says anything about the cookies: no network,
+/// a network Google refuses, or a busy or broken answer. Whoever asked can try again.
+fn out_of_reach(error: anyhow::Error) -> anyhow::Error {
+    let problem = match error.is::<ytmusic::NetworkBlocked>() {
+        true => SignInProblem::Blocked,
+        false => SignInProblem::Network,
+    };
+    error.context(SignInFailure(problem))
 }
 
 /// A file name for the cookie store of a new connection, which no other connection has used.
@@ -340,9 +504,10 @@ fn is_store(name: &str) -> bool {
 }
 
 /// Rotates the connection's cookies every `ROTATION` of wall-clock time, counted from `since`,
-/// the way an open YouTube tab does. The loop ends once the connection is let go of or ended.
-fn keep_fresh(live: Weak<Live>, since: SystemTime) {
-    tokio::spawn(async move {
+/// the way an open YouTube tab does. The loop ends once the connection is let go of or ended,
+/// and the handle stops it in the middle of a request.
+fn keep_fresh(live: Weak<Live>, since: SystemTime) -> AbortHandle {
+    let rotation = tokio::spawn(async move {
         let mut rotated = since;
         loop {
             tokio::time::sleep(crate::ROTATION_CHECK).await;
@@ -368,6 +533,7 @@ fn keep_fresh(live: Weak<Live>, since: SystemTime) {
             rotated = SystemTime::now();
         }
     });
+    rotation.abort_handle()
 }
 
 #[cfg(test)]
@@ -380,8 +546,32 @@ mod tests {
         Ok(())
     }
 
+    /// A removal that cannot take the record away, as when another program holds it open.
+    fn stuck_record(path: &Path) -> Result<()> {
+        if path
+            .file_name()
+            .is_some_and(|name| name == credentials::FILE)
+            && path.exists()
+        {
+            bail!("cannot remove credential storage: permission denied");
+        }
+        credentials::try_remove(path)
+    }
+
+    /// A removal that cannot take a cookie store away.
+    fn stuck_store(path: &Path) -> Result<()> {
+        let store = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_store);
+        if store && path.exists() {
+            bail!("cannot remove credential storage: permission denied");
+        }
+        credentials::try_remove(path)
+    }
+
     fn linked(root: &tempfile::TempDir) -> Linked {
-        Linked::at(root.path().join(SERVICE), plain)
+        Linked::at(root.path().join(SERVICE), plain, credentials::try_remove)
     }
 
     fn record(owner: &str) -> Record {
@@ -395,6 +585,12 @@ mod tests {
         }
     }
 
+    /// Finds `record` the way a sign-in does and takes it the way the app does.
+    fn connect(linked: &Linked, record: Record) -> Result<()> {
+        linked.stage(linked.begin(), record)?;
+        linked.keep()
+    }
+
     fn stores(linked: &Linked) -> Vec<String> {
         std::fs::read_dir(&linked.folder)
             .into_iter()
@@ -405,13 +601,19 @@ mod tests {
             .collect()
     }
 
+    fn problem(error: &anyhow::Error) -> Option<SignInProblem> {
+        error
+            .downcast_ref::<SignInFailure>()
+            .map(|failure| failure.0)
+    }
+
     #[tokio::test]
     async fn a_connection_is_kept_for_its_owner_alone() {
         let root = tempfile::tempdir().unwrap();
         let linked = linked(&root);
         assert_eq!(linked.stored(), None);
 
-        linked.install(linked.begin(), &record("first")).unwrap();
+        connect(&linked, record("first")).unwrap();
         let stored = Stored {
             owner: "first".to_owned(),
             name: "A channel".to_owned(),
@@ -425,20 +627,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sign_in_is_stored_only_once_the_app_takes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = linked(&root);
+        linked.stage(linked.begin(), record("owner")).unwrap();
+        assert_eq!(linked.stored(), None);
+        assert!(!linked.record_file().exists());
+        assert!(linked.state().live.is_none());
+
+        linked.keep().unwrap();
+        assert!(linked.stored().is_some());
+        assert!(linked.state().live.is_some());
+        // there is nothing left to take a second time
+        assert_eq!(
+            problem(&linked.keep().unwrap_err()),
+            Some(SignInProblem::Cancelled)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_app_takes_the_sign_in_keeps_what_was_there() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = linked(&root);
+        let earlier = record("owner");
+        connect(
+            &linked,
+            Record {
+                store: earlier.store.clone(),
+                ..record("owner")
+            },
+        )
+        .unwrap();
+        std::fs::write(linked.folder.join(&earlier.store), b"{}").unwrap();
+
+        // the sign-in has finished and found another channel, and then the user cancels
+        let replacement = Record {
+            name: "Another channel".to_owned(),
+            ..record("owner")
+        };
+        linked.stage(linked.begin(), replacement).unwrap();
+        linked.abandon();
+        assert_eq!(
+            problem(&linked.keep().unwrap_err()),
+            Some(SignInProblem::Cancelled)
+        );
+
+        // the earlier connection is neither overwritten nor signed out
+        assert_eq!(linked.stored().unwrap().name, "A channel");
+        assert!(linked.folder.join(&earlier.store).exists());
+        let live = linked.state().live.clone().unwrap();
+        assert!(!live.left());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_the_sign_in_runs_stores_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = linked(&root);
+        let serial = linked.begin();
+        linked.abandon();
+        assert_eq!(
+            problem(&linked.stage(serial, record("owner")).unwrap_err()),
+            Some(SignInProblem::Cancelled)
+        );
+        assert!(linked.keep().is_err());
+        assert_eq!(linked.stored(), None);
+        assert!(linked.state().live.is_none());
+    }
+
+    #[tokio::test]
     async fn disconnecting_removes_everything_and_outlasts_a_late_cookie_write() {
         let root = tempfile::tempdir().unwrap();
         let linked = linked(&root);
         let record = record("owner");
-        linked.install(linked.begin(), &record).unwrap();
         let store = linked.folder.join(&record.store);
+        connect(&linked, record).unwrap();
         std::fs::write(&store, b"{}").unwrap();
         // a request that is still running when the user disconnects
         let in_flight = linked.state().live.clone().unwrap();
 
-        linked.disconnect();
+        linked.disconnect().unwrap();
         assert_eq!(linked.stored(), None);
         assert!(!linked.record_file().exists());
+        assert!(!linked.ending_file().exists());
         assert!(stores(&linked).is_empty());
+        // nothing more is asked of YouTube for it
+        let serial = linked.state().serial;
+        assert!(!linked.current(serial, &in_flight));
 
         // Google answers it with fresh cookies, which the client writes back
         std::fs::write(&store, b"{}").unwrap();
@@ -447,29 +721,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn letting_go_keeps_what_is_stored() {
+    async fn a_record_that_cannot_be_removed_is_reported_and_never_read_again() {
         let root = tempfile::tempdir().unwrap();
-        let linked = linked(&root);
-        let record = record("owner");
-        linked.install(linked.begin(), &record).unwrap();
-        let store = linked.folder.join(&record.store);
-        std::fs::write(&store, b"{}").unwrap();
+        let folder = root.path().join(SERVICE);
+        let linked = Linked::at(folder.clone(), plain, stuck_record);
+        connect(&linked, record("owner")).unwrap();
 
-        linked.release();
+        assert!(linked.disconnect().is_err());
+        // the cookies are still on disk, and nothing reads them: not this run
+        assert!(linked.record_file().exists());
+        assert_eq!(linked.stored(), None);
+        assert_eq!(linked.restore("owner").await.unwrap(), Link::Absent);
         assert!(linked.state().live.is_none());
-        assert!(linked.stored().is_some());
-        assert!(store.exists());
+        // trying again fails the same way while the file is held
+        assert!(linked.disconnect().is_err());
+
+        // nor the next one, while the file is still held
+        let relaunched = Linked::at(folder.clone(), plain, stuck_record);
+        assert!(relaunched.record_file().exists());
+        assert_eq!(relaunched.stored(), None);
+        assert_eq!(relaunched.restore("owner").await.unwrap(), Link::Absent);
+
+        // and a launch that can remove it does, before anything asks
+        let relaunched = Linked::at(folder, plain, credentials::try_remove);
+        assert!(!relaunched.record_file().exists());
+        assert!(!relaunched.ending_file().exists());
+        assert_eq!(relaunched.stored(), None);
     }
 
     #[tokio::test]
-    async fn an_abandoned_connect_keeps_nothing() {
+    async fn a_cookie_store_that_cannot_be_removed_fails_the_disconnect() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = Linked::at(root.path().join(SERVICE), plain, stuck_store);
+        let record = record("owner");
+        let store = linked.folder.join(&record.store);
+        connect(&linked, record).unwrap();
+        std::fs::write(&store, b"{}").unwrap();
+        // a request still out keeps the store from going with its client
+        let in_flight = linked.state().live.clone().unwrap();
+
+        assert!(linked.disconnect().is_err());
+        assert!(!linked.record_file().exists());
+        assert!(linked.ending_file().exists());
+        assert_eq!(linked.stored(), None);
+        drop(in_flight);
+    }
+
+    #[tokio::test]
+    async fn connecting_again_after_a_failed_removal_stores_the_new_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(SERVICE);
+        let linked = Linked::at(folder.clone(), plain, stuck_record);
+        connect(&linked, record("owner")).unwrap();
+        assert!(linked.disconnect().is_err());
+
+        let linked = Linked::at(folder, plain, stuck_record);
+        let again = Record {
+            name: "Another channel".to_owned(),
+            ..record("owner")
+        };
+        connect(&linked, again).unwrap();
+        assert_eq!(linked.stored().unwrap().name, "Another channel");
+        assert!(!linked.ending_file().exists());
+    }
+
+    #[tokio::test]
+    async fn letting_go_keeps_what_is_stored_and_stops_asking() {
         let root = tempfile::tempdir().unwrap();
         let linked = linked(&root);
-        let serial = linked.begin();
-        linked.abandon();
-        assert!(linked.install(serial, &record("owner")).is_err());
-        assert_eq!(linked.stored(), None);
+        let record = record("owner");
+        let store = linked.folder.join(&record.store);
+        connect(&linked, record).unwrap();
+        std::fs::write(&store, b"{}").unwrap();
+        let (serial, in_flight) = {
+            let state = linked.state();
+            (state.serial, state.live.clone().unwrap())
+        };
+        assert!(linked.current(serial, &in_flight));
+
+        linked.release();
         assert!(linked.state().live.is_none());
+        assert!(linked.state().rotation.is_none());
+        assert!(!linked.current(serial, &in_flight));
+        assert!(linked.stored().is_some());
+        assert!(store.exists());
     }
 
     #[tokio::test]
@@ -477,37 +812,68 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let linked = linked(&root);
         let old = record("owner");
-        linked.install(linked.begin(), &old).unwrap();
-        std::fs::write(linked.folder.join(&old.store), b"{}").unwrap();
+        let old_store = linked.folder.join(&old.store);
+        connect(&linked, old).unwrap();
+        std::fs::write(&old_store, b"{}").unwrap();
 
         let new = Record {
             name: "Another channel".to_owned(),
             ..record("owner")
         };
-        linked.install(linked.begin(), &new).unwrap();
+        connect(&linked, new).unwrap();
         assert_eq!(linked.stored().unwrap().name, "Another channel");
-        assert!(!linked.folder.join(&old.store).exists());
+        assert!(!old_store.exists());
     }
 
     #[tokio::test]
-    async fn signed_out_cookies_connect_nothing() {
+    async fn a_sign_in_that_ends_early_says_why() {
         let root = tempfile::tempdir().unwrap();
         let linked = linked(&root);
         let (sender, input) = tokio::sync::mpsc::unbounded_channel();
         sender
             .send("PREF=f1; VISITOR_INFO1_LIVE=abc".to_owned())
             .unwrap();
-        let connected = linked
+        let signed_out = linked
             .connect("owner", SignIn::Secret, Arc::new(|_| {}), input)
-            .await;
-        assert!(connected.is_err());
+            .await
+            .unwrap_err();
+        assert_eq!(problem(&signed_out), Some(SignInProblem::Cookies));
         assert_eq!(linked.stored(), None);
+
+        // the window was closed, or the dialog dismissed, before any cookies came
+        let (sender, input) = tokio::sync::mpsc::unbounded_channel::<String>();
+        drop(sender);
+        let closed = linked
+            .connect("owner", SignIn::Secret, Arc::new(|_| {}), input)
+            .await
+            .unwrap_err();
+        assert_eq!(problem(&closed), Some(SignInProblem::Cancelled));
 
         let (_sender, input) = tokio::sync::mpsc::unbounded_channel();
         let guest = linked
             .connect("owner", SignIn::Anonymous, Arc::new(|_| {}), input)
             .await;
         assert!(guest.is_err());
+        assert_eq!(linked.stored(), None);
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_cookies_ends_the_sign_in() {
+        let offline = out_of_reach(anyhow!("cannot reach account/account_menu"));
+        assert_eq!(problem(&offline), Some(SignInProblem::Network));
+        let blocked = out_of_reach(anyhow::Error::new(ytmusic::NetworkBlocked));
+        assert_eq!(problem(&blocked), Some(SignInProblem::Blocked));
+        // a busy or broken answer is something to try again, never a sign-out
+        for answer in [
+            "account/account_menu failed (429 Too Many Requests): Resource has been exhausted",
+            "account/account_menu failed with status 503 Service Unavailable",
+            "account/account_menu returned non-json response with status 500 Internal Server Error",
+            "account menu has no active account",
+        ] {
+            let error = anyhow!(answer);
+            assert!(!auth::rejected(&error), "{answer}");
+            assert_eq!(problem(&out_of_reach(error)), Some(SignInProblem::Network));
+        }
     }
 
     #[test]
@@ -516,6 +882,7 @@ mod tests {
         assert!(!is_store("cookies-.json"));
         assert!(!is_store("cookies-../../credentials.json"));
         assert!(!is_store("credentials.json"));
+        assert!(!is_store(ENDING));
 
         let root = tempfile::tempdir().unwrap();
         let linked = linked(&root);

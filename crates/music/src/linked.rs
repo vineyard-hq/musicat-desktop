@@ -41,10 +41,11 @@ pub trait LinkedLibrary: Send + Sync {
         None
     }
 
-    /// Connects an account for `owner`, the id of the app's own account, and keeps it on disk for
-    /// that owner alone. It asks through `prompt` and reads the answers from `input` as a
-    /// provider's sign-in does, and takes the place of a connection already there. Must run on
-    /// the tokio runtime.
+    /// Signs an account in for `owner`, the id of the app's own account. It asks through
+    /// `prompt` and reads the answers from `input` as a provider's sign-in does. What it finds
+    /// is only held in memory: nothing is stored, and a connection already there is untouched,
+    /// until [`LinkedLibrary::keep`] takes it. A failure carries a [`crate::SignInFailure`]
+    /// that says why. Must run on the tokio runtime.
     async fn connect(
         &self,
         owner: &str,
@@ -53,7 +54,13 @@ pub trait LinkedLibrary: Send + Sync {
         input: InputSource,
     ) -> Result<UserProfile>;
 
-    /// Gives up the connect in flight, so that whatever it finds afterwards is not kept.
+    /// Stores the account the last [`LinkedLibrary::connect`] found and goes live on it, in
+    /// place of a connection already there. The app calls it as it takes the connect's answer,
+    /// so a cancel can never land between the two. It fails, storing nothing, when the connect
+    /// was given up meanwhile. Must be called inside the tokio runtime.
+    fn keep(&self) -> Result<()>;
+
+    /// Gives up the connect in flight or not yet kept, so that nothing it found is stored.
     fn abandon(&self);
 
     /// Tries the connection stored for `owner`. One stored for another owner answers
@@ -66,7 +73,10 @@ pub trait LinkedLibrary: Send + Sync {
     fn release(&self);
 
     /// Ends the connection and removes everything it stored. Nothing on the service changes.
-    fn disconnect(&self);
+    /// The connection is over for this run either way. An error means something it stored could
+    /// not be removed: it is then marked so that no later run brings it back, and calling this
+    /// again tries the removal again.
+    fn disconnect(&self) -> Result<()>;
 
     /// What is stored, whether or not it is live. `None` when nothing is connected.
     fn stored(&self) -> Option<Stored>;

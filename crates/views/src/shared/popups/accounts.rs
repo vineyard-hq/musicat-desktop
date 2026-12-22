@@ -146,6 +146,7 @@ impl RenderOnce for AccountPicker {
             )
             .action(
                 Button::new("cancel-account")
+                    .reachable()
                     .ghost()
                     .label(t!("common-cancel"))
                     .on_click(move |_, window, cx| {

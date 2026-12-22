@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use anyhow::Result;
 use music::AccountChoice;
 use ytmusic::{Identity, YtMusic};
 
@@ -27,7 +28,22 @@ impl Account {
     }
 }
 
+/// The accounts the cookies are signed in to, or none when they could not be asked, whatever
+/// the reason.
 pub async fn list(cookies: &str) -> Vec<Account> {
+    discover(cookies).await.unwrap_or_else(|error| {
+        log::debug!(
+            "youtube: account discovery failed: {}",
+            music::trouble::log_category(error)
+        );
+        Vec::new()
+    })
+}
+
+/// The accounts the cookies are signed in to. An error means not even the first could be asked,
+/// and the caller tells a refusal of the cookies from a service that did not answer. Past the
+/// first, a failure only says there are no more accounts.
+pub async fn discover(cookies: &str) -> Result<Vec<Account>> {
     let mut found: Vec<Account> = Vec::new();
     let mut seen = HashSet::new();
     for index in 0..LIMIT {
@@ -37,6 +53,7 @@ pub async fn list(cookies: &str) -> Vec<Account> {
             .await
         {
             Ok(identities) => identities,
+            Err(error) if index == 0 => return Err(error),
             Err(error) => {
                 log::debug!(
                     "youtube: account discovery stopped: {}",
@@ -55,5 +72,5 @@ pub async fn list(cookies: &str) -> Vec<Account> {
             break;
         }
     }
-    found
+    Ok(found)
 }

@@ -603,6 +603,7 @@ settings-youtube-unreachable = Connected as { $name } · Cannot reach YouTube ri
 settings-youtube-sign-in-again = Sign in again
 settings-youtube-retry = Try again
 settings-youtube-disconnect = Disconnect
+settings-youtube-failed = Something went wrong on this computer. Try again
 settings-youtube-library = Show my YouTube library
 settings-youtube-library-detail = Lists your YouTube playlists, Liked Music and saved albums in your library, where they can be played and never changed
 settings-youtube-sign-out = Sign out of YouTube when I sign out of Musicat

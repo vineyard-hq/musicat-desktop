@@ -122,15 +122,21 @@ pub fn secure(path: &Path) {
     let _ = path;
 }
 
-/// Deletes a credential file, treating one that is already gone as success.
+/// Deletes a credential file, treating one that is already gone as success. A failure is only
+/// logged, for a caller with nobody to tell. Whoever has to know uses [`try_remove`].
 pub fn remove(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        log::warn!(
-            "credentials: cannot remove credential storage: {}",
-            error.kind()
-        );
+    if let Err(error) = try_remove(path) {
+        log::warn!("credentials: {error}");
+    }
+}
+
+/// Deletes a credential file and answers whether it is gone, one that was never there included.
+/// The error names what went wrong and never the path.
+pub fn try_remove(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => anyhow::bail!("cannot remove credential storage: {}", error.kind()),
     }
 }
 
@@ -220,6 +226,16 @@ fn leak(slug: String) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_what_is_gone_succeeds_and_a_failure_names_no_path() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(try_remove(&folder.path().join("never-there")).is_ok());
+        // a folder cannot be removed as a file
+        let error = try_remove(folder.path()).unwrap_err().to_string();
+        assert!(error.starts_with("cannot remove credential storage"));
+        assert!(!error.contains(folder.path().to_str().unwrap()));
+    }
 
     #[test]
     fn rejected_credential_location_does_not_disclose_the_path() {

@@ -5,8 +5,8 @@
 use std::mem::DropGuard;
 use std::sync::Arc;
 
-use anyhow::{Error, Result};
-use gpui::{Context, Entity, Task};
+use anyhow::{Context as _, Error, Result};
+use gpui::{App, Context, Entity, Task};
 use i18n::t;
 use music::linked::{Link, LinkedLibrary, Stored};
 use music::{PromptSink, SignIn, SignInPrompt, UserProfile};
@@ -14,7 +14,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::AbortHandle;
 
 use crate::sign_in_window::{self, CookieWindow, SecretInput};
-use crate::{Failure, Io, Network, Reconnected, Session, SessionEvent, join};
+use crate::{
+    Failure, Io, Network, Outcome, Reconnected, Session, SessionEvent, Toast, Toasts, join,
+};
 
 /// The account a provider offers to connect beside the Musicat account.
 #[derive(Clone)]
@@ -206,17 +208,18 @@ impl Linked {
     /// Ends the connection and removes everything it stored on this device. Nothing changes on
     /// the service or in the Musicat account.
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = &self.source else {
+        let Some(source) = self.source.clone() else {
             return;
         };
         if self.owner.is_none() {
             return;
         }
-        source.library.disconnect();
         self.settle();
         self.resume = None;
-        self.error = None;
         self.status = LinkedStatus::Off;
+        // the connection is over either way, and what could not be removed is said on the card
+        // and in a toast that offers to try again
+        self.error = end(&source, cx).err().map(|error| Failure::new(&error));
         cx.notify();
     }
 
@@ -254,7 +257,7 @@ impl Linked {
             Adopt::Nothing => {}
             Adopt::Discard => {
                 log::info!("linked: discarding the connection another account made");
-                source.library.disconnect();
+                end(&source, cx).ok();
             }
             Adopt::Restore(name) => self.restore(name, cx),
         }
@@ -285,18 +288,25 @@ impl Linked {
         self.status = LinkedStatus::Restoring(name.clone());
         cx.notify();
         let asked = owner.clone();
-        self.task = Some(self.io.load(
-            async move { source.library.restore(&asked).await },
-            move |this: &mut Self, link, cx| {
+        let request = self
+            .io
+            .spawn(async move { source.library.restore(&asked).await });
+        // Dropping the task stops the request with it, so a sign-out or disconnect leaves
+        // nothing behind that still asks the service with the stored sign-in.
+        let abort = DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let _abort = abort;
+            let link = join(request).await;
+            this.update(cx, |this, cx| {
                 let waiting = matches!(this.status, LinkedStatus::Restoring(_));
                 if !waiting || this.owner.as_deref() != Some(owner.as_str()) {
                     return;
                 }
                 this.status = settled(name, link);
                 cx.notify();
-            },
-            cx,
-        ));
+            })
+            .ok();
+        }));
     }
 
     fn start(&mut self, secret_input: SecretInput, cx: &mut Context<Self>) {
@@ -353,30 +363,44 @@ impl Linked {
         self.task = Some(cx.spawn(async move |this, cx| {
             let _abort = abort;
             let connected = join(request).await;
-
-            this.update(cx, |this, cx| {
-                this.prompt_task = None;
-                this.input = None;
-                this.window = None;
-                this.window_task = None;
-                match connected {
-                    Ok(profile) => {
-                        this.resume = None;
-                        this.status = LinkedStatus::Connected(profile);
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "linked: cannot connect the account: {}",
-                            music::trouble::log_category(&error)
-                        );
-                        this.status = this.resume.take().unwrap_or(LinkedStatus::Off);
-                        this.error = Some(Failure::new(&error));
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.connected(connected, cx))
+                .ok();
         }));
+    }
+
+    /// Takes the answer of the sign-in under way. The account it found is stored only here, in
+    /// the same step that shows it as connected, so a cancel that came first leaves nothing
+    /// stored and whatever was connected before as it was.
+    fn connected(&mut self, connected: Result<UserProfile>, cx: &mut Context<Self>) {
+        if !matches!(self.status, LinkedStatus::Connecting(_)) {
+            return;
+        }
+        self.prompt_task = None;
+        self.input = None;
+        self.window = None;
+        self.window_task = None;
+        let kept = connected.and_then(|profile| {
+            let source = self.source.as_ref().context("no account to connect")?;
+            // going live starts the loop that keeps the cookies fresh, on the runtime
+            let _runtime = self.io.handle().enter();
+            source.library.keep()?;
+            Ok(profile)
+        });
+        match kept {
+            Ok(profile) => {
+                self.resume = None;
+                self.status = LinkedStatus::Connected(profile);
+            }
+            Err(error) => {
+                log::warn!(
+                    "linked: cannot connect the account: {}",
+                    music::trouble::log_category(&error)
+                );
+                self.status = self.resume.take().unwrap_or(LinkedStatus::Off);
+                self.error = Some(Failure::new(&error));
+            }
+        }
+        cx.notify();
     }
 
     /// Opens the browser window for the secret prompt now showing. The window answers the prompt
@@ -430,6 +454,28 @@ impl Linked {
     }
 }
 
+/// Ends `source`'s connection and removes what it stored on this device. When something could
+/// not be removed the sign-in is still on disk, so a toast that stays says so and offers to try
+/// again. The connection is over for this run either way, and no later run reads what is left.
+pub(crate) fn end(source: &Source, cx: &mut App) -> Result<()> {
+    let Err(error) = source.library.disconnect() else {
+        return Ok(());
+    };
+    log::warn!("linked: {error:#}");
+    let again = source.clone();
+    let toast = Toast::new(Outcome::Failed, "toast-linked-remove-failed")
+        .name(source.name)
+        .action("trouble-retry", move |cx| {
+            if end(&again, cx).is_ok() {
+                let removed = Toast::new(Outcome::Done, "toast-linked-removed").name(again.name);
+                Toasts::post(removed, cx);
+            }
+        })
+        .lasting();
+    Toasts::post(toast, cx);
+    Err(error)
+}
+
 /// What the account `owner` does with what is stored. A connection is bound to the Musicat
 /// account that made it, so another account on the same device never sees it.
 fn adopt(stored: Option<Stored>, owner: &str) -> Adopt {
@@ -472,9 +518,12 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         stored: Mutex<Option<Stored>>,
+        kept: AtomicUsize,
         abandoned: AtomicUsize,
         released: AtomicUsize,
         disconnected: AtomicUsize,
+        /// Whether what is stored cannot be removed, as when another program holds the file.
+        stuck: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
@@ -505,6 +554,11 @@ mod tests {
             std::future::pending().await
         }
 
+        fn keep(&self) -> Result<()> {
+            self.kept.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
         fn abandon(&self) {
             self.abandoned.fetch_add(1, Ordering::Relaxed);
         }
@@ -517,9 +571,13 @@ mod tests {
             self.released.fetch_add(1, Ordering::Relaxed);
         }
 
-        fn disconnect(&self) {
+        fn disconnect(&self) -> Result<()> {
             self.disconnected.fetch_add(1, Ordering::Relaxed);
+            if self.stuck.load(Ordering::Relaxed) {
+                anyhow::bail!("cannot remove the connection: permission denied");
+            }
             *self.stored.lock().unwrap() = None;
+            Ok(())
         }
 
         fn stored(&self) -> Option<Stored> {
@@ -612,6 +670,87 @@ mod tests {
         assert_eq!(fake.disconnected.load(Ordering::Relaxed), 0);
     }
 
+    fn profile() -> UserProfile {
+        UserProfile {
+            id: "@channel".to_owned(),
+            display_name: "A channel".to_owned(),
+            avatar: None,
+        }
+    }
+
+    #[gpui::test]
+    fn a_sign_in_is_stored_as_the_app_takes_its_answer(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::default());
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            linked.attach(Some("musicat-a".to_owned()), cx);
+            linked.connect_with_cookies(cx);
+            assert_eq!(fake.kept.load(Ordering::Relaxed), 0);
+
+            linked.connected(Ok(profile()), cx);
+            assert_eq!(linked.status(), &LinkedStatus::Connected(profile()));
+            // the answer came from the test, so the request it stood in for is put away here
+            linked.settle();
+        });
+        assert_eq!(fake.kept.load(Ordering::Relaxed), 1);
+    }
+
+    #[gpui::test]
+    fn a_cancel_that_comes_before_the_answer_stores_nothing(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::default());
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            linked.attach(Some("musicat-a".to_owned()), cx);
+            linked.connect_with_cookies(cx);
+            // the sign-in has finished on its thread, and the cancel reaches the app first
+            linked.cancel(cx);
+            linked.connected(Ok(profile()), cx);
+            assert_eq!(linked.status(), &LinkedStatus::Off);
+        });
+        assert_eq!(fake.kept.load(Ordering::Relaxed), 0);
+        assert_eq!(fake.abandoned.load(Ordering::Relaxed), 1);
+    }
+
+    #[gpui::test]
+    fn a_failed_sign_in_goes_back_and_says_why(cx: &mut TestAppContext) {
+        let fake = Arc::new(Fake::default());
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            linked.attach(Some("musicat-a".to_owned()), cx);
+            linked.connect_with_cookies(cx);
+            let refused = Error::new(music::SignInFailure(music::SignInProblem::Cookies));
+            linked.connected(Err(refused), cx);
+            assert_eq!(linked.status(), &LinkedStatus::Off);
+            let problem = linked.error().and_then(|failure| failure.problem);
+            assert_eq!(problem, Some(music::SignInProblem::Cookies));
+            linked.settle();
+        });
+        assert_eq!(fake.kept.load(Ordering::Relaxed), 0);
+    }
+
+    #[gpui::test]
+    fn a_connection_that_cannot_be_removed_says_so(cx: &mut TestAppContext) {
+        let fake = Fake::owned_by("musicat-a");
+        fake.stuck.store(true, Ordering::Relaxed);
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            linked.attach(Some("musicat-a".to_owned()), cx);
+            linked.disconnect(cx);
+            // over for this run, with the failure on the card rather than a quiet "off"
+            assert_eq!(linked.status(), &LinkedStatus::Off);
+            assert!(linked.error().is_some());
+        });
+        assert_eq!(fake.disconnected.load(Ordering::Relaxed), 1);
+
+        // the same goes for the connection another account left behind
+        linked.update(cx, |linked, cx| {
+            linked.detach(cx);
+            linked.attach(Some("musicat-b".to_owned()), cx);
+            assert_eq!(linked.status(), &LinkedStatus::Off);
+        });
+        assert_eq!(fake.disconnected.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn a_stored_connection_belongs_to_the_account_that_made_it() {
         let stored = Stored {
@@ -629,14 +768,9 @@ mod tests {
     #[test]
     fn only_an_answer_from_the_service_changes_where_the_connection_stands() {
         let name = || "A channel".to_owned();
-        let profile = UserProfile {
-            id: "@channel".to_owned(),
-            display_name: "A channel".to_owned(),
-            avatar: None,
-        };
         assert_eq!(
-            settled(name(), Ok(Link::Connected(profile.clone()))),
-            LinkedStatus::Connected(profile)
+            settled(name(), Ok(Link::Connected(profile()))),
+            LinkedStatus::Connected(profile())
         );
         assert_eq!(
             settled(name(), Ok(Link::Stale)),

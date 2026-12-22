@@ -1471,6 +1471,7 @@ async fn masked_input_reads_as_a_password_field(cx: &mut TestAppContext) {
     let lines = open_probe(cx, |window, cx| {
         let field = cx.new(|cx| Input::new("common-search", cx).masked());
         field.update(cx, |field, cx| {
+            field.set_text("SAPISID=typed-secret", cx);
             snapshot("masked-input", &field.render(window, cx).into_element())
         })
     });
@@ -1478,6 +1479,11 @@ async fn masked_input_reads_as_a_password_field(cx: &mut TestAppContext) {
     assert!(
         lines.iter().any(|line| line.contains("role=PasswordInput")),
         "masked input does not say it hides what is typed: {lines:?}"
+    );
+    // what is typed, such as pasted sign-in cookies, never reaches a screen reader
+    assert!(
+        !lines.iter().any(|line| line.contains("typed-secret")),
+        "masked input publishes what is typed: {lines:?}"
     );
 }
 
