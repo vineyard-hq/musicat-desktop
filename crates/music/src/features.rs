@@ -75,9 +75,10 @@ pub trait GuestCatalog: Send + Sync {
     async fn artist_catalogue(&self, _artist: &str) -> Result<crate::ArtistCatalogue> {
         Ok(crate::ArtistCatalogue::default())
     }
-    /// The releases of `artist` past the `listed` ones [`Self::artist`] already answered with, a
-    /// page at a time. `None` where the overview holds every release the service lists.
-    async fn artist_releases(&self, _artist: &str, _listed: usize) -> Result<Option<ReleasePages>> {
+    /// Every release of `artist`, a page at a time, for a page that shows more than
+    /// [`Self::artist`] answered with. A page may repeat releases the overview holds, which the
+    /// reader leaves out. `None` where the overview holds every release the service lists.
+    async fn artist_releases(&self, _artist: &str) -> Result<Option<ReleasePages>> {
         Ok(None)
     }
     /// The list `id` read whole for an import: every row in its place, one the service cannot
@@ -142,9 +143,9 @@ pub trait SongPages: Send + Sync {
 /// asks for more of them.
 #[async_trait]
 pub trait ArtistReleases: Send + Sync {
-    /// The releases of the artist `id` past the `listed` ones its overview holds, or `None`
-    /// where the overview holds every release the provider lists for that artist.
-    async fn artist_releases(&self, id: &ItemId, listed: usize) -> Result<Option<ReleasePages>>;
+    /// Every release of the artist `id`, a page at a time, including any its overview holds
+    /// already, or `None` where the overview holds every release the provider lists.
+    async fn artist_releases(&self, id: &ItemId) -> Result<Option<ReleasePages>>;
 }
 
 impl Feature for dyn ArtistReleases {}

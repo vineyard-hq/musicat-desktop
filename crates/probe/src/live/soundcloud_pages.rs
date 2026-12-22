@@ -4,10 +4,9 @@ use futures::StreamExt as _;
 /// Flickermood by forss, one of SoundCloud's oldest public songs, with a description, tags,
 /// timed comments and listeners who played it often.
 const SONG: &str = "293";
-/// ODESZA, whose public profile lists a few dozen albums, EPs and singles as sets.
+/// ODESZA, whose public profile lists a few dozen albums, EPs and singles as sets, beside
+/// tracks uploaded outside them.
 const ARTIST: &str = "18604897";
-/// How many of those releases the probe counts as already listed, so it reads only the rest.
-const LISTED: usize = 10;
 
 /// Reads what a song's own page shows beside it, as a guest: its notes, its waveform and its
 /// top fans. Each is public on SoundCloud's site with no sign-in.
@@ -58,7 +57,7 @@ async fn soundcloud_guest_pages_an_artists_releases() -> Result<()> {
         .await
         .context("cannot read the artist's playlists")?;
     let mut pages = guest
-        .artist_releases(ARTIST, LISTED)
+        .artist_releases(ARTIST)
         .await
         .context("cannot open the artist's releases")?
         .context("the guest lists no releases past the overview")?;
@@ -66,13 +65,41 @@ async fn soundcloud_guest_pages_an_artists_releases() -> Result<()> {
     while let Some(page) = pages.next().await {
         releases.extend(page.context("cannot read a page of releases")?.items);
     }
+    let singles: Vec<_> = releases
+        .iter()
+        .filter(|release| {
+            release.track_count == 1 && release.release_type == music::ReleaseType::Single
+        })
+        .filter_map(|release| {
+            release
+                .id
+                .soundcloud_id()
+                .filter(|id| id.starts_with("tracks:"))
+        })
+        .collect();
     println!(
-        "artist {ARTIST}: {} playlists, {} releases past the first {LISTED}",
+        "artist {ARTIST}: {} playlists, {} releases, {} of them loose uploads",
         catalogue.playlists.len(),
-        releases.len()
+        releases.len(),
+        singles.len()
     );
     if releases.is_empty() {
-        bail!("the artist {ARTIST} listed nothing past the first {LISTED} releases");
+        bail!("the artist {ARTIST} listed no releases");
+    }
+    let Some(single) = singles.first() else {
+        bail!("the artist {ARTIST} listed no loose uploads as singles");
+    };
+    let detail = guest
+        .album(single)
+        .await
+        .context("cannot open a loose upload as a single")?;
+    println!(
+        "single {single}: {:?} holds {} track",
+        detail.album.name,
+        detail.tracks.len()
+    );
+    if detail.tracks.len() != 1 {
+        bail!("the single {single} holds {} tracks", detail.tracks.len());
     }
     Ok(())
 }

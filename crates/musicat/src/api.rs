@@ -718,9 +718,9 @@ impl ApiClient {
 /// catalogue's artists read more of theirs a page at a time.
 #[async_trait]
 impl ArtistReleases for AccountApi {
-    async fn artist_releases(&self, id: &ItemId, listed: usize) -> Result<Option<ReleasePages>> {
+    async fn artist_releases(&self, id: &ItemId) -> Result<Option<ReleasePages>> {
         match id.soundcloud_id() {
-            Some(raw) => self.guest()?.artist_releases(raw, listed).await,
+            Some(raw) => self.guest()?.artist_releases(raw).await,
             None => Ok(None),
         }
     }

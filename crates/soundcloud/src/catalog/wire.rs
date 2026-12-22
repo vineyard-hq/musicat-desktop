@@ -12,7 +12,25 @@ use serde::Deserialize;
 
 /// Prefix for synthetic playlists backed by a user's public SoundCloud likes.
 pub(super) const LIKES_PREFIX: &str = "likes:";
+/// Prefix for a track the artist uploaded outside their sets, standing among their releases
+/// as a single of its own. With the guest namespace it reads as SoundCloud's own track URN.
+pub(super) const SINGLE_PREFIX: &str = "tracks:";
 const PREVIEW_TOLERANCE_MS: u64 = 5_000;
+/// Words a note in brackets after a title names another version of the song with.
+const VERSIONS: [&str; 12] = [
+    "remix",
+    "mix",
+    "edit",
+    "version",
+    "live",
+    "acoustic",
+    "instrumental",
+    "cover",
+    "rework",
+    "vip",
+    "dub",
+    "remaster",
+];
 const ARTWORK_SUFFIX: &str = "-t500x500";
 
 /// A paginated SoundCloud api-v2 collection response.
@@ -252,6 +270,32 @@ impl WireTrack {
             meta,
             ..Track::default()
         })
+    }
+
+    /// The track as a single among its artist's releases: a release of its own that holds it
+    /// alone, for a track uploaded outside the artist's sets.
+    pub(super) fn to_single(&self) -> Option<Album> {
+        let track = self.to_track()?;
+        let id = single_album_id(self.numeric_id()?);
+        let cover = track.cover.as_deref().map(str::to_owned);
+        Some(Album {
+            id: ItemId::soundcloud(&id),
+            name: track.name,
+            artists: track.artists.to_string(),
+            artist_refs: track.artist_refs.to_vec(),
+            cover: cover.clone(),
+            cover_large: cover,
+            release_type: ReleaseType::Single,
+            year: track.release_date.map_or(0, |date| date.year() as i32),
+            track_count: 1,
+            release_date: track.release_date,
+            ..Album::default()
+        })
+    }
+
+    /// The title of the release the publisher says the track came out on.
+    pub(super) fn album_title(&self) -> Option<&str> {
+        trimmed(self.publisher_metadata.as_ref()?.album_title.as_deref())
     }
 
     /// A row the service will not play, kept in its place for an import with whatever it says
@@ -533,6 +577,44 @@ impl WireSet {
 /// Builds the raw synthetic playlist id for a user's likes.
 pub(super) fn likes_playlist_id(user_id: u64) -> String {
     format!("{LIKES_PREFIX}{user_id}")
+}
+
+/// Builds the raw id of the single a loose upload stands as.
+pub(super) fn single_album_id(track_id: u64) -> String {
+    format!("{SINGLE_PREFIX}{track_id}")
+}
+
+/// A title as two uploads of one song, or a set and the release a track names, share it:
+/// lowercase, with its words one space apart.
+pub(super) fn plain(title: &str) -> String {
+    title
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `title` without a note in brackets at its end, such as an old upload's "(NOW on ITUNES!!)".
+/// A note naming another version of the song, such as a remix, is part of the title, and a
+/// title that is nothing but the note stays whole.
+pub(super) fn bare(title: &str) -> &str {
+    let title = title.trim_end();
+    let open = match title.chars().last() {
+        Some(')') => '(',
+        Some(']') => '[',
+        _ => return title,
+    };
+    let Some(at) = title.rfind(open) else {
+        return title;
+    };
+    let note = title[at..].to_lowercase();
+    if VERSIONS.iter().any(|version| note.contains(version)) {
+        return title;
+    }
+    match title[..at].trim_end() {
+        "" => title,
+        rest => rest,
+    }
 }
 
 /// Applies album metadata and 1-based track numbering to a track loaded from an album set.
