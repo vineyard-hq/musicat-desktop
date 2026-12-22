@@ -478,7 +478,8 @@ struct Device {
 struct Naming {
     /// The name asked for, or `None` for the neutral one.
     name: Option<String>,
-    /// Whether the open stream has yet to be renamed.
+    /// Whether the open stream has yet to be renamed. Only the renaming thread clears it, as it
+    /// takes the name, so whatever changes after that is renamed for again.
     pending: bool,
     /// Whether the thread that renames the stream runs.
     renaming: bool,
@@ -966,9 +967,11 @@ impl Naming {
     }
 
     /// Notes that a stream has just opened and says whether it has to be renamed. It opens with
-    /// the neutral name, so only a name asked for is given to it.
+    /// the neutral name, so a name asked for has to be given to it. A rename still owed stays
+    /// owed: the renaming thread may hold an older name it took before the stream opened, and
+    /// gives it to this one, which only the rename after it puts right.
     fn opened(&mut self) -> bool {
-        self.pending = self.name.is_some();
+        self.pending |= self.name.is_some();
         self.pending
     }
 
@@ -2249,6 +2252,32 @@ mod tests {
         naming.take();
 
         assert!(!naming.opened());
+        assert_eq!(naming.take(), None);
+    }
+
+    /// The renaming thread can take the song's name, lose its turn to a sign-out and a stream
+    /// opening, and then name the new stream after the song. The reset has to outlast the open.
+    #[test]
+    fn a_reset_still_owed_outlasts_a_stream_opening() {
+        let mut naming = Naming::new();
+        naming.ask(Some(SONG.to_owned()));
+        assert_eq!(naming.take().as_deref(), Some(SONG));
+        naming.ask(None);
+
+        assert!(naming.opened());
+        assert_eq!(naming.take().as_deref(), Some(NEUTRAL_STREAM));
+        assert_eq!(naming.take(), None);
+    }
+
+    #[test]
+    fn a_new_song_still_owed_outlasts_a_stream_opening() {
+        let mut naming = Naming::new();
+        naming.ask(Some("Musicat · First".to_owned()));
+        naming.take();
+        naming.ask(Some(SONG.to_owned()));
+
+        assert!(naming.opened());
+        assert_eq!(naming.take().as_deref(), Some(SONG));
         assert_eq!(naming.take(), None);
     }
 
