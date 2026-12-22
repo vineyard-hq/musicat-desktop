@@ -212,6 +212,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Screen readers read the playlist or suggestion you reach with the arrow keys while you type in Search a playlist or the title bar search.
 - Screen readers can collapse a submenu without losing their place, and can close the Lyrics, Queue, Members and Comments panels from their buttons.
 - Word highlighting works on LRCLIB lyrics that supply word starts and a line end.
+- Opus files play at their intended volume instead of too loud and clipping.
 - Vowel marks and conjuncts in Hindi and other Indic scripts stay whole on the sung lyrics line.
 - Sung lyrics keep cursive and top-bar scripts, such as Hindi, Bengali, Punjabi and Arabic in mixed lines, joined as words swell.
 - Romanized lyrics no longer show detached virama or other diacritic marks.

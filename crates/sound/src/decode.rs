@@ -13,10 +13,13 @@ use std::time::Duration;
 use anyhow::{Result, bail, ensure};
 
 use rodio::Source;
+use rodio::decoder::DecoderBuilder;
 use rodio::source::SeekError;
 
+use crate::aac::Aac;
 use crate::audio::Trimmed;
 use crate::hls::HlsDecoder;
+use crate::opus::Opus;
 use crate::stream::{ReadCancel, Reader, Stream};
 use crate::{hls, ranged};
 
@@ -358,6 +361,14 @@ impl Seek for Media {
     fn seek_relative(&mut self, offset: i64) -> io::Result<()> {
         self.0.seek_relative(offset)
     }
+}
+
+/// A rodio decoder builder with Musicat's own AAC and Opus decoders in place of the ones rodio
+/// brings. Every track a provider decodes is opened through it.
+pub fn builder() -> DecoderBuilder<Media> {
+    rodio::Decoder::builder()
+        .with_symphonia_decoder::<Aac>()
+        .with_symphonia_decoder::<Opus>()
 }
 
 /// A track's decoder as the engine plays it: every sample the decoder yields, or the part of

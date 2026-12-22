@@ -7489,6 +7489,7 @@ dependencies = [
  "rusty_aac",
  "serde",
  "symphonia",
+ "symphonia-adapter-libopus",
  "tempfile",
  "tokio",
  "windows 0.62.2",

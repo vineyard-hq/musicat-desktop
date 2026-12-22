@@ -13,6 +13,7 @@ pub mod decode;
 pub mod equalizer;
 pub mod hls;
 pub mod mp4;
+pub mod opus;
 pub mod output;
 pub mod ranged;
 pub mod sink;
