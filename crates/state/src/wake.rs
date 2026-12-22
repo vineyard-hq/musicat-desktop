@@ -4,9 +4,8 @@ use tokio::sync::watch;
 
 use crate::{AppSettings, Io, Playback, PlaybackState};
 
-/// How long the Linux inhibitor waits before it asks the portal again after a failed request.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-const RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+mod inhibit;
 
 /// What the platform is asked to keep awake. The display is only wanted along with the system.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -15,18 +14,9 @@ struct Want {
     display: bool,
 }
 
-/// Why the Linux portal holds no inhibitor after a request.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-enum NotHeld {
-    /// The backend refused the flags, as a GNOME portal without gnome-session does for anything
-    /// but idle. Asking again for the same `Want` gets the same answer.
-    Refused,
-    /// The portal could not be reached or the call failed, which may pass.
-    Failed,
-}
-
 /// Keeps the system awake while music plays, and the display on while it plays in the focused
-/// fullscreen view. Linux asks the desktop portal from tokio, so the lock lands a moment later.
+/// fullscreen view. Linux asks the desktop portal, or the session manager when the portal
+/// refuses, from tokio, so the lock lands a moment later.
 pub struct Wake {
     settings: Entity<AppSettings>,
     playback: Entity<Playback>,
@@ -66,7 +56,7 @@ impl Wake {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let sender = {
             let (sender, receiver) = watch::channel(Want::default());
-            io.spawn(inhibit(receiver));
+            io.spawn(inhibit::run(receiver));
             sender
         };
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
@@ -202,96 +192,5 @@ fn hold_one(held: &mut Option<objc2_io_kit::IOPMAssertionID>, on: bool, kind: &s
         }
     } else if let Some(id) = held.take() {
         let _ = IOPMAssertionRelease(id);
-    }
-}
-
-/// Holds the portal inhibitor that matches the latest `Want` until the sender drops. The new
-/// inhibitor is taken before the old one is released. A failed request is retried every `RETRY`
-/// while the old one stays held, and a refused one waits for the next `Want`.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-async fn inhibit(mut receiver: watch::Receiver<Want>) {
-    let mut proxy = None;
-    let mut held = None;
-    loop {
-        let want = *receiver.borrow_and_update();
-        let mut failed = false;
-        match want.system || want.display {
-            true => match acquire(&mut proxy, want).await {
-                Ok(request) => release(held.replace(request)).await,
-                Err(NotHeld::Refused) => {}
-                Err(NotHeld::Failed) => failed = true,
-            },
-            false => release(held.take()).await,
-        }
-        let changed = match failed {
-            true => tokio::select! {
-                changed = receiver.changed() => changed,
-                _ = tokio::time::sleep(RETRY) => Ok(()),
-            },
-            false => receiver.changed().await,
-        };
-        if changed.is_err() {
-            break;
-        }
-    }
-    release(held).await;
-}
-
-/// Asks the portal for an inhibitor matching `want`, reaching the portal first if `proxy` is
-/// empty. A failed call clears `proxy` so the next attempt reconnects. The portal reports a
-/// refusal in the response signal rather than as a call error, so the response is checked too.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-async fn acquire(
-    proxy: &mut Option<ashpd::desktop::inhibit::InhibitProxy>,
-    want: Want,
-) -> Result<ashpd::desktop::Request<()>, NotHeld> {
-    use ashpd::desktop::inhibit::{InhibitFlags, InhibitOptions, InhibitProxy};
-    use ashpd::enumflags2::BitFlag;
-
-    if proxy.is_none() {
-        match InhibitProxy::new().await {
-            Ok(reached) => *proxy = Some(reached),
-            Err(error) => {
-                log::warn!("wake: cannot reach the inhibit portal: {error}");
-                return Err(NotHeld::Failed);
-            }
-        }
-    }
-    let Some(reached) = proxy.as_ref() else {
-        return Err(NotHeld::Failed);
-    };
-    let mut flags = InhibitFlags::empty();
-    if want.system {
-        flags.insert(InhibitFlags::Suspend);
-    }
-    if want.display {
-        flags.insert(InhibitFlags::Idle);
-    }
-    let reason = i18n::t!("wake-reason");
-    let options = InhibitOptions::default().set_reason(reason.as_ref());
-    let request = match reached.inhibit(None, flags, options).await {
-        Ok(request) => request,
-        Err(error) => {
-            log::warn!("wake: cannot inhibit: {error}");
-            *proxy = None;
-            return Err(NotHeld::Failed);
-        }
-    };
-    match request.response() {
-        Ok(()) => Ok(request),
-        Err(error) => {
-            log::warn!("wake: the portal refused to inhibit {flags:?}: {error}");
-            Err(NotHeld::Refused)
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
-async fn release(request: Option<ashpd::desktop::Request<()>>) {
-    let Some(request) = request else {
-        return;
-    };
-    if let Err(error) = request.close().await {
-        log::warn!("wake: cannot release the inhibitor: {error}");
     }
 }
