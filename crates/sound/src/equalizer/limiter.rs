@@ -4,7 +4,8 @@
 //! leaves above the ceiling and the gain never jumps. Nothing here allocates, locks or blocks.
 //!
 //! The lookahead is audio the limiter still holds when its input ends, so whoever ends the music
-//! feeds it [`lookahead`] frames of silence to let the last of it out.
+//! feeds it [`lookahead`] frames of silence to let the last of it out, when it says it is
+//! [`holding`](Limiter::holding) any.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -31,9 +32,12 @@ pub(crate) struct Limiter {
     on: bool,
     /// Whether the delay line runs, which it does while on and while fading out.
     running: bool,
-    /// Whether no frame has been fed since the format was taken up. A limiter that is on from
-    /// the first frame has no dry signal to fade over from, so it starts fully limited.
+    /// Whether no frame has been fed since the format was taken up, or since the signal broke
+    /// off. What is asked of the limiter then is taken at once, since there is nothing going out
+    /// to fade over from.
     fresh: bool,
+    /// Whether the signal broke off since the last frame.
+    broken: bool,
     channels: usize,
     /// The lookahead in frames, at least one.
     window: usize,
@@ -68,6 +72,7 @@ impl Limiter {
             on: false,
             running: false,
             fresh: true,
+            broken: false,
             channels: 0,
             window: 1,
             release: 0.,
@@ -102,19 +107,43 @@ impl Limiter {
     }
 
     /// Asks the limiter to run or not, at the start of a frame. Turning on starts the delay and
-    /// fades over to it once it is full, and turning off fades back to the dry signal first. A
-    /// limiter asked to run from the first frame of its format starts limited, since nothing
-    /// went out dry to fade over from.
+    /// fades over to it once it is full, and turning off fades back to the dry signal first.
+    /// Both are for a change within a signal that keeps going. On the first frame of a format,
+    /// and on the first one after a break when the answer changed meanwhile, the limiter starts
+    /// as asked: fully limited from an empty delay, or resting.
     pub(crate) fn set(&mut self, on: bool) {
-        self.on = on && self.channels > 0;
+        let on = on && self.channels > 0;
+        let (fresh, broken) = (
+            std::mem::take(&mut self.fresh),
+            std::mem::take(&mut self.broken),
+        );
+        if fresh || (broken && on != self.on) {
+            self.on = on;
+            self.running = on;
+            self.reset();
+            if on {
+                self.mix = 1.;
+            }
+            return;
+        }
+        self.on = on;
         if self.on && !self.running {
             self.running = true;
             self.reset();
-            if self.fresh {
-                self.mix = 1.;
-            }
         }
-        self.fresh = false;
+    }
+
+    /// Marks a break in the signal, as when the queue runs empty. A limiter left alone carries
+    /// on across it with what it holds. One that is asked for something else by the time the
+    /// signal is back takes that up at once, since nothing was going out to fade over from.
+    pub(crate) fn interrupt(&mut self) {
+        self.broken = true;
+    }
+
+    /// Whether the limiter holds music it has yet to let out, which it does while the delayed
+    /// signal is heard. Feeding it [`lookahead`] frames of silence lets that out.
+    pub(crate) fn holding(&self) -> bool {
+        self.running && self.mix > 0.
     }
 
     /// Feeds `sample`, channel `channel` of the frame under way, and returns what goes out in
@@ -302,6 +331,45 @@ mod tests {
         for (out, dry) in out[faded..].iter().zip(&after[faded - delay..]) {
             assert_eq!(out, dry);
         }
+    }
+
+    #[test]
+    fn a_new_format_starts_as_asked_whatever_ran_before() {
+        let mut limiter = Limiter::new();
+        limiter.set_format(48_000, 1);
+        run(&mut limiter, 1, &[2.; 2_000]);
+        assert!(limiter.holding());
+        // The next track, with the limiter switched off while nothing played: no frame told
+        // the limiter, so it still believes it is on.
+        limiter.set_format(48_000, 1);
+        limiter.set(false);
+        assert_eq!(limiter.process(0, 0.5), 0.5);
+        assert!(!limiter.running && !limiter.holding());
+    }
+
+    #[test]
+    fn a_break_takes_a_changed_setting_at_once_and_keeps_an_unchanged_one() {
+        let mut limiter = Limiter::new();
+        limiter.set_format(48_000, 1);
+        let ramp: Vec<f32> = (0..1_000).map(|n| n as f32 / 2_000.).collect();
+        run(&mut limiter, 1, &ramp);
+
+        // Still on after the break, it carries on with what it holds.
+        limiter.interrupt();
+        limiter.set(true);
+        assert_eq!(limiter.process(0, 0.), ramp[1_000 - limiter.window]);
+
+        // Switched off across a break, it rests at once rather than fading from what it held.
+        limiter.interrupt();
+        limiter.set(false);
+        assert_eq!(limiter.process(0, 0.25), 0.25);
+        assert!(!limiter.running);
+
+        // And switched on across one, it starts limited from an empty delay.
+        limiter.interrupt();
+        limiter.set(true);
+        assert_eq!(limiter.process(0, 2.), 0.);
+        assert!(limiter.holding());
     }
 
     #[test]

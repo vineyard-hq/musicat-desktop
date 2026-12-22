@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use futures::channel::oneshot;
 use gpui::prelude::*;
 use gpui::{Context, Entity, Subscription, Task};
+use music::equalizer::MAX_CHANNELS;
 use music::output::{DeviceInfo, Sample};
 use music::{Level, Normalisation, TrackSignal};
 
@@ -319,7 +320,7 @@ impl Signal {
                 passes_through: stream
                     .as_ref()
                     .is_some_and(|stream| eq.played().passes_through(stream.format.rate)),
-                limiter: eq.limiter(),
+                limiter: limits(eq.limiter(), track),
             });
             SignalPath {
                 track: track.cloned(),
@@ -347,6 +348,12 @@ impl Signal {
             cx.notify();
         }
     }
+}
+
+/// Whether the limiter runs on `track` when its switch is `on`. A track with more channels than
+/// the equalizer has room for passes through both untouched.
+fn limits(on: bool, track: Option<&TrackSignal>) -> bool {
+    on && track.is_none_or(|track| usize::from(track.channels) <= MAX_CHANNELS)
 }
 
 #[cfg(test)]
@@ -392,6 +399,17 @@ mod tests {
             ..flat(true)
         };
         assert_eq!(path.changes(), [Change::Volume(0.5), Change::Limited]);
+    }
+
+    #[test]
+    fn a_track_with_more_channels_than_the_limiter_takes_is_not_limited() {
+        let mut path = flat(false);
+        let track = path.track.as_mut().unwrap();
+        assert!(limits(true, Some(track)));
+        assert!(!limits(false, Some(track)));
+        track.channels = 10;
+        assert!(!limits(true, Some(track)));
+        assert!(limits(true, None));
     }
 
     #[test]

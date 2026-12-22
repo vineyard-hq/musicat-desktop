@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
-use super::{Curve, Filter, Kind, MAX_CHANNELS, SLOTS, Tone, Width, limiter};
+use super::{Curve, Filter, Kind, MAX_CHANNELS, SLOTS, Tone, Width};
 
 /// How a curve change should reach the ear. A glide is a permission rather than an order, since
 /// the reader replaces any move too big to glide, while a replace is never glided.
@@ -229,19 +229,6 @@ impl Equalizer {
         };
         fence(Ordering::Acquire);
         (shared.seq.load(Ordering::Relaxed) == start).then_some((start, snapshot))
-    }
-
-    /// How many frames of a stream at `rate` with `channels` channels the limiter holds back
-    /// while it runs, which is how much silence lets the end of the music out of it. Zero while
-    /// the limiter or the equalizer is off, and for a stream the limiter passes through.
-    pub(crate) fn held_back(&self, rate: u32, channels: u16) -> usize {
-        let shared = &self.0;
-        let limiting =
-            shared.enabled.load(Ordering::Relaxed) && shared.limiter.load(Ordering::Relaxed);
-        match limiting && usize::from(channels) <= MAX_CHANNELS {
-            true => limiter::lookahead(rate),
-            false => 0,
-        }
     }
 
     pub(crate) fn flag_unprocessed(&self) {

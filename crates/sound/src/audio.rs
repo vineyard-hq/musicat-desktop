@@ -1,6 +1,6 @@
 use std::num::NonZero;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rodio::source::SeekError;
@@ -71,22 +71,41 @@ impl Meter {
     }
 }
 
-/// The rate, channel count and cue generation each chunk publishes as it yields its first sample.
-/// Zero tells the chain to pass through queue silence without processing it.
+/// What the queue's chunks and the chain that plays them tell each other. Each chunk publishes
+/// its rate, channel count and cue generation as it yields its first sample, and zero tells the
+/// chain to pass through queue silence without processing it. The chain says back whether its
+/// limiter holds music it has yet to let out, which a chunk of release silence asks as it starts.
 #[derive(Clone, Default)]
-pub(crate) struct PublishedFormat(Arc<AtomicU64>);
+pub(crate) struct PublishedFormat(Arc<Published>);
+
+#[derive(Default)]
+struct Published {
+    word: AtomicU64,
+    held: AtomicBool,
+}
 
 impl PublishedFormat {
     pub(crate) fn publish(&self, rate: SampleRate, channels: ChannelCount, born: u32) {
         let word =
             u64::from(born as u16) << 48 | u64::from(rate.get()) << 16 | u64::from(channels.get());
-        self.0.store(word, Ordering::Relaxed);
+        self.0.word.store(word, Ordering::Relaxed);
     }
 
     /// Marks the queue empty on the audio thread. The chain passes silence through until
     /// another chunk publishes its format.
     pub(crate) fn clear(&self) {
-        self.0.store(0, Ordering::Relaxed);
+        self.0.word.store(0, Ordering::Relaxed);
+    }
+
+    /// Says whether the chain's limiter holds music it has yet to let out.
+    fn hold(&self, held: bool) {
+        self.0.held.store(held, Ordering::Relaxed);
+    }
+
+    /// Whether the chain's limiter holds music it has yet to let out, as of the last frame the
+    /// chain played.
+    pub(crate) fn held(&self) -> bool {
+        self.0.held.load(Ordering::Relaxed)
     }
 }
 
@@ -113,6 +132,8 @@ pub(crate) struct Place {
 
 impl Frames {
     pub(crate) fn new(format: PublishedFormat) -> Self {
+        // a chain that played this queue before may have left its own answer behind
+        format.hold(false);
         Self {
             format,
             seen: 0,
@@ -129,7 +150,7 @@ impl Frames {
     ) -> Option<(f32, Option<Place>)> {
         let sample = input.next()?;
         // The chunk publishes during the pull, so the word is read after it.
-        let word = self.format.0.load(Ordering::Relaxed);
+        let word = self.format.0.word.load(Ordering::Relaxed);
         if word != self.seen {
             self.seen = word;
             self.channel = 0;
@@ -147,6 +168,11 @@ impl Frames {
             self.channel = 0;
         }
         Some((sample, Some(Place { channel, changed })))
+    }
+
+    /// Tells the queue's chunks whether the limiter holds music it has yet to let out.
+    pub(crate) fn hold(&self, held: bool) {
+        self.format.hold(held);
     }
 
     pub(crate) fn rate(&self) -> u32 {
@@ -196,6 +222,8 @@ pub(crate) struct Chained<I> {
     probe: Probe,
     equalizer: FilterStage,
     limiter: Limiter,
+    /// What the queue was last told of the limiter holding music back.
+    held: bool,
     volume: Volume,
     tap: Tap,
     /// Whether the tap hears the samples from before the gain. It is read once per frame so
@@ -239,6 +267,7 @@ impl<I: Source> Chained<I> {
             probe: chain.analyzer.probe(),
             equalizer: FilterStage::new(chain.equalizer.clone()),
             limiter: Limiter::new(),
+            held: false,
             volume: chain.volume.clone(),
             tap: chain.spectrum.attach(),
             unscaled: false,
@@ -290,6 +319,7 @@ impl<I: Source> Iterator for Chained<I> {
     fn next(&mut self) -> Option<Self::Item> {
         let (sample, place) = self.frames.pull(&mut self.input)?;
         let Some(place) = place else {
+            self.limiter.interrupt();
             return Some(sample);
         };
 
@@ -300,6 +330,11 @@ impl<I: Source> Iterator for Chained<I> {
         if place.channel == 0 {
             self.equalizer.begin();
             self.limiter.set(self.equalizer.limiting());
+            let held = self.limiter.holding();
+            if held != self.held {
+                self.held = held;
+                self.frames.hold(held);
+            }
             self.unscaled = self.tap.begin();
             self.metering = self.metered();
             let requested = self.volume.get().max(0.0);

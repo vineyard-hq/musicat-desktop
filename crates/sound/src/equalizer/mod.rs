@@ -13,7 +13,7 @@ use std::fmt;
 use std::ops::RangeInclusive;
 
 use design::{Biquad, Coefficients, Shape, phi};
-pub(crate) use limiter::Limiter;
+pub(crate) use limiter::{Limiter, lookahead};
 pub use shared::{Edit, Equalizer, EqualizerWriter};
 pub(crate) use stage::FilterStage;
 pub use stage::MAX_CHANNELS;
