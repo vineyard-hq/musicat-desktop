@@ -62,9 +62,10 @@ impl SettingsView {
                 false,
             ),
             LinkedStatus::Stale(name) => (t!("settings-youtube-stale", name = name.as_str()), true),
+            // being out of reach says nothing against the connection, so it is not drawn as trouble
             LinkedStatus::Unreachable(name) => (
                 t!("settings-youtube-unreachable", name = name.as_str()),
-                true,
+                false,
             ),
         }
     }
