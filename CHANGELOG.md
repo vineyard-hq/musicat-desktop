@@ -200,6 +200,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A cover's tooltip no longer flashes over the cover viewer after you click the cover.
 - On Windows, Musicat keeps taking clicks and keys after a sign-in window closes.
 - On Linux, Musicat names its audio stream, so volume mixers list it as Musicat and remember its volume, and Discord screen share can find it.
+- Touchpad volume swipes turn gently and follow natural scrolling.
 - Refreshing the library several times in a row no longer starts its whole read over each time, and a refresh no longer waits on a read that has stalled.
 - Search stays centered in the title bar as you switch pages or resize the window.
 - A menu opened with the mouse now takes the keyboard, so the arrows no longer move the song table behind it.

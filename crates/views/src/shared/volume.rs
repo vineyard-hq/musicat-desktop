@@ -7,8 +7,8 @@ use gpui::{
 use i18n::t;
 use state::Playback;
 use ui::{
-    ActiveTheme as _, Button, GLASS_FILL, Glass as _, NextField, PreviousField, Rising as _,
-    Scrubber, ScrubberState,
+    ActiveTheme as _, Button, GLASS_FILL, Glass as _, NextField, Notches as _, PreviousField,
+    Rising as _, Scrubber, ScrubberState,
 };
 
 use crate::shared::format::percent;
@@ -82,26 +82,23 @@ pub(crate) trait VolumeHost: Sized + 'static {
     fn playback(&self) -> &Entity<Playback>;
 }
 
-/// Turns the volume by one notch for each step of the wheel, and keeps the wheel from the page.
+/// Turns the volume by one notch for each notch of the wheel, and by a touchpad as far as it would
+/// scroll a page, up with the fingers moving up however the platform scrolls pages. Keeps the
+/// wheel from the page.
 pub(crate) fn turn_volume<V: VolumeHost>(
     host: &mut V,
     event: &ScrollEvent,
     window: &mut Window,
     cx: &mut Context<V>,
 ) {
-    let delta = event.delta.pixel_delta(window.line_height()).y;
-    if delta == Pixels::ZERO {
+    let shown = host.playback().read(cx).shown_volume(cx);
+    let Some(level) = turned(shown, event, ui::notch_travel(window)) else {
         return;
-    }
+    };
     cx.stop_propagation();
     // Where gpui coasts a flick itself, the volume stops where the fingers lift.
     window.stop_scroll_coast();
 
-    let notch = match delta > Pixels::ZERO {
-        true => NOTCH,
-        false => -NOTCH,
-    };
-    let level = (host.playback().read(cx).shown_volume(cx) + notch).clamp(0., 1.);
     host.playback()
         .update(cx, |playback, cx| playback.set_volume(level, cx));
 }
@@ -340,6 +337,17 @@ fn volume_scrubber<V: VolumeHost>(
         }))
 }
 
+/// The level a scroll turns the volume to from `level`, where a touchpad turns one notch for every
+/// `travel` it moves, or `None` for a scroll that does not turn it, such as a sideways one. One
+/// event turns it a notch at most, however many lines the platform makes of a notch, and the
+/// level stops at silence and at full volume.
+fn turned(level: f32, event: &ScrollEvent, travel: Pixels) -> Option<f32> {
+    // Windows scales a notch by the lines its settings scroll, or by a whole page, and macOS
+    // speeds a spun wheel up, so one event never turns more than one notch.
+    let notches = event.notches(travel).clamp(-1., 1.);
+    (notches != 0.).then(|| (level + notches * NOTCH).clamp(0., 1.))
+}
+
 /// The speaker glyph for a volume `level` from 0 to 1, crossed out when silent.
 fn volume_icon(level: f32) -> &'static str {
     match level {
@@ -352,10 +360,127 @@ fn volume_icon(level: f32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{KeyBinding, TestAppContext, VisualTestContext};
+    use gpui::{KeyBinding, ScrollDelta, TestAppContext, VisualTestContext, point};
     use ui::TabThroughWindow as _;
 
     use super::*;
+
+    /// How far a touchpad moves to turn one notch in these tests.
+    const TRAVEL: Pixels = px(60.);
+    /// A wheel notch on every platform: three lines, which macOS would make three notches of
+    /// and one event cuts back to one.
+    const WHEEL_NOTCH: f32 = 3.;
+
+    /// A touchpad scroll of `pixels`, positive toward the start of a page.
+    fn swipe(pixels: f32, inverted: bool) -> ScrollEvent {
+        ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(pixels))),
+            inverted,
+            ..ScrollEvent::default()
+        }
+    }
+
+    /// A wheel scroll of `lines`, positive for the wheel rolled away.
+    fn wheel(lines: f32, inverted: bool) -> ScrollEvent {
+        ScrollEvent {
+            delta: ScrollDelta::Lines(point(0., lines)),
+            inverted,
+            ..ScrollEvent::default()
+        }
+    }
+
+    /// Whether a scroll turned the volume to `level`, give or take rounding.
+    fn turns_to(turned: Option<f32>, level: f32) -> bool {
+        turned.is_some_and(|turned| (turned - level).abs() < 1e-6)
+    }
+
+    #[test]
+    fn a_wheel_click_turns_one_notch_either_way() {
+        assert!(turns_to(
+            turned(0.5, &wheel(WHEEL_NOTCH, false), TRAVEL),
+            0.5 + NOTCH
+        ));
+        assert!(turns_to(
+            turned(0.5, &wheel(-WHEEL_NOTCH, false), TRAVEL),
+            0.5 - NOTCH
+        ));
+    }
+
+    #[test]
+    fn a_touchpad_turns_by_how_far_the_fingers_move_either_way() {
+        assert!(turns_to(
+            turned(0.5, &swipe(15., false), TRAVEL),
+            0.5 + NOTCH / 4.
+        ));
+        assert!(turns_to(
+            turned(0.5, &swipe(-15., false), TRAVEL),
+            0.5 - NOTCH / 4.
+        ));
+    }
+
+    #[test]
+    fn small_swipes_add_up_to_a_notch() {
+        let level = (0..4).fold(0.5, |level, _| {
+            turned(level, &swipe(15., false), TRAVEL).expect("each swipe turns the volume")
+        });
+        assert!((level - (0.5 + NOTCH)).abs() < 1e-6);
+        let level = (0..120).fold(0.5, |level, _| {
+            turned(level, &swipe(-0.5, false), TRAVEL).expect("each swipe turns the volume")
+        });
+        assert!((level - (0.5 - NOTCH)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn one_event_never_turns_more_than_a_notch() {
+        assert!(turns_to(
+            turned(0.5, &wheel(WHEEL_NOTCH * 10., false), TRAVEL),
+            0.5 + NOTCH
+        ));
+        assert!(turns_to(
+            turned(0.5, &swipe(-600., false), TRAVEL),
+            0.5 - NOTCH
+        ));
+    }
+
+    #[test]
+    fn natural_scrolling_turns_up_with_the_fingers() {
+        // Fingers moving up under natural scrolling scroll a page toward its end, a negative
+        // delta, yet the volume goes up with them.
+        assert!(turns_to(
+            turned(0.5, &swipe(-30., true), TRAVEL),
+            0.5 + NOTCH / 2.
+        ));
+        assert!(turns_to(
+            turned(0.5, &swipe(30., true), TRAVEL),
+            0.5 - NOTCH / 2.
+        ));
+        assert!(turns_to(
+            turned(0.5, &wheel(-WHEEL_NOTCH, true), TRAVEL),
+            0.5 + NOTCH
+        ));
+    }
+
+    #[test]
+    fn the_volume_stops_at_silence_and_at_full() {
+        assert_eq!(turned(0.98, &wheel(WHEEL_NOTCH, false), TRAVEL), Some(1.));
+        assert_eq!(turned(0.02, &wheel(-WHEEL_NOTCH, false), TRAVEL), Some(0.));
+        assert_eq!(turned(0.99, &swipe(600., false), TRAVEL), Some(1.));
+        assert_eq!(turned(0.01, &swipe(-600., false), TRAVEL), Some(0.));
+        // A scroll past either end is still the volume's, so it never reaches the page.
+        assert_eq!(turned(1., &swipe(15., false), TRAVEL), Some(1.));
+        assert_eq!(turned(0., &swipe(-15., false), TRAVEL), Some(0.));
+    }
+
+    #[test]
+    fn a_scroll_with_no_height_is_left_to_the_page() {
+        assert_eq!(turned(0.5, &swipe(0., false), TRAVEL), None);
+        assert_eq!(turned(0.5, &wheel(0., true), TRAVEL), None);
+        let sideways = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(40.), px(0.))),
+            ..ScrollEvent::default()
+        };
+        assert_eq!(turned(0.5, &sideways, TRAVEL), None);
+    }
 
     /// A stop, the mute button with its slider risen in a deferred layer, and a stop after.
     struct Bar {
