@@ -174,6 +174,8 @@ impl Remote {
     }
 
     fn act(&mut self, command: Command, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        let switched = matches!(command, Command::Shuffle(_) | Command::Repeat(_));
         self.playback
             .clone()
             .update(cx, |playback, cx| match command {
@@ -195,6 +197,15 @@ impl Remote {
                 #[cfg(not(target_os = "macos"))]
                 Command::Shuffle(on) => playback.set_shuffle(on, cx),
             });
+        // Windows expects the switches set to what holds once a widget has asked, also when the
+        // request was turned down, as a station does. Forgetting what the widget was last told
+        // hands both over again.
+        #[cfg(target_os = "windows")]
+        if switched {
+            self.shuffle = None;
+            self.repeat = None;
+            self.publish(cx);
+        }
     }
 
     fn publish(&mut self, cx: &mut Context<Self>) {
