@@ -280,12 +280,12 @@ symphonia-format-riff = { git = "https://github.com/vineyard-hq/symphonia-musica
 # RustAudio/rodio#920, which moves rodio to Symphonia 0.6, with its seeks fixed to keep the channel
 # order and to end the track when a seek lands past what the demuxer can reach, and the cpal stream
 # under a device sink handed out so the PulseAudio stream can be renamed.
-rodio = { git = "https://github.com/vineyard-hq/rodio-musicat", rev = "b4ce322f39c0111e1633d5b9ce6ce7f9a0295cf9" }
+rodio = { git = "https://github.com/vineyard-hq/rodio-musicat", rev = "8caddbd431d080393f678beb096b44a358f95f98" }
 # cpal 0.18.2 plus RustAudio/cpal#1409, which lets the PulseAudio host name the application and
 # its streams instead of `cpal-pulseaudio-<pid>`, so volume mixers and Discord's screen share see
 # Musicat, and a rename of a PulseAudio stream while it plays. Kept in vineyard-hq/cpal-musicat
 # until the pull request lands in a cpal release.
-cpal = { git = "https://github.com/vineyard-hq/cpal-musicat", rev = "36788005607d732ce6e4a71acaed2370ee274499" }
+cpal = { git = "https://github.com/vineyard-hq/cpal-musicat", rev = "e26e844a78423ac4e7b5a405893b2f8777f23c8b" }
 # pulseaudio 0.3.2 renaming a stream by its channel, which is how servers look it up, rather than
 # its sink-input index, so volume mixers can show the playing song. It also reads the negative
 # sink states pipewire-pulse sends for a sink in error, which otherwise fail the whole device list.
