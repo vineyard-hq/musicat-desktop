@@ -296,6 +296,14 @@ impl Render for SettingsModal {
                 .reachable()
                 .on_click(move |_, _, cx| dismiss(&view, &equalizer, "the close button", cx))
         };
+        // The dialog covers the page under it rather than the desktop or the window's picture,
+        // so its two surfaces stay solid on a see-through window, where the theme thins both
+        // colours and the page would read through the settings. An opaque window keeps the
+        // colours as the theme gives them, whatever alpha a custom theme set.
+        let (side, ground) = match theme.transparent {
+            true => (theme.sidebar.alpha(1.), theme.background.alpha(1.)),
+            false => (theme.sidebar, theme.background),
+        };
         // the page stands flush on the main surface, a hairline from the sidebar, with the close
         // button at the end of the line the title and the search share
         let radius = ui::corners(theme.radius);
@@ -304,7 +312,7 @@ impl Render for SettingsModal {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(theme.background)
+            .bg(ground)
             .rounded_br(radius)
             .when(layout.nav == Nav::Column, |pane| pane.rounded_tr(radius))
             .border_color(theme.sidebar_border)
@@ -361,7 +369,7 @@ impl Render for SettingsModal {
         };
 
         Modal::new("settings-dialog", t!("nav-settings"))
-            .bg(theme.sidebar)
+            .bg(side)
             .window_inset(Layout::window_inset(&metrics))
             .scrim(gpui::Hsla {
                 a: (theme.overlay.a * SCRIM_STRENGTH).min(1.),

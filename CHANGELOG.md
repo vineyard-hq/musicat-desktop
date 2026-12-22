@@ -393,6 +393,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Colour emoji show on Linux systems whose emoji font is COLRv1, such as Fedora 43, instead of blank space.
 - Screen readers and accessibility tools on Wayland see the window's size.
 - On Wayland, a touchpad flick over the volume control stops turning the volume when you lift your fingers.
+- With a background picture or a see-through window, Settings no longer lets the page underneath show through its text.
 
 ## [0.52.0] - 2026-12-05
 
