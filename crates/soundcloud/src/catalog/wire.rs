@@ -16,7 +16,7 @@ pub(super) const LIKES_PREFIX: &str = "likes:";
 /// as a single of its own. With the guest namespace it reads as SoundCloud's own track URN.
 pub(super) const SINGLE_PREFIX: &str = "tracks:";
 const PREVIEW_TOLERANCE_MS: u64 = 5_000;
-/// Words a note in brackets after a title names another version of the song with.
+/// Words a title names another version of the song with.
 const VERSIONS: [&str; 12] = [
     "remix",
     "mix",
@@ -30,6 +30,22 @@ const VERSIONS: [&str; 12] = [
     "vip",
     "dub",
     "remaster",
+];
+/// Words a note in brackets after an old upload's title promotes it with, rather than naming a
+/// version of the song.
+const PROMOTIONS: [&str; 12] = [
+    "free",
+    "download",
+    "dl",
+    "itunes",
+    "buy",
+    "available",
+    "spotify",
+    "beatport",
+    "bandcamp",
+    "premiere",
+    "out",
+    "now",
 ];
 const ARTWORK_SUFFIX: &str = "-t500x500";
 
@@ -594,9 +610,21 @@ pub(super) fn plain(title: &str) -> String {
         .join(" ")
 }
 
-/// `title` without a note in brackets at its end, such as an old upload's "(NOW on ITUNES!!)".
-/// A note naming another version of the song, such as a remix, is part of the title, and a
-/// title that is nothing but the note stays whole.
+/// Whether `title` names a version of a song other than the song itself, such as a remix.
+pub(super) fn versioned(title: &str) -> bool {
+    words(title).any(|word| VERSIONS.contains(&word.as_str()))
+}
+
+/// The words of `text`, lowercase.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|letter: char| !letter.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+}
+
+/// `title` without a promotional note in brackets at its end, such as an old upload's
+/// "(NOW on ITUNES!!)". Any other note, such as "(Demo)", is part of the title, and a title
+/// that is nothing but the note stays whole.
 pub(super) fn bare(title: &str) -> &str {
     let title = title.trim_end();
     let open = match title.chars().last() {
@@ -607,8 +635,8 @@ pub(super) fn bare(title: &str) -> &str {
     let Some(at) = title.rfind(open) else {
         return title;
     };
-    let note = title[at..].to_lowercase();
-    if VERSIONS.iter().any(|version| note.contains(version)) {
+    let note = &title[at..];
+    if versioned(note) || !words(note).any(|word| PROMOTIONS.contains(&word.as_str())) {
         return title;
     }
     match title[..at].trim_end() {

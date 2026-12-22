@@ -733,7 +733,9 @@ struct Releases<T: ?Sized> {
     /// The page to ask for next: `None` before a listing's first, then the cursor the last one
     /// ended on.
     next: Option<String>,
-    read: usize,
+    /// How many pages of each listing were asked for, each up to `ARTIST_RELEASE_PAGES`.
+    sets_read: usize,
+    singles_read: usize,
     /// What the sets read so far hold, so their songs stay out of the singles.
     shelved: Shelved,
 }
@@ -766,23 +768,25 @@ impl Shelved {
             if let Some(id) = track.numeric_id() {
                 self.ids.insert(id);
             }
-            if let Some(title) = track.title.as_deref() {
-                self.songs.insert(wire::plain(title));
-            }
+            self.songs.extend(song_titles(track));
         }
     }
 
     /// Whether the upload `track` is a song a set holds, or a single listed already: the very
-    /// track, one uploaded again that names a set's title as its release, or, naming none, one
-    /// with the same title. A note in brackets after an old upload's title, or the uploader's
-    /// name ahead of it, does not tell it apart, while a note naming a remix or another version
-    /// does.
+    /// track, one uploaded again that names a set's title as its release without naming another
+    /// version of the song, or one with the same title. A promotional note in brackets after an
+    /// old upload's title, or the uploader's name ahead of it, does not tell it apart.
     fn holds(&self, track: &WireTrack) -> bool {
         if track.numeric_id().is_some_and(|id| self.ids.contains(&id)) {
             return true;
         }
-        if let Some(album) = track.album_title() {
-            return self.titles.contains(&wire::plain(album));
+        let title = track.title.as_deref().unwrap_or_default();
+        if track
+            .album_title()
+            .is_some_and(|album| self.titles.contains(&wire::plain(album)))
+            && !wire::versioned(title)
+        {
+            return true;
         }
         song_titles(track)
             .iter()
@@ -804,7 +808,8 @@ fn release_pages<T: Transport + ?Sized + 'static>(transport: Arc<T>, user_id: u6
         user_id,
         listing: Listing::Sets,
         next: None,
-        read: 0,
+        sets_read: 0,
+        singles_read: 0,
         shelved: Shelved::default(),
     };
     futures::stream::unfold(releases, |mut releases| async move {
@@ -819,10 +824,9 @@ impl<T: Transport + ?Sized> Releases<T> {
     /// sets carries the first of the singles too, so an artist with a page of sets or fewer
     /// shows their singles with the first read.
     async fn page(&mut self) -> Option<Result<Page<Album>>> {
-        if self.listing == Listing::Done || self.read >= ARTIST_RELEASE_PAGES {
+        if self.listing == Listing::Done {
             return None;
         }
-        self.read += 1;
         let mut items = Vec::new();
         if self.listing == Listing::Sets {
             match self.sets().await {
@@ -844,6 +848,9 @@ impl<T: Transport + ?Sized> Releases<T> {
             }
             Err(error) => return Some(Err(self.broke(error))),
         }
+        if items.is_empty() && self.listing == Listing::Done {
+            return None;
+        }
         Some(Ok(Page { total: None, items }))
     }
 
@@ -853,9 +860,10 @@ impl<T: Transport + ?Sized> Releases<T> {
         error.context("cannot load more SoundCloud releases")
     }
 
-    /// Reads a page of the artist's sets, keeping what each holds. Reaching their end moves
-    /// the read on to the singles.
+    /// Reads a page of the artist's sets, keeping what each holds. Reaching their end, or as
+    /// many pages as are read of them, moves the read on to the singles.
     async fn sets(&mut self) -> Result<Vec<Album>> {
+        self.sets_read += 1;
         let path = format!("/users/{}/albums", self.user_id);
         let page = self.listing_page(&path).await?;
         let mut albums = Vec::new();
@@ -882,14 +890,21 @@ impl<T: Transport + ?Sized> Releases<T> {
             .next_href
             .as_deref()
             .and_then(|href| links::validate_next_href(href, &path));
-        if self.next.is_none() {
+        if self.next.is_none() || self.sets_read >= ARTIST_RELEASE_PAGES {
+            self.next = None;
             self.listing = Listing::Singles;
         }
         Ok(albums)
     }
 
-    /// Reads a page of the tracks the artist uploaded, as singles where no set holds them.
+    /// Reads a page of the tracks the artist uploaded, as singles where no set holds them. A
+    /// page that failed may be asked for again, within the pages read of the singles.
     async fn singles(&mut self) -> Result<Vec<Album>> {
+        if self.singles_read >= ARTIST_RELEASE_PAGES {
+            self.listing = Listing::Done;
+            return Ok(Vec::new());
+        }
+        self.singles_read += 1;
         let path = format!("/users/{}/tracks", self.user_id);
         let page = self.listing_page(&path).await?;
         let mut singles = Vec::new();
@@ -913,7 +928,7 @@ impl<T: Transport + ?Sized> Releases<T> {
             .next_href
             .as_deref()
             .and_then(|href| links::validate_next_href(href, &path));
-        if self.next.is_none() {
+        if self.next.is_none() || self.singles_read >= ARTIST_RELEASE_PAGES {
             self.listing = Listing::Done;
         }
         Ok(singles)
@@ -2175,6 +2190,61 @@ mod tests {
         assert!(!shelved.holds(&upload(8, "Forss - Home")));
         shelved.list(&upload(8, "Forss - Home"));
         assert!(shelved.holds(&upload(9, "Home")));
+
+        // a note that is not promotion names a version of its own
+        assert!(!shelved.holds(&upload(10, "Flickermood (Demo)")));
+        assert!(!shelved.holds(&upload(11, "Flickermood (Piano)")));
+    }
+
+    #[test]
+    fn a_release_named_by_an_upload_keeps_it_out_only_as_the_song_itself() {
+        let naming = |id: u64, title: &str, album: &str| {
+            let mut track = clear_track(id, title, 183, "Forss");
+            track["publisher_metadata"] = json!({ "album_title": album });
+            serde_json::from_value::<WireTrack>(track).unwrap()
+        };
+        let mut set: WireSet = serde_json::from_value(public_set(18, "Soulhack", "album")).unwrap();
+        let prefixed = clear_track(1, "Forss - Home", 183, "Forss");
+        set.tracks = Some(vec![serde_json::from_value(prefixed).unwrap()]);
+        let mut shelved = Shelved::default();
+        shelved.hold(&set);
+
+        assert!(shelved.holds(&naming(2, "Anything", "Soulhack")));
+        assert!(!shelved.holds(&naming(3, "Anything (Slope Remix)", "Soulhack")));
+        // a set's song named with its uploader ahead matches an upload named without
+        assert!(shelved.holds(&naming(4, "Home", "Elsewhere")));
+        // two uploads naming a release the artist has no set for are still one song
+        let first = naming(5, "Kosmos", "Elsewhere");
+        assert!(!shelved.holds(&first));
+        shelved.list(&first);
+        assert!(shelved.holds(&naming(6, "Kosmos", "Elsewhere")));
+    }
+
+    #[tokio::test]
+    async fn the_singles_are_read_after_as_many_pages_of_sets_as_are_read() {
+        const NEXT: &str = "https://api-v2.soundcloud.com/users/183/albums?offset=50&limit=50";
+        let transport = Arc::new(StubTransport::new(|path, _| match path {
+            "/users/183/albums" | NEXT => Ok(json!({
+                "collection": [public_set(18, "Soulhack", "album")],
+                "next_href": NEXT
+            })),
+            "/users/183/tracks" => Ok(json!({
+                "collection": [clear_track(405, "Loose", 183, "Forss")],
+                "next_href": null
+            })),
+            other => Err(anyhow!("unexpected path: {other}")),
+        }));
+        let pages: Vec<_> = release_pages(transport.clone(), 183)
+            .map(|page| page.unwrap())
+            .collect()
+            .await;
+        assert_eq!(pages.len(), ARTIST_RELEASE_PAGES);
+        let last = pages.last().unwrap();
+        assert_eq!(
+            last.items.last().unwrap().id,
+            ItemId::soundcloud("tracks:405")
+        );
+        assert_eq!(transport.recorded().len(), ARTIST_RELEASE_PAGES + 1);
     }
 
     #[tokio::test]
