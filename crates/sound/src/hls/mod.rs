@@ -26,8 +26,7 @@ use rodio::Source as _;
 use rodio::source::SeekError;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use crate::aac::Aac;
-use crate::decode::{Decoded, Media};
+use crate::decode::{self, Decoded, Media};
 use cache::{CACHE_MAX_BYTES, CACHE_MAX_SEGMENTS, SegmentCache};
 use format::{SegmentError, prepare_segment, validate_fmp4_init};
 use playlist::{Format, Playlist, PlaylistError};
@@ -1216,8 +1215,7 @@ fn build_decoder(format: Format, reader: SegmentReader) -> Result<rodio::Decoder
         Format::Fmp4 => "mp4",
         Format::PackedMp3 => "mp3",
     };
-    rodio::Decoder::builder()
-        .with_symphonia_decoder::<Aac>()
+    decode::builder()
         .with_data(Media::new(reader))
         .with_hint(hint)
         .with_seekable(false)

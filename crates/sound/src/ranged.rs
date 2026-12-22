@@ -31,8 +31,7 @@ use bytes::Bytes;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_RANGES, HeaderMap, RANGE};
 
-use crate::aac::Aac;
-use crate::decode::Media;
+use crate::decode::{self, Media};
 use crate::stream::{self, Body, Plain, Reader, Spool, Stream};
 
 /// How long one thing keeps being asked for, with the wait between asks doubling from
@@ -787,8 +786,7 @@ pub fn forward<R>(name: &str, data: R) -> Option<rodio::Decoder<'static, Media>>
 where
     R: Read + Seek + Send + Sync + 'static,
 {
-    rodio::Decoder::builder()
-        .with_symphonia_decoder::<Aac>()
+    decode::builder()
         .with_data(Media::new(data))
         .with_seekable(false)
         .build()
