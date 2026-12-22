@@ -11,6 +11,7 @@ mod comments;
 mod credits;
 mod genres;
 mod googlecast;
+mod linked;
 mod links;
 mod lounge;
 mod lyrics;
@@ -174,6 +175,9 @@ pub struct YouTubeProvider {
     /// The id this install binds to a cast screen with, kept so a new launch takes over its old
     /// place on the screen rather than leaving it there beside the new one.
     remote: PathBuf,
+    /// The account connected beside another provider's, with a sign-in of its own that this
+    /// provider's sign-in and sign-out never touch.
+    linked: Arc<linked::Linked>,
 }
 
 impl YouTubeProvider {
@@ -192,6 +196,7 @@ impl YouTubeProvider {
             resolved: cache.join("resolved.json"),
             player: cache.join("player.json"),
             remote: cache.join("remote"),
+            linked: Arc::new(linked::Linked::new()),
         }
     }
 
@@ -510,6 +515,18 @@ fn keep_fresh(api: Weak<YtMusic>, since: SystemTime) {
     });
 }
 
+/// The cookie sign-in as the app's browser window runs it, for this provider's own sign-in and
+/// for the account connected beside another's.
+fn web_sign_in() -> WebSignIn {
+    WebSignIn {
+        url: SIGN_IN_URL,
+        landing: LANDING,
+        domain: COOKIE_DOMAIN,
+        proof: auth::PROOF,
+        agent: None,
+    }
+}
+
 fn save(file: &std::path::Path, saved: &Saved) -> Result<()> {
     let body = serde_json::to_vec_pretty(saved).context("cannot encode youtube credentials")?;
     credentials::write(file, &body)
@@ -643,13 +660,13 @@ impl MusicProvider for YouTubeProvider {
     }
 
     fn web_sign_in(&self) -> Option<WebSignIn> {
-        Some(WebSignIn {
-            url: SIGN_IN_URL,
-            landing: LANDING,
-            domain: COOKIE_DOMAIN,
-            proof: auth::PROOF,
-            agent: None,
-        })
+        Some(web_sign_in())
+    }
+
+    /// The YouTube account connected beside the account the app runs on. It reads that account's
+    /// library and nothing else: guest playback and this provider's own sign-in stay as they are.
+    fn linked(&self) -> Option<Arc<dyn music::linked::LinkedLibrary>> {
+        Some(self.linked.clone())
     }
 }
 
