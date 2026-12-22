@@ -55,6 +55,47 @@ impl Contributor {
     }
 }
 
+/// What a service's own page of a song says about it beyond the song itself, read fresh each
+/// time the page opens since its counts change with every listen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SongNotes {
+    /// What the uploader wrote about the song, as plain text with its line breaks.
+    pub description: Option<String>,
+    /// The words the uploader tagged the song with, in their order and without the genre.
+    pub tags: Vec<String>,
+    /// How many comments the song has, where the service counts them.
+    pub comments: Option<u64>,
+}
+
+/// The listeners who played a song the most, as a service that ranks them shows them on the
+/// song's own page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fans {
+    /// Who played it the most of all, the most first.
+    pub top: Vec<Fan>,
+    /// Who played it the most in its first `first_days` days out, the most first.
+    pub first: Vec<Fan>,
+    pub first_days: u32,
+}
+
+impl Fans {
+    /// Whether neither board ranks anybody.
+    pub fn is_empty(&self) -> bool {
+        self.top.is_empty() && self.first.is_empty()
+    }
+}
+
+/// One of a song's fans and how many times they played it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fan {
+    pub who: Contributor,
+    /// Their public page in the app, where the service has one for them.
+    pub page: Option<ItemId>,
+    pub plays: u64,
+    /// The service vouches that the account is who it says.
+    pub verified: bool,
+}
+
 /// A listener's comment on a song, as the service's own page lists it. Comments are only read,
 /// never kept, so nothing about them is stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1001,11 +1042,16 @@ pub struct ArtistCatalogue {
     pub top_tracks: Vec<Track>,
     /// What the artist guests on, from the provider's appears-on listing.
     pub appears_on: Vec<Album>,
+    /// The playlists the artist put together, where the provider keeps them apart from releases.
+    pub playlists: Vec<Playlist>,
 }
 
 impl ArtistCatalogue {
     pub fn is_empty(&self) -> bool {
-        self.albums.is_empty() && self.top_tracks.is_empty() && self.appears_on.is_empty()
+        self.albums.is_empty()
+            && self.top_tracks.is_empty()
+            && self.appears_on.is_empty()
+            && self.playlists.is_empty()
     }
 }
 

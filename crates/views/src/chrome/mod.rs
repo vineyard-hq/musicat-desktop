@@ -1,5 +1,5 @@
 mod aside;
-mod comments;
+pub(crate) mod comments;
 mod downloads;
 mod list_keys;
 pub(crate) mod members;

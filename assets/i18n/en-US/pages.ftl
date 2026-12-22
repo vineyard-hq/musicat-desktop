@@ -125,6 +125,7 @@ artist-filter-all = All
 artist-filter-singles = Singles
 artist-filter-eps = EPs
 artist-appears-on = Appears on
+artist-playlists = Playlists
 album-also-like = You might also like
 album-more-by = More by { $artist }
 album-similar-artists = Similar artists
@@ -238,6 +239,25 @@ song-label = Label
 song-disc-track = Disc { $disc }, track { $track }
 song-track = Track { $track }
 song-credits = Credits
+song-description = Description
+song-waveform = Song waveform
+song-comments-title = { $count ->
+    [one] { $shown } comment
+   *[other] { $shown } comments
+}
+song-fans = Top fans
+song-fans-boards = Fan rankings
+song-fans-top = All time
+song-fans-first = First days
+song-fans-top-caption = Most plays of all time
+song-fans-first-caption = { $days ->
+    [one] Most plays on its first day out
+   *[other] Most plays in its first { $days } days out
+}
+song-fan-plays = { $count ->
+    [one] { $shown } play
+   *[other] { $shown } plays
+}
 song-performed-by = Performed by
 song-credits-performance = Performers
 song-credits-writing = Composition & lyrics

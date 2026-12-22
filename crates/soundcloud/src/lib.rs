@@ -19,6 +19,10 @@ use tokio::sync::Mutex;
 
 const HOME: &str = "https://soundcloud.com/";
 const API: &str = "https://api-v2.soundcloud.com/";
+/// The GraphQL service behind the side column of the web player's track page.
+const GRAPH: &str = "https://graph.soundcloud.com/graphql";
+/// The most a GraphQL answer may weigh.
+const GRAPH_LIMIT: usize = 1024 * 1024;
 const DOCUMENT_LIMIT: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 /// How many times in all a read is sent while SoundCloud answers that it is busy (429 or 503),
@@ -57,6 +61,8 @@ struct Client {
     http: reqwest::Client,
     application: Arc<ApplicationCache>,
     links: Arc<std::sync::Mutex<catalog::ShareUrls>>,
+    /// What the tracks lately read one by one noted for their pages.
+    notes: Arc<std::sync::Mutex<catalog::Notes>>,
 }
 
 /// Separates fast synchronous reads of the cached application id from single-flight async refresh
@@ -251,6 +257,7 @@ impl Client {
             http,
             application: Arc::default(),
             links: Arc::default(),
+            notes: Arc::default(),
         }
     }
 
@@ -395,6 +402,77 @@ impl Client {
             return serde_json::from_slice(&data).context("cannot read soundcloud response");
         }
         bail!("soundcloud refused the guest request")
+    }
+
+    /// Asks SoundCloud's GraphQL service the query `name` with `variables`, as the web player
+    /// does for a listener who is not signed in, and answers its `data`. The guest application id
+    /// rides along as it does on api-v2, and a refusal finds a fresh one once.
+    async fn graph(
+        &self,
+        name: &str,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let url = Url::parse(GRAPH)?;
+        let payload = serde_json::json!({
+            "operationName": name,
+            "query": query,
+            "variables": variables,
+        });
+        let mut id = self.application(None).await?;
+        for attempt in 0..2 {
+            let mut request = url.clone();
+            request.query_pairs_mut().append_pair("client_id", &id);
+            music::pace::Host::SoundCloud.pace().space().await;
+            let response = self
+                .http
+                .post(request)
+                .timeout(REQUEST_TIMEOUT)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            let status = response.status();
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                self.application.refused(&id, url.as_str());
+                if attempt == 0 {
+                    let fresh = self.application(Some(&id)).await?;
+                    if fresh != id {
+                        id = fresh;
+                        continue;
+                    }
+                }
+                bail!("soundcloud refused the guest request");
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let wait = response.headers().get(reqwest::header::RETRY_AFTER);
+                return Err(
+                    music::pace::Throttled::after(wait.and_then(|v| v.to_str().ok())).into(),
+                );
+            }
+            let data = body(response, GRAPH_LIMIT).await?;
+            self.application.served(&id);
+            let mut answer: serde_json::Value =
+                serde_json::from_slice(&data).context("cannot read soundcloud's answer")?;
+            // an answer that is not an object holds no data, and indexing it mutably would panic
+            let data = answer
+                .get_mut("data")
+                .map(serde_json::Value::take)
+                .unwrap_or_default();
+            if data.is_null() {
+                let reason = answer["errors"][0]["message"].as_str().unwrap_or("no data");
+                bail!("soundcloud's graphql refused {name}: {reason}");
+            }
+            return Ok(data);
+        }
+        bail!("soundcloud refused the guest request")
+    }
+
+    /// Reads the waveform file at `url`, which the caller checked is SoundCloud's own, up to
+    /// `limit` bytes. It goes without the application id, as the web player fetches it.
+    async fn waveform_file(&self, url: Url, limit: usize) -> Result<Bytes> {
+        let response = self.read(url, BUSY_ATTEMPTS).await?;
+        body(response, limit).await
     }
 
     /// Resolve a short public link without following redirects to arbitrary hosts.

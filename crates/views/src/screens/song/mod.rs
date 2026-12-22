@@ -1,12 +1,17 @@
 mod chips;
+mod comments;
 mod credits;
+mod description;
+mod fans;
 mod fine_print;
 mod place;
 mod rail;
+mod waveform;
 mod yours;
 
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::accesskit::Role;
 use gpui::prelude::*;
@@ -15,6 +20,7 @@ use gpui::{
     Point, Render, SharedString, WeakEntity, Window, div, relative, rems,
 };
 use i18n::t;
+use input::ShowComments;
 use music::features::{ArtistBios, Radio};
 use music::{ArtistProfile, Lyrics, Track, TrackId};
 use router::Destination;
@@ -28,12 +34,16 @@ use ui::{
 };
 
 use self::chips::Chips;
+use self::comments::CommentsPreview;
 use self::credits::Credits;
+use self::description::Description;
+use self::fans::FansBoard;
 use self::fine_print::FinePrint;
 use self::place::Place;
 use self::rail::Rail;
+use self::waveform::Waveform;
 use self::yours::Yours;
-use crate::chrome::Chrome;
+use crate::chrome::{Chrome, SidebarRight};
 use crate::shared::about::{AboutArtist, about_modal};
 use crate::shared::ahead::rest;
 use crate::shared::artist_links::ArtistLinks as _;
@@ -89,6 +99,8 @@ pub(crate) struct SongView {
     cover_viewer: Entity<CoverViewer>,
     /// The songs of the open song's album, kept so the list of them is not copied every frame.
     album: Rc<Vec<Track>>,
+    /// How loud the song is along its length, where its provider draws that, under the hero.
+    waveform: Entity<Waveform>,
     me: WeakEntity<Self>,
 }
 
@@ -175,6 +187,10 @@ impl SongView {
         .detach();
         let settings = Musicat::global(cx).settings.clone();
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        // the button that opens every comment shows only while their panel is closed
+        let comments = Musicat::global(cx).comments.clone();
+        cx.observe(&comments, |_, _, cx| cx.notify()).detach();
+        let waveform = cx.new(|cx| Waveform::new(detail.clone(), playback.clone(), cx));
         let chrome = Chrome::entity(cx);
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         let me = cx.entity_id();
@@ -197,6 +213,7 @@ impl SongView {
             popovers: Popovers::default(),
             cover_viewer,
             album: Rc::default(),
+            waveform,
             me: cx.weak_entity(),
         }
     }
@@ -603,14 +620,16 @@ impl SongView {
     /// The small print that closes the page: what kind of song it is, and its label, tempo,
     /// language, ISRC and copyright where the provider gave them. Its disc and track stand
     /// there too when the album's rows above cannot tell them, `listed` saying whether they show.
-    fn fine_print(&self, track: &Track, listed: bool, cx: &Context<Self>) -> FinePrint {
+    fn fine_print(
+        &self,
+        track: &Track,
+        listed: bool,
+        chips: Chips,
+        cx: &Context<Self>,
+    ) -> FinePrint {
         let detail = self.detail.read(cx);
         let album = detail.album();
         let meta = &track.meta;
-        let chips = Chips::new()
-            .with(&track.genres)
-            .with(&meta.moods)
-            .with(&meta.tags);
         let label = album
             .and_then(|detail| detail.album.label_name())
             .map(|label| SharedString::from(label.to_owned()));
@@ -664,6 +683,74 @@ impl SongView {
                 meta.isrc.clone().map(SharedString::from),
             )
             .notice(notice)
+    }
+
+    /// The kinds of song the song is, as chips: its genres and moods, its tags, and the words
+    /// its uploader tagged it with on its own service.
+    fn chips(&self, track: &Track, cx: &Context<Self>) -> Chips {
+        let uploaded = self
+            .detail
+            .read(cx)
+            .notes()
+            .map(|notes| notes.tags.as_slice())
+            .unwrap_or_default();
+        Chips::new()
+            .with(&track.genres)
+            .with(&track.meta.moods)
+            .with(&track.meta.tags)
+            .with(uploaded)
+    }
+
+    /// Whether the song carries tags of its own, as against only its genres and moods.
+    fn tagged(&self, track: &Track, cx: &Context<Self>) -> bool {
+        !track.meta.tags.is_empty()
+            || self
+                .detail
+                .read(cx)
+                .notes()
+                .is_some_and(|notes| !notes.tags.is_empty())
+    }
+
+    /// What the song's uploader wrote about it, where its provider keeps that. A time it names
+    /// plays the song from there.
+    fn description(&self, track: &Track, cx: &Context<Self>) -> Option<Description> {
+        let detail = self.detail.read(cx);
+        let text = detail.notes()?.description.as_deref()?;
+        let key = SharedString::from(format!("song-description-{}", detail.id()?));
+        let (playback, song) = (self.playback.clone(), track.clone());
+        Some(
+            Description::new(key, t!("song-description"), text)?
+                .moments(track.duration, move |at, cx| {
+                    play_from(&playback, &song, at, cx)
+                }),
+        )
+    }
+
+    /// The first comments on the song. Their button opens the comments panel with all of
+    /// them, offered while the window has room for the panel and it does not show this song's
+    /// already.
+    fn comments(
+        &self,
+        track: &Track,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<CommentsPreview> {
+        let preview = CommentsPreview::of(self.detail.read(cx))?;
+        let (playback, played) = (self.playback.clone(), track.clone());
+        let preview = preview.on_moment(move |at, cx| play_from(&playback, &played, at, cx));
+        let thread = Musicat::global(cx).comments.clone();
+        let shown = {
+            let thread = thread.read(cx);
+            thread.wanted() && track.id.is_some() && thread.track() == track.id.as_ref()
+        };
+        if shown || !SidebarRight::available(window) {
+            return Some(preview);
+        }
+        let song = track.clone();
+        Some(preview.on_open(move |_, window, cx| {
+            thread.update(cx, |thread, cx| thread.choose(song.clone(), cx));
+            window.dispatch_action(Box::new(ShowComments), cx);
+        }))
     }
 
     /// The page while its song is still being read: the hero and a few rows as skeletons, where
@@ -852,6 +939,7 @@ impl Render for SongView {
                                 .as_ref()
                                 .and_then(|id| Yours::of(id, self.plays, cx))
                                 .map(IntoElement::into_any_element),
+                            FansBoard::of(detail).map(IntoElement::into_any_element),
                         ]);
                         let side: Vec<AnyElement> = match rail.is_empty() {
                             true => Vec::new(),
@@ -874,14 +962,42 @@ impl Render for SongView {
                             true => (similar, None),
                             false => (None, similar),
                         };
+                        // Where the uploader both tagged the song and wrote about it, the
+                        // chips close what they wrote, as one thing said about the song. Any
+                        // other song keeps them at the foot of the page.
+                        let chips = self.chips(&track, cx);
+                        let description = self.description(&track, cx);
+                        let closes =
+                            description.is_some() && self.tagged(&track, cx) && !chips.is_empty();
+                        let (tags, chips) = match closes {
+                            true => (Some(chips), Chips::new()),
+                            false => (None, chips),
+                        };
+                        let about = description.map(|description| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .gap_4()
+                                .child(description)
+                                .children(tags)
+                        });
                         let main: Vec<AnyElement> = [
                             place.map(IntoElement::into_any_element),
+                            about.map(IntoElement::into_any_element),
+                            self.comments(&track, window, cx)
+                                .map(IntoElement::into_any_element),
                             leading.map(IntoElement::into_any_element),
                         ]
                         .into_iter()
                         .flatten()
                         .collect();
-                        let fine_print = self.fine_print(&track, listed, cx);
+                        let fine_print = self.fine_print(&track, listed, chips, cx);
+                        // while the waveform is read its bars stand at rest, so nothing under
+                        // it moves as it arrives
+                        let detail = self.detail.read(cx);
+                        let waveform = (detail.waveform().is_some() || detail.waveform_loading())
+                            .then(|| self.waveform.clone());
                         let actions = self.actions(&track, window, cx);
                         page.child(self.stage(&track, actions, cx)).child(
                             div()
@@ -889,6 +1005,7 @@ impl Render for SongView {
                                 .flex()
                                 .flex_col()
                                 .gap(rems(GUTTER))
+                                .children(waveform)
                                 .children(columns(main, side, wide))
                                 .children(closing)
                                 .children(profile)
@@ -955,6 +1072,25 @@ fn columns(main: Vec<AnyElement>, side: Vec<AnyElement>, wide: bool) -> Option<D
         ),
         _ => Some(column().children(main).children(side)),
     }
+}
+
+/// Plays `song` from `at`: a seek while it is the song the player shows, on whichever device
+/// it steers, which also takes it off a pause, and a start from there otherwise.
+fn play_from(playback: &Entity<Playback>, song: &Track, at: Duration, cx: &mut App) {
+    playback.update(cx, |playback, cx| {
+        let shown = playback
+            .shown_track(cx)
+            .is_some_and(|shown| shown.id.is_some() && shown.id == song.id);
+        match shown {
+            true => {
+                playback.seek(at, cx);
+                if !playback.shown_playing(cx) {
+                    playback.resume(cx);
+                }
+            }
+            false => playback.start_from(song.clone(), at, cx),
+        }
+    });
 }
 
 /// Finds the open song's lyrics and copies them, or says why there are none to copy.

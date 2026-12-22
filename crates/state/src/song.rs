@@ -1,4 +1,7 @@
+mod beside;
+
 use std::collections::HashMap;
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -40,6 +43,8 @@ pub struct SongDetail {
     /// Whether the page is on show, and whether its own load waits for the page to show or
     /// the network to come back.
     gate: LoadGate,
+    /// What the song's own page on its service shows beside it, where it has one.
+    beside: beside::Beside,
 }
 
 /// When the page's own load may go out. A hidden page and a lost network hold it back, and the
@@ -58,6 +63,30 @@ struct LoadGate {
 struct Reading {
     _apply: Task<()>,
     request: AbortHandle,
+}
+
+impl Reading {
+    /// Runs `work` on tokio and hands its answer to `apply` on the page's thread, unless the
+    /// read is dropped first.
+    fn start<T: Send + 'static>(
+        io: &Io,
+        work: impl Future<Output = T> + Send + 'static,
+        apply: impl FnOnce(&mut SongDetail, T, &mut Context<SongDetail>) + 'static,
+        cx: &mut Context<SongDetail>,
+    ) -> Self {
+        let request = io.spawn(work);
+        let abort = request.abort_handle();
+        let apply = cx.spawn(async move |this, cx| {
+            let Ok(done) = request.await else {
+                return;
+            };
+            this.update(cx, |this, cx| apply(this, done, cx)).ok();
+        });
+        Self {
+            _apply: apply,
+            request: abort,
+        }
+    }
 }
 
 impl Drop for Reading {
@@ -162,6 +191,7 @@ impl SongDetail {
                 {
                     this.open(&id, cx);
                     this.resume_similar(cx);
+                    this.resume_beside(cx);
                 }
             }
             SessionEvent::LocalChanged => {
@@ -227,6 +257,7 @@ impl SongDetail {
             similar_rules: None,
             similar_stopped: false,
             gate: LoadGate::default(),
+            beside: beside::Beside::default(),
         }
     }
 
@@ -332,6 +363,7 @@ impl SongDetail {
                 self.open(&id, cx);
             }
             self.resume_similar(cx);
+            self.resume_beside(cx);
             return;
         }
         self.lyrics_task = None;
@@ -342,6 +374,7 @@ impl SongDetail {
         self.gate.shown = true;
         if self.id.as_ref() == Some(id) && (self.loading || self.page.is_some()) {
             self.resume_similar(cx);
+            self.resume_beside(cx);
             return;
         }
         self.clear();
@@ -358,6 +391,7 @@ impl SongDetail {
         if let Some(page) = catalog.peek_song(&id.to_string()) {
             self.page = Some(page);
             self.read_similar(cx);
+            self.read_beside(cx);
             Self::page_changed(cx);
             return;
         }
@@ -435,6 +469,7 @@ impl SongDetail {
                     Ok(page) => {
                         this.page = Some(page);
                         this.read_similar(cx);
+                        this.read_beside(cx);
                     }
                     Err(reason) => this.error = Some(reason),
                 }
@@ -537,8 +572,10 @@ impl SongDetail {
         }
     }
 
-    /// Stops the page's load and the read of the songs like it, marking each to run again.
+    /// Stops the page's load and the reads of the songs like it and of what its service shows
+    /// beside it, marking each to run again.
     fn stop_reads(&mut self, cx: &mut Context<Self>) {
+        self.stop_beside(cx);
         if self.similar_task.is_some() {
             self.stop_similar();
             self.similar_stopped = true;
@@ -564,6 +601,7 @@ impl SongDetail {
             self.open(&id, cx);
         }
         self.resume_similar(cx);
+        self.resume_beside(cx);
     }
 
     /// Stops the read of the songs like the open one, its work on tokio included.
@@ -591,6 +629,7 @@ impl SongDetail {
         self.stop_similar();
         self.similar_rules = None;
         self.similar_stopped = false;
+        self.clear_beside();
         self.gate.reset();
         self.id = None;
         self.page = None;

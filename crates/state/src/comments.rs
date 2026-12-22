@@ -80,6 +80,9 @@ pub struct Comments {
     /// The song the comments belong to, as the queue listed it, so the service can tell its
     /// artist apart.
     song: Option<Track>,
+    /// A song a page asked for in place of the one playing, until the panel closes or the song
+    /// comes to play.
+    chosen: Option<Track>,
     /// The song that was playing when the account signed out. Its comments are not read again,
     /// so nothing of the last account's listening reaches a service after it left.
     signed_out: Option<TrackId>,
@@ -122,6 +125,7 @@ impl Comments {
             SessionEvent::SignedIn => {
                 this.forget();
                 this.song = None;
+                this.chosen = None;
                 this.signed_out = None;
                 this.follow(cx);
                 cx.notify();
@@ -130,6 +134,7 @@ impl Comments {
                 this.signed_out = this.track().cloned();
                 this.forget();
                 this.song = None;
+                this.chosen = None;
                 this.follow(cx);
                 cx.notify();
             }
@@ -155,6 +160,7 @@ impl Comments {
             io,
             wanted: false,
             song: None,
+            chosen: None,
             signed_out: None,
             state: CommentsState::Idle,
             listing: Listing::default(),
@@ -178,6 +184,27 @@ impl Comments {
     /// The song the comments belong to.
     pub fn track(&self) -> Option<&TrackId> {
         self.song.as_ref()?.id.as_ref()
+    }
+
+    /// The song the comments belong to, as the queue or the page that asked for it lists it.
+    pub fn song(&self) -> Option<&Track> {
+        self.song.as_ref()
+    }
+
+    /// Whether the comments are of the song playing, so a comment's moment seeks it and timed
+    /// comments pop up as playback passes them. A song's page may ask for those of another.
+    pub fn of_playing(&self) -> bool {
+        self.chosen.is_none()
+    }
+
+    /// Shows the comments of `song` in place of the playing song's, as its page asks. The panel
+    /// goes back to the song playing once it closes, or once `song` itself comes to play.
+    pub fn choose(&mut self, song: Track, cx: &mut Context<Self>) {
+        if song.id.is_none() {
+            return;
+        }
+        self.chosen = Some(song);
+        self.follow(cx);
     }
 
     /// Which reading of the song's comments the panel shows. It changes whenever what was read
@@ -262,6 +289,7 @@ impl Comments {
         self.wanted = wanted;
         if !wanted {
             self.forget();
+            self.chosen = None;
             cx.notify();
         }
         self.follow(cx);
@@ -382,18 +410,25 @@ impl Comments {
         self.ask_open(cx);
     }
 
-    /// Follows the song playing: a new one drops the comments of the last, and the panel showing
-    /// loads the new one's.
+    /// Follows the song playing, or the one a page chose while it is not playing: a new one
+    /// drops the comments of the last, and the panel showing loads the new one's.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let playing = self
             .playback
             .read(cx)
             .shown_track(cx)
             .filter(|song| song.id.as_ref().is_some_and(|id| !id.is_station()));
-        let id = playing.as_ref().and_then(|song| song.id.clone());
+        let was_chosen = self.chosen.is_some();
+        let (chosen, shown) = followed(self.chosen.take(), playing);
+        // a chosen song that came to play is the song playing from then on
+        if was_chosen != chosen.is_some() {
+            cx.notify();
+        }
+        self.chosen = chosen;
+        let id = shown.as_ref().and_then(|song| song.id.clone());
         if id.as_ref() != self.track() {
             self.forget();
-            self.song = playing;
+            self.song = shown;
             cx.notify();
         }
         if self.signed_out.is_some() && self.signed_out != id {
@@ -773,6 +808,16 @@ async fn replies_page(
     filled(pages).await
 }
 
+/// What the panel follows: the song a page `chosen`, kept while it is not the one `playing`,
+/// and the song whose comments show, which is the chosen one, else the one playing.
+fn followed(chosen: Option<Track>, playing: Option<Track>) -> (Option<Track>, Option<Track>) {
+    let chosen = chosen.filter(|song| {
+        song.id.is_some() && song.id != playing.as_ref().and_then(|playing| playing.id.clone())
+    });
+    let shown = chosen.clone().or(playing);
+    (chosen, shown)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -906,6 +951,39 @@ mod tests {
         assert!(io.handle().block_on(work).err().unwrap().is_cancelled());
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(marks.asked.load(SeqCst), asked, "nothing more is asked");
+    }
+
+    fn titled(id: &str) -> Track {
+        Track {
+            id: Some(TrackId::outside(music::SOUNDCLOUD, id)),
+            name: id.to_owned(),
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn a_chosen_song_shows_until_it_comes_to_play() {
+        let (chosen, shown) = followed(Some(titled("page")), Some(titled("playing")));
+        assert_eq!(chosen.map(|song| song.name), Some("page".to_owned()));
+        assert_eq!(shown.map(|song| song.name), Some("page".to_owned()));
+
+        // the chosen song starting to play makes it the song playing from then on
+        let (chosen, shown) = followed(Some(titled("page")), Some(titled("page")));
+        assert!(chosen.is_none());
+        assert_eq!(shown.map(|song| song.name), Some("page".to_owned()));
+
+        // nothing chosen follows playback, and nothing playing shows nothing
+        let (chosen, shown) = followed(None, Some(titled("playing")));
+        assert!(chosen.is_none());
+        assert_eq!(shown.map(|song| song.name), Some("playing".to_owned()));
+        assert_eq!(followed(None, None), (None, None));
+    }
+
+    #[test]
+    fn a_chosen_song_shows_with_nothing_playing() {
+        let (chosen, shown) = followed(Some(titled("page")), None);
+        assert!(chosen.is_some());
+        assert_eq!(shown.map(|song| song.name), Some("page".to_owned()));
     }
 
     #[test]
