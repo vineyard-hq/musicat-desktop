@@ -394,6 +394,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Screen readers and accessibility tools on Wayland see the window's size.
 - On Wayland, a touchpad flick over the volume control stops turning the volume when you lift your fingers.
 - With a background picture or a see-through window, Settings no longer lets the page underneath show through its text.
+- A dialog's close button lights up when you point at it, as its other buttons do.
 
 ## [0.52.0] - 2026-12-05
 
