@@ -32,6 +32,7 @@ mod menu;
 mod metrics;
 mod modal;
 pub mod motion;
+mod notch;
 mod notice;
 mod option_card;
 mod otp;
@@ -138,6 +139,7 @@ pub use motion::{
     css_ease_out, dim_span, ease_in_out_cubic, ease_in_out_expo, ease_out_cubic, ease_out_expo,
     ease_out_quad, entrance_span, glow_fill, mix, paced, smoothstep, spring,
 };
+pub use notch::{Notches, notch_travel};
 pub use notice::Notice;
 pub use option_card::OptionCard;
 pub use otp::{OtpInput, OtpSlots};
