@@ -73,6 +73,9 @@ struct Drift {
     /// somewhere else carries the glide along by as much, so a hold that kept content in place
     /// mid-glide is not undone.
     placed: Option<Point<Pixels>>,
+    /// The whole-pixel offset a fine placement wrote and the fraction of a pixel it left for the
+    /// compositor to draw. It counts only while the scroll still stands at that offset.
+    rest: Option<(Point<Pixels>, Point<Pixels>)>,
 }
 
 #[derive(Clone)]
@@ -143,6 +146,7 @@ impl Glide {
             drift.velocity = Point::default();
             drift.eased = None;
             drift.placed = Some(drift.shown);
+            drift.rest = None;
             scroll.set_offset(drift.shown);
         }
         self.schedule_frame(scroll, window);
@@ -154,10 +158,11 @@ impl Glide {
             match drift.gliding {
                 true => drift.carry(scroll),
                 false => {
-                    drift.shown = scroll.offset();
-                    drift.placed = Some(drift.shown);
+                    drift.shown = scroll.offset() + drift.resting(scroll);
+                    drift.placed = Some(scroll.offset());
                 }
             }
+            drift.rest = None;
             drift.target = held(to, scroll);
             drift.gliding = true;
             let springing = self.spring.is_some();
@@ -180,15 +185,27 @@ impl Glide {
             drift.velocity = Point::default();
             drift.beat = None;
             drift.eased = None;
+            drift.rest = None;
             drift.shown
         };
         scroll.set_offset(landed);
     }
 
+    /// Puts the scroll at `to` like [`Self::jump`], with the layout on the nearest whole device
+    /// pixel it can reach and the fraction left over drawn through [`Self::presentation`]. A view
+    /// that creeps less than a pixel a frame moves smoothly this way, where a jump would step.
+    pub fn jump_fine(&self, scroll: &impl ScrollPosition, to: Point<Pixels>, window: &Window) {
+        let to = held(to, scroll);
+        self.jump(scroll, landing(to, scroll, window));
+        self.drift.borrow_mut().rest = Some((scroll.offset(), to - scroll.offset()));
+    }
+
     /// Stops a glide under way where the scroll stands now, for input that places the view
-    /// itself. Returns whether there was one to stop.
+    /// itself. Returns whether there was one to stop. The fraction of a fine placement is dropped
+    /// either way, so it never comes back when the reader returns to the offset it was laid on.
     pub fn stop(&self, scroll: &impl ScrollPosition) -> bool {
         let mut drift = self.drift.borrow_mut();
+        drift.rest = None;
         if !drift.gliding {
             return false;
         }
@@ -222,7 +239,7 @@ impl Glide {
 
         match drift.gliding && drift.springing {
             true => drift.shown - scroll.offset(),
-            false => Point::default(),
+            false => drift.resting(scroll),
         }
     }
 
@@ -333,6 +350,15 @@ impl Glide {
 }
 
 impl Drift {
+    /// The fraction of a pixel a fine placement left to draw, or none once anything else moved
+    /// the scroll.
+    fn resting(&self, scroll: &impl ScrollPosition) -> Point<Pixels> {
+        match self.rest {
+            Some((laid, fraction)) if laid == scroll.offset() => fraction,
+            _ => Point::default(),
+        }
+    }
+
     /// Carries the glide along by as far as something else moved the scroll since the glide last
     /// wrote it, and takes the scroll where it is now as the glide's own.
     fn carry<S: ScrollPosition>(&mut self, scroll: &S) {
@@ -412,7 +438,127 @@ fn held(at: Point<Pixels>, scroll: &impl ScrollPosition) -> Point<Pixels> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use gpui::prelude::*;
+    use gpui::{Context, Render, TestAppContext, div};
+
     use super::*;
+    use crate::motion::Springs;
+
+    struct Empty;
+
+    impl Render for Empty {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// A scroll that reads back exactly what it was given, `reach` tall.
+    #[derive(Clone)]
+    struct Sheet {
+        at: Rc<Cell<Point<Pixels>>>,
+        reach: Pixels,
+    }
+
+    impl Sheet {
+        fn tall(reach: Pixels) -> Self {
+            Self {
+                at: Rc::default(),
+                reach,
+            }
+        }
+    }
+
+    impl ScrollPosition for Sheet {
+        const EXACT: bool = true;
+
+        fn offset(&self) -> Point<Pixels> {
+            self.at.get()
+        }
+        fn set_offset(&self, offset: Point<Pixels>) {
+            self.at.set(offset);
+        }
+        fn max_offset(&self) -> Point<Pixels> {
+            point(Pixels::ZERO, self.reach)
+        }
+    }
+
+    fn close(left: Pixels, right: Pixels) -> bool {
+        (left - right).abs() < px(0.001)
+    }
+
+    #[gpui::test]
+    fn a_fine_placement_lays_out_on_a_pixel_and_draws_the_fraction(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, window, _| {
+                let (glide, sheet) = (Glide::default(), Sheet::tall(px(500.)));
+                let to = point(Pixels::ZERO, px(-70.3));
+                glide.jump_fine(&sheet, to, window);
+
+                let laid = sheet.offset().y;
+                assert_eq!(laid, pixel_within(to.y, px(500.), window.scale_factor()));
+                assert!(close(laid + glide.presentation(&sheet).y, to.y));
+                assert!(!glide.gliding());
+
+                // The reader's scroll leaves nothing of the fraction behind, on the way out or
+                // back on the offset the placement was laid on.
+                sheet.set_offset(point(Pixels::ZERO, laid - px(40.)));
+                assert_eq!(glide.presentation(&sheet), Point::default());
+                assert!(!glide.stop(&sheet));
+                sheet.set_offset(point(Pixels::ZERO, laid));
+                assert_eq!(glide.presentation(&sheet), Point::default());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_fine_placement_stays_within_the_scroll(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, window, _| {
+                let (glide, sheet) = (Glide::default(), Sheet::tall(px(10.6)));
+                glide.jump_fine(&sheet, point(Pixels::ZERO, px(-900.)), window);
+
+                let shown = sheet.offset().y + glide.presentation(&sheet).y;
+                assert!(sheet.offset().y >= px(-10.6));
+                assert!(close(shown, px(-10.6)));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_jump_drops_the_fraction_of_a_fine_placement(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, window, _| {
+                let (glide, sheet) = (Glide::default(), Sheet::tall(px(500.)));
+                glide.jump_fine(&sheet, point(Pixels::ZERO, px(-70.3)), window);
+                glide.jump(&sheet, sheet.offset());
+
+                assert_eq!(glide.presentation(&sheet), Point::default());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_aim_sets_off_from_where_a_fine_placement_was_drawn(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, window, _| {
+                let (mut glide, sheet) = (Glide::default(), Sheet::tall(px(500.)));
+                glide.set_spring(Springs::LYRICS_SCROLL);
+                let to = point(Pixels::ZERO, px(-70.3));
+                glide.jump_fine(&sheet, to, window);
+                let laid = sheet.offset();
+                glide.aim(&sheet, point(Pixels::ZERO, px(-200.)), window);
+
+                assert_eq!(sheet.offset(), laid);
+                assert!(close(laid.y + glide.presentation(&sheet).y, to.y));
+            })
+            .unwrap();
+    }
 
     #[test]
     fn a_spring_rests_on_the_nearest_device_pixel_it_can_reach() {
