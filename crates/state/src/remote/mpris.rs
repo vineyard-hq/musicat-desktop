@@ -9,7 +9,7 @@ use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player, Time, TrackId};
 use music::{MediaKind, Track};
 use tokio::sync::mpsc;
 
-use super::{BUS_NAME, Command, DISPLAY_NAME};
+use super::{BUS_NAME, Command, DISPLAY_NAME, Widget};
 use crate::{Musicat, PlaybackState, Repeat, Shelf};
 
 /// The desktop entry a native install ships, `musicat.desktop`.
@@ -85,21 +85,26 @@ impl Controls {
         self.send(Update::Volume(level));
     }
 
-    pub fn set_shuffle(&mut self, on: bool) {
+    fn send(&self, update: Update) {
+        self.updates.send(update).ok();
+    }
+}
+
+/// Both switches are only queued for the player, so they always count as taken.
+impl Widget for Controls {
+    fn set_shuffle(&mut self, on: bool) -> bool {
         self.send(Update::Shuffle(on));
+        true
     }
 
-    pub fn set_repeat(&mut self, repeat: Repeat) {
+    fn set_repeat(&mut self, repeat: Repeat) -> bool {
         let status = match repeat {
             Repeat::Off => LoopStatus::None,
             Repeat::All => LoopStatus::Playlist,
             Repeat::One => LoopStatus::Track,
         };
         self.send(Update::Loop(status));
-    }
-
-    fn send(&self, update: Update) {
-        self.updates.send(update).ok();
+        true
     }
 }
 
