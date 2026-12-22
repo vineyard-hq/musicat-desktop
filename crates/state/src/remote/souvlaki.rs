@@ -10,7 +10,7 @@ use souvlaki::{
 };
 use tokio::sync::mpsc;
 
-use super::{BUS_NAME, Command, DISPLAY_NAME};
+use super::{BUS_NAME, Command, DISPLAY_NAME, Widget};
 use crate::{PlaybackState, Repeat};
 
 const SEEK_STEP: Duration = Duration::from_secs(5);
@@ -24,6 +24,33 @@ pub struct Controls {
     /// nor hears a widget ask for them.
     #[cfg(target_os = "windows")]
     transport: Option<windows::Media::SystemMediaTransportControls>,
+    #[cfg(target_os = "windows")]
+    shuffle: Written,
+    #[cfg(target_os = "windows")]
+    repeat: Written,
+}
+
+/// Whether the last write of one switch to the Windows widgets failed. `Remote` tries a failed
+/// write again on every publish, which is every position report, so a failure that lasts is
+/// logged once, when it starts.
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct Written {
+    failing: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Written {
+    /// Whether `result`, the write of `switch`, went through.
+    fn took(&mut self, switch: &str, result: windows::core::Result<()>) -> bool {
+        if let Err(error) = &result
+            && !self.failing
+        {
+            log::warn!("remote: cannot publish {switch}: {error}");
+        }
+        self.failing = result.is_err();
+        !self.failing
+    }
 }
 
 impl Controls {
@@ -57,6 +84,10 @@ impl Controls {
             controls,
             #[cfg(target_os = "windows")]
             transport,
+            #[cfg(target_os = "windows")]
+            shuffle: Written::default(),
+            #[cfg(target_os = "windows")]
+            repeat: Written::default(),
         })
     }
 
@@ -102,29 +133,34 @@ impl Controls {
     pub fn seeked(&mut self, _at: Duration) {}
 
     pub fn set_volume(&mut self, _level: f64) {}
+}
 
-    /// Shows `on` as the shuffle state of the Windows widgets. macOS has no such switch.
-    pub fn set_shuffle(&mut self, on: bool) {
+impl Widget for Controls {
+    /// Shows `on` as the shuffle state of the Windows widgets. macOS has no such switch, and
+    /// neither has a window the transport controls could not be reached for, so both take it.
+    fn set_shuffle(&mut self, on: bool) -> bool {
         #[cfg(target_os = "windows")]
-        if let Some(transport) = &self.transport
-            && let Err(error) = transport.SetShuffleEnabled(on)
-        {
-            log::warn!("remote: cannot publish shuffle: {error}");
+        if let Some(transport) = &self.transport {
+            return self
+                .shuffle
+                .took("shuffle", transport.SetShuffleEnabled(on));
         }
         #[cfg(not(target_os = "windows"))]
         let _ = on;
+        true
     }
 
-    /// Shows `repeat` as the repeat mode of the Windows widgets. macOS has no such switch.
-    pub fn set_repeat(&mut self, repeat: Repeat) {
+    /// Shows `repeat` as the repeat mode of the Windows widgets, on the terms of `set_shuffle`.
+    fn set_repeat(&mut self, repeat: Repeat) -> bool {
         #[cfg(target_os = "windows")]
-        if let Some(transport) = &self.transport
-            && let Err(error) = transport.SetAutoRepeatMode(auto_repeat(repeat))
-        {
-            log::warn!("remote: cannot publish repeat: {error}");
+        if let Some(transport) = &self.transport {
+            return self
+                .repeat
+                .took("repeat", transport.SetAutoRepeatMode(auto_repeat(repeat)));
         }
         #[cfg(not(target_os = "windows"))]
         let _ = repeat;
+        true
     }
 }
 
@@ -248,6 +284,23 @@ mod tests {
         assert_eq!(auto_repeat(Repeat::One), MediaPlaybackAutoRepeatMode::Track);
         assert_eq!(auto_repeat(Repeat::All), MediaPlaybackAutoRepeatMode::List);
         assert_eq!(auto_repeat(Repeat::Off), MediaPlaybackAutoRepeatMode::None);
+    }
+
+    #[test]
+    fn a_failure_that_lasts_is_noted_until_a_write_goes_through() {
+        let failure = || {
+            Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                -1,
+            )))
+        };
+        let mut written = Written::default();
+
+        assert!(!written.took("shuffle", failure()));
+        assert!(written.failing);
+        assert!(!written.took("shuffle", failure()));
+        assert!(written.failing);
+        assert!(written.took("shuffle", Ok(())));
+        assert!(!written.failing);
     }
 
     #[test]

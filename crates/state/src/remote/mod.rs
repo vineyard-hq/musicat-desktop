@@ -62,6 +62,39 @@ enum Command {
     Repeat(Repeat),
 }
 
+/// The shuffle and repeat switches of a media widget, which is all `Switches` asks of the
+/// platform's controls. Each setter says whether the widget took the value.
+trait Widget {
+    fn set_shuffle(&mut self, on: bool) -> bool;
+    fn set_repeat(&mut self, repeat: Repeat) -> bool;
+}
+
+/// The shuffle and repeat the widget was last told, so that only a change is written to it.
+#[derive(Default)]
+struct Switches {
+    shuffle: Option<bool>,
+    repeat: Option<Repeat>,
+}
+
+impl Switches {
+    /// Writes whichever of the two the widget does not hold yet. A write the widget did not
+    /// take is not remembered, so the next publish tries it again.
+    fn publish(&mut self, shuffle: bool, repeat: Repeat, widget: &mut impl Widget) {
+        if self.shuffle != Some(shuffle) {
+            self.shuffle = widget.set_shuffle(shuffle).then_some(shuffle);
+        }
+        if self.repeat != Some(repeat) {
+            self.repeat = widget.set_repeat(repeat).then_some(repeat);
+        }
+    }
+
+    /// Forgets what the widget was told, so the next publish writes both again.
+    #[cfg(any(test, target_os = "windows"))]
+    fn forget(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Publishes what plays to the system media controls and carries their requests back. The
 /// window handle is only read on Windows, where the controls hang off the window.
 pub fn attach(hwnd: Option<*mut c_void>, cx: &mut App) {
@@ -109,8 +142,7 @@ pub struct Remote {
     /// Set when a playing seek has landed, so the next publish hands the position over as a seek.
     landed: bool,
     volume: Option<f32>,
-    shuffle: Option<bool>,
-    repeat: Option<Repeat>,
+    switches: Switches,
     artwork: Option<Task<()>>,
     _events: Task<()>,
 }
@@ -166,8 +198,7 @@ impl Remote {
             stamp: Instant::now(),
             landed: false,
             volume: None,
-            shuffle: None,
-            repeat: None,
+            switches: Switches::default(),
             artwork: None,
             _events,
         }
@@ -202,8 +233,7 @@ impl Remote {
         // hands both over again.
         #[cfg(target_os = "windows")]
         if switched {
-            self.shuffle = None;
-            self.repeat = None;
+            self.switches.forget();
             self.publish(cx);
         }
     }
@@ -236,14 +266,7 @@ impl Remote {
             self.volume = Some(volume);
             self.controls.set_volume(volume.into());
         }
-        if self.shuffle != Some(shuffle) {
-            self.shuffle = Some(shuffle);
-            self.controls.set_shuffle(shuffle);
-        }
-        if self.repeat != Some(repeat) {
-            self.repeat = Some(repeat);
-            self.controls.set_repeat(repeat);
-        }
+        self.switches.publish(shuffle, repeat, &mut self.controls);
 
         let track = track.as_deref();
         let id = track.and_then(|track| track.id.as_ref());
@@ -463,4 +486,79 @@ fn shift(playback: &mut Playback, target: Duration, cx: &mut Context<Playback>) 
         .map(|track| track.duration)
         .unwrap_or(target);
     playback.seek(target.min(end), cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A widget that keeps what it is told and takes nothing while `down`.
+    #[derive(Default)]
+    struct Fake {
+        down: bool,
+        shuffle: Vec<bool>,
+        repeat: Vec<Repeat>,
+    }
+
+    impl Widget for Fake {
+        fn set_shuffle(&mut self, on: bool) -> bool {
+            if !self.down {
+                self.shuffle.push(on);
+            }
+            !self.down
+        }
+
+        fn set_repeat(&mut self, repeat: Repeat) -> bool {
+            if !self.down {
+                self.repeat.push(repeat);
+            }
+            !self.down
+        }
+    }
+
+    #[test]
+    fn only_a_change_is_written_to_the_widget() {
+        let (mut switches, mut widget) = (Switches::default(), Fake::default());
+        switches.publish(false, Repeat::Off, &mut widget);
+        switches.publish(false, Repeat::Off, &mut widget);
+        switches.publish(true, Repeat::Off, &mut widget);
+        switches.publish(true, Repeat::One, &mut widget);
+
+        assert_eq!(widget.shuffle, [false, true]);
+        assert_eq!(widget.repeat, [Repeat::Off, Repeat::One]);
+    }
+
+    #[test]
+    fn a_write_the_widget_did_not_take_is_tried_again_on_the_next_publish() {
+        let (mut switches, mut widget) = (Switches::default(), Fake::default());
+        switches.publish(false, Repeat::Off, &mut widget);
+
+        widget.down = true;
+        switches.publish(true, Repeat::All, &mut widget);
+        assert_eq!(widget.shuffle, [false]);
+        assert_eq!(widget.repeat, [Repeat::Off]);
+
+        // nothing changed in the player since, and the widget still ends up with its state
+        widget.down = false;
+        switches.publish(true, Repeat::All, &mut widget);
+        assert_eq!(widget.shuffle, [false, true]);
+        assert_eq!(widget.repeat, [Repeat::Off, Repeat::All]);
+    }
+
+    #[test]
+    fn a_request_the_player_turned_down_hands_the_true_state_over_again() {
+        let (mut switches, mut widget) = (Switches::default(), Fake::default());
+        switches.publish(false, Repeat::Off, &mut widget);
+
+        // a station turns shuffle down, so the player's state is what it was and a publish
+        // alone would leave the widget on whatever it showed for the request
+        switches.publish(false, Repeat::Off, &mut widget);
+        assert_eq!(widget.shuffle, [false]);
+
+        // what `Remote::act` does once a widget has asked for either switch
+        switches.forget();
+        switches.publish(false, Repeat::Off, &mut widget);
+        assert_eq!(widget.shuffle, [false, false]);
+        assert_eq!(widget.repeat, [Repeat::Off, Repeat::Off]);
+    }
 }
