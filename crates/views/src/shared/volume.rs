@@ -94,6 +94,8 @@ pub(crate) fn turn_volume<V: VolumeHost>(
         return;
     }
     cx.stop_propagation();
+    // Where gpui coasts a flick itself, the volume stops where the fingers lift.
+    window.stop_scroll_coast();
 
     let notch = match delta > Pixels::ZERO {
         true => NOTCH,
