@@ -277,12 +277,18 @@ impl Chunk {
     }
 
     /// Whether a chunk of release silence has nothing to do: the limiter holds no music as the
-    /// chunk starts, or music was queued behind the end it was to let out.
+    /// chunk starts, or music was queued behind the end it was to let out. That music may be
+    /// queued while the chunk is playing, and the chunk then ends on a whole frame only. Nothing
+    /// downstream fills up a frame cut short, so ending inside one would put every sample of the
+    /// music behind it into the channel next to its own.
     fn stands_down(&self) -> bool {
         let idle = self.at == 0 && !self.format.held();
         match &self.release {
             None => false,
-            Some(Release::End { followed }) => idle || followed.load(Ordering::Relaxed),
+            Some(Release::End { followed }) => {
+                let whole = self.at.is_multiple_of(usize::from(self.channels.get()));
+                idle || (whole && followed.load(Ordering::Relaxed))
+            }
             Some(Release::Join) => idle,
         }
     }
@@ -1234,6 +1240,45 @@ mod tests {
         );
         chain.next();
         assert_eq!(cue.played(), written as u64);
+    }
+
+    /// Music may be written behind an end while that end's release is already playing, between
+    /// two samples of one frame. The release then finishes the frame before it stands down, so
+    /// every channel of the music behind it stays in its own place.
+    #[test]
+    fn music_behind_a_release_under_way_keeps_its_channels() {
+        for (channels, played) in [(2, 1), (2, 2), (6, 1), (6, 4), (6, 5)] {
+            let held = 240 * channels;
+            let (cue, mut queue, mut chain, _writer) = playing(true);
+            let one = ending_on_a_click(1_000, channels);
+            // Every channel plays at a level of its own, so a sample in the wrong one shows.
+            let two: Vec<f32> = (1..=700)
+                .flat_map(|i| {
+                    let tone = (i as f32 * 0.05).sin();
+                    (1..=channels).map(move |channel| tone * channel as f32 / 10.)
+                })
+                .collect();
+
+            let mut written = queue.write(packet(one.clone(), channels as u16, 48_000).unwrap())
+                + queue.release(cue.generation());
+            // The whole of the first track and `played` samples of its release are pulled.
+            let mut heard: Vec<f32> = chain.by_ref().take(one.len() + played).collect();
+            written += queue.write(packet(two.clone(), channels as u16, 48_000).unwrap())
+                + queue.release(cue.generation());
+            heard.extend(chain.by_ref().take(written));
+
+            // The release went on to the end of the frame it was in, and no further.
+            let silence = played.next_multiple_of(channels);
+            let start = held + one.len() + silence;
+            assert!(heard[held..held + one.len()] == one);
+            assert!(
+                heard[start..start + two.len()] == two,
+                "{channels} channels, {played} played: {:?} for {:?}",
+                &heard[start..start + channels],
+                &two[..channels]
+            );
+            assert_eq!(cue.played(), written as u64);
+        }
     }
 
     /// A track ends with the limiter on, the listener switches it off while nothing plays, and
