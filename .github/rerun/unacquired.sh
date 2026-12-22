@@ -10,6 +10,9 @@ set -euo pipefail
 # A run is tried three times in all, so a pool that stays empty does not keep it going all day.
 max_attempts=3
 
+# The job of ci.yml that gathers the results of every other one into the single required check.
+gate="ci passed"
+
 # One field per line, so a missing branch stays an empty line instead of shifting the others.
 run=$(
   gh api "repos/$GH_REPO/actions/runs/$RUN_ID" \
@@ -34,12 +37,17 @@ if [[ $event == pull_request ]]; then
   fi
 fi
 
+# The gate job fails whenever a job it waits for did not pass, so it says nothing of its own about
+# why the run failed. It is left out here and runs again with the rest.
 jobs=$(
   gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
-    -q '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id'
+    -q ".jobs[]
+      | select(.conclusion == \"failure\" or .conclusion == \"cancelled\")
+      | select(.name != \"$gate\")
+      | .id"
 )
 if [[ -z $jobs ]]; then
-  echo "rerun: no job of run $RUN_ID failed"
+  echo "rerun: no job of run $RUN_ID failed besides the gate"
   exit 0
 fi
 for job in $jobs; do
