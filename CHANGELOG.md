@@ -205,6 +205,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A menu opened with the mouse now takes the keyboard, so the arrows no longer move the song table behind it.
 - A submenu opened by pointing stays open when you press an arrow key without moving the mouse.
 - Tab in the Add to playlist search closes the menu and returns to where you were.
+- On Windows, the window no longer stays drawn at its old size, with an empty band along its edge, when another program resizes it while Musicat updates the taskbar buttons.
 - Right-clicking another song while a menu is open opens that song's menu.
 - Screen readers read the playlist or suggestion you reach with the arrow keys while you type in Search a playlist or the title bar search.
 - Screen readers can collapse a submenu without losing their place, and can close the Lyrics, Queue, Members and Comments panels from their buttons.
