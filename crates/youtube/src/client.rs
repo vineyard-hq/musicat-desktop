@@ -720,6 +720,7 @@ impl SongDetails for YouTubeClient {
             self.track(track_id),
             radio::listed(&self.api, track_id),
             PANEL_GRACE,
+            |track| track.is_ok(),
         )
         .await;
         let mut track = track?;
@@ -857,15 +858,23 @@ impl PlaylistVisibility for YouTubeClient {
 
 /// Reads `main` with `extra` beside it, both from the start. Once `main` answers, `extra` has
 /// `grace` longer to answer too and is `None` when it does not, so it holds the answer of `main`
-/// back no longer than that, and a wait that held both up alike does not cost `extra`.
+/// back no longer than that, and a wait that held both up alike does not cost `extra`. An answer
+/// of `main` that `extra` has nothing to add to, as `wanted` tells, is handed back at once.
 async fn with_extra<A, B>(
     main: impl Future<Output = A>,
     extra: impl Future<Output = B>,
     grace: Duration,
+    wanted: impl FnOnce(&A) -> bool,
 ) -> (A, Option<B>) {
     tokio::pin!(main, extra);
     match future::select(main, extra).await {
-        Either::Left((main, extra)) => (main, tokio::time::timeout(grace, extra).await.ok()),
+        Either::Left((main, extra)) => {
+            let extra = match wanted(&main) {
+                true => tokio::time::timeout(grace, extra).await.ok(),
+                false => None,
+            };
+            (main, extra)
+        }
         Either::Right((extra, main)) => (main.await, Some(extra)),
     }
 }
@@ -1103,11 +1112,18 @@ mod tests {
         let after = |wait: Duration| async move { tokio::time::sleep(wait).await };
 
         let started = tokio::time::Instant::now();
-        let (_, listed) = with_extra(after(slow), after(slow + PANEL_GRACE / 2), PANEL_GRACE).await;
+        let (_, listed) = with_extra(
+            after(slow),
+            after(slow + PANEL_GRACE / 2),
+            PANEL_GRACE,
+            |_| true,
+        )
+        .await;
         assert!(listed.is_some(), "a panel just behind the player is kept");
         assert_eq!(started.elapsed(), slow + PANEL_GRACE / 2);
 
-        let (_, listed) = with_extra(after(slow), after(Duration::ZERO), PANEL_GRACE).await;
+        let (_, listed) =
+            with_extra(after(slow), after(Duration::ZERO), PANEL_GRACE, |_| true).await;
         assert!(listed.is_some(), "a panel ahead of the player is kept");
     }
 
@@ -1124,12 +1140,36 @@ mod tests {
             },
             future::pending::<()>(),
             PANEL_GRACE,
+            |_| true,
         )
         .await;
 
         assert_eq!(track, "track");
         assert!(listed.is_none());
         assert_eq!(started.elapsed(), quick + PANEL_GRACE);
+    }
+
+    /// A player that fails has no page for the panel to add to, so its failure is reported at
+    /// once rather than after the panel's grace.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_player_does_not_wait_for_the_watch_panel() {
+        let quick = Duration::from_millis(100);
+        let started = tokio::time::Instant::now();
+
+        let (track, listed) = with_extra(
+            async {
+                tokio::time::sleep(quick).await;
+                Err::<(), _>("refused")
+            },
+            future::pending::<()>(),
+            PANEL_GRACE,
+            |track| track.is_ok(),
+        )
+        .await;
+
+        assert_eq!(track, Err("refused"));
+        assert!(listed.is_none());
+        assert_eq!(started.elapsed(), quick);
     }
 
     /// A song as the player or the watch panel names it, by `artists` and maybe an album.
