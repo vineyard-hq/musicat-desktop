@@ -298,8 +298,12 @@ impl Render for SettingsModal {
         };
         // The dialog covers the page under it rather than the desktop or the window's picture,
         // so its two surfaces stay solid on a see-through window, where the theme thins both
-        // colours and the page would read through the settings.
-        let (side, ground) = (theme.sidebar.alpha(1.), theme.background.alpha(1.));
+        // colours and the page would read through the settings. An opaque window keeps the
+        // colours as the theme gives them, whatever alpha a custom theme set.
+        let (side, ground) = match theme.transparent {
+            true => (theme.sidebar.alpha(1.), theme.background.alpha(1.)),
+            false => (theme.sidebar, theme.background),
+        };
         // the page stands flush on the main surface, a hairline from the sidebar, with the close
         // button at the end of the line the title and the search share
         let radius = ui::corners(theme.radius);
