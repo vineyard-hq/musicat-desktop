@@ -115,6 +115,7 @@ equalizer-status-altered = Не bit-perfect из-за:
 equalizer-status-separator = {", "}
 equalizer-status-equalized = EQ
 equalizer-status-volume = Громкость
+equalizer-status-limited = Лимитер
 equalizer-status-normalized = Нормализация
 equalizer-status-direct = Воспроизводится напрямую на устройстве вывода
 equalizer-status-rate = { $from } → { $to } кГц

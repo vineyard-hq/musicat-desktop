@@ -14,6 +14,7 @@ use rodio::{ChannelCount, SampleRate, Source};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::audio::{Chain, PublishedFormat};
+use crate::equalizer::Equalizer;
 use crate::output::{self, Output};
 
 /// How many packets stay queued before a write blocks. This is what paces the decoder to real
@@ -388,11 +389,17 @@ struct Queue {
     generation: u32,
     /// Whether the player runs while the output is paused, only to let retired chunks out.
     draining: bool,
+    /// The equalizer the chain plays, asked how much of the music its limiter holds back.
+    equalizer: Equalizer,
+    /// The channel count of the chunk queued last, while what the limiter holds of it is still
+    /// to be let out. `None` once it was, and after a clear, which retires that audio.
+    tail: Option<ChannelCount>,
 }
 
 impl Paced {
     /// Claims the output device, paused until the caller starts it.
     pub fn open(cue: Cue, chain: Chain, changed: UnboundedSender<()>) -> Result<Self> {
+        let equalizer = chain.equalizer.clone();
         let output = Output::open(chain, changed.clone())?;
         output.sink().pause();
         let queue = Queue::new(
@@ -400,6 +407,7 @@ impl Paced {
             output.format().clone(),
             output.rate(),
             cue,
+            equalizer,
         );
         Ok(Self {
             output,
@@ -555,6 +563,15 @@ impl Paced {
         self.queue.flush(born)
     }
 
+    /// Lets out what the limiter holds of the music, the last few milliseconds while it runs, by
+    /// queuing that much silence behind it. It is for the end of the queue, after `flush`, with
+    /// nothing written behind the end. What it returns counts as written, so a caller that waits
+    /// for the written samples to play waits until the end was heard. Zero with the limiter off.
+    pub fn release(&mut self) -> usize {
+        let born = self.queue.cue.generation();
+        self.queue.release(born)
+    }
+
     /// Samples already written that the resampler has yet to queue, at the device's rate. Added
     /// to what the writes returned, it is where the next write starts, to within a frame.
     pub fn held_back(&self) -> usize {
@@ -644,8 +661,15 @@ impl Hush {
 }
 
 impl Queue {
-    /// A queue for `player`, whose chunks publish into `format`, on a device that runs at `rate`.
-    fn new(player: Arc<rodio::Player>, format: PublishedFormat, rate: u32, cue: Cue) -> Self {
+    /// A queue for `player`, whose chunks publish into `format`, on a device that runs at `rate`
+    /// behind a chain that plays `equalizer`.
+    fn new(
+        player: Arc<rodio::Player>,
+        format: PublishedFormat,
+        rate: u32,
+        cue: Cue,
+        equalizer: Equalizer,
+    ) -> Self {
         // the input format is a placeholder: each packet starts a span in its own
         let config = ardftsrc::PRESET_GOOD
             .with_input_rate(rate as usize)
@@ -665,6 +689,8 @@ impl Queue {
             resampler,
             generation,
             draining: false,
+            equalizer,
+            tail: None,
         }
     }
 
@@ -716,6 +742,30 @@ impl Queue {
         self.live.load(Ordering::Relaxed) > QUEUED_CHUNKS
     }
 
+    /// `Paced::release`, for audio written in cue generation `born`: queues the silence that
+    /// pushes the end of the music out of the limiter, which holds its lookahead back while it
+    /// runs, and returns how many samples that added. Without it the chain idles on an empty
+    /// queue with the last few milliseconds still inside the limiter. Nothing is queued when the
+    /// limiter is off, or when nothing was queued since the last time.
+    fn release(&mut self, born: u32) -> usize {
+        let Some(channels) = self.tail.take() else {
+            return 0;
+        };
+        if self.cue.cleared() {
+            return 0;
+        }
+        let frames = self.equalizer.held_back(self.rate, channels.get());
+        let wanted = frames * usize::from(channels.get());
+        let mut silence = self.spares.take(wanted);
+        silence.resize(wanted, 0.);
+        let queued = match packet(silence, channels.get(), self.rate) {
+            Some(packet) => self.append(packet, born),
+            None => 0,
+        };
+        self.tail = None;
+        queued
+    }
+
     /// `Paced::flush`, for audio written in cue generation `born`.
     fn flush(&mut self, born: u32) -> usize {
         self.forget_cleared(born);
@@ -759,13 +809,18 @@ impl Queue {
     }
 
     /// Puts `packet` on the player as one chunk of cue generation `born`, and returns how many
-    /// samples it holds.
+    /// samples that queued. A packet with another channel count than the chunk before it starts
+    /// the limiter afresh, so what the limiter holds of that chunk is let out first, and counted.
     fn append(&mut self, packet: Packet, born: u32) -> usize {
-        let queued = packet.samples.len();
+        let mut queued = packet.samples.len();
         if queued == 0 {
             self.spares.keep(packet.samples);
             return 0;
         }
+        if self.tail.is_some_and(|tail| tail != packet.channels) {
+            queued += self.release(born);
+        }
+        self.tail = Some(packet.channels);
         if std::mem::take(&mut self.draining) {
             self.player.pause();
         }
@@ -790,6 +845,7 @@ impl Queue {
         }
         self.generation = born;
         self.resampler.reset();
+        self.tail = None;
     }
 }
 
@@ -942,7 +998,13 @@ mod tests {
         let (cue, _) = Cue::new();
         let (player, mut chain, format) = open();
         let player = Arc::new(player);
-        let mut queue = Queue::new(player.clone(), format, 48_000, cue.clone());
+        let mut queue = Queue::new(
+            player.clone(),
+            format,
+            48_000,
+            cue.clone(),
+            EqualizerWriter::new(false, false, Curve::bands(&[])).reader(),
+        );
         cue.clear();
         queue.drain();
         cue.arm();
@@ -961,14 +1023,152 @@ mod tests {
         assert!(chain.take(256).any(|sample| sample != 0.));
     }
 
+    /// The end of the music comes out whole with the limiter on: a release queues the silence
+    /// that pushes it out of the lookahead, and counts it, so whoever waits for the written
+    /// samples to play waits until the end was heard. With the limiter off nothing is added.
+    #[test]
+    fn a_release_lets_out_the_end_the_limiter_held_back() {
+        for (limiter, held) in [(true, 2 * 240), (false, 0)] {
+            let writer = EqualizerWriter::new(true, limiter, Curve::bands(&[]));
+            let (cue, _) = Cue::new();
+            let (player, mut chain, format) = through(writer.reader(), 1.);
+            let mut queue = Queue::new(
+                Arc::new(player),
+                format,
+                48_000,
+                cue.clone(),
+                writer.reader(),
+            );
+            let music = ending_on_a_click(1_000, 2);
+
+            let written = queue.write(packet(music.clone(), 2, 48_000).unwrap())
+                + queue.release(cue.generation());
+            assert_eq!(written, music.len() + held, "limiter {limiter}");
+            assert_eq!(queue.release(cue.generation()), 0);
+
+            let heard: Vec<f32> = chain.by_ref().take(written).collect();
+            assert!(heard[..held].iter().all(|sample| *sample == 0.));
+            assert!(
+                heard[held..] == music,
+                "limiter {limiter}: the end was lost"
+            );
+            assert!(chain.take(64).all(|sample| sample == 0.));
+            assert_eq!(cue.played(), written as u64);
+        }
+    }
+
+    /// An end louder than full scale is turned down, not dropped.
+    #[test]
+    fn a_loud_end_is_limited_rather_than_lost() {
+        let writer = EqualizerWriter::new(true, true, Curve::bands(&[]));
+        let (cue, _) = Cue::new();
+        let (player, chain, format) = through(writer.reader(), 1.);
+        let mut queue = Queue::new(
+            Arc::new(player),
+            format,
+            48_000,
+            cue.clone(),
+            writer.reader(),
+        );
+        let mut music = ending_on_a_click(1_000, 2);
+        let burst = music.len() - 2 * 48;
+        for (at, sample) in music[burst..].iter_mut().enumerate() {
+            *sample = if at % 4 < 2 { 2. } else { -2. };
+        }
+
+        let written = queue.write(packet(music.clone(), 2, 48_000).unwrap())
+            + queue.release(cue.generation());
+        let heard: Vec<f32> = chain.take(written).collect();
+        let end = &heard[written - 2 * 48..];
+        assert!(
+            end.iter().all(|sample| (0.9..1.).contains(&sample.abs())),
+            "{end:?}"
+        );
+    }
+
+    /// A track with another channel count starts the limiter afresh, so what the limiter held
+    /// of the track before it is let out first.
+    #[test]
+    fn a_change_of_channels_lets_out_the_end_of_the_track_before() {
+        let writer = EqualizerWriter::new(true, true, Curve::bands(&[]));
+        let (cue, _) = Cue::new();
+        let (player, chain, format) = through(writer.reader(), 1.);
+        let mut queue = Queue::new(
+            Arc::new(player),
+            format,
+            48_000,
+            cue.clone(),
+            writer.reader(),
+        );
+        let mono = ending_on_a_click(1_000, 1);
+        let stereo = ending_on_a_click(1_000, 2);
+
+        let written = queue.write(packet(mono.clone(), 1, 48_000).unwrap())
+            + queue.write(packet(stereo.clone(), 2, 48_000).unwrap())
+            + queue.release(cue.generation());
+        assert_eq!(written, mono.len() + 240 + stereo.len() + 2 * 240);
+
+        let heard: Vec<f32> = chain.take(written).collect();
+        let (first, second) = heard.split_at(240 + mono.len());
+        assert!(first[240..] == mono, "the mono end was lost");
+        assert!(second[..2 * 240].iter().all(|sample| *sample == 0.));
+        assert!(second[2 * 240..] == stereo, "the stereo end was lost");
+    }
+
+    /// A clear retires what was queued, and with it what the limiter held, so a release after
+    /// it adds no silence in front of the new position.
+    #[test]
+    fn a_clear_leaves_nothing_for_the_limiter_to_let_out() {
+        let writer = EqualizerWriter::new(true, true, Curve::bands(&[]));
+        let (cue, _) = Cue::new();
+        let (player, _chain, format) = through(writer.reader(), 1.);
+        let mut queue = Queue::new(
+            Arc::new(player),
+            format,
+            48_000,
+            cue.clone(),
+            writer.reader(),
+        );
+        queue.write(packet(ending_on_a_click(1_000, 2), 2, 48_000).unwrap());
+        cue.clear();
+        assert_eq!(queue.release(cue.generation()), 0);
+        cue.arm();
+        let next = ending_on_a_click(500, 2);
+        assert_eq!(
+            queue.write(packet(next.clone(), 2, 48_000).unwrap()),
+            next.len()
+        );
+    }
+
+    /// `frames` of a quiet tone in `channels` channels whose last frame is a click, the
+    /// distinctive end a limiter that kept its lookahead would swallow.
+    fn ending_on_a_click(frames: usize, channels: usize) -> Vec<f32> {
+        let mut music: Vec<f32> = (1..=frames)
+            .flat_map(|i| std::iter::repeat_n(0.25 * (i as f32 * 0.05).sin(), channels))
+            .collect();
+        let last = music.len() - channels;
+        for (channel, sample) in music[last..].iter_mut().enumerate() {
+            *sample = if channel % 2 == 0 { 0.75 } else { -0.75 };
+        }
+        music
+    }
+
     /// A player and the chain its queue plays through, as an output opens them.
     fn open() -> (rodio::Player, impl Iterator<Item = f32>, PublishedFormat) {
+        let writer = EqualizerWriter::new(true, false, Curve::bands(&[12.; 10]));
+        through(writer.reader(), 0.5)
+    }
+
+    /// A player and the chain its queue plays through at `volume`, playing `equalizer`.
+    fn through(
+        equalizer: Equalizer,
+        volume: f32,
+    ) -> (rodio::Player, impl Iterator<Item = f32>, PublishedFormat) {
         let (player, queue) = rodio::Player::new();
         let format = PublishedFormat::default();
-        let writer = EqualizerWriter::new(true, false, Curve::bands(&[12.; 10]));
         let chain = Chain {
-            volume: Volume::new(0.5),
-            equalizer: writer.reader(),
+            volume: Volume::new(volume),
+            equalizer,
             spectrum: Spectrum::new(),
             meter: Meter::default(),
             analyzer: Analyzer::default(),

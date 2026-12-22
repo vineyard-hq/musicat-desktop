@@ -363,6 +363,7 @@ impl<I: Source> Source for Chained<I> {
     fn try_seek(&mut self, position: Duration) -> Result<(), SeekError> {
         self.input.try_seek(position)?;
         self.equalizer.reset();
+        self.limiter.reset();
         Ok(())
     }
 }
@@ -511,6 +512,11 @@ mod tests {
 
     /// What a device hears of `input` through a chain playing `writer`'s equalizer at `volume`.
     fn chained(writer: &EqualizerWriter, volume: f32, input: &[f32]) -> Vec<f32> {
+        over(writer, volume, input).collect()
+    }
+
+    /// `input` behind a chain playing `writer`'s equalizer at `volume`.
+    fn over(writer: &EqualizerWriter, volume: f32, input: &[f32]) -> Chained<SamplesBuffer> {
         let chain = Chain {
             volume: Volume::new(volume),
             analyzer: Analyzer::default(),
@@ -522,7 +528,7 @@ mod tests {
         let (rate, channels) = (SampleRate::new(RATE), ChannelCount::new(CHANNELS));
         format.publish(rate.unwrap(), channels.unwrap(), 0);
         let source = SamplesBuffer::new(channels.unwrap(), rate.unwrap(), input);
-        chain.apply(source, format, RATE, false).collect()
+        chain.apply(source, format, RATE, false)
     }
 
     /// What the chain made of `input` before it had a limiter: the equalizer, then the volume.
@@ -564,12 +570,28 @@ mod tests {
         let heard = chained(&writer, 1., &input);
         assert_eq!(heard.len(), input.len());
         assert!(peak(&unlimited(&writer, 1., &input)) > 1.);
-        // A chain that just opened fades over to the limiter once its lookahead has filled,
-        // which takes 15 ms. From there on nothing is over.
-        let settled = &heard[(RATE / 50 * u32::from(CHANNELS)) as usize..];
-        assert!(peak(settled) < 1., "{}", peak(settled));
+        // A chain that opens with the limiter on is limited from its first sample.
+        assert!(peak(&heard) < 1., "{}", peak(&heard));
         // It turned the peaks down rather than the music: the level stays near the ceiling.
-        assert!(peak(settled) > 0.95);
+        assert!(peak(&heard) > 0.95);
+    }
+
+    #[test]
+    fn a_seek_drops_what_the_limiter_held() {
+        // A ramp, so every sample says which frame it came from.
+        let input: Vec<f32> = (0..RATE / 2)
+            .flat_map(|n| [n as f32 / RATE as f32; 2])
+            .collect();
+        let writer = EqualizerWriter::new(true, true, Curve::bands(&[]));
+        let mut chain = over(&writer, 1., &input);
+        chain.by_ref().take(2 * 2_000).for_each(drop);
+        chain.try_seek(Duration::from_millis(100)).unwrap();
+
+        // Five milliseconds of lookahead, in stereo.
+        let held = 2 * 240;
+        let heard: Vec<f32> = chain.take(held + 64).collect();
+        assert!(heard[..held].iter().all(|sample| *sample == 0.));
+        assert_eq!(heard[held..], input[2 * 4_800..2 * 4_800 + 64]);
     }
 
     #[test]

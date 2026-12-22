@@ -113,6 +113,7 @@ equalizer-status-altered = Not bit-perfect due to:
 equalizer-status-separator = {", "}
 equalizer-status-equalized = EQ
 equalizer-status-volume = Volume
+equalizer-status-limited = Limiter
 equalizer-status-normalized = Normalized
 equalizer-status-direct = Played directly on the output device
 equalizer-status-rate = { $from } → { $to } kHz

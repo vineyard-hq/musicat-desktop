@@ -2,6 +2,9 @@
 //! music around it and its peaks are turned down instead of clipped. The signal is delayed by a
 //! short lookahead, and the gain starts falling that long before a peak arrives, so no sample
 //! leaves above the ceiling and the gain never jumps. Nothing here allocates, locks or blocks.
+//!
+//! The lookahead is audio the limiter still holds when its input ends, so whoever ends the music
+//! feeds it [`lookahead`] frames of silence to let the last of it out.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -28,6 +31,9 @@ pub(crate) struct Limiter {
     on: bool,
     /// Whether the delay line runs, which it does while on and while fading out.
     running: bool,
+    /// Whether no frame has been fed since the format was taken up. A limiter that is on from
+    /// the first frame has no dry signal to fade over from, so it starts fully limited.
+    fresh: bool,
     channels: usize,
     /// The lookahead in frames, at least one.
     window: usize,
@@ -61,6 +67,7 @@ impl Limiter {
         Self {
             on: false,
             running: false,
+            fresh: true,
             channels: 0,
             window: 1,
             release: 0.,
@@ -82,33 +89,46 @@ impl Limiter {
     /// to another format or another place in the music. A stream with more channels than there
     /// is room for passes through.
     pub(crate) fn set_format(&mut self, rate: u32, channels: u16) {
-        let rate = f64::from(rate);
         self.channels = match usize::from(channels) {
             0..=MAX_CHANNELS => usize::from(channels),
             _ => 0,
         };
-        self.window = ((LOOKAHEAD.as_secs_f64() * rate).round() as usize).clamp(1, MAX_LOOKAHEAD);
+        self.window = lookahead(rate);
+        let rate = f64::from(rate);
         self.release = (-1. / (RELEASE.as_secs_f64() * rate)).exp() as f32;
         self.fade_step = (1. / (FADE.as_secs_f64() * rate)).min(1.) as f32;
+        self.fresh = true;
         self.reset();
     }
 
     /// Asks the limiter to run or not, at the start of a frame. Turning on starts the delay and
-    /// fades over to it once it is full, and turning off fades back to the dry signal first.
+    /// fades over to it once it is full, and turning off fades back to the dry signal first. A
+    /// limiter asked to run from the first frame of its format starts limited, since nothing
+    /// went out dry to fade over from.
     pub(crate) fn set(&mut self, on: bool) {
         self.on = on && self.channels > 0;
         if self.on && !self.running {
             self.running = true;
             self.reset();
+            if self.fresh {
+                self.mix = 1.;
+            }
         }
+        self.fresh = false;
     }
 
     /// Feeds `sample`, channel `channel` of the frame under way, and returns what goes out in
-    /// its place. Channels must arrive in order, each frame complete.
+    /// its place. Channels must arrive in order, each frame complete. A sample that is not a
+    /// number is taken as silence while the limiter runs, since no gain brings it under the
+    /// ceiling.
     pub(crate) fn process(&mut self, channel: usize, sample: f32) -> f32 {
         if !self.running || channel >= self.channels {
             return sample;
         }
+        let sample = match sample.is_finite() {
+            true => sample,
+            false => 0.,
+        };
         let delayed = self.delay[self.slot * MAX_CHANNELS + channel] * self.gain;
         self.incoming[channel] = sample;
         let out = match self.mix {
@@ -129,7 +149,7 @@ impl Limiter {
         let peak = frames
             .iter()
             .fold(0f32, |peak, sample| peak.max(sample.abs()));
-        let needed = match peak > CEILING && peak.is_finite() {
+        let needed = match peak > CEILING {
             true => CEILING / peak,
             false => 1.,
         };
@@ -182,9 +202,9 @@ impl Limiter {
         }
     }
 
-    /// Empties the delay and lets the gain rest at unity. Output already fully limited stays so,
-    /// starting from silence while the delay refills.
-    fn reset(&mut self) {
+    /// Empties the delay and lets the gain rest at unity, as after a seek. Output already fully
+    /// limited stays so, starting from silence while the delay refills.
+    pub(crate) fn reset(&mut self) {
         self.delay.fill(0.);
         self.released[..self.window].fill(1.);
         self.sum = self.window as f64;
@@ -198,6 +218,12 @@ impl Limiter {
             self.running = false;
         }
     }
+}
+
+/// How many frames the limiter looks ahead at `rate`, which is how many it still holds once its
+/// input ends.
+pub(crate) fn lookahead(rate: u32) -> usize {
+    ((LOOKAHEAD.as_secs_f64() * f64::from(rate)).round() as usize).clamp(1, MAX_LOOKAHEAD)
 }
 
 #[cfg(test)]
@@ -245,17 +271,87 @@ mod tests {
     }
 
     #[test]
-    fn quiet_music_passes_unchanged_after_the_delay() {
+    fn quiet_music_passes_unchanged_one_lookahead_late() {
         let mut limiter = Limiter::new();
         limiter.set_format(48_000, 2);
         let input = sine(48_000., 440., 0.9, 2_000);
         let out = run(&mut limiter, 2, &input);
+        let delay = lookahead(48_000) * 2;
+        // On from the first frame, it has nothing dry to fade over from: silence while the
+        // lookahead fills, then the music as it came.
+        assert!(out[..delay].iter().all(|sample| *sample == 0.));
+        assert_eq!(out[delay..], input[..input.len() - delay]);
+    }
+
+    #[test]
+    fn switching_on_mid_stream_fades_over_from_the_dry_signal() {
+        let mut limiter = Limiter::new();
+        limiter.set_format(48_000, 2);
+        let input = sine(48_000., 440., 0.9, 4_000);
+        let (before, after) = input.split_at(2_000);
+        for frame in before.chunks(2) {
+            limiter.set(false);
+            assert_eq!(limiter.process(0, frame[0]), frame[0]);
+            assert_eq!(limiter.process(1, frame[1]), frame[1]);
+        }
+        let out = run(&mut limiter, 2, after);
         let delay = limiter.window * 2;
         // The fade in waits for the delay to fill, so the first window is still dry.
-        assert_eq!(out[..delay], input[..delay]);
+        assert_eq!(out[..delay], after[..delay]);
         let faded = delay + ((1. / limiter.fade_step) as usize + 2) * 2;
-        for (out, dry) in out[faded..].iter().zip(&input[faded - delay..]) {
+        for (out, dry) in out[faded..].iter().zip(&after[faded - delay..]) {
             assert_eq!(out, dry);
+        }
+    }
+
+    #[test]
+    fn switching_on_and_off_never_jumps() {
+        let mut limiter = Limiter::new();
+        limiter.set_format(48_000, 1);
+        // A slow tone, five milliseconds of which is half a turn: the delayed signal is the dry
+        // one upside down, so a switch without a fade would jump by up to twice its level.
+        let tone: Vec<f32> = (0..12_000)
+            .map(|n| (0.5 * (std::f64::consts::TAU * 100. * f64::from(n) / 48_000.).sin()) as f32)
+            .collect();
+        let out: Vec<f32> = tone
+            .iter()
+            .enumerate()
+            .map(|(n, &sample)| {
+                limiter.set((2_000..6_000).contains(&n) || n >= 9_000);
+                limiter.process(0, sample)
+            })
+            .collect();
+        let step = |samples: &[f32]| {
+            samples
+                .windows(2)
+                .fold(0f32, |step, pair| step.max((pair[1] - pair[0]).abs()))
+        };
+        assert!(step(&out) < 4. * step(&tone), "{}", step(&out));
+        assert_eq!(out[8_000..9_000], tone[8_000..9_000]);
+    }
+
+    #[test]
+    fn samples_that_are_not_numbers_go_out_as_silence() {
+        let mut limiter = Limiter::new();
+        limiter.set_format(48_000, 2);
+        let mut input = sine(48_000., 440., 0.9, 2_000);
+        let clean = input.clone();
+        for (at, bad) in [
+            (600, f32::INFINITY),
+            (601, f32::NAN),
+            (1_000, f32::NEG_INFINITY),
+        ] {
+            input[at] = bad;
+        }
+        let out = run(&mut limiter, 2, &input);
+        assert!(out.iter().all(|sample| sample.is_finite()));
+        assert!(out.iter().all(|sample| sample.abs() <= CEILING));
+        let delay = lookahead(48_000) * 2;
+        for (at, (out, dry)) in out[delay..].iter().zip(&clean).enumerate() {
+            match at {
+                600 | 601 | 1_000 => assert_eq!(*out, 0.),
+                _ => assert_eq!(out, dry),
+            }
         }
     }
 

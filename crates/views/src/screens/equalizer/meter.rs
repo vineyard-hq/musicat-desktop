@@ -69,6 +69,7 @@ enum Alter {
     Resampled(u32, u32),
     Equalized,
     Volume,
+    Limited,
     Remixed(u16, u16),
     /// The bits Musicat carries, `None` for a track without a bit depth, and the device's.
     Requantized(Option<u8>, u8),
@@ -246,6 +247,7 @@ impl Alter {
             }
             Self::Equalized => t!("equalizer-status-equalized"),
             Self::Volume => t!("equalizer-status-volume"),
+            Self::Limited => t!("equalizer-status-limited"),
             Self::Remixed(from, to) => t!("equalizer-status-channels", from = from, to = to),
             Self::Requantized(Some(from), to) => t!("equalizer-status-bits", from = from, to = to),
             Self::Requantized(None, to) => t!("equalizer-status-float", to = to),
@@ -262,6 +264,7 @@ impl From<Change> for Alter {
             Change::Resampled { from, to } => Self::Resampled(from, to),
             Change::Equalized => Self::Equalized,
             Change::Volume(_) => Self::Volume,
+            Change::Limited => Self::Limited,
             Change::Remixed { from, to } => Self::Remixed(from, to),
             Change::Requantized { from, to } => Self::Requantized(from, to),
         }

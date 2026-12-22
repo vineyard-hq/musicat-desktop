@@ -2719,14 +2719,14 @@ fn audio_loop<F: Fetch>(
                 // A track that follows is written straight in behind this one, so the resampler
                 // carries on across the join, as one signal at the same format or a new span at
                 // another, and says where it lands. With nothing to follow, what it holds is let out
-                // so the end is heard.
+                // so the end is heard, and then what the limiter holds, which waits for the same.
                 let at = match &mut current {
                     Some(following) => {
                         following.offset = written + paced.held_back() as u64;
                         following.offset
                     }
                     None => {
-                        written += paced.flush() as u64;
+                        written += (paced.flush() + paced.release()) as u64;
                         written
                     }
                 };
