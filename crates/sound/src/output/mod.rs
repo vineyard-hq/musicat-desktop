@@ -96,6 +96,20 @@ const DRAIN_BUFFERS: u32 = 4;
 /// It runs at the rate the device runs at and closes when the last output on it drops.
 static ACTIVE_DEVICE: Mutex<Weak<Device>> = Mutex::new(Weak::new());
 
+/// What the stream is called on a sound server, which volume mixers list under Musicat.
+static NAMING: Mutex<Naming> = Mutex::new(Naming::new());
+
+/// Wakes the thread that renames the stream once `NAMING` has a name for it.
+static NAMING_CHANGED: Condvar = Condvar::new();
+
+/// The name Musicat's playback stream opens with on a sound server, its `media.name`, and goes
+/// back to once nothing plays.
+const NEUTRAL_STREAM: &str = "Playback";
+
+/// The longest name a stream is given on a sound server, in bytes. A song's title can be any
+/// length, and a mixer has room for a line of it.
+const STREAM_NAME_MAX: usize = 255;
+
 /// Mutex that is held while a device is being opened.
 static DEVICE_OPEN: Mutex<()> = Mutex::new(());
 
@@ -459,6 +473,18 @@ struct Device {
     activity: Mutex<Activity>,
 }
 
+/// The name the stream should carry on a sound server, and whether the open stream has yet to
+/// be given it. A stream opens with the neutral name, `NEUTRAL_STREAM`.
+struct Naming {
+    /// The name asked for, or `None` for the neutral one.
+    name: Option<String>,
+    /// Whether the open stream has yet to be renamed. Only the renaming thread clears it, as it
+    /// takes the name, so whatever changes after that is renamed for again.
+    pending: bool,
+    /// Whether the thread that renames the stream runs.
+    renaming: bool,
+}
+
 /// A stream on an output device: rodio's handle on a cpal stream, or on Windows Musicat's own
 /// exclusive one.
 enum Stream {
@@ -591,6 +617,7 @@ impl Device {
         wait_until_released(&id);
         let open = Arc::new(Self::open_as(&device, &id, access)?);
         *ACTIVE_DEVICE.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&open);
+        name_opened_stream();
         spawn_watcher(Arc::downgrade(&open));
         DeviceSelection::lock().clear_failure(&id);
         announce_device_changes();
@@ -919,6 +946,48 @@ impl Drop for Device {
     }
 }
 
+impl Naming {
+    const fn new() -> Self {
+        Self {
+            name: None,
+            pending: false,
+            renaming: false,
+        }
+    }
+
+    /// Wants `name` from now on, or the neutral name for `None`, and says whether the open
+    /// stream has to be renamed for it.
+    fn ask(&mut self, name: Option<String>) -> bool {
+        if self.name == name {
+            return false;
+        }
+        self.name = name;
+        self.pending = true;
+        true
+    }
+
+    /// Notes that a stream has just opened and says whether it has to be renamed. It opens with
+    /// the neutral name, so a name asked for has to be given to it. A rename still owed stays
+    /// owed: the renaming thread may hold an older name it took before the stream opened, and
+    /// gives it to this one, which only the rename after it puts right.
+    fn opened(&mut self) -> bool {
+        self.pending |= self.name.is_some();
+        self.pending
+    }
+
+    /// The name to give the open stream now, when it has yet to be told.
+    fn take(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.pending) {
+            return None;
+        }
+        Some(
+            self.name
+                .clone()
+                .unwrap_or_else(|| NEUTRAL_STREAM.to_owned()),
+        )
+    }
+}
+
 impl Stream {
     fn mixer(&self) -> &rodio::mixer::Mixer {
         match self {
@@ -942,6 +1011,20 @@ impl Stream {
             #[cfg(windows)]
             Self::Exclusive(stream) => stream.pause(),
         }
+    }
+
+    /// Renames the stream on a sound server, which waits on the server's answer. Only
+    /// PulseAudio streams have a name to change.
+    fn rename(&self, name: &str) {
+        #[cfg(target_os = "linux")]
+        if let Self::Shared(stream) = self
+            && let cpal::platform::StreamInner::PulseAudio(stream) = stream.cpal_stream().as_inner()
+            && let Err(error) = stream.set_name(name)
+        {
+            log::debug!("output: cannot rename the stream: {error}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = name;
     }
 
     /// The rate an exclusive stream opens at when no other is wanted, or `None` for a shared one,
@@ -1146,6 +1229,89 @@ pub fn open(id: Option<&str>) -> Result<Opened> {
     Ok(Opened {
         _device: Some(Device::open_now(device, exclusive)?),
     })
+}
+
+/// Calls the stream `name` on a sound server, now and whenever it reopens, so volume mixers can
+/// show what plays. `None` gives it back the neutral name it opens with, once nothing plays.
+pub fn name_stream(name: Option<&str>) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let mut naming = NAMING.lock().unwrap_or_else(PoisonError::into_inner);
+    if naming.ask(name.map(stream_label)) {
+        wake_renaming(&mut naming);
+    }
+}
+
+/// Gives the stream that has just opened the name asked for, if there is one.
+fn name_opened_stream() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let mut naming = NAMING.lock().unwrap_or_else(PoisonError::into_inner);
+    if naming.opened() {
+        wake_renaming(&mut naming);
+    }
+}
+
+/// Wakes the thread that renames the stream, starting it on first use. A rename waits on the
+/// server, so it happens off the caller's thread, and on one thread only: while the server does
+/// not answer, the names asked for meanwhile replace one another instead of each waiting.
+fn wake_renaming(naming: &mut Naming) {
+    if !naming.renaming {
+        let spawned = thread::Builder::new()
+            .name("stream name".to_owned())
+            .spawn(rename_stream);
+        match spawned {
+            Ok(_) => naming.renaming = true,
+            Err(error) => log::warn!("output: cannot start the stream naming thread: {error}"),
+        }
+    }
+    NAMING_CHANGED.notify_one();
+}
+
+/// Gives the open stream each name `NAMING` has for it, for as long as the process runs.
+fn rename_stream() {
+    loop {
+        let name = {
+            let mut naming = NAMING.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(name) = naming.take() {
+                    break name;
+                }
+                naming = NAMING_CHANGED
+                    .wait(naming)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let device = ACTIVE_DEVICE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        if let Some(device) = device {
+            device.stream.rename(&name);
+        }
+    }
+}
+
+/// `name` as a sound server is handed it: control characters, a NUL among them, turn into
+/// spaces, and a long name is cut at a character to `STREAM_NAME_MAX` bytes with an ellipsis.
+fn stream_label(name: &str) -> String {
+    const ELLIPSIS: char = '…';
+
+    let label: String = name
+        .chars()
+        .map(|character| match character.is_control() {
+            true => ' ',
+            false => character,
+        })
+        .collect();
+    let label = label.trim();
+    if label.len() <= STREAM_NAME_MAX {
+        return label.to_owned();
+    }
+    let cut = label.floor_char_boundary(STREAM_NAME_MAX - ELLIPSIS.len_utf8());
+    format!("{}{ELLIPSIS}", label[..cut].trim_end())
 }
 
 /// Plays on the device with `id` from now on, or on the system's default when `id` is `None`.
@@ -2035,10 +2201,13 @@ fn is_busy(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == cpal::ErrorKind::DeviceBusy)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
-    use super::{Route, route};
+    use super::*;
 
+    const SONG: &str = "Musicat · Song - Artist";
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_a_sound_server_sink_routes_on_linux() {
         assert_eq!(
@@ -2048,5 +2217,118 @@ mod tests {
         assert_eq!(route("alsa:hw:CARD=PCH,DEV=0"), None);
         assert_eq!(route("alsa:default"), None);
         assert_eq!(route("not a device"), None);
+    }
+
+    #[test]
+    fn a_stream_is_given_the_song_asked_for_once() {
+        let mut naming = Naming::new();
+        assert!(naming.ask(Some(SONG.to_owned())));
+        assert_eq!(naming.take().as_deref(), Some(SONG));
+        assert_eq!(naming.take(), None);
+
+        // the same song again renames nothing
+        assert!(!naming.ask(Some(SONG.to_owned())));
+        assert_eq!(naming.take(), None);
+    }
+
+    /// Signing out and a queue that ends both leave no track, and with it no name.
+    #[test]
+    fn a_stream_goes_back_to_the_neutral_name_once_nothing_plays() {
+        let mut naming = Naming::new();
+        naming.ask(Some(SONG.to_owned()));
+        naming.take();
+
+        assert!(naming.ask(None));
+        assert_eq!(naming.name, None);
+        assert_eq!(naming.take().as_deref(), Some(NEUTRAL_STREAM));
+    }
+
+    #[test]
+    fn a_stream_that_reopens_while_idle_keeps_the_neutral_name() {
+        let mut naming = Naming::new();
+        naming.ask(Some(SONG.to_owned()));
+        naming.take();
+        naming.ask(None);
+        naming.take();
+
+        assert!(!naming.opened());
+        assert_eq!(naming.take(), None);
+    }
+
+    /// The renaming thread can take the song's name, lose its turn to a sign-out and a stream
+    /// opening, and then name the new stream after the song. The reset has to outlast the open.
+    #[test]
+    fn a_reset_still_owed_outlasts_a_stream_opening() {
+        let mut naming = Naming::new();
+        naming.ask(Some(SONG.to_owned()));
+        assert_eq!(naming.take().as_deref(), Some(SONG));
+        naming.ask(None);
+
+        assert!(naming.opened());
+        assert_eq!(naming.take().as_deref(), Some(NEUTRAL_STREAM));
+        assert_eq!(naming.take(), None);
+    }
+
+    #[test]
+    fn a_new_song_still_owed_outlasts_a_stream_opening() {
+        let mut naming = Naming::new();
+        naming.ask(Some("Musicat · First".to_owned()));
+        naming.take();
+        naming.ask(Some(SONG.to_owned()));
+
+        assert!(naming.opened());
+        assert_eq!(naming.take().as_deref(), Some(SONG));
+        assert_eq!(naming.take(), None);
+    }
+
+    #[test]
+    fn a_stream_that_reopens_while_a_song_plays_is_named_again() {
+        let mut naming = Naming::new();
+        naming.ask(Some(SONG.to_owned()));
+        naming.take();
+
+        assert!(naming.opened());
+        assert_eq!(naming.take().as_deref(), Some(SONG));
+    }
+
+    #[test]
+    fn a_stream_never_named_is_left_alone_when_it_opens() {
+        let mut naming = Naming::new();
+        assert!(!naming.opened());
+        assert!(!naming.ask(None));
+        assert_eq!(naming.take(), None);
+    }
+
+    #[test]
+    fn only_the_newest_name_waits_while_the_server_is_busy() {
+        let mut naming = Naming::new();
+        naming.ask(Some("Musicat · First".to_owned()));
+        naming.ask(Some("Musicat · Second".to_owned()));
+        naming.ask(None);
+        naming.ask(Some(SONG.to_owned()));
+
+        assert_eq!(naming.take().as_deref(), Some(SONG));
+        assert_eq!(naming.take(), None);
+    }
+
+    #[test]
+    fn a_stream_label_carries_no_control_characters() {
+        assert_eq!(
+            stream_label("Musicat · A\0B\nC\u{7} - D\r\n"),
+            "Musicat · A B C  - D"
+        );
+        assert_eq!(stream_label(SONG), SONG);
+    }
+
+    #[test]
+    fn a_long_stream_label_is_cut_at_a_character() {
+        let long = format!("Musicat · {}", "é".repeat(400));
+        let label = stream_label(&long);
+        assert!(label.len() <= STREAM_NAME_MAX);
+        assert!(label.len() > STREAM_NAME_MAX - 4);
+        let kept = label
+            .strip_suffix('…')
+            .expect("a cut label ends in an ellipsis");
+        assert!(long.starts_with(kept));
     }
 }

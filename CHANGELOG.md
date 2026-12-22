@@ -109,6 +109,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Song pages list the songs around it on its album, offer more songs like it and start its radio from the header.
 - Windows media widgets show and toggle shuffle and repeat.
 - A YouTube Music song's page names its album and each of its artists.
+- Volume mixers on Linux show the song Musicat is playing.
 
 ### Changed
 
@@ -399,6 +400,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A dialog's close button lights up when you point at it, as its other buttons do.
 - In Now playing with the controls always shown, the Leave button fades out before the view picker glides into the corner, instead of the picker jumping there.
 - Stay awake while playing keeps Linux Mint and MATE from suspending.
+- Output devices stay listed while Direct to hardware holds a DAC on Linux.
 
 ## [0.52.0] - 2026-12-05
 
