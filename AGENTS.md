@@ -14,7 +14,8 @@ crates/
   cli/        command-line arguments and commands for a running player
   views/      screens, shells (Workspace, FullscreenView) and app chrome
   state/      GPUI entities holding app state, and all async orchestration
-  logic/      what the app decides about listening: play order, station rules, lyrics lookup (no GPUI)
+  logic/      what the app decides about listening: play order, station rules, lyrics lookup and
+              playlist import matching (no GPUI)
   music/      provider traits and models, kept tracks and the helpers every provider shares
               (no GPUI)
   sound/      the real-time sound path: decoders, progressive download, equalizer, analysers,
@@ -25,12 +26,17 @@ crates/
   scrobble/   scrobbling to Last.fm, Libre.fm, ListenBrainz, Maloja and teal.fm
   lyrics/     LRC and TTML parsing, romanisation and the ranking of what every source found
   lyric-sources/
-              the standalone lyrics sources: LRCLIB, NetEase, Kugou and lrc.red
+              the lyrics sources the worker asks, never the app: LRCLIB, NetEase, Kugou, lrc.red,
+              QQ Music and Kuwo
+  lyrics-worker/
+              the headless `musicat-lyrics-worker` binary: asks every lyrics source about one song
+              and streams each answer back
   import-sources/
               the services lists are imported from without playing them: Spotify, Deezer, Apple Music
   artwork/    public cover lookup and upload for a track whose own art cannot be shared
   identity/   browser sign-in, account lookup and keychain storage (no GPUI)
-  musicat/    Musicat playlists and library sync, with a guest session for browsing and playback
+  musicat/    the Musicat account: playlists, library and playback sync and online lyrics, with a
+              guest session for browsing and playback
   probe/      ignored live tests against real accounts, and the lyrics probing examples
   storage/    the state.sqlite and cache.sqlite paths, schema and connection setup
   instance/   which Musicat this process is: the folder, instance pipe and keychain names
@@ -51,8 +57,8 @@ desktop → views → state → logic → lyrics → music → sound
           desktop → musicat → identity, music
           desktop → identity → instance
           desktop → cli
-          desktop → lyric-sources → lyrics
           desktop → import-sources → music
+          lyrics-worker → lyric-sources, youtube → lyrics
           providers, state, views → lyrics
           state → artwork → music
           state, views → scrobble → music
@@ -79,10 +85,11 @@ desktop → views → state → logic → lyrics → music → sound
   provider implements `engine::Fetch` and `stream::Body` rather than writing its own. The engine
   applies loudness normalisation, so a provider only reports a track's level through
   `Fetch::loudness`.
-- `sound` and `engine` are built at `opt-level = 3` in debug builds, every other crate at the
-  default. Generic code compiles in the crate that names its types, so a provider hands the
-  engine a `sound::decode::Decoded` over a `decode::Media`, never a decoder type of its own, and
-  anything that touches every sample lives in `sound` behind a non-generic function.
+- `sound` and `engine` are built at `opt-level = 3` in debug builds, `ui` and `views` at 2 and
+  every other crate at the default. Generic code compiles in the crate that names its types, so
+  a provider hands the engine a `sound::decode::Decoded` over a `decode::Media`, never a decoder
+  type of its own, and anything that touches every sample lives in `sound` behind a non-generic
+  function.
 
 ## Rules
 
@@ -156,11 +163,11 @@ desktop → views → state → logic → lyrics → music → sound
   have it, and touches neither `ProviderSession`, `MusicApi` nor any other provider. A provider
   that cannot do something leaves the feature out rather than stubbing it with `bail!`.
 - **Capabilities needed before sign-in are typed `MusicProvider` methods.** `Features` exists
-  only once a session does, so whatever is asked before one, such as making an account from an
-  invite or playing files without a library, is a `MusicProvider` method returning
+  only once a session does, so whatever is asked before one, such as playing files without a
+  library or watching the music folders, is a `MusicProvider` method returning
   `Option<Arc<dyn X>>` with a default of `None`, where `X` is a trait in `music`
-  (`playback_factory`, `invites`). A provider that has it overrides the method. Anything asked of
-  a signed-in session still belongs in `Features`.
+  (`playback_factory`, `folder_watcher`). A provider that has it overrides the method. Anything
+  asked of a signed-in session still belongs in `Features`.
 - **One reason to change.** A provider crate changes when its service does, `state` when app
   behaviour does, `views` when drawing does, and `logic` holds the rules both apps share. A type
   answers questions about itself (`Origin::shelf`, `Subject::is_song`, `MusicProvider::kind`)
@@ -207,14 +214,16 @@ sccache server of another version fails the build. A changed struct layout, a de
 `Cargo.toml` needs a restart, `r` in the dx console.
 
 Clippy is clean, `--all-targets` included, and stays that way. Boxed callback fields get a
-module-local `type` alias rather than a `type_complexity` warning. The one `#[allow]` is
-`reversed_empty_ranges` on the `clamp_range("abc", &(2..1))` test in `crates/ui/src/input/mod.rs`.
+module-local `type` alias rather than a `type_complexity` warning. The only clippy `#[allow]`s are
+`reversed_empty_ranges` on the `clamp_range("abc", &(2..1))` test in `crates/ui/src/input/mod.rs`
+and `too_many_arguments` on `audio_loop` in `crates/engine/src/lib.rs`.
 
 ## Patching gpui
 
-`gpui` comes from `vineyard-hq/gpui`, pinned by `rev`. To change it, clone that repository into
-the ignored `vendor/gpui` (never a submodule), branch off `master`, and point Cargo at it while you
-work:
+`gpui` comes from `vineyard-hq/gpui`, pinned by `rev` to a commit on its
+`musicat/upstream-motion-blur-hover` branch. `master` is behind that branch and lacks the pin. To
+change gpui, clone that repository into the ignored `vendor/gpui` (never a submodule), branch off
+`musicat/upstream-motion-blur-hover`, and point Cargo at it while you work:
 
 ```toml
 [patch."https://github.com/vineyard-hq/gpui"]
@@ -222,9 +231,9 @@ gpui = { path = "vendor/gpui/crates/gpui" }
 gpui_platform = { path = "vendor/gpui/crates/gpui_platform" }
 ```
 
-Run `cargo fmt` and `cargo clippy` inside `vendor/gpui` too. Once the change is merged there,
-drop the `[patch]`, move both `rev`s to the merge commit and let `Cargo.lock` follow. A `[patch]`
-is never committed.
+Run `cargo fmt` and `cargo clippy` inside `vendor/gpui` too. Open the pull request against
+`musicat/upstream-motion-blur-hover`. Once it is merged, drop the `[patch]`, move both `rev`s to
+the merge commit and let `Cargo.lock` follow. A `[patch]` is never committed.
 
 ## Code style
 
@@ -243,8 +252,9 @@ is never committed.
 ## Commits
 
 Conventional Commits: `type(scope): description`, imperative, lowercase, no trailing period, no
-body. Scopes in use: `views`, `ui`, `music`, `state`, `playback`, `player`, `settings`, `router`,
-`local`, `desktop`, `nix`.
+body. The scope is the crate changed, such as `views`, `state`, `logic`, `musicat`, `soundcloud`,
+`import-sources` or `desktop` for the binary, or the area when a change is not one crate:
+`lyrics`, `playback`, `player`, `settings`, `nix`.
 
 ## Pull requests
 
