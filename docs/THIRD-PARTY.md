@@ -475,9 +475,9 @@ Used by 648 crate(s):
 - [rodio 0.22.2](https://github.com/RustAudio/rodio) — Copyright (c) The Rodio Project Contributors
 - [roxmltree 0.20.0](https://github.com/RazrFalcon/roxmltree) — Copyright (c) 2018 Yevhenii Reizner
 - [roxmltree 0.21.2](https://github.com/RazrFalcon/roxmltree) — Copyright (c) 2018 Yevhenii Reizner
-- [rquickjs 0.12.2](https://github.com/DelSkayn/rquickjs.git) — Copyright (c) 2020 Mees Delzenne; Copyright (c) 2025 Rquickjs Contributors
-- [rquickjs-core 0.12.2](https://github.com/DelSkayn/rquickjs.git) — Copyright (c) <year> <copyright holders>
-- [rquickjs-sys 0.12.2](https://github.com/DelSkayn/rquickjs.git) — Copyright (c) 2017-2026 Fabrice Bellard; Copyright (c) 2017-2024 Charlie Gordon; Copyright (c) 2023-2026 Ben Noordhuis; Copyright (c) 2023-2026 Saúl Ibarra Corretgé
+- [rquickjs 0.15.0](https://github.com/DelSkayn/rquickjs.git) — Copyright (c) 2020 Mees Delzenne; Copyright (c) 2025 Rquickjs Contributors
+- [rquickjs-core 0.15.0](https://github.com/DelSkayn/rquickjs.git) — Copyright (c) <year> <copyright holders>
+- [rquickjs-sys 0.15.0](https://github.com/DelSkayn/rquickjs.git) — Copyright (c) 2017-2026 Fabrice Bellard; Copyright (c) 2017-2024 Charlie Gordon; Copyright (c) 2023-2026 Ben Noordhuis; Copyright (c) 2023-2026 Saúl Ibarra Corretgé
 - [rtrb 0.4.1](https://github.com/mgeier/rtrb)
 - [rubato 3.0.0](https://github.com/HEnquist/rubato) — Copyright (c) 2020 Henrik Enquist
 - [rusqlite 0.44.0](https://github.com/rusqlite/rusqlite) — Copyright (c) 2014 The rusqlite developers
