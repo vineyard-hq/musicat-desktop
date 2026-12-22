@@ -28,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Seek through a SoundCloud song from the waveform on its page by clicking, dragging or using the arrow keys, with commenters' faces along it.
 - Read a SoundCloud song's description, tags, first comments and top fans on its page, jump to the times its description and comments mention, and open all of its comments in the Comments panel even while another song plays.
 - Browse a SoundCloud artist's own playlists and all of their releases on their page.
+- Find the songs a SoundCloud artist uploaded outside their albums under Singles on their page, each one opening as a release of its own.
 - Keep music videos out of automatic queues by default, or include them in Playback settings.
 - Use keyboard shortcuts to open Home, Recents and library pages.
 - Move through the library's albums, playlists and artists with the arrow keys, Home, End and the page keys, and open the marked tile with Enter or Space.

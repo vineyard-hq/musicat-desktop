@@ -56,9 +56,10 @@ impl ArtistDetail {
         self.read_releases(id, Read::On(pages), cx);
     }
 
-    /// Opens the artist's listing past the releases already shown, and reads its first page so
-    /// the page knows whether there are more. A provider without the feature, or one that lists
-    /// nothing past its overview, leaves the page as it is.
+    /// Opens the artist's whole listing of releases, and reads its first page so the page knows
+    /// whether there are more. Releases already shown are left out as they come again. A
+    /// provider without the feature, or one that lists nothing past its overview, leaves the
+    /// page as it is.
     pub(super) fn open_releases(&mut self, id: &ItemId, cx: &mut Context<Self>) {
         self.stop_releases();
         self.more = More::default();
@@ -73,8 +74,7 @@ impl ArtistDetail {
         else {
             return;
         };
-        let listed = self.albums().len();
-        self.read_releases(id.clone(), Read::Open { releases, listed }, cx);
+        self.read_releases(id.clone(), Read::Open(releases), cx);
     }
 
     fn read_releases(&mut self, id: ItemId, read: Read, cx: &mut Context<Self>) {
@@ -83,12 +83,10 @@ impl ArtistDetail {
             async move {
                 let pages = match read {
                     Read::On(pages) => pages,
-                    Read::Open { releases, listed } => {
-                        match releases.artist_releases(&id, listed).await? {
-                            Some(pages) => pages,
-                            None => return anyhow::Ok((None, Vec::new())),
-                        }
-                    }
+                    Read::Open(releases) => match releases.artist_releases(&id).await? {
+                        Some(pages) => pages,
+                        None => return anyhow::Ok((None, Vec::new())),
+                    },
                 };
                 next_page(pages).await
             }
@@ -106,6 +104,11 @@ impl ArtistDetail {
                     Ok((pages, albums)) => {
                         this.more.pages = pages;
                         this.add_releases(albums);
+                        // a page with no releases up has no section to read more from, so it
+                        // reads on itself until one comes or the listing ends
+                        if this.albums().is_empty() && this.more.pages.is_some() {
+                            this.more_releases(cx);
+                        }
                     }
                     Err(error) => {
                         let reason = format!("{error:#}");
@@ -164,13 +167,10 @@ impl ArtistDetail {
     }
 }
 
-/// Where a read of releases starts: a listing to open past the `listed` releases, or one
-/// already open.
+/// Where a read of releases starts: a listing to open from its first release, or one already
+/// open.
 enum Read {
-    Open {
-        releases: Arc<dyn ArtistReleases>,
-        listed: usize,
-    },
+    Open(Arc<dyn ArtistReleases>),
     On(ReleasePages),
 }
 

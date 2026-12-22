@@ -12,7 +12,49 @@ use serde::Deserialize;
 
 /// Prefix for synthetic playlists backed by a user's public SoundCloud likes.
 pub(super) const LIKES_PREFIX: &str = "likes:";
+/// Prefix for a track the artist uploaded outside their sets, standing among their releases
+/// as a single of its own. With the guest namespace it reads as SoundCloud's own track URN.
+pub(super) const SINGLE_PREFIX: &str = "tracks:";
 const PREVIEW_TOLERANCE_MS: u64 = 5_000;
+/// Words a title names another version of the song with.
+const VERSIONS: [&str; 20] = [
+    "remix",
+    "mix",
+    "edit",
+    "version",
+    "live",
+    "acoustic",
+    "instrumental",
+    "cover",
+    "rework",
+    "vip",
+    "dub",
+    "remaster",
+    "demo",
+    "piano",
+    "extended",
+    "radio",
+    "stripped",
+    "reprise",
+    "orchestral",
+    "unplugged",
+];
+/// Words a note in brackets after an old upload's title promotes it with, rather than naming a
+/// version of the song.
+const PROMOTIONS: [&str; 12] = [
+    "free",
+    "download",
+    "dl",
+    "itunes",
+    "buy",
+    "available",
+    "spotify",
+    "beatport",
+    "bandcamp",
+    "premiere",
+    "out",
+    "now",
+];
 const ARTWORK_SUFFIX: &str = "-t500x500";
 
 /// A paginated SoundCloud api-v2 collection response.
@@ -252,6 +294,32 @@ impl WireTrack {
             meta,
             ..Track::default()
         })
+    }
+
+    /// The track as a single among its artist's releases: a release of its own that holds it
+    /// alone, for a track uploaded outside the artist's sets.
+    pub(super) fn to_single(&self) -> Option<Album> {
+        let track = self.to_track()?;
+        let id = single_album_id(self.numeric_id()?);
+        let cover = track.cover.as_deref().map(str::to_owned);
+        Some(Album {
+            id: ItemId::soundcloud(&id),
+            name: track.name,
+            artists: track.artists.to_string(),
+            artist_refs: track.artist_refs.to_vec(),
+            cover: cover.clone(),
+            cover_large: cover,
+            release_type: ReleaseType::Single,
+            year: track.release_date.map_or(0, |date| date.year() as i32),
+            track_count: 1,
+            release_date: track.release_date,
+            ..Album::default()
+        })
+    }
+
+    /// The title of the release the publisher says the track came out on.
+    pub(super) fn album_title(&self) -> Option<&str> {
+        trimmed(self.publisher_metadata.as_ref()?.album_title.as_deref())
     }
 
     /// A row the service will not play, kept in its place for an import with whatever it says
@@ -533,6 +601,56 @@ impl WireSet {
 /// Builds the raw synthetic playlist id for a user's likes.
 pub(super) fn likes_playlist_id(user_id: u64) -> String {
     format!("{LIKES_PREFIX}{user_id}")
+}
+
+/// Builds the raw id of the single a loose upload stands as.
+pub(super) fn single_album_id(track_id: u64) -> String {
+    format!("{SINGLE_PREFIX}{track_id}")
+}
+
+/// A title as two uploads of one song, or a set and the release a track names, share it:
+/// lowercase, with its words one space apart.
+pub(super) fn plain(title: &str) -> String {
+    title
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether `title` names a version of a song other than the song itself, such as a remix.
+pub(super) fn versioned(title: &str) -> bool {
+    words(title).any(|word| VERSIONS.contains(&word.as_str()))
+}
+
+/// The words of `text`, lowercase.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|letter: char| !letter.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+}
+
+/// `title` without a promotional note in brackets at its end, such as an old upload's
+/// "(NOW on ITUNES!!)". Any other note, such as "(Demo)", is part of the title, and a title
+/// that is nothing but the note stays whole.
+pub(super) fn bare(title: &str) -> &str {
+    let title = title.trim_end();
+    let open = match title.chars().last() {
+        Some(')') => '(',
+        Some(']') => '[',
+        _ => return title,
+    };
+    let Some(at) = title.rfind(open) else {
+        return title;
+    };
+    let note = &title[at..];
+    if versioned(note) || !words(note).any(|word| PROMOTIONS.contains(&word.as_str())) {
+        return title;
+    }
+    match title[..at].trim_end() {
+        "" => title,
+        rest => rest,
+    }
 }
 
 /// Applies album metadata and 1-based track numbering to a track loaded from an album set.
