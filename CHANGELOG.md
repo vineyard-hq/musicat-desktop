@@ -397,6 +397,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With a background picture or a see-through window, Settings no longer lets the page underneath show through its text.
 - A dialog's close button lights up when you point at it, as its other buttons do.
 - In Now playing with the controls always shown, the Leave button fades out before the view picker glides into the corner, instead of the picker jumping there.
+- Stay awake while playing keeps Linux Mint and MATE from suspending.
 
 ## [0.52.0] - 2026-12-05
 
