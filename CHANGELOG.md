@@ -193,6 +193,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Set `MUSICAT_LOG` to change what the log records.
 - On macOS, Musicat has its own app identity, so macOS may ask again for permissions you already granted.
 - Plain lyrics you scroll yourself stay put until you press follow.
+- Touchpad scrolling on Linux glides further after a flick and redraws less while it coasts.
 
 ### Fixed
 
@@ -389,6 +390,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Plain lyrics scroll smoothly instead of a pixel at a time.
 - The header on album, playlist, artist, library and history pages no longer stops half folded: a scroll that ends partway carries on until the header is fully open or fully compact.
 - On a wide window the compact page header keeps to the width of the song list instead of stretching across the whole window.
+- Colour emoji show on Linux systems whose emoji font is COLRv1, such as Fedora 43, instead of blank space.
+- Screen readers and accessibility tools on Wayland see the window's bounds.
 
 ## [0.52.0] - 2026-12-05
 
