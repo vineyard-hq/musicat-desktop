@@ -55,10 +55,10 @@ enum Command {
     Forward(Duration),
     Back(Duration),
     Volume(f64),
-    /// Only MPRIS carries shuffle and repeat, souvlaki has neither.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    /// MPRIS and the Windows transport controls carry shuffle and repeat, macOS has neither.
+    #[cfg(not(target_os = "macos"))]
     Shuffle(bool),
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(not(target_os = "macos"))]
     Repeat(Repeat),
 }
 
@@ -190,9 +190,9 @@ impl Remote {
                     shift(playback, playback.position().saturating_sub(step), cx)
                 }
                 Command::Volume(level) => playback.set_volume(level as f32, cx),
-                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                #[cfg(not(target_os = "macos"))]
                 Command::Repeat(repeat) => playback.set_repeat(repeat, cx),
-                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                #[cfg(not(target_os = "macos"))]
                 Command::Shuffle(on) => playback.set_shuffle(on, cx),
             });
     }
