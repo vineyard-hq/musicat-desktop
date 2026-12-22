@@ -43,11 +43,14 @@ pub(super) type Press = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 impl SettingsView {
     /// The Account category, under the profile card: the way to the Musicat account's own
-    /// settings, playback sync while the session runs on Musicat, then the log out.
+    /// settings, playback sync while the session runs on Musicat, then the log out, and under
+    /// them the YouTube account that can be connected beside a Musicat account.
     pub(super) fn account_groups(&self, cx: &App) -> Vec<Group> {
         let session = self.session.read(cx);
         let rows = account_slots(session.on_identity(), session.on_musicat());
-        vec![Group::new("settings-group-account").rows(rows)]
+        std::iter::once(Group::new("settings-group-account").rows(rows))
+            .chain(self.linked_group(cx))
+            .collect()
     }
 
     /// Logs out of the active account and comes back to the welcome screen, as the account
@@ -374,6 +377,10 @@ impl SettingsView {
         }
         if self.scrobble_prompt.is_some() {
             self.close_scrobble(cx);
+            return true;
+        }
+        if self.linked_dialog(cx).is_some() {
+            self.cancel_linked(cx);
             return true;
         }
         false

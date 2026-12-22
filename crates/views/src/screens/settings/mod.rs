@@ -13,8 +13,8 @@ use i18n::{Language, t};
 use input::SEARCH_CONTEXT;
 use router::{Destination, SettingsPage, SettingsTab, navigate};
 use state::{
-    AppSettings, DownloadsChanged, Equalizer, Io, Musicat, Outputs, Playback, Scan, Scrobbling,
-    Session, Sleep, Updates,
+    AppSettings, DownloadsChanged, Equalizer, Io, Linked, Musicat, Outputs, Playback, Scan,
+    Scrobbling, Session, Sleep, Updates,
 };
 use ui::FocusAfterFrame as _;
 use ui::InSet as _;
@@ -38,6 +38,7 @@ mod discord;
 mod general;
 mod keybinds;
 mod layout;
+mod linked;
 mod lyrics;
 mod modal;
 mod now_playing;
@@ -93,6 +94,13 @@ enum Slot {
     PlaybackSync,
     /// Logs the Musicat account out, as the account button's menu does.
     SignOut,
+    /// The YouTube account connected beside the Musicat account, as a card over what connecting
+    /// does and does not do.
+    LinkedAccount,
+    /// Whether the connected account's library shows among the listener's own.
+    LinkedLibrary,
+    /// Whether logging out of Musicat also signs out of the connected account.
+    LinkedSignOut,
     Folders,
     Theme,
     Adaptive,
@@ -301,6 +309,14 @@ pub struct SettingsView {
     cover_server: Entity<Input>,
     /// The service whose link dialog is open, by slug.
     scrobble_prompt: Option<&'static str>,
+    /// The account connected beside the Musicat account.
+    linked: Entity<Linked>,
+    /// The field its cookies are pasted into.
+    linked_secret: Entity<Input>,
+    /// Whether the dialog that offers its ways to sign in is up.
+    linked_choosing: bool,
+    /// Whether its sign-in takes pasted cookies rather than the browser window's.
+    linked_pasting: bool,
     /// Holds the key focus while a dialog is up, so escape reaches the page and closes it,
     /// and is where the language and typeface pickers put it back when they close.
     focus: FocusHandle,
@@ -363,6 +379,9 @@ impl SettingsView {
         cx.observe(&session, |this, _, cx| this.remeasure(cx))
             .detach();
         cx.observe(&scrobbling, |this, _, cx| this.remeasure(cx))
+            .detach();
+        let linked = Musicat::global(cx).linked.clone();
+        cx.observe(&linked, |this, _, cx| this.remeasure(cx))
             .detach();
         cx.observe(&settings, |this, _, cx| {
             this.show_filter_shortcut(cx);
@@ -480,6 +499,10 @@ impl SettingsView {
             scrobble_second: cx.new(|cx| Input::new("settings-scrobble-secret", cx)),
             cover_server,
             scrobble_prompt: None,
+            linked,
+            linked_secret: cx.new(|cx| Input::new("login-cookie-hint", cx)),
+            linked_choosing: false,
+            linked_pasting: false,
             languages,
             typefaces,
             typeface_faced: RefCell::new(HashSet::new()),
@@ -1015,6 +1038,15 @@ impl SettingsView {
                     false => t!("settings-account-log-out-detail"),
                 },
             ),
+            Slot::LinkedAccount => self.linked_meta(),
+            Slot::LinkedLibrary => (
+                t!("settings-youtube-library"),
+                t!("settings-youtube-library-detail"),
+            ),
+            Slot::LinkedSignOut => (
+                t!("settings-youtube-sign-out"),
+                t!("settings-youtube-sign-out-detail"),
+            ),
             Slot::Theme => (t!("settings-theme"), t!("settings-theme-detail")),
             Slot::Adaptive => (t!("settings-adaptive"), t!("settings-adaptive-detail")),
             Slot::Ambient => (
@@ -1318,6 +1350,9 @@ impl SettingsView {
             Slot::ManageAccount => self.manage_account_row(),
             Slot::PlaybackSync => self.playback_sync_row(cx),
             Slot::SignOut => self.sign_out_row(cx),
+            Slot::LinkedAccount => self.linked_card(cx),
+            Slot::LinkedLibrary => self.linked_library_row(cx),
+            Slot::LinkedSignOut => self.linked_sign_out_row(cx),
             Slot::Folders => self.folders(cx),
             Slot::Theme | Slot::Icons | Slot::Corners => div().into_any_element(),
             Slot::Adaptive => self.adaptive_row(cx),
@@ -1875,7 +1910,9 @@ impl Render for SettingsView {
 
         // a dialog takes the key focus, since escape only reaches the page from inside it
         let theme_delete = self.theme_delete_modal(cx);
-        let dialog = self.scrobble_prompt.is_some() || theme_delete.is_some();
+        let linked_dialog = self.linked_dialog(cx);
+        let dialog =
+            self.scrobble_prompt.is_some() || theme_delete.is_some() || linked_dialog.is_some();
         match (dialog, self.grabbed) {
             (true, false) => {
                 self.focus.focus_after_frame(window, cx);
@@ -1935,6 +1972,13 @@ impl Render for SettingsView {
             })
             .when_some(theme_delete, |this, modal| {
                 this.child(div().track_focus(&self.dialog_area).child(modal))
+            })
+            .when_some(linked_dialog, |this, dialog| {
+                this.child(
+                    div()
+                        .track_focus(&self.dialog_area)
+                        .child(self.linked_modal(dialog, cx)),
+                )
             })
     }
 }
