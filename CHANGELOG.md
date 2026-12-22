@@ -190,6 +190,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Linux media controls list the player as `musicat`, so `playerctl -p musicat` reaches it.
 - Set `MUSICAT_LOG` to change what the log records.
 - On macOS, Musicat has its own app identity, so macOS may ask again for permissions you already granted.
+- Plain lyrics you scroll yourself stay put until you press follow.
 
 ### Fixed
 
@@ -383,6 +384,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Editing the tags of the playing song no longer makes it skip or blip, except for a file with several hard links or one another account owns.
 - Leaving Customize panels no longer flashes a remove badge under the pointer.
 - In the fullscreen player, a closing queue or lyrics panel stays blurred under the visualizer instead of flashing sharp over it.
+- Plain lyrics scroll smoothly instead of a pixel at a time.
 
 ## [0.52.0] - 2026-12-05
 
