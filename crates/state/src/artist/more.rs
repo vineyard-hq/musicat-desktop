@@ -104,6 +104,11 @@ impl ArtistDetail {
                     Ok((pages, albums)) => {
                         this.more.pages = pages;
                         this.add_releases(albums);
+                        // a page with no releases up has no section to read more from, so it
+                        // reads on itself until one comes or the listing ends
+                        if this.albums().is_empty() && this.more.pages.is_some() {
+                            this.more_releases(cx);
+                        }
                     }
                     Err(error) => {
                         let reason = format!("{error:#}");

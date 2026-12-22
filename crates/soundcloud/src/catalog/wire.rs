@@ -17,7 +17,7 @@ pub(super) const LIKES_PREFIX: &str = "likes:";
 pub(super) const SINGLE_PREFIX: &str = "tracks:";
 const PREVIEW_TOLERANCE_MS: u64 = 5_000;
 /// Words a title names another version of the song with.
-const VERSIONS: [&str; 12] = [
+const VERSIONS: [&str; 20] = [
     "remix",
     "mix",
     "edit",
@@ -30,6 +30,14 @@ const VERSIONS: [&str; 12] = [
     "vip",
     "dub",
     "remaster",
+    "demo",
+    "piano",
+    "extended",
+    "radio",
+    "stripped",
+    "reprise",
+    "orchestral",
+    "unplugged",
 ];
 /// Words a note in brackets after an old upload's title promotes it with, rather than naming a
 /// version of the song.

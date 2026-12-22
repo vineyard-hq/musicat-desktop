@@ -872,13 +872,14 @@ impl<T: Transport + ?Sized> Releases<T> {
             .into_iter()
             .filter_map(|item| serde_json::from_value::<WireSet>(item).ok())
         {
-            self.shelved.hold(&set);
             if !set.is_public() || !set.has_potentially_playable_tracks() {
                 continue;
             }
             let Some(album) = set.to_album(None, None) else {
                 continue;
             };
+            // only a set that shows keeps its songs out of the singles
+            self.shelved.hold(&set);
             remember_set(self.transport.as_ref(), &set, None, true);
             let credited = set.user.as_ref().and_then(WireUser::artist_ref);
             albums.push(match credited {
@@ -2211,6 +2212,7 @@ mod tests {
 
         assert!(shelved.holds(&naming(2, "Anything", "Soulhack")));
         assert!(!shelved.holds(&naming(3, "Anything (Slope Remix)", "Soulhack")));
+        assert!(!shelved.holds(&naming(7, "Anything (Demo)", "Soulhack")));
         // a set's song named with its uploader ahead matches an upload named without
         assert!(shelved.holds(&naming(4, "Home", "Elsewhere")));
         // two uploads naming a release the artist has no set for are still one song
@@ -2218,6 +2220,28 @@ mod tests {
         assert!(!shelved.holds(&first));
         shelved.list(&first);
         assert!(shelved.holds(&naming(6, "Kosmos", "Elsewhere")));
+    }
+
+    #[tokio::test]
+    async fn a_set_that_does_not_show_keeps_none_of_its_songs_out_of_the_singles() {
+        let transport = Arc::new(StubTransport::new(|path, _| match path {
+            "/users/183/albums" => {
+                let mut hidden = public_set(18, "Soulhack", "album");
+                hidden["public"] = json!(false);
+                hidden["sharing"] = json!("private");
+                hidden["tracks"] = json!([clear_track(1, "Home", 183, "Forss")]);
+                Ok(json!({ "collection": [hidden], "next_href": null }))
+            }
+            "/users/183/tracks" => Ok(json!({
+                "collection": [clear_track(2, "Home", 183, "Forss")],
+                "next_href": null
+            })),
+            other => Err(anyhow!("unexpected path: {other}")),
+        }));
+        let mut pages = release_pages(transport, 183);
+        let first = pages.next().await.unwrap().unwrap();
+        let ids: Vec<_> = first.items.iter().map(|album| album.id.clone()).collect();
+        assert_eq!(ids, [ItemId::soundcloud("tracks:2")]);
     }
 
     #[tokio::test]
