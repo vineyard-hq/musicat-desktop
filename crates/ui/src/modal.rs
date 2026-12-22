@@ -643,7 +643,6 @@ impl RenderOnce for Modal {
                                         .icon("icons/x.svg")
                                         .small()
                                         .ghost()
-                                        .hoverless()
                                         .tooltip("common-dismiss")
                                         .on_click(move |_, window, cx| close(&(), window, cx)),
                                 )

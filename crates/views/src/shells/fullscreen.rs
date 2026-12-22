@@ -78,6 +78,10 @@ const STRIP_FLIGHT: &str = "fullscreen-strip-cover";
 /// The space between the pill and the leave button in the corner, and between the transport and
 /// the volume where the volume follows it.
 const CORNER_GAP: f32 = 8.;
+/// The share of the idle spring over which the corner's leave button fades while the pill stays
+/// up. The room it stands in closes over the rest, so the pill only glides into the corner once
+/// the button is gone.
+const LEAVE_FADE: f32 = 0.5;
 /// A closed panel fading out, a little quicker than one comes in.
 const PANEL_LEAVE: SpringConfig = ui::spring(0.24, 0.);
 /// How far the page's foot lifts the row along the bottom, which puts it level with the
@@ -185,6 +189,10 @@ pub struct FullscreenView {
     /// The height the controls take with nothing clamping them, measured a frame ago. The dock
     /// shrinks from it while it fades, so the column moves in step with the cover.
     dock_natural: Rc<Cell<Pixels>>,
+    /// How wide the corner's leave button stands, measured as it last drew. The room the corner
+    /// keeps for it opens and closes from there as it wakes and sleeps, so the pill glides into
+    /// the corner after it instead of jumping there.
+    leave_width: Rc<Cell<Pixels>>,
     /// The volume slider beside the mute button below `Room::Wide`, where the controls lie the
     /// way the player bar's do, and where the pointer hovers it.
     volume_bar: ScrubberState,
@@ -346,6 +354,7 @@ impl FullscreenView {
             cover_bounds: Rc::default(),
             landing: false,
             dock_natural: Rc::new(Cell::new(Pixels::ZERO)),
+            leave_width: Rc::default(),
             volume_bar: ScrubberState::new("fullscreen-volume"),
             sessions: cx.new(SessionsButton::new),
             over_volume: None,
@@ -1574,8 +1583,9 @@ impl FullscreenView {
     /// coming or going leaves the pill under the pointer that switched it. The row is centred on
     /// a player bar's height, lowered by as much as the chrome player bar lowers its own
     /// fullscreen button in the layout it has at this width, so that button and the leave
-    /// button share one spot. The pill sinks and fades with the controls. The row occludes, so
-    /// hovering it never reaches whatever sits behind it.
+    /// button share one spot. The pill sinks and fades with the controls, and one that stays up
+    /// glides into the corner once the leave button has gone. The row occludes, so hovering it
+    /// never reaches whatever sits behind it.
     fn corner(
         &self,
         hide: f32,
@@ -1595,7 +1605,6 @@ impl FullscreenView {
             .h(snapped(theme.metrics.player_bar, window))
             .flex()
             .items_center()
-            .gap(px(CORNER_GAP))
             .when(hide < 1., |this| {
                 this.child(
                     div()
@@ -1605,7 +1614,50 @@ impl FullscreenView {
                         .child(self.pill(cx)),
                 )
             })
-            .child(self.leave(idle, ambient::shown(cx), false, cx))
+            .child(self.corner_leave(hide, idle, cx))
+    }
+
+    /// The corner's leave button inside the room the corner keeps for it. A pill that sinks
+    /// with the controls (`hide` above 0) keeps the room open, so the pill and the button only
+    /// slide down and back up where they stand. A pill that stays up glides into the corner
+    /// once the button is gone instead of jumping there: the button fades out first and the
+    /// room closes after it, and waking runs the other way. The button hangs off the right edge
+    /// of that room, which never moves, and keeps its own size whatever the room does: it is
+    /// measured as it draws and the room follows it a frame later. Until it has been measured
+    /// once the room is simply what the button asks for.
+    fn corner_leave(&self, hide: f32, idle: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let measured = self.leave_width.get();
+        let known = measured > Pixels::ZERO;
+        let width = self.leave_width.clone();
+        let me = cx.entity_id();
+        let (fade, open) = leave_stages(hide, idle);
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_end()
+            .relative()
+            .h_full()
+            .ml(px(CORNER_GAP) * open)
+            .when(known, |this| this.w(measured * open))
+            .when(fade < 1., |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .when(known, |this| this.absolute().top_0().bottom_0().right_0())
+                        .child(
+                            canvas(
+                                move |at, window, _| keep(&width, at.size.width, me, window),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(self.leave(fade, ambient::shown(cx), false, cx)),
+                )
+            })
     }
 
     /// The pill below `Room::Wide`, floating centred over whatever lies above the bar along the
@@ -2347,6 +2399,21 @@ fn dozing<E: Styled + FluentBuilder>(element: E, by: f32) -> E {
     asleep(element, by).when(by >= 1., |this| this.invisible())
 }
 
+/// How far the corner's leave button has faded and how far the room it stands in is open, each
+/// from 0 to 1, with the controls `idle` of the way asleep and the pill `hide` of the way gone.
+/// A pill that sinks with the controls leaves the room open, and the button fades across the
+/// whole spring as the pill does. Beside a pill that stays up the button fades across the first
+/// `LEAVE_FADE` of the spring and the room closes across the rest.
+fn leave_stages(hide: f32, idle: f32) -> (f32, f32) {
+    match hide > 0. {
+        true => (idle, 1.),
+        false => (
+            (idle / LEAVE_FADE).clamp(0., 1.),
+            ((1. - idle) / (1. - LEAVE_FADE)).clamp(0., 1.),
+        ),
+    }
+}
+
 /// How hard controls that are `by` of the way asleep blur, if enough to be worth a layer.
 fn drowse(by: f32) -> Option<Pixels> {
     let blur = DOCK_BLUR * by;
@@ -2389,4 +2456,31 @@ fn clock_width(text: SharedString, size: Pixels, window: &Window) -> Pixels {
         .text_system()
         .shape_line(text, size, &[run], None)
         .width
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pill_that_sinks_keeps_the_leave_buttons_room_open() {
+        for step in 1..=10 {
+            let idle = step as f32 / 10.;
+            assert_eq!(leave_stages(idle, idle), (idle, 1.));
+        }
+    }
+
+    #[test]
+    fn beside_a_pill_that_stays_up_the_button_is_gone_before_its_room_closes() {
+        assert_eq!(leave_stages(0., 0.), (0., 1.));
+        assert_eq!(leave_stages(0., 1.), (1., 0.));
+        for step in 0..=20 {
+            let idle = step as f32 / 20.;
+            let (fade, open) = leave_stages(0., idle);
+            assert!(
+                fade >= 1. || open >= 1.,
+                "at {idle} the button is {fade} gone and its room {open} open"
+            );
+        }
+    }
 }
