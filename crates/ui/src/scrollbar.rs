@@ -593,6 +593,13 @@ impl Scrollbar {
         snapped_past(to, band, down, window.scale_factor())
     }
 
+    /// The offsets [`Self::aim`] carries a glide on to, heading up and heading down, when the
+    /// glide would end at `to` inside the snap band. `None` when `to` is clear of the band or
+    /// there is none.
+    pub fn snap_ends(&self, to: Pixels, window: &Window) -> Option<Range<Pixels>> {
+        Some(self.past_band(to, false, window)?..self.past_band(to, true, window)?)
+    }
+
     /// Carries a region that came to stand inside the snap band by any way at all, a
     /// middle-button auto-scroll, a jump or a resize among them, on to the end it was moving
     /// toward, or to the nearer end when it did not move. A glide under way lands first, and a
