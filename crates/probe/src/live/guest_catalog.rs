@@ -164,6 +164,68 @@ fn playable(track: &Track) -> bool {
     track.playable && track.provider_id().is_some()
 }
 
+/// Plays the start of a searched song through the credential-free engine, muted, the way every
+/// song plays when no Google account is signed in or connected. Requires a working audio device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "muted live playback of a public YouTube Music song as a guest, with no credentials"]
+async fn youtube_guest_plays_a_song_with_no_account() -> Result<()> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let youtube = YouTubeProvider::new().public_session();
+    if youtube.authenticated {
+        bail!("the public session claims an account");
+    }
+    let id = youtube
+        .api
+        .search(QUERY)
+        .await?
+        .into_iter()
+        .filter(playable)
+        .find_map(|track| track.id)
+        .context("the guest search found no playable song")?;
+    let eq = EqualizerWriter::new(true, false, Curve::bands(&[0.; 10]));
+    let (player, mut events) = youtube.playback.start(PlaybackConfig {
+        tuning: music::Tuning::default(),
+        gain: 0.,
+        position_interval: Duration::from_millis(100),
+        equalizer: eq.reader(),
+        meter: Default::default(),
+        analyzer: Default::default(),
+        vault: None,
+    });
+    let started = Instant::now();
+    let request = player.load(&id, Duration::ZERO, false)?;
+    tokio::time::timeout(Duration::from_secs(40), async {
+        while let Some(event) = events.next().await {
+            match event {
+                Event::Position {
+                    id: Some(heard),
+                    request: reported,
+                    at,
+                } if heard == id && reported == request && at >= Duration::from_millis(300) => {
+                    eprintln!("playing {id} at {at:?} after {:?}", started.elapsed());
+                    return Ok(());
+                }
+                Event::Ended {
+                    request: reported, ..
+                }
+                | Event::Unavailable {
+                    request: reported, ..
+                } if reported == request => bail!("guest playback stopped for {id}"),
+                Event::Blocked | Event::Throttled { .. } | Event::Gated => {
+                    bail!("YouTube refused guest playback of {id}")
+                }
+                _ => {}
+            }
+        }
+        bail!("the engine closed before {id} played")
+    })
+    .await??;
+    player.stop();
+    Ok(())
+}
+
 /// Exercise both guest engines through the same outside-id boundary the queue uses.
 /// Requires a public SoundCloud track longer than a minute and a working audio device.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
