@@ -201,9 +201,11 @@ impl Glide {
     }
 
     /// Stops a glide under way where the scroll stands now, for input that places the view
-    /// itself. Returns whether there was one to stop.
+    /// itself. Returns whether there was one to stop. The fraction of a fine placement is dropped
+    /// either way, so it never comes back when the reader returns to the offset it was laid on.
     pub fn stop(&self, scroll: &impl ScrollPosition) -> bool {
         let mut drift = self.drift.borrow_mut();
+        drift.rest = None;
         if !drift.gliding {
             return false;
         }
@@ -500,8 +502,12 @@ mod tests {
                 assert!(close(laid + glide.presentation(&sheet).y, to.y));
                 assert!(!glide.gliding());
 
-                // The reader's scroll leaves nothing of the fraction behind.
+                // The reader's scroll leaves nothing of the fraction behind, on the way out or
+                // back on the offset the placement was laid on.
                 sheet.set_offset(point(Pixels::ZERO, laid - px(40.)));
+                assert_eq!(glide.presentation(&sheet), Point::default());
+                assert!(!glide.stop(&sheet));
+                sheet.set_offset(point(Pixels::ZERO, laid));
                 assert_eq!(glide.presentation(&sheet), Point::default());
             })
             .unwrap();
