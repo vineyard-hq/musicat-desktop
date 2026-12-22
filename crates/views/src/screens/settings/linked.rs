@@ -1,14 +1,13 @@
 //! The YouTube account connected beside the Musicat account, on the Account page: its card, the
 //! switches under it and the dialogs its sign-in raises.
 
-use gpui::accesskit::Role;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, SharedString, div, relative};
+use gpui::{AnyElement, App, Context, SharedString, div};
 use i18n::t;
 use music::SignInPrompt;
 use state::LinkedStatus;
 use ui::InSet as _;
-use ui::{ActiveTheme as _, Button, LEADING, Modal, Switch, Text};
+use ui::{Button, Modal, Switch};
 
 use super::accounts::{Offer, Press, ProviderCard};
 use super::{Group, Row, SettingsView, Slot};
@@ -40,15 +39,16 @@ impl SettingsView {
         })
     }
 
-    /// What a search finds the card by: the service's name over what connecting does.
+    /// What a search finds the card by: the service's name over what its card offers.
     pub(super) fn linked_meta(&self) -> (SharedString, SharedString) {
-        (t!("settings-youtube"), t!("settings-youtube-privacy"))
+        (t!("settings-youtube"), t!("settings-youtube-connect"))
     }
 
-    /// The line under the service's name on its card, and whether it reports trouble.
-    fn linked_status(&self, cx: &App) -> (SharedString, bool) {
-        match self.linked.read(cx).status() {
-            LinkedStatus::Off => (t!("settings-youtube-guest"), false),
+    /// The line under the service's name on its card, and whether it reports trouble. A card
+    /// with no account connected carries no line at all.
+    fn linked_status(&self, cx: &App) -> (Option<SharedString>, bool) {
+        let (line, alert) = match self.linked.read(cx).status() {
+            LinkedStatus::Off => return (None, false),
             LinkedStatus::Connecting(_) => (t!("settings-youtube-connecting"), false),
             LinkedStatus::Restoring(name) => (
                 t!("settings-youtube-restoring", name = name.as_str()),
@@ -67,15 +67,15 @@ impl SettingsView {
                 t!("settings-youtube-unreachable", name = name.as_str()),
                 false,
             ),
-        }
+        };
+        (Some(line), alert)
     }
 
-    /// The service's card with what connecting does and does not do under it. Not connected, the
-    /// card is a dashed outline and its click starts the sign-in. Signing in, it offers to stop.
+    /// The service's card. Not connected, it is a dashed outline with nothing under the service's
+    /// name, and its click starts the sign-in. Signing in, it offers to stop.
     /// Connected, it names the account and carries the button that disconnects it. A connection
     /// YouTube no longer accepts says so in red and offers to sign in again.
     pub(super) fn linked_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.theme();
         let linked = self.linked.read(cx);
         let status = linked.status().clone();
         let error = linked.error().cloned();
@@ -147,7 +147,7 @@ impl SettingsView {
             active: matches!(status, LinkedStatus::Connected(_)),
             stored,
             name,
-            status: Some(line),
+            status: line,
             alert,
             offer,
             press,
@@ -155,29 +155,11 @@ impl SettingsView {
             pick: None,
             place: 0,
         };
-        let privacy = t!("settings-youtube-privacy");
 
         div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .id("youtube-accounts")
-                    .list(t!("settings-group-youtube"), Some(1))
-                    .child(card),
-            )
-            .child(
-                div()
-                    .id("youtube-privacy")
-                    .role(Role::Paragraph)
-                    .aria_label(privacy.clone())
-                    .px(theme.metrics.pad * 0.5)
-                    .line_height(relative(LEADING))
-                    .text_size(theme.text(Text::Small))
-                    .text_color(theme.muted_foreground)
-                    .child(privacy),
-            )
+            .id("youtube-accounts")
+            .list(t!("settings-group-youtube"), Some(1))
+            .child(card)
             .into_any_element()
     }
 

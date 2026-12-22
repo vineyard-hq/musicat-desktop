@@ -594,7 +594,6 @@ settings-account-log-out-musicat-detail = Sign out on this device only and come 
 # The YouTube account connected beside the Musicat account
 settings-group-youtube = YouTube
 settings-youtube = YouTube
-settings-youtube-guest = Streaming as a guest
 settings-youtube-connect = Connect
 settings-youtube-connecting = Waiting for you to sign in…
 settings-youtube-restoring = Checking the connection as { $name }…
@@ -604,7 +603,6 @@ settings-youtube-unreachable = Connected as { $name } · Cannot reach YouTube ri
 settings-youtube-sign-in-again = Sign in again
 settings-youtube-retry = Try again
 settings-youtube-disconnect = Disconnect
-settings-youtube-privacy = Musicat keeps streaming as a guest. Connecting lets Musicat read your YouTube playlists, Liked Music and saved albums and show them in your library. Musicat never likes, edits or adds anything on YouTube and does not report plays to your YouTube history. Your sign-in stays on this device and is never sent to Musicat. Your YouTube library is not synced to your Musicat account or shared in Listen Together unless you save a copy. Songs you play from it are treated like any other song.
 settings-youtube-library = Show my YouTube library
 settings-youtube-library-detail = Lists your YouTube playlists, Liked Music and saved albums in your library, where they can be played and never changed
 settings-youtube-sign-out = Sign out of YouTube when I sign out of Musicat

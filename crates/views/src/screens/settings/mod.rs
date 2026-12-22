@@ -94,8 +94,7 @@ enum Slot {
     PlaybackSync,
     /// Logs the Musicat account out, as the account button's menu does.
     SignOut,
-    /// The YouTube account connected beside the Musicat account, as a card over what connecting
-    /// does and does not do.
+    /// The YouTube account connected beside the Musicat account, as a card.
     LinkedAccount,
     /// Whether the connected account's library shows among the listener's own.
     LinkedLibrary,
