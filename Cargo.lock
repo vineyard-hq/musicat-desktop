@@ -1514,7 +1514,7 @@ dependencies = [
 [[package]]
 name = "cpal"
 version = "0.18.2"
-source = "git+https://github.com/vineyard-hq/cpal-musicat?rev=a37ee787063ba91ba78d3c5edd54b5a1fc44036d#a37ee787063ba91ba78d3c5edd54b5a1fc44036d"
+source = "git+https://github.com/vineyard-hq/cpal-musicat?rev=36788005607d732ce6e4a71acaed2370ee274499#36788005607d732ce6e4a71acaed2370ee274499"
 dependencies = [
  "alsa",
  "alsa-sys",
@@ -6128,8 +6128,7 @@ dependencies = [
 [[package]]
 name = "pulseaudio"
 version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ba79a4c6904c987cc31fa50e9b750539404511c2dbd9ce95e5e58444177a21e"
+source = "git+https://github.com/sonorahq/pulseaudio-rs?rev=6c8795716b8ef598425c204806064170602f89ab#6c8795716b8ef598425c204806064170602f89ab"
 dependencies = [
  "bitflags",
  "byteorder",
@@ -6716,7 +6715,7 @@ dependencies = [
 [[package]]
 name = "rodio"
 version = "0.22.2"
-source = "git+https://github.com/vineyard-hq/rodio-musicat?rev=aae5ad20127b258f293c1a073d3692bfa81c52ac#aae5ad20127b258f293c1a073d3692bfa81c52ac"
+source = "git+https://github.com/vineyard-hq/rodio-musicat?rev=b4ce322f39c0111e1633d5b9ce6ce7f9a0295cf9#b4ce322f39c0111e1633d5b9ce6ce7f9a0295cf9"
 dependencies = [
  "atomic_float",
  "cpal",

@@ -167,3 +167,7 @@ lyrics-report-done = Done
 lyrics-report-failed = Your report couldn't be sent. Please try again.
 lyrics-report-retry = Try again
 lyrics-report-audio-unavailable = Musicat couldn't verify this audio version. If the song is still loading, try again in a moment.
+
+# the audio stream, as volume mixers list it
+output-stream-track = Musicat · { $title } - { $artists }
+output-stream-title = Musicat · { $title }
