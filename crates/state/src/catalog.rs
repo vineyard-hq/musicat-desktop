@@ -5,9 +5,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use moka::{future::Cache, sync::Cache as SyncCache};
-use music::features::PlaylistAhead;
+use music::features::{PlaylistAhead, SongDetails};
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Credit,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Credit, Features,
     GenreDetail, ItemId, MusicApi, PlaylistDetail, PlaylistPreview, Track,
 };
 use tokio::sync::mpsc;
@@ -46,6 +46,11 @@ trait CatalogBackend: Send + Sync {
     async fn artist_profile(&self, id: &str) -> Result<ArtistProfile>;
     async fn artist_images(&self, ids: Vec<String>) -> Result<HashMap<String, String>>;
     async fn track(&self, id: &str) -> Result<Track>;
+    /// The track `id` as the song page shows it, which is the plain track unless the provider
+    /// learns more on a song's own page.
+    async fn song_track(&self, id: &str) -> Result<Track> {
+        self.track(id).await
+    }
     async fn credits(&self, _id: &str) -> Result<Vec<Credit>> {
         Ok(Vec::new())
     }
@@ -81,9 +86,10 @@ trait CatalogBackend: Send + Sync {
     ) -> Result<GenreDetail>;
 }
 
-/// The signed-in provider. An album or playlist it hands over is kept in the cache and copied
-/// into every queue it plays from, so its tracks share their repeated text on the way in.
-struct ApiBackend(Arc<dyn MusicApi>);
+/// The signed-in provider, with what it reads for a song's page where it reads more there. An
+/// album or playlist it hands over is kept in the cache and copied into every queue it plays
+/// from, so its tracks share their repeated text on the way in.
+struct ApiBackend(Arc<dyn MusicApi>, Option<Arc<dyn SongDetails>>);
 
 #[async_trait]
 impl CatalogBackend for ApiBackend {
@@ -111,6 +117,12 @@ impl CatalogBackend for ApiBackend {
     }
     async fn track(&self, id: &str) -> Result<Track> {
         self.0.track(id).await
+    }
+    async fn song_track(&self, id: &str) -> Result<Track> {
+        match &self.1 {
+            Some(details) => details.song_track(id).await,
+            None => self.0.track(id).await,
+        }
     }
     async fn credits(&self, id: &str) -> Result<Vec<Credit>> {
         self.0.credits(id).await
@@ -304,8 +316,13 @@ impl Ahead {
 }
 
 impl CatalogSource {
-    pub(crate) fn new(client: Arc<dyn MusicApi>) -> Self {
-        Self::from_backend(Arc::new(ApiBackend(client)))
+    /// The catalog of `client`, which reads song pages through the [`SongDetails`] of
+    /// `features` where the provider offers them.
+    pub(crate) fn new(client: Arc<dyn MusicApi>, features: &Features) -> Self {
+        Self::from_backend(Arc::new(ApiBackend(
+            client,
+            features.get::<dyn SongDetails>(),
+        )))
     }
 
     fn from_backend(backend: Arc<dyn CatalogBackend>) -> Self {
@@ -539,7 +556,7 @@ impl CatalogSource {
                         })
                 };
                 let (mut track, credits) =
-                    tokio::try_join!(self.backend.track(id), async { Ok(credits.await) })?;
+                    tokio::try_join!(self.backend.song_track(id), async { Ok(credits.await) })?;
                 let album_id = track.album_id.clone();
                 let artist_id = track
                     .artist_refs
@@ -783,6 +800,13 @@ mod tests {
             self.count("track", id);
             Ok(self.track_value(id))
         }
+        async fn song_track(&self, id: &str) -> anyhow::Result<Track> {
+            self.count("song_track", id);
+            Ok(Track {
+                album: "Page album".into(),
+                ..self.track_value(id)
+            })
+        }
         async fn album(&self, id: &str) -> anyhow::Result<AlbumDetail> {
             self.count("album", id);
             if self.fail_optional.load(Ordering::Relaxed) {
@@ -865,6 +889,19 @@ mod tests {
         let song = catalog.song("song").await.unwrap();
         assert!(Arc::ptr_eq(&album, song.album.as_ref().unwrap()));
         assert_eq!(api.called("album", "album"), 1);
+    }
+
+    /// A song's page shows the track as the provider names it on the song's own page, asked
+    /// once, and never the plain lookup that leaves the album out.
+    #[tokio::test]
+    async fn song_reads_the_track_as_its_page_names_it() {
+        let api = Arc::new(FakeBackend::new("remote"));
+        let catalog = CatalogSource::test(api.clone());
+        let song = catalog.song("song").await.unwrap();
+        assert_eq!(&*song.track.album, "Page album");
+        catalog.song("song").await.unwrap();
+        assert_eq!(api.called("song_track", "song"), 1);
+        assert_eq!(api.called("track", "song"), 0);
     }
 
     #[tokio::test]

@@ -108,6 +108,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A song's page tells how often you played it, when you liked it, which of your playlists hold it and whether it is downloaded.
 - Song pages list the songs around it on its album, offer more songs like it and start its radio from the header.
 - Windows media widgets show and toggle shuffle and repeat.
+- A YouTube Music song's page names its album and each of its artists.
 
 ### Changed
 
