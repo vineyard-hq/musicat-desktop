@@ -50,6 +50,25 @@ pub(crate) async fn collection(
     next(api, body, from).await
 }
 
+/// The song as its own watch panel lists it, which names each of its artists and its album
+/// where the player answers with one author and no album. `None` when the panel leaves it out.
+pub(crate) async fn listed(api: &YtMusic, video_id: &str) -> Result<Option<Track>> {
+    let body = json!({
+        "videoId": video_id,
+        "enablePersistentPlaylistPanel": true,
+        "isAudioOnly": true,
+    });
+    let (tracks, _) = next(api, body, None).await?;
+    Ok(entry(tracks, video_id))
+}
+
+/// The entry of a watch panel for the song `video_id` itself, among whatever plays after it.
+fn entry(tracks: Vec<Track>, video_id: &str) -> Option<Track> {
+    tracks
+        .into_iter()
+        .find(|track| track.provider_id() == Some(video_id))
+}
+
 /// The radio id behind an artist page's Start radio button.
 pub(crate) async fn artist_seed(api: &YtMusic, channel_id: &str) -> Result<String> {
     let response = api
@@ -184,6 +203,31 @@ mod tests {
                 (Some("other1"), ContentKind::Unknown),
             ]
         );
+    }
+
+    /// A song's own entry is found among what its watch panel plays after it, with its album,
+    /// and a panel that leaves the song out names nothing rather than another song.
+    #[test]
+    fn the_watch_panel_lists_the_song_itself_with_its_album() {
+        let response = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [
+                        panel_entry("seed1", "The Song", Some("MUSIC_VIDEO_TYPE_ATV")),
+                        panel_entry("next1", "Another Song", Some("MUSIC_VIDEO_TYPE_ATV")),
+                    ],
+                }
+            }
+        });
+        let (tracks, _) = panel(&response, "playlistPanelRenderer");
+
+        let listed = entry(tracks.clone(), "seed1").expect("the song is listed");
+        assert_eq!(listed.name, "The Song");
+        assert_eq!(&*listed.album, "Album");
+        assert_eq!(listed.album_id, Some(music::ItemId::provider("MPREb_1")));
+        assert_eq!(listed.artist_refs.len(), 1);
+        assert_eq!(listed.artist_refs[0].name, "Artist");
+        assert_eq!(entry(tracks, "gone1"), None);
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use music::equalizer::{Curve, EqualizerWriter};
-use music::features::ShelfPicks;
+use music::features::{ShelfPicks, SongDetails};
 use music::{
     GenreItem, HomeFeed, PlaybackConfig, PlaybackEvent as Event, PlaybackFactory, Track, TrackId,
 };
@@ -11,6 +11,8 @@ use youtube::YouTubeProvider;
 
 /// A query any catalogue answers with many songs.
 const QUERY: &str = "love song";
+/// A query the catalogue answers with a song by two artists on an album.
+const DUET: &str = "Die With A Smile Lady Gaga Bruno Mars";
 
 /// Reads the Home feed and a song search through the credential-free public session that a
 /// composing provider borrows, and checks that both come back non-empty with playable ids.
@@ -103,6 +105,59 @@ async fn youtube_guest_reads_home_and_search() -> Result<()> {
         bail!("the guest home feed had no playable quick picks and no playable shelf songs");
     }
     Ok(())
+}
+
+/// Reads one song the way its page does through the public session. The player names one
+/// author and no album, so the page has to learn the album and each artist a search row lists
+/// from the song's watch panel.
+#[tokio::test]
+#[ignore = "reads the live public YouTube Music catalog as a guest, with no credentials"]
+async fn youtube_guest_song_page_names_the_album_and_each_artist() -> Result<()> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let session = YouTubeProvider::new().public_session();
+    let details = session
+        .features
+        .get::<dyn SongDetails>()
+        .context("the public session reads no more for a song's page")?;
+    let row = session
+        .api
+        .search(DUET)
+        .await
+        .context("cannot search the guest catalog")?
+        .into_iter()
+        .find(|track| playable(track) && track.album_id.is_some() && track.artist_refs.len() > 1)
+        .context("the guest search found no song by two artists on an album")?;
+    let id = row.provider_id().context("the row has no provider id")?;
+
+    let plain = session.api.track(id).await?;
+    let page = details.song_track(id).await?;
+    println!(
+        "song {id}: the plain lookup names {} artists and album {:?}, the page {} artists and album {:?}",
+        plain.artist_refs.len(),
+        plain.album,
+        page.artist_refs.len(),
+        page.album,
+    );
+    if page.album_id != row.album_id {
+        bail!("the song page did not learn the album its search row lists");
+    }
+    if artist_names(&page) != artist_names(&row) {
+        bail!("the song page did not learn each artist its search row lists");
+    }
+    Ok(())
+}
+
+/// The names of the artists `track` lists, in one order whichever way they were listed.
+fn artist_names(track: &Track) -> Vec<&str> {
+    let mut names: Vec<&str> = track
+        .artist_refs
+        .iter()
+        .map(|artist| artist.name.as_str())
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 fn playable(track: &Track) -> bool {

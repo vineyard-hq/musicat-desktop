@@ -35,7 +35,7 @@ use base64::Engine as _;
 use music::features::{
     AiMarks, ArtistBios, CollectionRadio, Comments, Downloads, Keeps, ListCards, PlaylistArrival,
     PlaylistCovers, PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio,
-    RecordingSearch, ServiceIds, ShelfPicks, SkipSegments, SongArrival,
+    RecordingSearch, ServiceIds, ShelfPicks, SkipSegments, SongArrival, SongDetails,
 };
 use music::{
     AccountChoices, AccountKind, Arrival, Features, InputSource, MusicApi, MusicProvider,
@@ -212,6 +212,7 @@ impl YouTubeProvider {
             features: Features::default()
                 .fact(ArtistBios)
                 .with::<dyn Radio>(client.clone())
+                .with::<dyn SongDetails>(client.clone())
                 .with::<dyn SkipSegments>(client.clone())
                 .with::<dyn AiMarks>(Arc::new(ai::Marks::default()))
                 .with::<dyn Comments>(Arc::new(comments::GuestComments(api.clone())))
@@ -465,6 +466,7 @@ fn features(client: &Arc<YouTubeClient>) -> Features {
         .fact(ArtistBios)
         .with::<dyn Radio>(client.clone())
         .with::<dyn CollectionRadio>(client.clone())
+        .with::<dyn SongDetails>(client.clone())
         .with::<dyn PlaylistVisibility>(client.clone())
         .with::<dyn SkipSegments>(client.clone())
         .with::<dyn AiMarks>(Arc::new(ai::Marks::default()))

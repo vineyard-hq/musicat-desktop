@@ -139,6 +139,17 @@ pub trait SongPages: Send + Sync {
     async fn fans(&self, track: &Track) -> Result<Option<crate::Fans>>;
 }
 
+/// A song's own page learns more about the song than [`MusicApi::track`] answers, as YouTube
+/// Music names each of a song's artists and its album only in the song's watch panel.
+#[async_trait]
+pub trait SongDetails: Send + Sync {
+    /// The track `track_id` as its page shows it. It costs more than [`MusicApi::track`], so
+    /// only the song page asks, and where the extra cannot be read it answers the plain track.
+    async fn song_track(&self, track_id: &str) -> Result<Track>;
+}
+
+impl Feature for dyn SongDetails {}
+
 /// An artist page reads the releases its overview left out a page at a time, as the listener
 /// asks for more of them.
 #[async_trait]

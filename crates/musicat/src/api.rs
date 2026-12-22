@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use music::features::{
     ArtistReleases, CollectionRadio, DownloadGap, Downloads, GuestCatalog, HistorySync, Keeps,
     ManagedPlaylistCovers, OutsideInPlaylists, Placed, Placement, PlaybackSync, PlaylistManagement,
-    PlaylistOrder, PlaylistPatch, Radio, ReleasePages, ServerShares, SongFavorites,
+    PlaylistOrder, PlaylistPatch, Radio, ReleasePages, ServerShares, SongDetails, SongFavorites,
     TrackClassification,
 };
 use music::import::Stopped;
@@ -133,6 +133,7 @@ pub(crate) fn session(
         soundcloud_search,
         radio: catalog.features.get::<dyn Radio>(),
         collection_radio: catalog.features.get::<dyn CollectionRadio>(),
+        song_details: catalog.features.get::<dyn SongDetails>(),
         catalog: catalog.api,
         removed: Mutex::default(),
         covers,
@@ -147,6 +148,7 @@ pub(crate) fn session(
                     .with_if::<dyn CollectionRadio>(api.0.collection_radio.is_some(), || {
                         api.clone()
                     })
+                    .with_if::<dyn SongDetails>(api.0.song_details.is_some(), || api.clone())
                     .with_if::<dyn ServerShares>(api.0.guest.is_some(), || api.clone())
                     .with_if::<dyn ArtistReleases>(api.0.guest.is_some(), || api.clone())
                     .with::<dyn OutsideInPlaylists>(api.clone())
@@ -286,6 +288,8 @@ struct Inner {
     radio: Option<Arc<dyn Radio>>,
     /// The catalogue's own collection radio, which knows only the catalogue's collections.
     collection_radio: Option<Arc<dyn CollectionRadio>>,
+    /// What the catalogue reads for the page of one of its own songs beyond the plain lookup.
+    song_details: Option<Arc<dyn SongDetails>>,
     /// The public catalogue every read beyond the account's own playlists goes to. It is a guest
     /// client, so it is never handed the account's token or a Musicat playlist id.
     catalog: Arc<dyn MusicApi>,
@@ -1538,6 +1542,25 @@ impl CollectionRadio for AccountApi {
     }
 }
 
+/// The catalogue reads more for the page of its own songs only. A song of an outside service is
+/// looked up the way [`MusicApi::track`] does, through that service's own catalogue, so the
+/// catalogue never sees an id it does not hold.
+#[async_trait]
+impl SongDetails for AccountApi {
+    async fn song_track(&self, track_id: &str) -> Result<Track> {
+        match &self.0.song_details {
+            Some(details) if catalog_song(track_id) => details.song_track(track_id).await,
+            _ => self.track(track_id).await,
+        }
+    }
+}
+
+/// Whether `track_id` names a song of the catalogue itself rather than one of an outside
+/// service, a file or a station.
+fn catalog_song(track_id: &str) -> bool {
+    matches!(TrackId::from(track_id), TrackId::Provider(_))
+}
+
 /// Only public guest recordings have a remote fallback for a missing link.
 fn public_recording(kind: MediaKind, id: &str) -> bool {
     kind == MediaKind::Track
@@ -2650,6 +2673,20 @@ mod tests {
         }
         let own = "6f1c0c5e-8a5b-4a51-9b0e-2f6a1d2c3b4a";
         assert!(!catalog_collection(RadioSeed::Playlist, own));
+    }
+
+    /// Only a song of the catalogue has its page read through the catalogue's own details, so
+    /// a SoundCloud song with a video-shaped id is never asked of the video catalogue.
+    #[test]
+    fn song_details_reach_the_catalogue_only_for_its_own_songs() {
+        assert!(catalog_song("dQw4w9WgXcQ"));
+        for outside in [
+            TrackId::outside(SOUNDCLOUD, "123"),
+            TrackId::outside(SOUNDCLOUD, "dQw4w9WgXcQ"),
+            TrackId::outside(SOUNDCLOUD, "soundcloud:tracks:123"),
+        ] {
+            assert!(!catalog_song(&outside.to_string()));
+        }
     }
 
     /// A video id in a SoundCloud row never falls through to the video catalogue.

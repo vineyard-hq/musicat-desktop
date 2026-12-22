@@ -1793,7 +1793,10 @@ impl Session {
         self.settings.update(cx, |settings, cx| {
             settings.set_provider(slug, cx);
         });
-        self.catalog = Some(Arc::new(CatalogSource::new(session.api.clone())));
+        self.catalog = Some(Arc::new(CatalogSource::new(
+            session.api.clone(),
+            &session.features,
+        )));
         self.streaming_epoch += 1;
         self.client = Some(session.api);
         self.playback = Some(session.playback);
@@ -1899,7 +1902,10 @@ impl Session {
 
     fn reconnected(&mut self, session: ProviderSession, cx: &mut Context<Self>) {
         self.attempt = 0;
-        self.catalog = Some(Arc::new(CatalogSource::new(session.api.clone())));
+        self.catalog = Some(Arc::new(CatalogSource::new(
+            session.api.clone(),
+            &session.features,
+        )));
         self.client = Some(session.api);
         self.playback = Some(session.playback);
         self.shape = session.shape;
@@ -2275,7 +2281,10 @@ impl Session {
     }
 
     fn local_signed_in(&mut self, session: ProviderSession, cx: &mut Context<Self>) {
-        self.local_catalog = Some(Arc::new(CatalogSource::new(session.api.clone())));
+        self.local_catalog = Some(Arc::new(CatalogSource::new(
+            session.api.clone(),
+            &session.features,
+        )));
         self.local_client = Some(session.api);
         if self.local_playback.is_none() {
             self.local_playback = Some(session.playback);

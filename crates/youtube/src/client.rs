@@ -4,11 +4,13 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
+use futures::future::{self, Either};
 use futures::{StreamExt as _, stream};
 use music::connect::Connect;
 use music::cover::{self, CoverLimits};
 use music::features::{
     CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, SkipSegments,
+    SongDetails,
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Feed, Found, Genre,
@@ -43,6 +45,9 @@ const LISTING_RETRY: Duration = Duration::from_secs(1);
 const FIRST_BATCH: usize = 6;
 /// The most continuation pages read for a whole playlist, matching what `ytmusic` itself reads.
 const MAX_CONTINUATIONS: usize = 50;
+/// How long a song's page waits on the song's watch panel once the player has answered, before
+/// it opens without what the panel adds.
+const PANEL_GRACE: Duration = Duration::from_secs(2);
 
 pub struct YouTubeClient {
     api: Arc<YtMusic>,
@@ -709,6 +714,30 @@ impl Radio for YouTubeClient {
 }
 
 #[async_trait]
+impl SongDetails for YouTubeClient {
+    async fn song_track(&self, track_id: &str) -> Result<Track> {
+        let (track, listed) = with_extra(
+            self.track(track_id),
+            radio::listed(&self.api, track_id),
+            PANEL_GRACE,
+            |track| track.is_ok(),
+        )
+        .await;
+        let mut track = track?;
+        match listed {
+            Some(Ok(Some(listed))) => name_from_panel(&mut track, listed),
+            Some(Ok(None)) => {}
+            Some(Err(error)) => log::debug!(
+                "youtube: cannot read the watch panel of a song: {}",
+                music::trouble::log_category(&error)
+            ),
+            None => log::debug!("youtube: the watch panel of a song took too long"),
+        }
+        Ok(track)
+    }
+}
+
+#[async_trait]
 impl CollectionRadio for YouTubeClient {
     fn seeds(&self) -> &'static [RadioSeed] {
         crate::RADIO_SEEDS
@@ -825,6 +854,42 @@ impl PlaylistVisibility for YouTubeClient {
     async fn set_playlist_public(&self, playlist_id: &str, public: bool) -> Result<()> {
         self.api.set_playlist_privacy(playlist_id, public).await
     }
+}
+
+/// Reads `main` with `extra` beside it, both from the start. Once `main` answers, `extra` has
+/// `grace` longer to answer too and is `None` when it does not, so it holds the answer of `main`
+/// back no longer than that, and a wait that held both up alike does not cost `extra`. An answer
+/// of `main` that `extra` has nothing to add to, as `wanted` tells, is handed back at once.
+async fn with_extra<A, B>(
+    main: impl Future<Output = A>,
+    extra: impl Future<Output = B>,
+    grace: Duration,
+    wanted: impl FnOnce(&A) -> bool,
+) -> (A, Option<B>) {
+    tokio::pin!(main, extra);
+    match future::select(main, extra).await {
+        Either::Left((main, extra)) => {
+            let extra = match wanted(&main) {
+                true => tokio::time::timeout(grace, extra).await.ok(),
+                false => None,
+            };
+            (main, extra)
+        }
+        Either::Right((extra, main)) => (main.await, Some(extra)),
+    }
+}
+
+/// Names `track`, as the player answered it, the way the song's watch panel lists it: each
+/// artist on their own, and the album, both of which the player leaves out. A panel entry that
+/// names nobody leaves the player's author standing.
+fn name_from_panel(track: &mut Track, listed: Track) {
+    if !listed.artist_refs.is_empty() {
+        track.artists = listed.artists;
+        track.artist_refs = listed.artist_refs;
+    }
+    track.album = listed.album;
+    track.album_id = listed.album_id;
+    track.explicit = listed.explicit;
 }
 
 /// Turns `seen` into `wanted` as YouTube `ACTION_MOVE_VIDEO_BEFORE` actions after confirming
@@ -1037,6 +1102,139 @@ mod tests {
                 None => order.push(entry),
             }
         }
+    }
+
+    /// The watch panel has its grace after the player answers, however long the player took,
+    /// so a wait that held both up alike still names the album.
+    #[tokio::test(start_paused = true)]
+    async fn the_watch_panel_has_its_grace_once_the_player_answers() {
+        let slow = Duration::from_secs(20);
+        let after = |wait: Duration| async move { tokio::time::sleep(wait).await };
+
+        let started = tokio::time::Instant::now();
+        let (_, listed) = with_extra(
+            after(slow),
+            after(slow + PANEL_GRACE / 2),
+            PANEL_GRACE,
+            |_| true,
+        )
+        .await;
+        assert!(listed.is_some(), "a panel just behind the player is kept");
+        assert_eq!(started.elapsed(), slow + PANEL_GRACE / 2);
+
+        let (_, listed) =
+            with_extra(after(slow), after(Duration::ZERO), PANEL_GRACE, |_| true).await;
+        assert!(listed.is_some(), "a panel ahead of the player is kept");
+    }
+
+    /// A panel that does not answer holds the page back by its grace and no longer.
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_panel_that_stalls_holds_the_page_back_only_by_its_grace() {
+        let quick = Duration::from_millis(100);
+        let started = tokio::time::Instant::now();
+
+        let (track, listed) = with_extra(
+            async {
+                tokio::time::sleep(quick).await;
+                "track"
+            },
+            future::pending::<()>(),
+            PANEL_GRACE,
+            |_| true,
+        )
+        .await;
+
+        assert_eq!(track, "track");
+        assert!(listed.is_none());
+        assert_eq!(started.elapsed(), quick + PANEL_GRACE);
+    }
+
+    /// A player that fails has no page for the panel to add to, so its failure is reported at
+    /// once rather than after the panel's grace.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_player_does_not_wait_for_the_watch_panel() {
+        let quick = Duration::from_millis(100);
+        let started = tokio::time::Instant::now();
+
+        let (track, listed) = with_extra(
+            async {
+                tokio::time::sleep(quick).await;
+                Err::<(), _>("refused")
+            },
+            future::pending::<()>(),
+            PANEL_GRACE,
+            |track| track.is_ok(),
+        )
+        .await;
+
+        assert_eq!(track, Err("refused"));
+        assert!(listed.is_none());
+        assert_eq!(started.elapsed(), quick);
+    }
+
+    /// A song as the player or the watch panel names it, by `artists` and maybe an album.
+    fn named(artists: &[(&str, &str)], album: Option<(&str, &str)>) -> Track {
+        wire::track(ytmusic::Track {
+            video_id: Some("video1".to_owned()),
+            title: "Song".to_owned(),
+            artists: artists
+                .iter()
+                .map(|(name, id)| ytmusic::ArtistRef {
+                    name: (*name).to_owned(),
+                    id: Some((*id).to_owned()),
+                    channel: false,
+                })
+                .collect(),
+            album: album.map(|(name, id)| ytmusic::AlbumRef {
+                name: name.to_owned(),
+                id: Some(id.to_owned()),
+            }),
+            duration: None,
+            thumbnails: Vec::new(),
+            explicit: album.is_some(),
+            available: true,
+            kind: ytmusic::TrackKind::Song,
+            set_video_id: None,
+            liked: None,
+            views: None,
+        })
+    }
+
+    /// The player names one author and no album, so a song's page takes each artist and the
+    /// album from the song's watch panel and keeps the rest of what the player said.
+    #[test]
+    fn a_song_page_names_every_artist_and_the_album_of_the_watch_panel() {
+        let mut track = named(&[("First", "UC1")], None);
+        track.name = "Song (Player Title)".to_owned();
+        let listed = named(
+            &[("First", "UC1"), ("Second", "UC2")],
+            Some(("Album", "MPREb_1")),
+        );
+
+        name_from_panel(&mut track, listed);
+
+        assert_eq!(track.name, "Song (Player Title)");
+        let names: Vec<&str> = track
+            .artist_refs
+            .iter()
+            .map(|artist| artist.name.as_str())
+            .collect();
+        assert_eq!(names, ["First", "Second"]);
+        assert_eq!(&*track.album, "Album");
+        assert_eq!(track.album_id, Some(music::ItemId::provider("MPREb_1")));
+        assert!(track.explicit);
+    }
+
+    /// A panel entry that names nobody leaves the player's author on the page.
+    #[test]
+    fn a_watch_panel_that_names_nobody_keeps_the_players_author() {
+        let mut track = named(&[("Author", "UC1")], None);
+
+        name_from_panel(&mut track, named(&[], Some(("Album", "MPREb_1"))));
+
+        assert_eq!(&*track.artists, "Author");
+        assert_eq!(track.artist_refs.len(), 1);
+        assert_eq!(&*track.album, "Album");
     }
 
     #[test]
