@@ -35,6 +35,13 @@ upcoming suggestions. Musicat playlists keep the first copy of each song.
 YouTube Music playlists allow repeats.
 If edits conflict, Desktop refreshes the playlist so you can review it and retry.
 
+An [import](../crates/state/src/imports.rs) reads a public link from its own service
+without an account, or a CSV or M3U file on this computer. Desktop searches YouTube Music
+for each song and can fall back to SoundCloud, even with **Include SoundCloud songs** off.
+For a song it cannot place, it may ask the source for more details and look the song up
+at Deezer and MusicBrainz. Musicat receives the playlist’s name and the songs added to it.
+Progress and review choices stay in `state.sqlite`.
+
 You can like songs, save albums and follow artists from YouTube Music. Saving a song sends Musicat
 its ID and title, plus available artist credits, album, duration and artwork link.
 Artist links use the IDs in the credits. Your YouTube library stays unchanged.
@@ -45,7 +52,7 @@ credentials and clears temporary cover files when the session ends.
 
 Sidebar pins stay on this computer, separate for each account. [Profile edits](../crates/views/src/screens/profile)
 last until you quit. Desktop keeps metadata from the retired Musicat catalogue out
-of requests to outside lyrics services.
+of online lyrics lookups.
 
 ## Lyrics
 
@@ -54,6 +61,8 @@ disables online lyrics in Desktop. Lookups use `POST /lyrics` and include
 the title, artist, album, duration and YouTube video ID when available. Musicat may
 share these details with lrc.red, KuGou, NetEase, LRCLIB and YouTube Music.
 During the private trial, QQ Music and Kuwo may also receive them.
+While you are signed in, lookups and update checks also carry your Musicat sign-in,
+which lets your account run up to eight at a time. Signed out, they go as a guest.
 Selection is automatic, so older source lists and rankings no longer
 limit which services receive a lookup. Desktop reads embedded lyrics locally. Turn
 off **Look up lyrics for local files** to keep local track metadata out of online
@@ -66,8 +75,9 @@ Desktop can repeat the original lookup.
 
 While lyrics are enabled and the network is available, Desktop checks one saved
 response at a time on `api.musicat.studio`. It resumes after reconnecting. The
-cursor and account scope stay on the device. Each background check sends only the
-handle and validator, with `Lyrics-Background: 1`. If a check returns 404, Desktop
+cursor and account scope stay on the device. Each background check sends the
+handle and validator with `Lyrics-Background: 1`, plus your sign-in while you are
+signed in. If a check returns 404, Desktop
 keeps the sheet and asks again on a later play. A foreground lookup, prefetch or
 Copy Lyrics request interrupts the scan.
 
