@@ -109,6 +109,20 @@ pub fn bring_into_view(
         let goal = (scrolled + shift)
             .min(scroll.max_offset().y)
             .max(Pixels::ZERO);
+        // The bar carries a glide that would end inside a band it snaps past on to the end it
+        // is heading for. Coming up from past the band that is its start, where whatever folded
+        // over the region's top stands open again. In a room too short for that and the area,
+        // the area would end under the foot, so the glide stops at the band's end instead,
+        // where the area stands in view below what has folded away.
+        let goal = match bar.snap_ends(goal, window) {
+            Some(ends)
+                if scrolled >= ends.end
+                    && area.bottom() + (scrolled - ends.start) > view.bottom() - foot =>
+            {
+                ends.end
+            }
+            _ => goal,
+        };
         match goal == scrolled {
             true if bar.gliding() => bar.place(-scrolled),
             true => {}
@@ -147,10 +161,13 @@ mod tests {
         main: FocusHandle,
         above: FocusHandle,
         below: FocusHandle,
+        far: FocusHandle,
         bar: Entity<Scrollbar>,
         /// The offsets the scroller never rests in, with room under the lower button to
-        /// scroll through them.
+        /// scroll through them and a third button further down still.
         band: Option<Range<Pixels>>,
+        /// How tall the scroller's room is.
+        room: Pixels,
     }
 
     impl Render for Tall {
@@ -161,7 +178,7 @@ mod tests {
                 .key_context("Tall")
                 .tabs_through_window()
                 .child(
-                    div().w(px(300.)).h(px(200.)).child(
+                    div().w(px(300.)).h(self.room).child(
                         Scroller::new("tall", &self.bar)
                             .child(
                                 Button::new("above")
@@ -177,7 +194,16 @@ mod tests {
                                     .focus(&self.below),
                             )
                             .when_some(self.band.clone(), |scroller, band| {
-                                scroller.child(div().h(px(1000.))).snap_past(band)
+                                scroller
+                                    .child(div().h(px(1000.)))
+                                    .child(
+                                        Button::new("far")
+                                            .label("Far")
+                                            .reachable()
+                                            .focus(&self.far),
+                                    )
+                                    .child(div().h(px(1000.)))
+                                    .snap_past(band)
                             }),
                     ),
                 )
@@ -203,8 +229,10 @@ mod tests {
             main: cx.focus_handle(),
             above: cx.focus_handle().tab_stop(true),
             below: cx.focus_handle().tab_stop(true),
+            far: cx.focus_handle().tab_stop(true),
             bar: cx.new(|_| Scrollbar::new(ScrollHandle::new())),
             band,
+            room: px(200.),
         });
         cx.run_until_parked();
         (view, cx)
@@ -251,7 +279,8 @@ mod tests {
                 .bounds_for_item(2)
                 .expect("the lower button is laid out");
             let room = scroll.bounds();
-            let moves = bar.goal() - scroll.offset().y;
+            // the button's bounds are where it is laid out, before the scroll moves it
+            let moves = bar.goal();
             button.top() - room.top() + moves..button.bottom() - room.top() + moves
         })
     }
@@ -279,6 +308,72 @@ mod tests {
         cx.simulate_keystrokes("shift-tab");
         cx.run_until_parked();
         assert_eq!(headed(&view, cx), px(0.));
+    }
+
+    /// Ends the band where the lower button stands at the room's top, as a page's fold ends
+    /// with its first control right under the folded header, in a room `room` tall. Then walks
+    /// the keyboard down to the third button and back up onto the lower one.
+    fn back_up_to_the_first_stop_below_the_band(
+        room: Pixels,
+        view: &Entity<Tall>,
+        cx: &mut VisualTestContext,
+    ) -> Pixels {
+        let end = view.read_with(cx, |view, cx| {
+            let scroll = view.bar.read(cx).scroll();
+            let button = scroll
+                .bounds_for_item(2)
+                .expect("the lower button is laid out");
+            button.top() - scroll.bounds().top()
+        });
+        view.update(cx, |view, cx| {
+            view.band = Some(px(0.)..end);
+            view.room = room;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let above = view.read_with(cx, |view, _| view.above.clone());
+        cx.update(|window, cx| window.focus(&above, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab tab");
+        cx.run_until_parked();
+        // the glide down has landed before the way back up is asked for
+        let bar = view.read_with(cx, |view, _| view.bar.clone());
+        bar.update(cx, |bar, _| bar.place(bar.goal()));
+        cx.run_until_parked();
+        assert!(headed(view, cx) >= end, "the third button is past the band");
+
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        let below = view.read_with(cx, |view, _| view.below.clone());
+        assert!(cx.update(|window, _| below.is_focused(window)));
+        end
+    }
+
+    #[gpui::test]
+    fn a_reveal_back_up_stops_at_the_end_of_the_band_in_a_room_too_short_for_its_start(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = tall_with(Some(px(0.)..px(1000.)), cx);
+        let end = back_up_to_the_first_stop_below_the_band(px(200.), &view, cx);
+        // Bringing the lower button clear of the top by the inset would end a little inside
+        // the band. At the band's start it would stand a thousand pixels down a 200px room,
+        // so the scroller stops at the band's end, with the button whole inside the room.
+        assert_eq!(headed(&view, cx), end);
+        let lands = lands(&view, cx);
+        assert!(lands.start >= px(0.) && lands.end <= px(200.), "{lands:?}");
+    }
+
+    #[gpui::test]
+    fn a_reveal_back_up_goes_through_the_band_in_a_room_tall_enough_for_its_start(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = tall_with(Some(px(0.)..px(1000.)), cx);
+        back_up_to_the_first_stop_below_the_band(px(1200.), &view, cx);
+        // with room for the button under whatever stands open at the band's start, the glide
+        // goes on up through the band as any other does
+        assert_eq!(headed(&view, cx), px(0.));
+        let lands = lands(&view, cx);
+        assert!(lands.start >= px(0.) && lands.end <= px(1200.), "{lands:?}");
     }
 
     #[gpui::test]
