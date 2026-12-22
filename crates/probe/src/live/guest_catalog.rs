@@ -143,10 +143,21 @@ async fn youtube_guest_song_page_names_the_album_and_each_artist() -> Result<()>
     if page.album_id != row.album_id {
         bail!("the song page did not learn the album its search row lists");
     }
-    if page.artist_refs.len() != row.artist_refs.len() {
+    if artist_names(&page) != artist_names(&row) {
         bail!("the song page did not learn each artist its search row lists");
     }
     Ok(())
+}
+
+/// The names of the artists `track` lists, in one order whichever way they were listed.
+fn artist_names(track: &Track) -> Vec<&str> {
+    let mut names: Vec<&str> = track
+        .artist_refs
+        .iter()
+        .map(|artist| artist.name.as_str())
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 fn playable(track: &Track) -> bool {
