@@ -448,6 +448,7 @@ impl WireUser {
             modified_at,
             read_only: true,
             left_out: 0,
+            incomplete: false,
             revision: None,
         })
     }
@@ -595,6 +596,7 @@ impl WireSet {
             modified_at,
             read_only: true,
             left_out: 0,
+            incomplete: false,
             revision: None,
         })
     }

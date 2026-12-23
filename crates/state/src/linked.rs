@@ -34,6 +34,18 @@ const LISTS: &str = "linked-lists-v1/";
 struct Lists {
     playlists: Vec<Playlist>,
     albums: Vec<Album>,
+    /// The connection the lists were read through, as [`Stored::connection`] names it. A copy
+    /// saved under any other connection is never shown, so the lists of a channel cannot turn
+    /// up under the one that took its place, whatever kept them from being removed in time.
+    #[serde(default)]
+    connection: String,
+}
+
+impl Lists {
+    /// The saved lists, unless they were read through another connection than `connection`.
+    fn of(self, connection: &str) -> Option<Self> {
+        (!connection.is_empty() && self.connection == connection).then_some(self)
+    }
 }
 
 /// Said by [`Linked`] whenever something read through the connection can no longer be taken
@@ -375,6 +387,14 @@ impl Linked {
         self.revision
     }
 
+    /// The name of the connection stored for the Musicat account `owner`, live or not, or
+    /// `None` when none is stored for it. What is kept on this device of a connected playlist
+    /// carries it, and is shown only under the connection of that name.
+    pub fn stored_connection(&self, owner: &str) -> Option<String> {
+        let stored = self.source.as_ref()?.library.stored()?;
+        (stored.owner == owner && !stored.connection.is_empty()).then_some(stored.connection)
+    }
+
     /// Reads the lists again, as the listener asks for by refreshing the library.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.load_lists(cx);
@@ -465,7 +485,6 @@ impl Linked {
             .remove_stored(cx)
             .err()
             .map(|error| Failure::new(&error));
-        cx.emit(LinkedChanged::Account);
         cx.notify();
     }
 
@@ -477,6 +496,9 @@ impl Linked {
         let Some(source) = self.source.clone() else {
             return Ok(());
         };
+        // Whoever asked for it and whether or not every file goes, the connection is over, so
+        // nothing that names one of its playlists names that playlist any more.
+        cx.emit(LinkedChanged::Account);
         self.supersede_removal(cx);
         // What was saved of its library goes with the sign-in, for whichever account made it.
         let owners = [
@@ -630,6 +652,10 @@ impl Linked {
         if !self.shown || !matches!(self.status, LinkedStatus::Connected(_)) {
             return;
         }
+        // named before the read starts, so the copy says which connection it was read through
+        let Some(connection) = self.stored_connection(&owner) else {
+            return;
+        };
         let started = now();
         let library = source.library.clone();
         let asked = owner.clone();
@@ -639,6 +665,7 @@ impl Linked {
             Ok(Lists {
                 playlists: playlists?,
                 albums: albums?,
+                connection,
             })
         });
         self.lists_request = Some(Stop(request.abort_handle()));
@@ -738,17 +765,30 @@ impl Linked {
         let Some(cache) = self.cache.clone() else {
             return;
         };
+        let Some(connection) = self.stored_connection(owner) else {
+            return;
+        };
         let key = lists_key(source.kind, owner);
         let owner = owner.to_owned();
+        let source = source.clone();
         let read = self.io.spawn_blocking(move || saved_lists(&cache, &key));
         self.peek = Some(cx.spawn(async move |this, cx| {
-            let saved = read.await.ok().flatten();
+            let Some(saved) = read.await.ok().flatten() else {
+                return;
+            };
             this.update(cx, |this, cx| {
-                let waiting = this.read_at.is_none() && this.playlists.is_empty();
-                if let Some(saved) = saved
-                    && waiting
-                    && this.owner.as_deref() == Some(owner.as_str())
-                {
+                if this.owner.as_deref() != Some(owner.as_str()) {
+                    return;
+                }
+                // A copy read through another connection is a former channel's, left by a
+                // run that ended before it could be removed. It goes now, with the playlist
+                // pages kept beside it, and is never shown.
+                let Some(saved) = saved.of(&connection) else {
+                    log::info!("linked: dropping lists saved under an earlier connection");
+                    this.forget_copies(&source, &owner);
+                    return;
+                };
+                if this.read_at.is_none() && this.playlists.is_empty() {
                     this.set_lists(saved, cx);
                 }
             })
@@ -1103,6 +1143,7 @@ mod tests {
             *fake.stored.lock().unwrap() = Some(Stored {
                 owner: owner.to_owned(),
                 name: "A channel".to_owned(),
+                connection: "first".to_owned(),
             });
             Arc::new(fake)
         }
@@ -1461,7 +1502,39 @@ mod tests {
                 name: "An album".to_owned(),
                 ..Album::default()
             }],
+            connection: "first".to_owned(),
         }
+    }
+
+    /// The saved lists name the connection they were read through. A run that ended between
+    /// the new sign-in reaching the disk and the old copy leaving it finds the copy still
+    /// there at the next launch, under the same account and service: only that name tells it
+    /// is the former channel's.
+    #[gpui::test]
+    fn lists_saved_under_one_connection_never_show_under_another(cx: &mut TestAppContext) {
+        let saved = || serde_json::to_string(&lists()).unwrap();
+        let read = |text: &str| serde_json::from_str::<Lists>(text).unwrap();
+        assert!(read(&saved()).of("first").is_some());
+        assert!(read(&saved()).of("second").is_none());
+        // a copy saved before copies were named, and a connection with no name, show nothing
+        let unnamed = r#"{"playlists":[{"name":"Liked Music"}],"albums":[]}"#;
+        assert!(read(unnamed).of("first").is_none());
+        assert!(read(unnamed).of("").is_none());
+
+        // the entity asks for the name of the connection stored for its own account alone
+        let fake = Fake::owned_by("musicat-a");
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, _| {
+            assert_eq!(
+                linked.stored_connection("musicat-a").as_deref(),
+                Some("first")
+            );
+            assert_eq!(linked.stored_connection("musicat-b"), None);
+        });
+        *fake.stored.lock().unwrap() = None;
+        linked.update(cx, |linked, _| {
+            assert_eq!(linked.stored_connection("musicat-a"), None);
+        });
     }
 
     fn connected_with_lists(linked: &mut Linked, cx: &mut Context<Linked>) {
@@ -1632,6 +1705,34 @@ mod tests {
             }),
             [Reach, Account]
         );
+
+        // Every other way the stored connection is removed says so too. It leaves with the
+        // Musicat account when the listener asked for that, after the sign-out let go of it.
+        *fake.stored.lock().unwrap() = Fake::owned_by("musicat-a").stored();
+        assert_eq!(
+            step(cx, |linked, cx| {
+                linked.attach(Some("musicat-a".to_owned()), cx);
+                linked.detach(cx);
+                linked.remove_stored(cx).ok();
+            }),
+            [Reach, Reach, Account]
+        );
+        // another Musicat account signing in discards the one the first made
+        *fake.stored.lock().unwrap() = Fake::owned_by("musicat-a").stored();
+        assert_eq!(
+            step(cx, |linked, cx| linked
+                .attach(Some("musicat-b".to_owned()), cx)),
+            [Account, Reach]
+        );
+        // and a removal that failed and is tried again
+        *fake.stored.lock().unwrap() = Fake::owned_by("musicat-b").stored();
+        assert_eq!(
+            step(cx, |linked, cx| {
+                let generation = linked.generation;
+                linked.retry_removal(generation, cx);
+            }),
+            [Account]
+        );
         linked.update(cx, |linked, _| {
             linked.settle();
             linked.clear_lists();
@@ -1715,6 +1816,7 @@ mod tests {
         let stored = Stored {
             owner: "musicat-a".to_owned(),
             name: "A channel".to_owned(),
+            connection: "first".to_owned(),
         };
         assert_eq!(adopt(None, "musicat-a"), Adopt::Nothing);
         assert_eq!(

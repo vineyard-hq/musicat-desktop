@@ -45,6 +45,22 @@ struct KeptPlaylist {
     playlist: Playlist,
     tracks: Vec<Track>,
     listed: bool,
+    /// For a playlist of the account connected beside the Musicat account, the connection it
+    /// was read through, as that connection is named on this device. A copy kept under any
+    /// other connection is another channel's and is dropped unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connection: Option<String>,
+}
+
+/// Whether a kept playlist of the connected account must not be shown: it was kept under
+/// `kept`, and the connection stored for the account now is `stored`. Only a copy that names
+/// the very connection there is now is shown. One that names none, as a copy kept before
+/// copies were named, is as foreign as one that names another.
+fn foreign(kept: Option<&str>, stored: Option<&str>) -> bool {
+    match (kept, stored) {
+        (Some(kept), Some(stored)) => kept != stored,
+        _ => true,
+    }
 }
 
 /// Whether the tracks on a page can be dragged into a new order.
@@ -1150,10 +1166,23 @@ impl Detail {
     /// the copy was kept. A listing that failed or still shows the last run's snapshot proves
     /// nothing, so the copy stays.
     fn let_go(&self, id: &ItemId, page: &KeptPlaylist, cx: &App) -> bool {
+        // a playlist of the connected account kept under another connection, as a run that
+        // ended in the middle of a new sign-in can leave, is not this connection's to show
+        if id.is_linked() && foreign(page.connection.as_deref(), self.connection(cx).as_deref()) {
+            return true;
+        }
         let library = self.library.read(cx);
         page.listed
             && library.listed(Shelf::of(id), LibraryPart::Playlists)
             && library.playlist(id).is_none()
+    }
+
+    /// The name of the connection stored for the account whose pages are in use, signed in or
+    /// on its way back, which a kept playlist of that connection carries.
+    fn connection(&self, cx: &App) -> Option<String> {
+        let owner = self.session.read(cx).saved_account()?;
+        let linked = cx.try_global::<Musicat>()?.linked.read(cx);
+        linked.stored_connection(&owner)
     }
 
     /// Puts a kept playlist on the page as it was kept: whole, with no page left to ask for.
@@ -1191,10 +1220,23 @@ impl Detail {
         {
             return;
         }
+        // a read that could not finish the playlist never takes the place of a fuller copy
+        if playlist.incomplete {
+            return;
+        }
+        let connection = match playlist.id.is_linked() {
+            // kept only under the name of the connection it was read through
+            true => match self.connection(cx) {
+                Some(connection) => Some(connection),
+                None => return,
+            },
+            false => None,
+        };
         let page = KeptPlaylist {
             listed: self.library.read(cx).playlist(&playlist.id).is_some(),
             playlist,
             tracks: self.tracks.clone(),
+            connection,
         };
         drop(self.io.spawn_blocking(move || kept.keep(&page)));
     }
@@ -1970,6 +2012,38 @@ fn kept(kind: Collection, id: &ItemId, cx: &App) -> Option<Loaded> {
 mod tests {
     use super::*;
 
+    /// A playlist of the connected account kept on this device is shown only under the
+    /// connection it was read through, by that connection's name. A run that ended while a new
+    /// sign-in took the place of the old one leaves the old copy behind under the same account,
+    /// service and playlist id, as every Liked Music shares one.
+    #[test]
+    fn a_kept_connected_playlist_is_shown_only_under_its_own_connection() {
+        assert!(!foreign(Some("first"), Some("first")));
+        assert!(foreign(Some("first"), Some("second")));
+        // nothing stored now, a copy kept before copies were named, or both
+        assert!(foreign(Some("first"), None));
+        assert!(foreign(None, Some("first")));
+        assert!(foreign(None, None));
+
+        // the name is kept with the page and read back, and a page of another kind has none
+        let kept = |connection: Option<&str>| {
+            let page = KeptPlaylist {
+                playlist: playlist(false),
+                tracks: Vec::new(),
+                listed: false,
+                connection: connection.map(str::to_owned),
+            };
+            serde_json::to_string(&page).unwrap()
+        };
+        let read = |text: &str| serde_json::from_str::<KeptPlaylist>(text).unwrap();
+        assert_eq!(
+            read(&kept(Some("first"))).connection.as_deref(),
+            Some("first")
+        );
+        assert!(!kept(None).contains("connection"));
+        assert_eq!(read(&kept(None)).connection, None);
+    }
+
     fn playlist(owned: bool) -> Playlist {
         Playlist {
             revision: None,
@@ -1988,6 +2062,7 @@ mod tests {
             modified_at: None,
             read_only: false,
             left_out: 0,
+            incomplete: false,
         }
     }
 

@@ -541,6 +541,11 @@ pub struct Playlist {
     /// there are. Zero for every provider that lists all it reads.
     #[serde(skip_serializing_if = "is_zero")]
     pub left_out: u32,
+    /// Whether the read that listed the playlist could not finish it: it stopped at its limit
+    /// of pages, or could not find out what some of its rows are. What came is shown, and is
+    /// never kept as the whole playlist in place of a fuller copy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     /// Revision of the provider snapshot used to build this playlist.
     #[serde(skip)]
     pub revision: Option<Vec<u8>>,

@@ -127,13 +127,12 @@ impl Queue {
 
     /// Forgets the collection of every song queued from one `gone` names: in the queue, in the
     /// queue saved for the next launch and in the ones shelved for other accounts. Nothing
-    /// stops playing. The Undo of a removal posted before goes dead, since it would put a row
-    /// back with the origin it had.
+    /// stops playing. The Undo of every removal posted before goes dead, whether or not the
+    /// queue holds such a song now: the row it would put back may be the only one that does.
     pub(crate) fn forget_origins(&mut self, gone: fn(&Origin) -> bool, cx: &mut Context<Self>) {
-        if self.edit(cx, |order| order.forget_origins(gone)) {
-            self.era += 1;
-            self.removed = None;
-        }
+        self.edit(cx, |order| order.forget_origins(gone));
+        self.era += 1;
+        self.removed = None;
         // while a listen together session holds the queue the saved one is not written again,
         // and a shelved one is never looked at until its account is back
         self.settings

@@ -629,6 +629,7 @@ fn playlist_from(stored: Stored, tracks: &[impl Borrow<Track>]) -> Playlist {
         modified_at: Some(stored.modified_at / 1_000),
         read_only: false,
         left_out: 0,
+        incomplete: false,
     }
 }
 

@@ -1006,14 +1006,15 @@ impl DetailView {
 
     /// The quiet lines under the table: an album's copyright and label, and on a playlist of
     /// the connected YouTube account how many of its rows are not listed because nothing public
-    /// plays them. The number is all the app knows of those rows. Nothing on any other
+    /// plays them, and whether the read could not finish it. The number is all the app knows of
+    /// those rows, and it is known only once the whole playlist is read. Nothing on any other
     /// playlist and on an album whose provider names neither.
     fn notices(&self, cx: &App) -> Option<AnyElement> {
         let theme = cx.theme();
         let detail = self.detail.read(cx);
         let notices = match (detail.album(), detail.playlist()) {
             (Some(album), _) => copyright_notices(album),
-            (_, Some(playlist)) => left_out_notice(playlist.left_out).into_iter().collect(),
+            (_, Some(playlist)) => playlist_notices(playlist.incomplete, playlist.left_out),
             _ => Vec::new(),
         };
         if notices.is_empty() {
@@ -1502,10 +1503,13 @@ fn since(area: Bounds<Pixels>, seen: Pixels, scrolled: Pixels) -> Bounds<Pixels>
     }
 }
 
-/// The line that says how many rows of a connected playlist are not listed, or nothing when
-/// every row is. Those rows never become tracks, so there is no more to say of them.
-fn left_out_notice(left_out: u32) -> Option<SharedString> {
-    (left_out > 0).then(|| t!("detail-linked-left-out", count = left_out))
+/// What a connected playlist says under its rows: that it could not be read in full, when
+/// that is so, and how many of its rows are not listed, when any are. Those rows never become
+/// tracks, so there is no more to say of them. Nothing when every row is listed.
+fn playlist_notices(incomplete: bool, left_out: u32) -> Vec<SharedString> {
+    let unfinished = incomplete.then(|| t!("detail-linked-incomplete"));
+    let unlisted = (left_out > 0).then(|| t!("detail-linked-left-out", count = left_out));
+    unfinished.into_iter().chain(unlisted).collect()
 }
 
 #[cfg(test)]
@@ -1516,9 +1520,12 @@ mod tests {
 
     #[test]
     fn a_playlist_says_how_many_rows_it_leaves_out_only_when_it_leaves_some() {
-        assert_eq!(left_out_notice(0), None);
-        assert!(left_out_notice(1).is_some());
-        assert!(left_out_notice(3).is_some());
+        assert!(playlist_notices(false, 0).is_empty());
+        assert_eq!(playlist_notices(false, 1).len(), 1);
+        assert_eq!(playlist_notices(false, 3).len(), 1);
+        // one that could not be read in full says so first, whatever it counted
+        assert_eq!(playlist_notices(true, 0).len(), 1);
+        assert_eq!(playlist_notices(true, 3).len(), 2);
     }
 
     #[test]

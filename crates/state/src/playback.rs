@@ -729,6 +729,13 @@ impl Origin {
         !matches!(self.whence, Whence::Local)
     }
 
+    /// Whether the collection may be fetched ahead of a press, as when the pointer rests on
+    /// its play button. A playlist of the connected account is read whole and through its
+    /// sign-in, with a search for every video in it, which only a press is reason for.
+    fn warms(&self) -> bool {
+        self.fetched() && !self.is_linked()
+    }
+
     /// Whether this origin is the playlist with `id`.
     fn is_playlist(&self, id: &ItemId) -> bool {
         self.whence == Whence::Playlist && self.id == *id
@@ -3990,7 +3997,7 @@ impl Playback {
     /// press starts it at once. One collection is kept at a time. Asking again for the one held
     /// or the one playing does nothing.
     pub fn warm_origin(&mut self, origin: &Origin, cx: &mut Context<Self>) {
-        if !origin.fetched() {
+        if !origin.warms() {
             return;
         }
         if self.origin(cx) == Some(origin) || self.awaits(origin) {
@@ -10066,6 +10073,8 @@ mod tests {
         let liked = Origin::playlist(ItemId::linked("LM"));
         let own = Origin::playlist(ItemId::provider("pl-1"));
         assert!(liked.is_linked() && !own.is_linked());
+        // a pointer resting on its play button reads nothing: only a press does
+        assert!(!liked.warms() && own.warms());
 
         let mut loaded = Some(Warm::<()> {
             origin: liked.clone(),

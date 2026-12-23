@@ -259,6 +259,7 @@ pub fn playlist(source: ytmusic::Playlist, owned: bool, public: bool) -> Playlis
         modified_at: None,
         read_only: false,
         left_out: 0,
+        incomplete: false,
     }
 }
 

@@ -298,6 +298,7 @@ song-local = Local file
 library-linked = From your YouTube library
 detail-linked-signed-out = YouTube signed this computer out. Sign in again to open this playlist
 detail-linked-reconnect = Sign in again
+detail-linked-incomplete = Some of this playlist could not be read. Refresh to try again
 detail-linked-left-out = { $count ->
     [one] { $count } item is only on YouTube
    *[other] { $count } items are only on YouTube

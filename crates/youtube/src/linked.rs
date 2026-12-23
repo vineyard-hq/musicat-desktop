@@ -2,6 +2,8 @@
 //! its own, kept apart from the provider's, and a client that only ever reads: no cast remote, no
 //! playback and no write feature, and the client itself never leaves this module.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -9,6 +11,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
+use futures::{StreamExt as _, stream};
 use music::linked::{CouldReturn, Link, LinkedLibrary, NotConnected, Stored};
 use music::{
     Album, InputSource, ItemId, Playlist, PlaylistDetail, PlaylistPreview, PromptSink, SignIn,
@@ -20,7 +23,7 @@ use tokio::task::AbortHandle;
 use ytmusic::YtMusic;
 use ytmusic::library::LIKED_SONGS;
 
-use crate::client::{EPISODES, FIRST_BATCH, MAX_CONTINUATIONS, Pages, YouTubeClient};
+use crate::client::{EPISODES, FIRST_BATCH, MAX_CONTINUATIONS, Pages};
 use crate::{accounts, auth, wire};
 
 /// The accounts folder every connected account is kept under, apart from the providers' own
@@ -43,10 +46,11 @@ const STAGING: usize = 6;
 const STAGED: &str = ".tmp";
 /// What the name of a cookie store starts with while the pinned `ytmusic` stages it.
 const STAGED_STORE: &str = ".cookies-";
-/// The most rows of a connected playlist matched to their songs at once. The matching runs
-/// inside the dependency, which cannot be asked to stop part way, so a read whose connection
-/// ended asks the public catalogue about no more rows than these before it stops.
+/// The most rows of a connected playlist looked at before they go out to the page, so a long
+/// playlist fills in as it is read.
 const MATCH_BATCH: usize = 24;
+/// How many videos are looked up at a time, the number the pinned `ytmusic` itself keeps to.
+const LOOKUPS: usize = 6;
 /// The file that marks a connection as ended while something of it could not be removed. With
 /// it in the folder nothing there is read, and the next launch tries the removal again.
 const ENDING: &str = "ending";
@@ -76,6 +80,12 @@ struct Record {
 /// YouTube holds one of these for as long as the request runs.
 struct Live {
     api: YtMusic,
+    /// A guest over the public catalogue, which finds the song a video of a playlist plays as.
+    /// Nothing is searched for under the connected account's name. The guest is this
+    /// connection's own, so it and whatever it holds go when the connection does.
+    guest: YtMusic,
+    /// What the guest has answered while this connection lasted.
+    matches: Matches,
     /// The Musicat account the connection is live for, which alone reads through it.
     owner: String,
     cookies: PathBuf,
@@ -140,9 +150,6 @@ pub(crate) struct Linked {
     write: Write,
     remove: Remove,
     state: Mutex<State>,
-    /// A guest over the public catalog, which matches the videos of a playlist to their songs.
-    /// The connected account only ever lists: nothing is searched for under its name.
-    guest: YouTubeClient,
 }
 
 impl Linked {
@@ -162,7 +169,6 @@ impl Linked {
             write,
             remove,
             state: Mutex::default(),
-            guest: YouTubeClient::new(Arc::new(YtMusic::anonymous())),
         };
         linked.tidy();
         linked
@@ -251,6 +257,8 @@ impl Linked {
         };
         let live = Arc::new(Live {
             api: api.persist_cookies(cookies.clone()),
+            guest: YtMusic::anonymous(),
+            matches: Matches::default(),
             owner: record.owner.clone(),
             cookies,
             left: AtomicBool::new(false),
@@ -601,6 +609,7 @@ impl LinkedLibrary for Linked {
             return None;
         }
         self.record().map(|record| Stored {
+            connection: connection(&record.store),
             owner: record.owner,
             name: record.name,
         })
@@ -678,21 +687,65 @@ impl Reading<'_> {
     }
 }
 
-/// Matches the videos among a playlist's rows to the public songs they play as, and hands the
-/// rows back in order with every video it found no song for left as it was. The guest client
-/// is one, asked only while the read's connection holds.
+/// Finds the public song a video of a playlist plays as. `Ok(None)` says the catalogue was asked
+/// and has none. An error says it could not be asked, which is no answer at all: the video may
+/// well have a song.
 #[async_trait]
 trait Matching: Sync {
-    async fn matched(&self, rows: Vec<ytmusic::Track>) -> Result<Vec<ytmusic::Track>>;
+    /// Fails once nothing more may be made of the rows, as when the connection they were read
+    /// through is gone.
+    fn holds(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// The catalogue's own song for `video`, whole: nothing of it comes from `video`.
+    async fn song_of(&self, video: &ytmusic::Track) -> Result<Option<ytmusic::Track>>;
 }
 
-/// The guest's matching for one read. It carries no cookies, but it asks the public catalogue
-/// about the titles of the connected account's rows, so it stops with the connection too.
+/// The guest's lookup for one read. It carries no cookies, but it asks the public catalogue
+/// about the title and artists of the connected account's row, so it stops with the connection
+/// too, and what it learnt is kept only for as long as the connection is.
 #[async_trait]
 impl Matching for Reading<'_> {
-    async fn matched(&self, rows: Vec<ytmusic::Track>) -> Result<Vec<ytmusic::Track>> {
-        self.holds()?;
-        Ok(self.linked.guest.swap_playable(rows).await)
+    fn holds(&self) -> Result<()> {
+        Reading::holds(self)
+    }
+
+    async fn song_of(&self, video: &ytmusic::Track) -> Result<Option<ytmusic::Track>> {
+        Reading::holds(self)?;
+        let live = &self.live;
+        live.matches
+            .through(video, live.guest.resolve_song(video))
+            .await
+    }
+}
+
+/// What a connection's guest has answered so far, by the video asked about, so a playlist
+/// opened again is not searched for again. Only an answer is kept: a lookup that failed is
+/// asked again the next time.
+#[derive(Default)]
+struct Matches(Mutex<HashMap<String, Option<ytmusic::Track>>>);
+
+impl Matches {
+    fn answers(&self) -> MutexGuard<'_, HashMap<String, Option<ytmusic::Track>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The answer kept for `video`, or the one `lookup` gives, which is kept when it is one.
+    async fn through(
+        &self,
+        video: &ytmusic::Track,
+        lookup: impl Future<Output = Result<Option<ytmusic::Track>>> + Send,
+    ) -> Result<Option<ytmusic::Track>> {
+        let Some(id) = video.video_id.as_ref() else {
+            return lookup.await;
+        };
+        if let Some(known) = self.answers().get(id) {
+            return Ok(known.clone());
+        }
+        let answer = lookup.await?;
+        self.answers().insert(id.clone(), answer.clone());
+        Ok(answer)
     }
 }
 
@@ -716,12 +769,14 @@ impl<P: Pages> Pages for Fenced<'_, P> {
 }
 
 /// Reads the whole playlist `id` from `pages` and answers what of it is public: the rows
-/// [`named`] keeps, in order, under a header that counts the rows it left out. The rows are
-/// matched a batch at a time, the first one small so the page has something to show early and
-/// each later one twice the last up to [`MATCH_BATCH`], and every batch goes out through
-/// `preview` as it is done. The
-/// read stops after [`MAX_CONTINUATIONS`] pages past the first, which is logged, since the list
-/// is then cut short.
+/// [`named`] admits, in order, under a header that counts the rows it left out. The rows are
+/// looked at a batch at a time, the first one small so the page has something to show early
+/// and each later one twice the last up to [`MATCH_BATCH`], and every batch goes out through
+/// `preview` as it is done, under a header with no count yet, since only the whole read knows
+/// it. Once nobody listens to `preview` the read stops.
+///
+/// The answer is marked incomplete when the read stopped after [`MAX_CONTINUATIONS`] pages
+/// past the first, or when it could not find out what some video is.
 async fn public_playlist(
     pages: &impl Pages,
     matching: &impl Matching,
@@ -729,8 +784,10 @@ async fn public_playlist(
     preview: Option<Sender<PlaylistPreview>>,
 ) -> Result<PlaylistDetail> {
     let first = pages.first(id).await?;
-    let mut playlist = read_only(wire::playlist(first.playlist, false, first.public));
+    let header = read_only(wire::playlist(first.playlist, false, first.public));
     let mut tracks = Vec::new();
+    let mut left_out = 0;
+    let mut incomplete = false;
     let mut waiting = first.tracks;
     let mut next = first.continuation;
     let mut batch = FIRST_BATCH;
@@ -739,18 +796,19 @@ async fn public_playlist(
         while !waiting.is_empty() {
             let rest = waiting.split_off(batch.min(waiting.len()));
             let rows = std::mem::replace(&mut waiting, rest);
-            let (rows, left_out) = named(matching, rows).await?;
-            playlist.left_out += left_out;
+            let named = named(matching, rows).await?;
+            left_out += named.left_out;
+            incomplete |= named.unknown > 0;
             if let Some(preview) = &preview {
-                // a page that stopped listening still gets the whole playlist below
-                let _ = preview
-                    .send(PlaylistPreview {
-                        playlist: playlist.clone(),
-                        tracks: rows.clone(),
-                    })
-                    .await;
+                let early = PlaylistPreview {
+                    playlist: header.clone(),
+                    tracks: named.tracks.clone(),
+                };
+                if preview.send(early).await.is_err() {
+                    bail!("the page that asked for the playlist no longer waits for it");
+                }
             }
-            tracks.extend(rows);
+            tracks.extend(named.tracks);
             batch = batch.saturating_mul(2).min(MATCH_BATCH);
         }
         let Some(token) = next.take() else {
@@ -761,6 +819,7 @@ async fn public_playlist(
                 "youtube: stopped reading a connected playlist after {} songs, it is cut short",
                 tracks.len()
             );
+            incomplete = true;
             break;
         }
         read += 1;
@@ -769,33 +828,72 @@ async fn public_playlist(
         next = more.continuation;
     }
     Ok(PlaylistDetail {
-        playlist,
+        playlist: Playlist {
+            left_out,
+            incomplete,
+            ..header
+        },
         tracks,
         continuation: None,
     })
 }
 
+/// What [`named`] made of a batch of rows.
+struct Named {
+    /// The songs of the public catalogue among them, in order.
+    tracks: Vec<Track>,
+    /// How many rows the catalogue was found to have no song for, the account's uploads with
+    /// them.
+    left_out: u32,
+    /// How many videos could not be looked up, so nobody knows whether they have a song.
+    unknown: u32,
+}
+
 /// The rows among `rows` that are songs of the public catalogue, as the tracks a guest's search
-/// would answer, and how many rows were left out. A row is kept when it already is such a song
-/// or when the matching found the song its video plays as. Everything else never becomes a
-/// track: a file the account uploaded, which is not even asked about, and a video the matching
-/// handed back unmatched, which may be private. Nothing of those rows leaves this function but
-/// their number.
-async fn named(matching: &impl Matching, rows: Vec<ytmusic::Track>) -> Result<(Vec<Track>, u32)> {
-    let listed = rows.len();
-    let asked = rows
-        .into_iter()
-        .filter(|row| !wire::uploaded(row))
-        .collect();
-    let named: Vec<Track> = matching
-        .matched(asked)
-        .await?
-        .into_iter()
-        .filter(|row| !row.is_video())
-        .map(wire::track)
-        .collect();
-    let left_out = listed.saturating_sub(named.len());
-    Ok((named, u32::try_from(left_out).unwrap_or(u32::MAX)))
+/// would answer. A row that already is such a song is admitted as the catalogue lists it. A
+/// video is admitted as the song the matching found for it, and then every field of the track
+/// is that song's: nothing of the account's row is carried over but its place in the list.
+///
+/// Everything else never becomes a track. A file the account uploaded is not even asked about,
+/// and a video the catalogue has no song for may be private: both are counted as left out. A
+/// video whose lookup failed is not counted as that, since it may have a song: it is counted
+/// as unknown. Nothing of any of those rows leaves this function but the two numbers.
+///
+/// It fails only when the connection is gone, which ends the read before any of the rows is
+/// admitted, a song that needs no lookup included.
+async fn named(matching: &impl Matching, rows: Vec<ytmusic::Track>) -> Result<Named> {
+    matching.holds()?;
+    let lookups = rows.into_iter().map(|row| async move {
+        if wire::uploaded(&row) {
+            return Ok(None);
+        }
+        match row.is_video() {
+            true => matching.song_of(&row).await,
+            false => Ok(Some(row)),
+        }
+    });
+    let mut answers = stream::iter(lookups).buffered(LOOKUPS);
+    let mut named = Named {
+        tracks: Vec::new(),
+        left_out: 0,
+        unknown: 0,
+    };
+    while let Some(answer) = answers.next().await {
+        match answer {
+            // a video handed back in place of a song is no song
+            Ok(Some(song)) if !song.is_video() => named.tracks.push(wire::track(song)),
+            Ok(_) => named.left_out += 1,
+            Err(error) if NotConnected::of(&error) => return Err(error),
+            Err(error) => {
+                log::warn!(
+                    "youtube: cannot look up the song of a connected playlist's video: {}",
+                    music::trouble::log_category(error)
+                );
+                named.unknown += 1;
+            }
+        }
+    }
+    Ok(named)
 }
 
 /// A playlist of the connected account as the library lists it: under a linked id, owned by
@@ -835,6 +933,16 @@ fn out_of_reach(error: anyhow::Error) -> anyhow::Error {
         false => SignInProblem::Network,
     };
     error.context(SignInFailure(problem))
+}
+
+/// The name a connection is known by on this device, which is the stamp of its cookie store: no
+/// other connection has used it, and it says nothing about the account.
+fn connection(store: &str) -> String {
+    store
+        .strip_prefix(STORE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(STORE_SUFFIX))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// A file name for the cookie store of a new connection, which no other connection has used.
@@ -902,6 +1010,8 @@ fn keep_fresh(live: Weak<Live>, since: SystemTime) -> AbortHandle {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn plain(path: &Path, body: &[u8]) -> Result<()> {
@@ -977,11 +1087,15 @@ mod tests {
         let linked = linked(&root);
         assert_eq!(linked.stored(), None);
 
-        connect(&linked, record("first")).unwrap();
+        let made = record("first");
         let stored = Stored {
             owner: "first".to_owned(),
             name: "A channel".to_owned(),
+            connection: connection(&made.store),
         };
+        // a connection is known by the stamp of its own cookie store, which says nothing else
+        assert_eq!(stored.connection.len(), STORE_STAMP);
+        connect(&linked, made).unwrap();
         assert_eq!(linked.stored(), Some(stored.clone()));
 
         // another Musicat account neither sees the connection nor disturbs it
@@ -1604,29 +1718,49 @@ mod tests {
         }
     }
 
-    /// A guest that knows the song of every video whose id starts with `match`, and notes
-    /// every row it was asked about.
+    /// A guest that knows the song of every video whose id starts with `match`, cannot be
+    /// reached about one whose id starts with `fail`, and notes every row it was asked about.
     #[derive(Default)]
     struct Matcher {
         asked: Mutex<Vec<String>>,
     }
 
+    /// The catalogue's song for the video `id`, which shares no field with the video's row.
+    fn catalogue_song(id: &str) -> ytmusic::Track {
+        ytmusic::Track {
+            video_id: Some(format!("song-of-{id}")),
+            title: format!("Catalogue title of {id}"),
+            artists: vec![ytmusic::ArtistRef {
+                name: "Catalogue artist".to_owned(),
+                id: Some("UCcatalogue".to_owned()),
+                channel: false,
+            }],
+            album: Some(ytmusic::AlbumRef {
+                name: "Catalogue album".to_owned(),
+                id: Some("MPREb_catalogue".to_owned()),
+            }),
+            duration: Some(Duration::from_secs(200)),
+            thumbnails: vec![ytmusic::Thumbnail {
+                url: format!("https://covers.example/song-of-{id}.jpg"),
+                width: 544,
+                height: 544,
+            }],
+            explicit: true,
+            available: true,
+            kind: ytmusic::TrackKind::Song,
+            ..ytmusic::Track::default()
+        }
+    }
+
     #[async_trait]
     impl Matching for Matcher {
-        async fn matched(&self, rows: Vec<ytmusic::Track>) -> Result<Vec<ytmusic::Track>> {
-            let ids = rows.iter().filter_map(|row| row.video_id.clone());
-            self.asked.lock().unwrap().extend(ids);
-            Ok(rows
-                .into_iter()
-                .map(|mut row| {
-                    let id = row.video_id.clone().unwrap_or_default();
-                    if row.is_video() && id.starts_with("match") {
-                        row.video_id = Some(format!("song-of-{id}"));
-                        row.kind = ytmusic::TrackKind::Song;
-                    }
-                    row
-                })
-                .collect())
+        async fn song_of(&self, video: &ytmusic::Track) -> Result<Option<ytmusic::Track>> {
+            let id = video.video_id.clone().unwrap_or_default();
+            self.asked.lock().unwrap().push(id.clone());
+            if id.starts_with("fail") {
+                bail!("search failed with status 503 Service Unavailable");
+            }
+            Ok(id.starts_with("match").then(|| catalogue_song(&id)))
         }
     }
 
@@ -1638,8 +1772,25 @@ mod tests {
         }
     }
 
+    /// A video as the account's playlist lists it, with a title, artist, album, picture and
+    /// length of its own.
     fn video(id: &str) -> ytmusic::Track {
         ytmusic::Track {
+            artists: vec![ytmusic::ArtistRef {
+                name: "Row uploader".to_owned(),
+                id: Some("UCrow".to_owned()),
+                channel: true,
+            }],
+            album: Some(ytmusic::AlbumRef {
+                name: "Row album".to_owned(),
+                id: Some("MPREb_row".to_owned()),
+            }),
+            duration: Some(Duration::from_secs(301)),
+            thumbnails: vec![ytmusic::Thumbnail {
+                url: format!("https://i.ytimg.com/vi/{id}/hq720.jpg"),
+                width: 720,
+                height: 404,
+            }],
             kind: ytmusic::TrackKind::Video,
             ..song(id)
         }
@@ -1693,54 +1844,225 @@ mod tests {
         ];
         assert_eq!(ids(&detail.tracks), public);
         assert_eq!(detail.playlist.left_out, 6);
+        assert!(!detail.playlist.incomplete);
         assert_eq!(detail.continuation, None);
         assert_eq!(detail.playlist.id, ItemId::linked("PLprivate"));
         assert!(detail.playlist.read_only);
         assert_eq!(pages.asked(), 3);
 
-        // an upload is not even asked about
+        // an upload is not even asked about, and neither is a row that is a song already
         let asked = matcher.asked.lock().unwrap().clone();
         assert!(
             asked.iter().all(|id| !id.starts_with("upload")),
             "{asked:?}"
         );
+        assert!(asked.iter().all(|id| !id.starts_with("song")), "{asked:?}");
 
-        // what went out early is the same rows and nothing else, with the count so far
+        // what went out early is the same rows and nothing else, under a header that counts
+        // nothing yet: only the whole read knows how many rows it left out
         let mut early = Vec::new();
-        let mut counted = 0;
         while let Ok(batch) = batches.try_recv() {
-            assert!(batch.playlist.left_out >= counted);
-            counted = batch.playlist.left_out;
+            assert_eq!(batch.playlist.left_out, 0);
+            assert!(!batch.playlist.incomplete);
             early.extend(batch.tracks);
         }
-        assert_eq!(ids(&early), public);
-        assert_eq!(counted, 6);
+        assert_eq!(early, detail.tracks);
 
-        // nothing of a left-out row is anywhere in what the app holds
+        // nothing of a left-out row, and nothing of a matched video's own row, is anywhere in
+        // what the app holds
         let held = format!("{detail:?}{early:?}");
-        for gone in ["alone", "upload", "Title of alone", "Title of upload"] {
+        for gone in [
+            "alone",
+            "upload",
+            "Title of match",
+            "Row uploader",
+            "UCrow",
+            "Row album",
+            "MPREb_row",
+            "ytimg",
+        ] {
             assert!(!held.contains(gone), "{gone}");
         }
+    }
+
+    /// A video is admitted as the catalogue's song and as nothing else: its id, title, artists
+    /// and their ids, album, picture, length and explicit mark are all the song's.
+    #[tokio::test]
+    async fn a_matched_video_is_the_catalogue_song_in_every_field() {
+        let row = video("match0");
+        let named = named(&Matcher::default(), vec![row]).await.unwrap();
+        let [admitted] = named.tracks.as_slice() else {
+            panic!("one song is admitted");
+        };
+        assert_eq!(*admitted, wire::track(catalogue_song("match0")));
+        assert_eq!(admitted.provider_id(), Some("song-of-match0"));
+        assert_eq!(admitted.name, "Catalogue title of match0");
+        assert_eq!(&*admitted.artists, "Catalogue artist");
+        let credits: Vec<_> = admitted
+            .artist_refs
+            .iter()
+            .map(|credit| (credit.name.as_str(), credit.id.clone(), credit.channel))
+            .collect();
+        assert_eq!(
+            credits,
+            [(
+                "Catalogue artist",
+                Some(ItemId::provider("UCcatalogue")),
+                false
+            )]
+        );
+        assert_eq!(&*admitted.album, "Catalogue album");
+        assert_eq!(admitted.album_id, Some(ItemId::provider("MPREb_catalogue")));
+        let cover = admitted.cover.as_deref().unwrap_or_default();
+        assert!(
+            cover.contains("song-of-match0") && !cover.contains("ytimg"),
+            "{cover}"
+        );
+        assert_eq!(admitted.duration, Duration::from_secs(200));
+        assert!(admitted.explicit && admitted.playable);
+        assert_eq!((named.left_out, named.unknown), (0, 0));
     }
 
     #[tokio::test]
     async fn a_playlist_of_nothing_public_lists_nothing_and_counts_it() {
         let rows = vec![video("alone0"), upload("upload0")];
-        let (kept, left_out) = named(&Matcher::default(), rows).await.unwrap();
-        assert!(kept.is_empty());
-        assert_eq!(left_out, 2);
+        let named = named(&Matcher::default(), rows).await.unwrap();
+        assert!(named.tracks.is_empty());
+        assert_eq!((named.left_out, named.unknown), (2, 0));
 
-        // a row the matching lost on the way counts as left out too
-        struct Lossy;
+        // a video handed back where a song was asked for is no song
+        struct Sloppy;
         #[async_trait]
-        impl Matching for Lossy {
-            async fn matched(&self, _rows: Vec<ytmusic::Track>) -> Result<Vec<ytmusic::Track>> {
-                Ok(Vec::new())
+        impl Matching for Sloppy {
+            async fn song_of(&self, video: &ytmusic::Track) -> Result<Option<ytmusic::Track>> {
+                Ok(Some(video.clone()))
             }
         }
-        let (kept, left_out) = named(&Lossy, vec![song("song0")]).await.unwrap();
-        assert!(kept.is_empty());
-        assert_eq!(left_out, 1);
+        let named = super::named(&Sloppy, vec![video("alone0")]).await.unwrap();
+        assert!(named.tracks.is_empty());
+        assert_eq!((named.left_out, named.unknown), (1, 0));
+    }
+
+    /// A search that failed says nothing about the video. Its row is neither listed nor counted
+    /// as having no song, and the playlist is answered as incomplete, so a fuller copy kept
+    /// earlier is not replaced by it.
+    #[tokio::test]
+    async fn a_lookup_that_failed_is_not_taken_as_no_song() {
+        let rows = vec![
+            song("song0"),
+            video("fail0"),
+            video("alone0"),
+            video("match0"),
+        ];
+        let pages = Paged::new(vec![rows], &|| {});
+        let detail = public_playlist(&pages, &Matcher::default(), "PLprivate", None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&detail.tracks), ["song0", "song-of-match0"]);
+        assert_eq!(detail.playlist.left_out, 1);
+        assert!(detail.playlist.incomplete);
+    }
+
+    /// What the guest answered is kept for the connection, an absence included, and a failure
+    /// never is: the video is asked about again the next time.
+    #[tokio::test]
+    async fn only_an_answer_is_kept_of_a_lookup() {
+        let matches = Matches::default();
+        let row = video("match0");
+        let failed = matches
+            .through(&row, async { bail!("search failed with status 503") })
+            .await;
+        assert!(failed.is_err());
+        assert!(matches.answers().is_empty());
+
+        let found = matches
+            .through(&row, async { Ok(Some(catalogue_song("match0"))) })
+            .await
+            .unwrap();
+        assert_eq!(found, Some(catalogue_song("match0")));
+        // answered from what is kept: this lookup is never run
+        let again = matches
+            .through(&row, async { panic!("asked again") })
+            .await
+            .unwrap();
+        assert_eq!(again, found);
+
+        let alone = video("alone0");
+        let none = matches.through(&alone, async { Ok(None) }).await.unwrap();
+        assert_eq!(none, None);
+        let still = matches
+            .through(&alone, async { panic!("asked again") })
+            .await
+            .unwrap();
+        assert_eq!(still, None);
+    }
+
+    /// The guest and what it learnt belong to one connection: a connection that takes its
+    /// place starts with a guest of its own that knows nothing.
+    #[tokio::test]
+    async fn what_the_guest_learnt_goes_with_its_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = linked(&root);
+        connect(&linked, record("owner")).unwrap();
+        let first = linked.reading("owner").unwrap();
+        let row = video("alone0");
+        first
+            .live
+            .matches
+            .through(&row, async { Ok(None) })
+            .await
+            .unwrap();
+        assert_eq!(first.live.matches.answers().len(), 1);
+
+        connect(&linked, record("owner")).unwrap();
+        let second = linked.reading("owner").unwrap();
+        assert!(!Arc::ptr_eq(&first.live, &second.live));
+        assert!(second.live.matches.answers().is_empty());
+        // and the first is asked nothing more
+        assert!(first.song_of(&row).await.is_err());
+
+        // once nothing reads through the first any more, it is gone with what it held
+        let held = Arc::downgrade(&first.live);
+        drop(first);
+        assert!(held.upgrade().is_none());
+
+        // a disconnect or a sign-out leaves no connection, and so no guest, at all
+        linked.release();
+        assert!(linked.state().live.is_none());
+    }
+
+    /// A page that went away no longer waits for the playlist, so no more of it is read.
+    #[tokio::test]
+    async fn a_read_nobody_waits_for_stops() {
+        let rows = |page: usize| vec![song(&format!("song{page}"))];
+        let pages = Paged::new(vec![rows(0), rows(1), rows(2)], &|| {});
+        let (preview, batches) = tokio::sync::mpsc::channel(8);
+        drop(batches);
+        let stopped =
+            public_playlist(&pages, &Matcher::default(), "PLprivate", Some(preview)).await;
+        assert!(stopped.is_err());
+        assert_eq!(pages.asked(), 1);
+    }
+
+    /// A playlist longer than the read goes is answered as incomplete, never as the whole of
+    /// it.
+    #[tokio::test]
+    async fn a_playlist_cut_short_at_the_page_limit_says_so() {
+        let rows = |page: usize| vec![song(&format!("song{page}"))];
+        let within = Paged::new((0..=MAX_CONTINUATIONS).map(rows).collect(), &|| {});
+        let whole = public_playlist(&within, &Matcher::default(), "PLprivate", None)
+            .await
+            .unwrap();
+        assert_eq!(whole.tracks.len(), MAX_CONTINUATIONS + 1);
+        assert!(!whole.playlist.incomplete);
+
+        let beyond = Paged::new((0..=MAX_CONTINUATIONS + 1).map(rows).collect(), &|| {});
+        let cut = public_playlist(&beyond, &Matcher::default(), "PLprivate", None)
+            .await
+            .unwrap();
+        assert_eq!(cut.tracks.len(), MAX_CONTINUATIONS + 1);
+        assert!(cut.playlist.incomplete);
+        assert_eq!(cut.continuation, None);
     }
 
     #[tokio::test]
@@ -1796,7 +2118,7 @@ mod tests {
 
             // nothing more is asked of the client or the guest, and nothing is handed back
             assert!(reading.api().is_err());
-            assert!(reading.matched(vec![song("song0")]).await.is_err());
+            assert!(reading.song_of(&video("match0")).await.is_err());
             assert!(NotConnected::of(&reading.done(()).unwrap_err()));
         }
     }

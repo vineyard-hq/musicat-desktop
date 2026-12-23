@@ -18,6 +18,11 @@ pub struct Stored {
     pub owner: String,
     /// The connected account's name as it was when the connection was made.
     pub name: String,
+    /// A name for this connection alone: new with every sign-in, and the same for as long as
+    /// the connection is stored. It is no secret. Whatever is saved on this device of what was
+    /// read through a connection carries it, so that nothing saved under one is ever shown
+    /// under another, whatever else went wrong between the two.
+    pub connection: String,
 }
 
 /// Where a stored connection stands once it has been tried.
@@ -158,8 +163,10 @@ pub trait LinkedLibrary: Send + Sync {
     /// matched to one. They are what a guest's search would answer and play as any other. A row
     /// nothing public plays, as a file the account uploaded or a video with no such song, never
     /// becomes a track: nothing of it is listed, and [`Playlist::left_out`] counts how many
-    /// there were. With `preview` the rows go out in order as they are matched, each batch with
-    /// the count so far, before the whole list is answered.
+    /// there were. A video whose song could not be looked up is neither listed nor counted, and
+    /// the answer then says it is [`Playlist::incomplete`], as it does when the read stopped
+    /// short. With `preview` the rows go out in order as they are matched, before the whole
+    /// list is answered, and the read stops once nobody listens to them.
     async fn playlist(
         &self,
         owner: &str,

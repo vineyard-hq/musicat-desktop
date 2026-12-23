@@ -4913,6 +4913,7 @@ mod tests {
                 modified_at: None,
                 read_only: false,
                 left_out: 0,
+                incomplete: false,
                 revision: None,
             }),
             tracks: vec![sample_track("t1", "Track One")],
