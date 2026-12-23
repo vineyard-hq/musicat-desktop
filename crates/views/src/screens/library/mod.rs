@@ -37,6 +37,7 @@ use ui::{
 
 use crate::shared::album_grid::{AlbumTiles, CardGrid, TileLook};
 use crate::shared::blend::{self, Joined};
+use crate::shared::cells::Mark;
 use crate::shared::grid_walk::{self, DeckRow, Press, Reach, Walk};
 use crate::shared::hero::{HeroMetaStrip, HeroPlayButton, PageHero};
 use crate::shared::page::Page;
@@ -898,6 +899,10 @@ impl LibraryView {
             library.refresh(Shelf::Streaming, cx);
             library.refresh(Shelf::Local, cx);
         });
+        Musicat::global(cx)
+            .linked
+            .clone()
+            .update(cx, |linked, cx| linked.refresh(cx));
     }
 
     /// Deals the Random sort of songs, albums and artists a new order, so a refresh of the page
@@ -1066,7 +1071,12 @@ impl LibraryView {
         let albums: Vec<_> = {
             let state = self.albums.read(cx);
             let source = state.delegate().source();
-            rows.iter().filter_map(|&row| source.at(row, cx)).collect()
+            rows.iter()
+                // An album listed from the connected account is not in the Musicat library, so
+                // the key that takes albums out would put it in.
+                .filter(|&&row| source.mark(row, cx) != Some(Mark::Linked))
+                .filter_map(|&row| source.at(row, cx))
+                .collect()
         };
         if albums.is_empty() {
             return;
@@ -1115,7 +1125,8 @@ impl LibraryView {
             let source = state.delegate().source();
             rows.iter()
                 .filter_map(|&row| source.at(row, cx))
-                .filter(|playlist| !playlist.owned)
+                // a playlist of the connected account is in no library the app can change
+                .filter(|playlist| !playlist.owned && !playlist.id.is_linked())
                 .map(|playlist| playlist.id)
                 .collect::<Vec<ItemId>>()
         };
@@ -1450,7 +1461,6 @@ impl LibraryView {
     ) -> Vec<TileLook> {
         let delegate = self.albums.read(cx).delegate();
         let source = delegate.source();
-        let marks = source.marks_local(cx);
 
         cards
             .iter()
@@ -1458,7 +1468,7 @@ impl LibraryView {
                 let album = source.at(row, cx)?;
                 Some(TileLook {
                     playing: cards::album_playing(&album, &self.playback, cx),
-                    local: marks && Shelf::of(&album.id).local(),
+                    mark: source.mark(row, cx),
                     width,
                     position: display,
                     caret: caret == Some(display),
@@ -1505,8 +1515,7 @@ impl LibraryView {
             );
         }
         let playlist = self.playlists.read(cx).delegate().source().at(row, cx)?;
-        let local = self.playlists.read(cx).delegate().source().marks_local(cx)
-            && Shelf::of(&playlist.id).local();
+        let mark = self.playlists.read(cx).delegate().source().mark(row, cx);
         let build = match Shelf::of(&playlist.id).local() {
             true => cards::imported_playlist_card,
             false => cards::playlist_card,
@@ -1515,7 +1524,7 @@ impl LibraryView {
 
         Some(
             build(id, &playlist, &self.playback, cx)
-                .map(|card| cards::marked_local(card, local))
+                .map(|card| cards::marked(card, mark))
                 .map(|card| cards::importing_playlist(card, &playlist, cx))
                 .tile(card)
                 .flat()
@@ -2134,6 +2143,16 @@ fn deck_gap(window: &Window) -> Pixels {
 /// a comparison sort by `folded` does.
 fn sort_folded<T>(rows: &mut [usize], direction: Sort, items: Joined<'_, T>, pick: fn(&T) -> &str) {
     sort_folded_by(rows, direction, |row| items.get(*row).map(pick));
+}
+
+/// Moves the rows of `items`' extra slice to the end of `rows`, in the order the slice lists
+/// them, and answers the rows before them for the page's own sort to order. The extra slice is
+/// what the account connected beside the Musicat account lists, which keeps the service's order
+/// under every sort.
+fn trailing<'r, T>(rows: &'r mut [usize], items: Joined<'_, T>) -> &'r mut [usize] {
+    rows.sort_by_key(|&row| (items.in_extra(row), row));
+    let own = rows.partition_point(|&row| !items.in_extra(row));
+    &mut rows[..own]
 }
 
 /// Sorts `rows` by the folded text `name` gives each, a row without one reading as empty.

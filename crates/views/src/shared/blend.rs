@@ -8,6 +8,9 @@ const LOCAL_ONLY: &str = "filter-local-only";
 const STREAMING_ONLY: &str = "filter-streaming-only";
 /// The glyph that marks a local file on a library page that mixes the two shelves.
 pub(crate) const LOCAL_MARK: &str = "icons/file-music.svg";
+/// The glyph that marks a row read through the YouTube account connected beside the Musicat
+/// account, on a library page that lists it after the listener's own.
+pub(crate) const LINKED_MARK: &str = "icons/youtubemusic.svg";
 
 /// Iterator over the three borrowed slices of a [`Joined`].
 pub(crate) type JoinedIter<'a, T> = std::iter::Chain<

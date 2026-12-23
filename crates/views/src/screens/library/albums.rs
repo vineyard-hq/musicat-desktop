@@ -18,7 +18,7 @@ use ui::{Cell, ColumnSpec, Menu, Pin, Playing, Sort, TableSource, Width};
 
 use crate::shared::blend::{self, Joined, Reach};
 use crate::shared::cells::{
-    ArtistsCell, ArtworkCell, DATE, IndexCell, NUMBER, TRAILING, TextCell, YEAR,
+    ArtistsCell, ArtworkCell, DATE, IndexCell, Mark, NUMBER, TRAILING, TextCell, YEAR,
 };
 use crate::shared::format;
 use crate::shared::menus::{Item, ItemMenu};
@@ -26,7 +26,7 @@ use crate::shared::pins::Pinned as _;
 use crate::shared::text::{folded, holds};
 use crate::shared::tracks::initial;
 
-use super::sort_folded;
+use super::{sort_folded, trailing};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AlbumField {
@@ -220,9 +220,22 @@ impl AlbumSource {
         value
     }
 
-    /// The albums of both shelves, the streaming ones first.
+    /// The albums of both shelves, the streaming ones first, with the albums saved in the
+    /// YouTube account connected beside the Musicat account after the listener's own streaming
+    /// ones. An album saved in both is listed once, as the listener's.
     fn albums<'a>(&self, cx: &'a App) -> Joined<'a, Album> {
         blend::joined(self.library.read(cx), LibraryState::albums)
+            .with_extra(Musicat::global(cx).linked.read(cx).albums())
+    }
+
+    /// The badge the album at `row` carries for where it comes from, if any.
+    pub(super) fn mark(&self, row: usize, cx: &App) -> Option<Mark> {
+        let albums = self.albums(cx);
+        if albums.in_extra(row) {
+            return Some(Mark::Linked);
+        }
+        let local = Shelf::of(&albums.get(row)?.id).local();
+        (local && self.marks_local(cx)).then_some(Mark::Local)
     }
 
     /// Whether a shelf with albums listed lists more than the favorites, so a favorites filter
@@ -458,6 +471,8 @@ impl TableSource for AlbumSource {
     /// Shuffles by a hash of each album's id and the page's seed, so an album keeps its place
     /// while the list is searched, filtered or gains albums.
     fn sort(&self, field: AlbumField, direction: Sort, rows: &mut [usize], cx: &App) {
+        // the connected account's albums keep the service's order after the listener's own
+        let rows = trailing(rows, self.albums(cx));
         match field {
             AlbumField::Name => return sort_folded(rows, direction, self.albums(cx), |a| &a.name),
             AlbumField::Artists => {
@@ -499,7 +514,7 @@ impl TableSource for AlbumSource {
             AlbumField::Cover => ArtworkCell::new(&cell, album.cover.clone()).into_any_element(),
             AlbumField::Name => TextCell::new(&cell, album.name.clone())
                 .text_color(theme.foreground)
-                .local(self.marks_local(cx) && Shelf::of(&album.id).local())
+                .mark(self.mark(cell.row, cx))
                 .into_any_element(),
             AlbumField::Artists => {
                 ArtistsCell::new(&cell, &album.artist_refs, album.artists.clone(), muted)

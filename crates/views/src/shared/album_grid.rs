@@ -142,8 +142,8 @@ impl RenderOnce for CardGrid {
 pub(crate) struct TileLook {
     pub(crate) album: Album,
     pub(crate) playing: bool,
-    /// Whether the card carries the local file badge.
-    pub(crate) local: bool,
+    /// The badge the card carries for where the album comes from, if any.
+    pub(crate) mark: Option<crate::shared::cells::Mark>,
     pub(crate) width: Pixels,
     /// Where the card sits in its list, from 0, for screen readers. The list carries the count.
     pub(crate) position: usize,
@@ -186,7 +186,7 @@ impl Render for AlbumTile {
             .caret(look.caret)
             .tile(look.width)
             .flat()
-            .map(|card| cards::marked_local(card, look.local))
+            .map(|card| cards::marked(card, look.mark))
     }
 }
 

@@ -546,6 +546,15 @@ pub(crate) fn marked_local(card: Card, local: bool) -> Card {
     }
 }
 
+/// Badges `card` with where it comes from, which its accessible description then says too, on
+/// a page that lists rows of more than one origin.
+pub(crate) fn marked(card: Card, mark: Option<crate::shared::cells::Mark>) -> Card {
+    match mark {
+        Some(mark) => card.mark(mark.icon(), mark.label()),
+        None => card,
+    }
+}
+
 /// Marks a SoundCloud track beside its title and in the card's accessible description.
 pub(crate) fn marked_soundcloud(card: Card, track: &Track) -> Card {
     card.when(
