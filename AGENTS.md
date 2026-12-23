@@ -14,8 +14,8 @@ crates/
   cli/        command-line arguments and commands for a running player
   views/      screens, shells (Workspace, FullscreenView) and app chrome
   state/      GPUI entities holding app state, and all async orchestration
-  logic/      what the app decides about listening: play order, station rules, lyrics lookup and
-              playlist import matching (no GPUI)
+  logic/      what the app decides about listening: play order, station rules, the Quick picks
+              mix, lyrics lookup and playlist import matching (no GPUI)
   music/      provider traits and models, kept tracks and the helpers every provider shares
               (no GPUI)
   sound/      the real-time sound path: decoders, progressive download, equalizer, analysers,
