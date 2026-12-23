@@ -321,18 +321,6 @@ impl Fades {
     }
 }
 
-/// What a sheet that is followed holds still as another takes its place: the row `sung` now,
-/// where the row `left`, followed until then, stood. `rows` is how many rows of lines and breaks
-/// the new sheet has. Nothing is held when no row was followed, or when none is sung now, as
-/// before the first line of the new sheet: the row followed before means nothing in it.
-pub(super) fn held(
-    left: Option<usize>,
-    sung: Option<usize>,
-    rows: usize,
-) -> Option<(usize, usize)> {
-    left.zip(sung.filter(|sung| *sung < rows))
-}
-
 /// The text of a romanization, empty without one.
 fn romanized(text: &Option<music::RomanizedText>) -> &str {
     text.as_ref().map_or("", |romanized| &romanized.text)
@@ -667,28 +655,6 @@ mod tests {
         // and every line still comes in as new, as the sheet is put up
         let rewrites = old.rewritten_by(&other);
         assert!((0..3).all(|index| rewrites.of(index) == LINE));
-    }
-
-    #[test]
-    fn a_followed_sheet_holds_the_row_sung_now_where_the_followed_row_stood() {
-        // row 20 was followed, and six lines added above leave the sung line at row 26
-        assert_eq!(held(Some(20), Some(26), 36), Some((20, 26)));
-        // the line itself may be new or the same: only where it is sung counts
-        assert_eq!(held(Some(20), Some(20), 30), Some((20, 20)));
-        // nothing was followed before
-        assert_eq!(held(None, Some(4), 30), None);
-    }
-
-    #[test]
-    fn a_row_followed_before_is_never_taken_for_a_row_of_the_new_sheet() {
-        // Nothing is sung yet in the new sheet, which has as many rows as the number of the row
-        // followed before: that number names its credit, and nothing is held.
-        assert_eq!(held(Some(3), None, 3), None);
-        // nor in a sheet with no lines at all, where row 0 would be the credit
-        assert_eq!(held(Some(0), None, 0), None);
-        // and a row past the lines is refused even when it is given as sung
-        assert_eq!(held(Some(3), Some(3), 3), None);
-        assert_eq!(held(Some(0), Some(0), 0), None);
     }
 
     #[test]
