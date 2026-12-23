@@ -520,6 +520,9 @@ fn sync_stub(track: Track) -> Option<Stub> {
         occurrence: None,
         released: track.release_date,
         ai: track.meta.ai,
+        // none today: playback sync's song has no field for it, so a synced track carries no
+        // ISRC until the Musicat API does
+        isrc: track.meta.isrc.clone(),
         bare: false,
         ordinal: None,
     })

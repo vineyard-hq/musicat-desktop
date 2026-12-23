@@ -76,6 +76,7 @@ artist-filter-all = 全部
 artist-filter-singles = 單曲
 artist-filter-eps = EP
 artist-appears-on = 收錄於
+artist-playlists = 播放清單
 album-also-like = 你可能也喜歡
 album-label = ℗ { $label }
 
@@ -137,6 +138,10 @@ song-label = 唱片公司
 song-disc-track = 第 { $disc } 張碟，第 { $track } 首
 song-track = 第 { $track } 首
 song-credits = 製作人員
+song-description = 說明
+song-fan-plays = { $count ->
+   *[other] { $shown } 次播放
+}
 song-performed-by = 表演者
 song-credits-performance = 演出者
 song-credits-writing = 作曲與作詞

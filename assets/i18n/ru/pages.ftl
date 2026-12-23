@@ -149,6 +149,7 @@ song-label = Лейбл
 song-disc-track = Диск { $disc }, трек { $track }
 song-track = Трек { $track }
 song-credits = Авторы
+song-description = Описание
 song-performed-by = Исполнение
 song-tempo = Темп
 song-language = Язык

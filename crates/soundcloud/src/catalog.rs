@@ -292,6 +292,10 @@ impl GuestCatalog for Client {
         Some(Arc::new(self.clone()))
     }
 
+    fn songs_stand_alone(&self) -> bool {
+        true
+    }
+
     async fn artist_catalogue(&self, id: &str) -> Result<ArtistCatalogue> {
         artist_catalogue(self, id).await
     }

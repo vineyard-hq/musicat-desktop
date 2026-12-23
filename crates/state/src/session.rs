@@ -1025,6 +1025,21 @@ impl Session {
         Shelf::of_track(id)
     }
 
+    /// Whether the title of the song `id` opens the song's own page rather than its album's:
+    /// an outside song of the public catalogue beside the account, where that service's songs
+    /// stand on their own.
+    pub fn song_stands_alone(&self, id: &TrackId) -> bool {
+        let guest = self
+            .features_of(Shelf::Streaming)
+            .get::<dyn music::features::GuestCatalog>();
+        stands_alone(
+            id.service(),
+            guest
+                .as_ref()
+                .map(|guest| (guest.service(), guest.songs_stand_alone())),
+        )
+    }
+
     pub fn authenticated(&self) -> bool {
         self.authenticated
     }
@@ -2327,6 +2342,13 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(&b) || b.starts_with(&a)
 }
 
+/// Whether a song of the outside service `of` stands on its own, given the public catalogue
+/// beside the account as its service and whether that service's songs do. A song of the
+/// account, a file or a station names no service, so it never does.
+fn stands_alone(of: Option<&str>, guest: Option<(&str, bool)>) -> bool {
+    matches!((of, guest), (Some(of), Some((service, true))) if of == service)
+}
+
 /// The identity provider among account slots given as (kind, can be the identity): the first
 /// that can.
 fn identity_in(kinds: &[(&str, bool)]) -> Option<usize> {
@@ -2451,6 +2473,27 @@ mod tests {
             ["live", "stored"]
         );
         assert!(cleanup_owners(None, None).is_empty());
+    }
+
+    #[test]
+    fn only_a_song_of_a_catalogue_whose_songs_stand_alone_does() {
+        let soundcloud = TrackId::outside("soundcloud", "123");
+        let own = TrackId::Provider("abc".to_owned());
+        let guest = Some(("soundcloud", true));
+
+        assert!(stands_alone(soundcloud.service(), guest));
+        // a song of the account names no service, and one of another service is not the guest's
+        assert!(!stands_alone(own.service(), guest));
+        assert!(!stands_alone(
+            TrackId::outside("bandcamp", "123").service(),
+            guest
+        ));
+        // a catalogue that files its songs under albums, or none at all
+        assert!(!stands_alone(
+            soundcloud.service(),
+            Some(("soundcloud", false))
+        ));
+        assert!(!stands_alone(soundcloud.service(), None));
     }
 
     #[test]

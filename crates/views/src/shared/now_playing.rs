@@ -1,12 +1,12 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, FocusHandle, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Window,
-    div,
+    App, Context, Entity, FocusHandle, MouseButton, MouseDownEvent, Pixels, Point, SharedString,
+    Window, div,
 };
 use i18n::t;
 use router::Destination;
-use state::{Playback, QueuePosition};
+use state::{Musicat, Playback, QueuePosition};
 use ui::{
     ActiveTheme as _, Badge, ClippedText, KeyboardStop as _, Perch, Pinnable, Sparkle, Stop,
     Tails as _,
@@ -47,14 +47,15 @@ pub(crate) fn track_details<V: 'static>(
     let title = match track {
         Some(track) => {
             let name = SharedString::from(track.name.clone());
+            let page = title_page(track, cx);
             div()
                 .id("now-playing-track")
                 .when_some(track.pin(), Pinnable::pin)
-                .map(|this| match track.album_id.clone() {
-                    Some(album_id) => this
+                .map(|this| match page {
+                    Some(page) => this
                         .aria_label(name.clone())
                         .hover(|style| style.underline())
-                        .link_ahead(Destination::Album(album_id.text().into()))
+                        .link_ahead(page)
                         .keyboard_stop(Stop::Link, focus, cx),
                     None => this.role(Role::Label).aria_value(name.clone()),
                 })
@@ -160,4 +161,58 @@ pub(crate) fn track_details<V: 'static>(
                 )
             },
         )
+}
+
+/// The page the title of `track` opens: the song's own where its service's songs stand on their
+/// own, as a SoundCloud upload does, and its album otherwise. `None` for a song with neither.
+pub(crate) fn title_page(track: &music::Track, cx: &App) -> Option<Destination> {
+    let alone = track
+        .id
+        .as_ref()
+        .is_some_and(|id| Musicat::global(cx).session.read(cx).song_stands_alone(id));
+    page_of(track, alone)
+}
+
+/// [`title_page`] once it is known whether the songs of the track's service stand `alone`.
+fn page_of(track: &music::Track, alone: bool) -> Option<Destination> {
+    match (track.id.as_ref().filter(|_| alone), &track.album_id) {
+        (Some(id), _) => Some(Destination::Song(id.to_string().into())),
+        (None, Some(album)) => Some(Destination::Album(album.text().into())),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use music::{ItemId, Track, TrackId};
+
+    use super::*;
+
+    #[test]
+    fn a_title_opens_the_song_where_songs_stand_alone_and_the_album_otherwise() {
+        let id = TrackId::outside("soundcloud", "123");
+        let mut track = Track {
+            id: Some(id.clone()),
+            ..Track::default()
+        };
+
+        // an upload on no album: its own page where its service has one, nothing otherwise
+        let Some(Destination::Song(text)) = page_of(&track, true) else {
+            panic!("a song that stands alone opens its own page");
+        };
+        assert_eq!(TrackId::from(text.as_ref()), id);
+        assert_eq!(page_of(&track, false), None);
+
+        // one later put on an album still opens its own page, and an album's song the album
+        track.album_id = Some(ItemId::provider("al"));
+        assert!(matches!(page_of(&track, true), Some(Destination::Song(_))));
+        assert_eq!(
+            page_of(&track, false),
+            Some(Destination::Album("al".into()))
+        );
+
+        // nothing playable to point at
+        track.id = None;
+        assert_eq!(page_of(&track, true), Some(Destination::Album("al".into())));
+    }
 }

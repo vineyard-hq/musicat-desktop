@@ -73,6 +73,7 @@ artist-filter-all = Semua
 artist-filter-singles = Single
 artist-filter-eps = EP
 artist-appears-on = Muncul di
+artist-playlists = Daftar putar
 album-also-like = Anda mungkin juga suka
 album-label = ℗ { $label }
 
@@ -147,6 +148,11 @@ song-label = Label
 song-disc-track = Disk { $disc }, trek { $track }
 song-track = Trek { $track }
 song-credits = Kredit
+song-description = Deskripsi
+song-fan-plays = { $count ->
+    [one] { $shown } pemutaran
+   *[other] { $shown } pemutaran
+}
 song-performed-by = Dibawakan oleh
 song-tempo = Tempo
 song-language = Bahasa

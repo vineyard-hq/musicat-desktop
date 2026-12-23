@@ -606,6 +606,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_song_opens_its_own_page_from_its_title() {
+        assert!(guest().songs_stand_alone());
+    }
+
+    #[test]
     fn busy_wait_honours_retry_after_within_the_cap() {
         assert_eq!(busy_wait(Some("2"), 1, 0.9), Duration::from_secs(2));
         assert_eq!(busy_wait(Some("120"), 1, 0.0), BUSY_WAIT_CAP);

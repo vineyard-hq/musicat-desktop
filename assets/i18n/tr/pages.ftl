@@ -109,6 +109,7 @@ artist-filter-all = Tümü
 artist-filter-singles = Tekliler
 artist-filter-eps = EP'ler
 artist-appears-on = Yer aldığı yayınlar
+artist-playlists = Çalma listeleri
 album-also-like = Bunları da sevebilirsin
 album-more-by = { $artist } sanatçısından daha fazlası
 album-similar-artists = Benzer sanatçılar
@@ -193,6 +194,11 @@ song-label = Etiket
 song-disc-track = Disk { $disc }, parça { $track }
 song-track = Parça { $track }
 song-credits = Katkıda bulunanlar
+song-description = Açıklama
+song-fan-plays = { $count ->
+    [one] { $shown } dinlenme
+   *[other] { $shown } dinlenme
+}
 song-performed-by = Seslendiren
 song-credits-performance = İcracılar
 song-credits-writing = Beste ve söz

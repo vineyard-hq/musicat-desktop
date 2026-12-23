@@ -119,6 +119,41 @@ impl Room {
     }
 }
 
+/// What a new list of members changed against the one before it, for the log: how many came,
+/// how many went and whether the session has another host. It counts members and holds no
+/// name or id of one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Turnover {
+    joined: usize,
+    left: usize,
+    /// Whether someone hosts now who did not before.
+    rehosted: bool,
+}
+
+impl Turnover {
+    fn between(before: &[Member], after: &[Member]) -> Self {
+        let seated = |members: &[Member], id: &str| members.iter().any(|member| member.id == id);
+        let host = |members: &[Member]| {
+            members
+                .iter()
+                .find(|member| member.host)
+                .map(|member| member.id.clone())
+        };
+        let hosts = host(after);
+        Self {
+            joined: after
+                .iter()
+                .filter(|member| !seated(before, &member.id))
+                .count(),
+            left: before
+                .iter()
+                .filter(|member| !seated(after, &member.id))
+                .count(),
+            rehosted: hosts.is_some() && hosts != host(before),
+        }
+    }
+}
+
 /// The session's song playback here is held for, as the player's controls show it: they go dim
 /// and say what they wait for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -806,6 +841,7 @@ impl Listening {
         if room.hosting() {
             return self.end(cx);
         }
+        log::info!("listening: leaving the session");
         if let Some(link) = &self.link {
             link.send(Request::Leave);
         }
@@ -822,6 +858,9 @@ impl Listening {
     /// that cannot go out now goes out once the connection is back, and one that goes
     /// unanswered reconnects and is sent again, up to `END_TRIES` times.
     fn end(&mut self, cx: &mut Context<Self>) {
+        if self.ending.is_none() {
+            log::info!("listening: ending the session");
+        }
         self.ending.get_or_insert_with(Instant::now);
         self.send_end(cx);
         cx.notify();
@@ -864,6 +903,7 @@ impl Listening {
         let Some(link) = self.link.as_ref().filter(|_| hosting) else {
             return;
         };
+        log::info!("listening: removing a member from the session");
         let kick = Request::Kick {
             member: id.to_owned(),
         };
@@ -1057,11 +1097,7 @@ impl Listening {
                 state,
                 cx,
             ),
-            Reply::Members { members } => {
-                if let Some(room) = self.room.as_mut() {
-                    room.members = members;
-                }
-            }
+            Reply::Members { members } => self.note_members(members),
             Reply::Update { by, state } => {
                 if self.resyncing.is_some() {
                     return;
@@ -1107,21 +1143,79 @@ impl Listening {
             }
             Reply::Pong { t, now } => self.sample(t, now),
             Reply::Ended => {
+                log::info!("listening: the host ended the session");
                 self.reset(cx);
                 Toasts::show(Outcome::Info, "toast-session-ended", cx);
             }
             Reply::Kicked => {
+                log::info!("listening: the host removed this app from the session");
                 self.reset(cx);
                 Toasts::show(Outcome::Info, "toast-session-kicked", cx);
             }
             Reply::Replaced => {
                 // this account went on listening from another device
+                log::info!("listening: the seat moved to another device");
                 self.reset(cx);
                 Toasts::show(Outcome::Info, "toast-session-left", cx);
             }
             Reply::Error { reason, provider } => self.refused(reason, provider, cx),
         }
         cx.notify();
+    }
+
+    /// Says in the log what session this app just joined, since every line after it is read
+    /// against that. Members are counted and never named: a name comes from an account, and the
+    /// log is what a listener hands over when something goes wrong.
+    fn note_joined(&self) {
+        let Some(room) = &self.room else {
+            return;
+        };
+        log::info!(
+            "listening: joined a session of {} on {} as {}",
+            room.members.len(),
+            room.provider,
+            match room.hosting() {
+                true => "the host",
+                false => "a member",
+            }
+        );
+    }
+
+    /// Keeps the session's members, and says in the log what changed among them.
+    fn note_members(&mut self, members: Vec<Member>) {
+        let Some(room) = self.room.as_mut() else {
+            return;
+        };
+        let before = std::mem::replace(&mut room.members, members);
+        self.note_turnover(&before);
+    }
+
+    /// Says in the log how many came and went since the members were `before` and whether the
+    /// host changed, since what a member does is read against the list.
+    fn note_turnover(&self, before: &[Member]) {
+        let Some(room) = &self.room else {
+            return;
+        };
+        let turnover = Turnover::between(before, &room.members);
+        let seated = room.members.len();
+        if turnover.joined > 0 {
+            log::info!(
+                "listening: {} joined, {seated} in the session",
+                turnover.joined
+            );
+        }
+        if turnover.left > 0 {
+            log::info!("listening: {} left, {seated} in the session", turnover.left);
+        }
+        if turnover.rehosted {
+            log::info!(
+                "listening: {} hosts the session now",
+                match room.hosting() {
+                    true => "this app",
+                    false => "another member",
+                }
+            );
+        }
     }
 
     /// Binds the room entry this app's own command moved to to the place here it published,
@@ -1153,7 +1247,7 @@ impl Listening {
         self.asking = false;
         self.retries = 0;
         self.retry = None;
-        self.room = Some(room);
+        let before = self.room.replace(room).map(|room| room.members);
         self.mirror.replace(state).ok();
         self.baseline.launch.hear(self.mirror.playhead());
         self.resyncing = None;
@@ -1163,7 +1257,12 @@ impl Listening {
                 .playback
                 .update(cx, |playback, cx| playback.begin_together(!creating, cx));
             self.hold = Some(hold);
-            log::info!("listening: joined a session");
+            self.note_joined();
+        }
+        // a seat taken back is told the members as they are now and is left out of the list
+        // sent to the others, so whoever came or went while it was away is counted here
+        if let Some(before) = &before {
+            self.note_turnover(before);
         }
         self.follow_provider(cx);
         // the room's own state wins; an idle room stays idle until someone here picks a song,
@@ -3059,11 +3158,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        ANSWER, Applied, Changed, END_TRIES, GiveUp, HEARD, Intent, Launch, Look, Mark, OnHold,
-        Overdue, PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed, UPCOMING,
-        Waits, apply_track_switch, cannot_play, capped, end_due, end_spent, ends_early, give_up,
-        held_for, moved_on_by_itself, moves_on, on_hold, overdue, overflow, own_echo, passed,
-        plays_out, resumed, seat_request, signed, still_over, switches, taken_over, waits_at_end,
+        ANSWER, Applied, Changed, END_TRIES, GiveUp, HEARD, Intent, Launch, Look, Mark, Member,
+        OnHold, Overdue, PublishBaseline, RETRIES, Request, Room, Seat, SessionEvent, Signed,
+        Turnover, UPCOMING, Waits, apply_track_switch, cannot_play, capped, end_due, end_spent,
+        ends_early, give_up, held_for, moved_on_by_itself, moves_on, on_hold, overdue, overflow,
+        own_echo, passed, plays_out, resumed, seat_request, signed, still_over, switches,
+        taken_over, waits_at_end,
     };
     use crate::listening::mirror::{Local, Mirror, Now};
     use crate::listening::wire::{Op, State, WireEntry, WireTrack};
@@ -3258,6 +3358,38 @@ mod tests {
         );
         let changed = host.changes(&next, 0, 1, false, true).unwrap();
         assert!(changed.track);
+    }
+
+    /// The log counts who came and went and notes a new host, and says nothing when the list
+    /// only repeats itself or the session is left without a host.
+    #[test]
+    fn member_turnover_counts_arrivals_departures_and_a_new_host() {
+        let member = |id: &str, host: bool| Member {
+            id: id.to_owned(),
+            name: String::new(),
+            image: None,
+            host,
+            away: false,
+        };
+        let before = [member("a", true), member("b", false)];
+
+        let same = Turnover::between(&before, &before);
+        assert_eq!(same, Turnover::default());
+
+        let grown = [member("a", true), member("b", false), member("c", false)];
+        let came = Turnover::between(&before, &grown);
+        assert_eq!((came.joined, came.left, came.rehosted), (1, 0, false));
+
+        let handed = [member("b", true), member("c", false)];
+        let moved = Turnover::between(&before, &handed);
+        assert_eq!((moved.joined, moved.left, moved.rehosted), (1, 1, true));
+
+        let hostless = [member("b", false)];
+        let orphaned = Turnover::between(&before, &hostless);
+        assert_eq!(
+            (orphaned.joined, orphaned.left, orphaned.rehosted),
+            (0, 1, false)
+        );
     }
 
     /// A read of the whole room that never comes back reconnects, however alive the link looks,

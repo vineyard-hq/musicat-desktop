@@ -156,6 +156,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Quick search shows fewer repeat recordings and a wider mix of albums when you search for an artist.
 - Settings previews show the current song or the last song you played.
 - Open pages from compact sidebar covers and start playback from their menus.
+- A SoundCloud song's title in the player bar and in Now playing opens the song's page.
 - The playlist editor gives the name and description more room beside the cover.
 - Quick search shows up to seven suggestions to leave more of the page visible.
 - Quick search makes more room for music when several playlists outside your library match.

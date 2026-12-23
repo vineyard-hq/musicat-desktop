@@ -70,6 +70,12 @@ pub trait GuestCatalog: Send + Sync {
     fn song_pages(&self) -> Option<Arc<dyn SongPages>> {
         None
     }
+    /// Whether a song's title opens the song's own page rather than its album's, since the
+    /// service's songs mostly stand on their own and the album one names is at best one it was
+    /// later put on, as with uploads to SoundCloud.
+    fn songs_stand_alone(&self) -> bool {
+        false
+    }
     /// What an artist page fills in behind the overview of `artist`, such as the playlists the
     /// artist put together. A service with nothing more to add answers an empty catalogue.
     async fn artist_catalogue(&self, _artist: &str) -> Result<crate::ArtistCatalogue> {

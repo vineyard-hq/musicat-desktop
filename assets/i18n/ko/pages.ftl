@@ -98,6 +98,7 @@ artist-filter-all = 전체
 artist-filter-singles = 싱글
 artist-filter-eps = EP
 artist-appears-on = 참여 앨범
+artist-playlists = 플레이리스트
 album-also-like = 추천 앨범
 album-more-by = { $artist }의 다른 발매작
 album-similar-artists = 비슷한 아티스트
@@ -182,6 +183,11 @@ song-label = 레이블
 song-disc-track = 디스크 { $disc }, 트랙 { $track }
 song-track = 트랙 { $track }
 song-credits = 크레딧
+song-description = 설명
+song-fan-plays = { $count ->
+    [one] { $shown }회 재생
+   *[other] { $shown }회 재생
+}
 song-performed-by = 아티스트
 song-credits-performance = 연주 및 보컬
 song-credits-writing = 작곡 및 작사
