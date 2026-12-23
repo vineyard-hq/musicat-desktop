@@ -314,7 +314,8 @@ fn scan_running(
     scanned
 }
 
-/// Reads the tags of every file the index does not already hold, or of every file with `reread`.
+/// Reads the tags of every file the index does not already hold, or holds without its MusicBrainz
+/// ids, or of every file with `reread`.
 /// Each one is a file open and a tag parse, as much waiting on the disk as parsing, which is why
 /// it is spread over threads.
 fn read_tags(
@@ -327,7 +328,11 @@ fn read_tags(
     reread: bool,
 ) -> Vec<Reading> {
     spread(files, progress, |found| {
-        let mut reading = match found.known && !reread {
+        let unread = remembered
+            .files
+            .get(&found.path)
+            .is_some_and(|known| !known.tagged.musicbrainz_read);
+        let mut reading = match found.known && !reread && !unread {
             true => remembered.files.get(&found.path).map(|known| Reading {
                 path: found.path.clone(),
                 mtime: found.mtime,
@@ -1243,6 +1248,69 @@ pub(super) mod tests {
         assert!(sidecar.exists());
     }
 
+    /// A file indexed before its MusicBrainz ids were read keeps its track while its folder is
+    /// away, and picks the ids up once the folder is back.
+    #[test]
+    fn a_file_indexed_without_musicbrainz_ids_survives_offline_and_is_read_again() {
+        const RELEASE: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        const GROUP: &str = "f0e1d2c3-b4a5-4968-8776-655443322110";
+        let _scanning = alone();
+        let (root, dir, index) = scratch();
+        fs::create_dir_all(&dir).unwrap();
+        let track = dir.join("track.flac");
+        flac(
+            &track,
+            &[
+                "TITLE=Track",
+                &format!("MUSICBRAINZ_ALBUMID={RELEASE}"),
+                &format!("MUSICBRAINZ_RELEASEGROUPID={GROUP}"),
+            ],
+        );
+        let roots = std::slice::from_ref(&dir);
+        scan(roots, root.path(), &index);
+
+        // the row as a build from before stored it, with a fingerprint only that row can have
+        let connection = rusqlite::Connection::open(root.path().join("index.sqlite")).unwrap();
+        let row: String = connection
+            .query_row("SELECT track FROM local_files", [], |row| row.get(0))
+            .unwrap();
+        let mut row: serde_json::Value = serde_json::from_str(&row).unwrap();
+        row.as_object_mut().unwrap().remove("musicbrainz_read");
+        row["track"].as_object_mut().unwrap().remove("musicbrainz");
+        row["fingerprint"] = "whole".into();
+        connection
+            .execute("UPDATE local_files SET track = ?", [row.to_string()])
+            .unwrap();
+        let stored = &index.load().files[&track].tagged;
+        assert!(!stored.musicbrainz_read);
+        assert!(stored.track.meta.musicbrainz.is_empty());
+
+        let away = root.path().join("away");
+        fs::rename(&dir, &away).unwrap();
+        let offline = scan(roots, root.path(), &index);
+        assert_eq!(offline.tracks.len(), 1);
+        assert!(!offline.tracks[0].playable);
+        assert!(offline.tracks[0].meta.musicbrainz.is_empty());
+        assert!(!index.load().files[&track].tagged.musicbrainz_read);
+
+        fs::rename(&away, &dir).unwrap();
+        let back = scan(roots, root.path(), &index);
+        assert_eq!(back.tracks.len(), 1);
+        assert!(back.tracks[0].playable);
+        assert_eq!(back.tracks[0].meta.musicbrainz.release, RELEASE);
+        assert_eq!(back.tracks[0].meta.musicbrainz.group, GROUP);
+        let tagged = &index.load().files[&track].tagged;
+        assert!(tagged.musicbrainz_read);
+        assert_eq!(tagged.fingerprint.as_deref(), Some("whole"));
+
+        // read once: the next scan trusts the row, so it never opens what the file now holds
+        fs::write(&track, b"half written").unwrap();
+        let again = scan(roots, root.path(), &index);
+        assert!(again.tracks[0].playable);
+        assert_eq!(again.tracks[0].meta.musicbrainz.release, RELEASE);
+        assert!(again.report.issues.is_empty());
+    }
+
     /// A tag edit that keeps the file's dates is read on the next scan all the same, since the
     /// edit drops the file from the index instead of waiting for its time to move.
     #[test]
@@ -1405,6 +1473,7 @@ pub(super) mod tests {
             year: release_date.map_or(0, |date: ReleaseDate| date.year() as i32),
             release: None,
             label: String::new(),
+            musicbrainz_read: true,
         };
         let parsed = [
             tagged("/music/2019 - Album/1.mp3", None),

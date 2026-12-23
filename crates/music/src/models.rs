@@ -351,6 +351,27 @@ pub struct TrackMeta {
     /// and the other services answer through [`crate::features::AiMarks`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ai: bool,
+    /// The MusicBrainz release a local file's tags name. Left out of a stored row when unknown.
+    /// Only a cover lookup sends it anywhere: what the Musicat account and a listening room are
+    /// told of a track is built field by field, and neither shape has a place for it.
+    #[serde(skip_serializing_if = "MusicBrainzRelease::is_empty")]
+    pub musicbrainz: MusicBrainzRelease,
+}
+
+/// The MusicBrainz release and release group a track's tags name, each empty when they name
+/// none. A cover lookup asks the Cover Art Archive for them before searching by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MusicBrainzRelease {
+    pub release: String,
+    pub group: String,
+}
+
+impl MusicBrainzRelease {
+    /// Whether the tags named neither.
+    pub fn is_empty(&self) -> bool {
+        self.release.is_empty() && self.group.is_empty()
+    }
 }
 
 /// What a track with no [`TrackMeta`] reads as.
@@ -364,6 +385,10 @@ static NO_META: TrackMeta = TrackMeta {
     languages: Vec::new(),
     work: None,
     ai: false,
+    musicbrainz: MusicBrainzRelease {
+        release: String::new(),
+        group: String::new(),
+    },
 };
 
 impl TrackMeta {
@@ -1535,6 +1560,7 @@ mod tests {
                 languages: vec!["en".to_owned()],
                 work: None,
                 ai: false,
+                musicbrainz: MusicBrainzRelease::default(),
             }
             .into(),
         }
@@ -1561,6 +1587,31 @@ mod tests {
                 .unwrap()
                 .contains(r#""moods":["#)
         );
+    }
+
+    /// A row written before tracks carried MusicBrainz ids reads with none and is written back
+    /// without the key, and one that holds them reads them back.
+    #[test]
+    fn musicbrainz_ids_are_stored_only_when_the_tags_name_them() {
+        const RELEASE: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        let mut track = blue_monday();
+        assert!(track.meta.musicbrainz.is_empty());
+        let written = serde_json::to_value(&track).unwrap();
+        assert!(written.get("musicbrainz").is_none());
+
+        track
+            .meta
+            .edit(|meta| meta.musicbrainz.release = RELEASE.to_owned());
+        let written = serde_json::to_value(&track).unwrap();
+        assert_eq!(written["musicbrainz"]["release"], RELEASE);
+        assert_eq!(written["musicbrainz"]["group"], "");
+        let read: Track = serde_json::from_value(written).unwrap();
+        assert_eq!(read, track);
+
+        let partial: Track =
+            serde_json::from_str(&format!(r#"{{"musicbrainz":{{"group":"{RELEASE}"}}}}"#)).unwrap();
+        assert_eq!(partial.meta.musicbrainz.group, RELEASE);
+        assert!(partial.meta.musicbrainz.release.is_empty());
     }
 
     #[test]

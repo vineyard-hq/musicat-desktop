@@ -56,6 +56,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Make the whole interface larger or smaller, icons and spacing included, with Interface scale in Appearance settings.
 - Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.
+- See the exact cover on your Discord status for local files tagged with MusicBrainz release ids.
 - Drag selected songs together into a playlist or the queue.
 - Pick several songs in the queue with Ctrl or Shift and drag them to a new place together.
 - Drag several picked songs to a new place in a playlist at once.

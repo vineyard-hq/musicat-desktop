@@ -57,10 +57,10 @@ pub use models::{
     Comment, ContentKind, Contributor, CoverOrigin, CoverSize, Credit, CreditSection, Fan, Fans,
     Featured, Filed, Found, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed,
     ImportedPlaylist, Lyrics, LyricsHit, LyricsLane, LyricsLine, LyricsQuery, LyricsWord, Meta,
-    OutlineEntry, PinOutcome, PinTarget, PinTargetKind, Playlist, PlaylistDetail, PlaylistFolder,
-    ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport, SectionLink, SkipSegment,
-    SongNotes, Track, TrackKey, TrackMeta, TrackTags, UpcomingRelease, UserDetail, UserProfile,
-    Voice, WritingSystem, share_text,
+    MusicBrainzRelease, OutlineEntry, PinOutcome, PinTarget, PinTargetKind, Playlist,
+    PlaylistDetail, PlaylistFolder, ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport,
+    SectionLink, SkipSegment, SongNotes, Track, TrackKey, TrackMeta, TrackTags, UpcomingRelease,
+    UserDetail, UserProfile, Voice, WritingSystem, share_text,
 };
 pub use redact::redact;
 pub use smart::{
