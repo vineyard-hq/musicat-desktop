@@ -2428,7 +2428,19 @@ impl Render for Root {
                         )
                     }),
             )
-            .when(!show_sign_in, |this| this.child(shell));
+            .when(!show_sign_in, |this| this.child(shell))
+            // The welcome has no shell, and what a sign-out could not finish on this device is
+            // said in a toast with a button to try again, so the toasts are drawn over it too.
+            .when(show_sign_in, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(deferred(self.toasts.clone()).with_priority(TOAST_LAYER)),
+                )
+            });
         // A closed menu or dialog fades out here, over everything else in the window.
         let root = root.child(ui::lingers());
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]

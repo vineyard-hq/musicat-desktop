@@ -30,6 +30,10 @@ const SERVICE: &str = "youtube";
 /// bring back a file nothing reads.
 const STORE_PREFIX: &str = "cookies-";
 const STORE_SUFFIX: &str = ".json";
+/// What the name of a file starts with while [`credentials::write`] stages it, before the rename.
+const STAGED: &str = ".tmp";
+/// What the name of a cookie store starts with while the pinned `ytmusic` stages it.
+const STAGED_STORE: &str = ".cookies-";
 /// The file that marks a connection as ended while something of it could not be removed. With
 /// it in the folder nothing there is read, and the next launch tries the removal again.
 const ENDING: &str = "ending";
@@ -141,19 +145,36 @@ impl Linked {
             remove,
             state: Mutex::default(),
         };
-        if linked.marked()
+        // A folder with no record to use holds no connection, whether the record is missing,
+        // emptied, marked as ended or unreadable. Whatever credential files lie in it are what
+        // an ended connection or a crash left, and they go before anything can read them.
+        if linked.record().is_none()
+            && linked.leftovers()
             && let Err(error) = linked.purge()
         {
             log::warn!("youtube: {error:#}");
         }
-        // With no record there is no connection, and whatever else lies in the folder is what a
-        // crash or a removal that half failed left of one.
-        if matches!(linked.record_file().try_exists(), Ok(false))
-            && let Err(error) = linked.sweep(None)
-        {
-            log::warn!("youtube: an earlier connection's files are still on disk: {error:#}");
-        }
         linked
+    }
+
+    /// Whether something stands in the folder's place that is not a folder of the connection's
+    /// own: a link or a junction, which lead somewhere else. Nothing is read, written or
+    /// removed through one, since what lies behind it is not the connection's.
+    fn elsewhere(&self) -> bool {
+        std::fs::symlink_metadata(&self.folder).is_ok_and(|folder| !folder.is_dir())
+    }
+
+    /// Whether the folder holds any file of the connection's, of whatever kind.
+    fn leftovers(&self) -> bool {
+        if self.elsewhere() {
+            return false;
+        }
+        std::fs::read_dir(&self.folder).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .any(|name| name == credentials::FILE || name == ENDING || artefact(&name))
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -178,7 +199,7 @@ impl Linked {
     /// The stored record, or nothing when there is none, it cannot be trusted, or the connection
     /// was ended and is only still on disk because it could not be removed.
     fn record(&self) -> Option<Record> {
-        if self.marked() {
+        if self.elsewhere() || self.marked() {
             return None;
         }
         let body = std::fs::read(self.record_file()).ok()?;
@@ -242,6 +263,9 @@ impl Linked {
     /// written before the old connection ends, so a failure leaves that one as it was. Must run
     /// inside the tokio runtime.
     fn install(&self, state: &mut State, record: &Record) -> Result<()> {
+        if self.elsewhere() {
+            bail!("cannot store the youtube connection: its folder leads somewhere else");
+        }
         let body =
             serde_json::to_vec_pretty(record).context("cannot encode the youtube connection")?;
         (self.write)(&self.record_file(), &body).context("cannot store the youtube connection")?;
@@ -273,11 +297,14 @@ impl Linked {
         self.state().serial == serial && !live.left()
     }
 
-    /// Removes everything in the folder but the record, the mark of an ended connection and
-    /// `keep`, the cookie store the record names, and answers whether all of it is gone. That
-    /// takes the cookie stores of earlier connections and the half-written files a crash left
-    /// behind, which nothing reads and which still hold a sign-in.
+    /// Removes the credential files in the folder that nothing reads any more, and answers
+    /// whether all of them are gone: the cookie stores of earlier connections, every one but
+    /// `keep`, which the record names, and the half-written files a crash left behind. Only
+    /// files with one of the connection's own names go, whatever else lies there.
     fn sweep(&self, keep: Option<&str>) -> Result<()> {
+        if self.elsewhere() {
+            return Ok(());
+        }
         let entries = match std::fs::read_dir(&self.folder) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -296,9 +323,8 @@ impl Linked {
                     continue;
                 }
             };
-            let kept = name == credentials::FILE || name == ENDING || Some(name.as_str()) == keep;
-            if !kept
-                && self.folder.join(&name).is_file()
+            if artefact(&name)
+                && Some(name.as_str()) != keep
                 && let Err(error) = (self.remove)(&self.folder.join(&name))
             {
                 swept = Err(error);
@@ -312,8 +338,9 @@ impl Linked {
     /// or a later one, and the next launch tries the removal again. When the record can be
     /// neither removed nor marked nor emptied where it lies, the error carries [`CouldReturn`].
     fn purge(&self) -> Result<()> {
-        // only a folder known to be absent has nothing in it to remove
-        if matches!(self.folder.try_exists(), Ok(false)) {
+        // only a folder known to be absent has nothing in it to remove, and one that leads
+        // somewhere else holds nothing of the connection's
+        if self.elsewhere() || matches!(self.folder.try_exists(), Ok(false)) {
             return Ok(());
         }
         let marked = (self.write)(&self.ending_file(), b"");
@@ -547,6 +574,13 @@ fn is_store(name: &str) -> bool {
         .is_some_and(|stamp| {
             !stamp.is_empty() && stamp.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
+}
+
+/// Whether `name` is one of the credential files a connection leaves beside its record: a
+/// cookie store, the file a record or a mark is staged in before it is renamed into place, or
+/// the one the pinned `ytmusic` stages a cookie store in.
+fn artefact(name: &str) -> bool {
+    is_store(name) || name.starts_with(STAGED) || name.starts_with(STAGED_STORE)
 }
 
 /// Rotates the connection's cookies every `ROTATION` of wall-clock time, counted from `since`,
@@ -892,6 +926,91 @@ mod tests {
         linked.disconnect().unwrap();
         assert!(!staged.exists() && !rotating.exists());
         assert!(!linked.record_file().exists());
+    }
+
+    /// A link, or on Windows a junction, at `link` that leads to the folder `target`.
+    fn link_folder(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "cannot make a junction");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_leads_elsewhere_is_never_touched() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = root.path().join("someone-elses");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        // files that are not the connection's, some of them named as its own would be
+        let bystanders = [
+            elsewhere.join("notes.txt"),
+            elsewhere.join(fresh_store()),
+            elsewhere.join(".tmpAb12Cd"),
+            elsewhere.join(ENDING),
+        ];
+        for bystander in &bystanders {
+            std::fs::write(bystander, b"keep me").unwrap();
+        }
+        let folder = root.path().join(SERVICE);
+        link_folder(&elsewhere, &folder);
+
+        // launching sweeps nothing, connecting stores nothing, disconnecting removes nothing
+        let linked = Linked::at(folder.clone(), plain, credentials::try_remove);
+        assert_eq!(linked.stored(), None);
+        assert!(connect(&linked, record("owner")).is_err());
+        assert!(!elsewhere.join(credentials::FILE).exists());
+        linked.disconnect().unwrap();
+        for bystander in &bystanders {
+            assert_eq!(std::fs::read(bystander).unwrap(), b"keep me");
+        }
+
+        // a record that lies behind the link is not the connection's either
+        plain(
+            &elsewhere.join(credentials::FILE),
+            &serde_json::to_vec(&record("owner")).unwrap(),
+        )
+        .unwrap();
+        let linked = Linked::at(folder, plain, credentials::try_remove);
+        assert_eq!(linked.stored(), None);
+        assert!(elsewhere.join(credentials::FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn only_the_connections_own_files_are_swept() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = linked(&root);
+        connect(&linked, record("owner")).unwrap();
+        let bystander = linked.folder.join("notes.txt");
+        std::fs::write(&bystander, b"keep me").unwrap();
+
+        linked.disconnect().unwrap();
+        assert!(!linked.record_file().exists());
+        assert_eq!(std::fs::read(&bystander).unwrap(), b"keep me");
+    }
+
+    #[tokio::test]
+    async fn a_launch_finishes_the_removal_of_an_emptied_record() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(SERVICE);
+        std::fs::create_dir_all(&folder).unwrap();
+        // what a disconnect leaves when it could only empty the record where it lay
+        std::fs::write(folder.join(credentials::FILE), b"").unwrap();
+        let store = folder.join(fresh_store());
+        std::fs::write(&store, b"{}").unwrap();
+
+        let linked = Linked::at(folder, plain, credentials::try_remove);
+        assert!(!store.exists());
+        assert!(!linked.record_file().exists());
+        assert!(!linked.ending_file().exists());
+        assert_eq!(linked.stored(), None);
     }
 
     #[tokio::test]

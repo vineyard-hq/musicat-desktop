@@ -280,6 +280,8 @@ impl Linked {
                     .update(cx, |linked, cx| linked.retry_removal(generation, cx))
                     .ok();
             })
+            // a cleanup of this device, which no later sign-out or account switch takes down
+            .device_retry()
             .lasting();
         self.removal_toast = Some(Toasts::post(toast, cx));
         Err(error)
@@ -891,6 +893,25 @@ mod tests {
             assert!(linked.removal_toast.is_some());
         });
         assert_eq!(fake.disconnected.load(Ordering::Relaxed), 1);
+
+        // What the listener is shown: a failure that names the service, stays up, offers to
+        // try again, and outlives the sweep of the signed-out account's toasts.
+        cx.update(|cx| {
+            Toasts::clear_account(cx);
+            let toasts = Toasts::entity(cx);
+            let shown = toasts.read(cx).shown();
+            let [toast] = shown else {
+                panic!(
+                    "the failed removal is not on screen: {} toasts",
+                    shown.len()
+                );
+            };
+            assert_eq!(toast.key.as_ref(), "toast-linked-remove-failed");
+            assert_eq!(toast.name.as_deref(), Some("YouTube Music"));
+            assert!(toast.is_lasting());
+            let retry = toast.action.as_ref().map(|action| action.key.to_string());
+            assert_eq!(retry.as_deref(), Some("trouble-retry"));
+        });
     }
 
     #[gpui::test]
