@@ -109,6 +109,7 @@ artist-filter-all = Todo
 artist-filter-singles = Sencillos
 artist-filter-eps = EP
 artist-appears-on = Aparece en
+artist-playlists = Listas
 album-also-like = También te puede gustar
 album-more-by = Más de { $artist }
 album-similar-artists = Artistas similares
@@ -177,6 +178,11 @@ song-label = Sello
 song-disc-track = Disco { $disc }, pista { $track }
 song-track = Pista { $track }
 song-credits = Créditos
+song-description = Descripción
+song-fan-plays = { $count ->
+    [one] { $shown } reproducción
+   *[other] { $shown } reproducciones
+}
 song-performed-by = Interpretada por
 song-credits-performance = Intérpretes
 song-credits-writing = Composición y letra

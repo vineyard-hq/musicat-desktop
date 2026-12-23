@@ -111,6 +111,7 @@ artist-filter-all = همه
 artist-filter-singles = تک‌آهنگ‌ها
 artist-filter-eps = ئی‌پی‌ها
 artist-appears-on = حضور در
+artist-playlists = لیست‌های پخش
 album-also-like = شاید این‌ها را هم بپسندید
 album-more-by = بیشتر از ⁨{ $artist }⁩
 album-similar-artists = هنرمندان مشابه
@@ -195,6 +196,11 @@ song-label = ناشر
 song-disc-track = دیسک { $disc }، قطعه { $track }
 song-track = قطعه { $track }
 song-credits = عوامل
+song-description = توضیحات
+song-fan-plays = { $count ->
+    [one] { $shown } پخش
+   *[other] { $shown } پخش
+}
 song-performed-by = اجرا توسط
 song-credits-performance = اجرا‌کنندگان
 song-credits-writing = آهنگسازی و متن ترانه

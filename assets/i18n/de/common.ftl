@@ -189,6 +189,7 @@ kind-song = Song
 kind-artist = Künstler
 kind-album = Album
 kind-playlist = Playlist
+kind-station = Radiosender
 
 # song languages
 language-ar = Arabisch
