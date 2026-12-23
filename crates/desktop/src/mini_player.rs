@@ -99,7 +99,8 @@ pub(crate) fn toggle(cx: &mut App) {
     .detach();
 }
 
-/// Change the tray height without raising or activating the player over another app.
+/// Change the window's size, for the tray or a new interface scale, without raising or activating
+/// the player over another app, and keep it within its monitor's work area.
 #[cfg(windows)]
 fn resize(
     window: &mut gpui::Window,
@@ -153,18 +154,23 @@ fn resize(
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            let mut top = frame.top;
+            // The window grows right and down from its corner, by a taller tray or a larger
+            // interface scale, so a player parked at an edge is brought back inside the work area
+            // of its monitor rather than left with its controls off screen.
+            let (mut left, mut top) = (frame.left, frame.top);
             if GetMonitorInfoW(monitor, &mut info) != 0 {
-                top = top.min(info.rcWork.bottom - height).max(info.rcWork.top);
+                let work = info.rcWork;
+                left = kept_within(left, width, work.left, work.right);
+                top = kept_within(top, height, work.top, work.bottom);
             }
-            let flags = match top == frame.top {
+            let flags = match (left, top) == (frame.left, frame.top) {
                 true => SWP_NOMOVE,
                 false => 0,
             };
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
-                frame.left,
+                left,
                 top,
                 width,
                 height,
@@ -179,6 +185,14 @@ fn resize(
         }
         ok
     })
+}
+
+/// Where a window `length` long that starts at `start` goes on one axis to lie between `low` and
+/// `high`, the edges of its monitor's work area. One that already fits stays where it is, and
+/// one longer than the room keeps to the low edge.
+#[cfg(windows)]
+fn kept_within(start: i32, length: i32, low: i32, high: i32) -> i32 {
+    start.min(high - length).max(low)
 }
 
 #[cfg(not(windows))]
@@ -206,5 +220,39 @@ fn keep_panel_visible(window: &gpui::Window) {
     let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
     if let Some(panel) = view.window() {
         panel.setHidesOnDeactivate(false);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::kept_within;
+
+    #[test]
+    fn a_grown_player_is_brought_back_inside_the_work_area() {
+        // Parked against the right edge of a 1920 wide screen at 336 wide, then grown to 656.
+        assert_eq!(kept_within(1584, 656, 0, 1920), 1264);
+        // Parked against the bottom of a 1032 tall work area at 94 tall, then grown to 180.
+        assert_eq!(kept_within(938, 180, 0, 1032), 852);
+        // One that still fits stays where it was, at either edge and in between.
+        assert_eq!(kept_within(1264, 656, 0, 1920), 1264);
+        assert_eq!(kept_within(0, 656, 0, 1920), 0);
+        assert_eq!(kept_within(400, 336, 0, 1920), 400);
+    }
+
+    #[test]
+    fn a_player_stays_on_the_monitor_it_is_on() {
+        // A second monitor to the left of the primary spans -1920 to 0: a player parked at its
+        // right edge grows back into it rather than across onto the primary.
+        assert_eq!(kept_within(-336, 656, -1920, 0), -656);
+        assert_eq!(kept_within(-1920, 656, -1920, 0), -1920);
+        // One dragged past the left or top edge comes back to that edge.
+        assert_eq!(kept_within(-2000, 336, -1920, 0), -1920);
+        assert_eq!(kept_within(-40, 94, 0, 1032), 0);
+    }
+
+    #[test]
+    fn a_player_longer_than_the_room_keeps_to_the_low_edge() {
+        assert_eq!(kept_within(300, 2000, 0, 1920), 0);
+        assert_eq!(kept_within(-300, 2000, -1920, 0), -1920);
     }
 }
