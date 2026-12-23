@@ -109,7 +109,7 @@ pub use form::{
 pub use glass::{BAR_FILL, GLASS_BLUR, GLASS_FILL, Glass, blurring, popover_fill};
 pub use glide::{Glide, ScrollPosition, scrolling};
 pub use hint::Hint;
-pub use hold::{Held, Hold, held, renamed};
+pub use hold::{Held, Hold, held};
 pub use in_set::InSet;
 pub use info_card::{Fact, InfoCard};
 pub use inline_links::{InlineLink, InlineLinks};

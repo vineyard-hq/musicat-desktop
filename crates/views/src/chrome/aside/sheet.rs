@@ -31,7 +31,7 @@ use crate::shared::{effects, quiet};
 
 use super::body::{BodyPlan, BreakItem, CreditItem, Item, ScrollerLook, SheetBody, VerseItem};
 use super::placed::Placed;
-use super::reading::{Arrival, Fades, Rewrites, Row, Script};
+use super::reading::{self, Arrival, Fades, Rewrites, Script};
 use super::rows::{RowLook, VerseRow, VerseRows};
 use super::verse::{
     Drag, Haze as _, LaidRows, RowSlot, Wrapped, active_instrumental, active_lyrics_row,
@@ -854,10 +854,11 @@ impl LyricsSheet {
         // A play of the same song begun again follows afresh, where lyrics replaced while a play
         // goes on leave the sheet standing.
         let replayed = std::mem::replace(&mut self.verse_play, play) != play;
-        // What a sheet put up this frame in place of one of its kind rewrote of it, so its rows
-        // reflow where they stand, and the row the sheet before it followed.
-        let mut adopted = None;
-        let left = self.followed;
+        // Whether a sheet stood in for the one on show this frame, so its rows reflow where they
+        // stand, and whether it did while the play goes on. `left` is the row the sheet followed
+        // until now, when it was following.
+        let (mut adopted, mut stands) = (false, false);
+        let left = self.followed.filter(|_| self.pinned);
         if let Some(following) = following {
             self.verse_of = following;
             self.verse_take = take;
@@ -882,9 +883,12 @@ impl LyricsSheet {
                 true => self.fades.taken_over(&rewrites, Instant::now()),
                 false => Fades::default(),
             };
-            let arrival = self.script.arrival(&script, self.showed, replayed);
+            let arrival = self
+                .script
+                .arrival(&script, &rewrites, self.showed, replayed);
             self.script = script;
             match arrival {
+                // a sheet of its own is put up as every sheet was before lines were told apart
                 Arrival::PutUp => {
                     self.forget_verse();
                     self.anchor_verse();
@@ -894,7 +898,8 @@ impl LyricsSheet {
                     if arrival == Arrival::Restarts {
                         self.follow_afresh();
                     }
-                    adopted = Some(rewrites);
+                    adopted = true;
+                    stands = arrival == Arrival::Stands;
                 }
             }
         } else if replayed {
@@ -910,6 +915,9 @@ impl LyricsSheet {
                 .into_any_element()
         };
 
+        // The row sung now, with the row followed before, when a sheet that is followed holds its
+        // sung line still as another takes its place.
+        let mut sung_place = None;
         // aim before reading
         if let Some(lines) = &lines {
             let live = clock.and_then(|at| active_lyrics_row(lines, at));
@@ -928,22 +936,13 @@ impl LyricsSheet {
             if replayed && focus.is_none() {
                 self.verse_bar.update(cx, |bar, _| bar.place(px(0.)));
             }
-        }
-        // What stood on screen under the sheet before is held where it stood, whatever row the
-        // lines this sheet added or dropped leave it at. A play begun again is placed instead.
-        let left = left.filter(|_| self.pinned && !replayed);
-        let rekeyed = match (&adopted, &lines, &self.body) {
-            (Some(rewrites), Some(lines), Some(body)) if !replayed => {
-                let drawn = body.rows.iter().map(|item| match item {
-                    Item::Break(_) => Row::Break,
-                    Item::Verse(_) | Item::Spare(_) => Row::Line,
-                    Item::Credit(_) => Row::Credit,
-                });
-                rewrites.rekeyed(drawn, lines, left.zip(self.followed))
+            // A sheet that is followed keeps the sung line where it was sung, whatever row the
+            // lines the new sheet added or dropped above leave it at. A sheet its reader scrolled
+            // is left at the offset they chose.
+            if stands && self.pinned {
+                sung_place = reading::held(left, focus, lyric_row_count(lines));
             }
-            _ => Vec::new(),
-        };
-        let adopted = adopted.is_some();
+        }
         let plain = state == LyricsState::Ready
             && matches!(
                 self.lyrics.read(cx).current().map(|hit| &hit.lyrics),
@@ -1403,21 +1402,17 @@ impl LyricsSheet {
         // A sheet following the sung line holds that line in place when it reflows, in the same
         // frame, and a sheet the listener scrolled holds its top.
         let kept = self.followed.filter(|_| self.pinned && lines.is_some());
-        // On the frame another sheet took its place, the row held is the one the sheet before
-        // followed, by the row it has now.
-        let kept = match (adopted, left) {
-            (true, Some(left)) if lines.is_some() => ui::renamed(&rekeyed, &left).copied().or(kept),
-            _ => kept,
-        };
         let look = ScrollerLook {
             synced: lines.is_some(),
             shown,
             over,
             under,
             kept,
-            rekeyed: (!rekeyed.is_empty()).then(|| rekeyed.into()),
+            kept_as: sung_place.map(|(left, _)| left),
             hold: !self.pinned || kept.is_some(),
-            reflowed: reflowing,
+            // Rows of another sheet count as reflowed only for the sung line a followed sheet
+            // holds. Otherwise the scroll is left where it is, as for a reader who scrolled.
+            reflowed: rewrapped || sung_place.is_some(),
             bottom_inset: self.panel.bottom(cx),
             bar_clearance: self.panel.bar_clearance,
             gap: phrase_gap,
@@ -1625,7 +1620,7 @@ impl LyricsSheet {
             over,
             under,
             kept,
-            rekeyed,
+            kept_as,
             hold,
             reflowed,
             bottom_inset,
@@ -1637,7 +1632,7 @@ impl LyricsSheet {
         Scroller::new("lyrics", &self.verse_bar)
             .hold_while(hold)
             .keep(kept)
-            .rekeyed(rekeyed.iter().flat_map(|keys| keys.iter().copied()))
+            .kept_as(kept_as)
             .keys(keys)
             .reflowed(reflowed)
             .bottom_inset(bottom_inset)

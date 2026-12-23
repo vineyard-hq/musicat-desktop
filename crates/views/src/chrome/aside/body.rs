@@ -2,7 +2,6 @@
 //! what each of its rows shows, and the body builds the rows from that only when it changed. While
 //! only the sung rows move, the body replays and those rows redraw alone inside it.
 
-use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -11,10 +10,6 @@ use gpui::{Context, Pixels, Point, SharedString, WeakEntity, Window};
 
 use super::rows::RowLook;
 use super::sheet::{LyricsSheet, Touch};
-
-/// Rows of the sheet drawn last, each with the row it stands at now, or `None` when nothing of
-/// it is left, as `ui::Scroller::rekeyed` takes them.
-pub(super) type Rekeyed = Rc<[(usize, Option<usize>)]>;
 
 /// Draws the scroller of a synced sheet from what the sheet last worked out for it.
 pub(super) struct SheetBody {
@@ -36,7 +31,7 @@ pub(super) struct BodyPlan {
 }
 
 /// How the scroller of a sheet is set up around its rows.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct ScrollerLook {
     /// Whether the sheet holds synced lines, which it scrolls itself.
     pub(super) synced: bool,
@@ -47,14 +42,13 @@ pub(super) struct ScrollerLook {
     pub(super) under: Pixels,
     /// The row the scroller holds in place as the rows reflow, if any.
     pub(super) kept: Option<usize>,
-    /// On the frame another sheet takes the place of the one drawn last, the rows of that one
-    /// that stand at another row now, each with that row or `None` when nothing of it is left,
-    /// so the scroller holds what stood there.
-    pub(super) rekeyed: Option<Rekeyed>,
+    /// The row followed in the sheet before, on the frame another sheet takes its place, so the
+    /// row kept now is held where that one stood.
+    pub(super) kept_as: Option<usize>,
     /// Whether the scroller holds its place at all as the rows reflow.
     pub(super) hold: bool,
-    /// Whether the rows reflow this frame: they were wrapped again, or a sheet was put up in place
-    /// of another of its kind.
+    /// Whether the scroller holds its place this frame though its width stayed: the rows were
+    /// wrapped again, or a followed sheet was put up in place of another and holds its sung line.
     pub(super) reflowed: bool,
     pub(super) bottom_inset: Pixels,
     pub(super) bar_clearance: Pixels,
