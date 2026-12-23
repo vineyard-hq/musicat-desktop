@@ -34,6 +34,9 @@ const WATCH_POLL: Duration = Duration::from_secs(1);
 /// count is the position every report reads, so it lags by at most this, under a millisecond at
 /// any rate a device runs at, for one atomic add where there was one per sample.
 const REPORT_EVERY: u32 = 64;
+/// How many bits of the played count hold the samples. The rest hold the generation they
+/// belong to, as much of it as the published format carries.
+const COUNT_BITS: u32 = 48;
 
 /// What the cue does with the next write. It rides in an `AtomicU8`, so it converts at that
 /// boundary and stays a type everywhere else.
@@ -81,7 +84,9 @@ pub struct Cue {
     state: Arc<AtomicU8>,
     generation: Arc<AtomicU32>,
     /// Samples that have reached the output since the last clear, taken in batches of
-    /// `REPORT_EVERY` and whatever a chunk has left when it ends.
+    /// `REPORT_EVERY` and whatever a chunk has left when it ends. The generation they belong to
+    /// sits above them in the same word, so a chunk adds to the count and finds out whether it
+    /// still may in one step. Read it through `played`, add to it through `credit`.
     played: Arc<AtomicU64>,
     written: UnboundedSender<u32>,
 }
@@ -104,8 +109,17 @@ impl Cue {
     /// that sees the new generation also sees that it is refused.
     pub fn clear(&self) {
         self.state.store(Admit::Cleared as u8, Ordering::Relaxed);
-        self.generation.fetch_add(1, Ordering::Release);
-        self.played.store(0, Ordering::Relaxed);
+        let generation = self
+            .generation
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        // Two clears can race, and the count has to end up under the later generation whichever
+        // gets here last, so it only ever moves on.
+        let _ = self
+            .played
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |tally| {
+                newer(generation, tally).then(|| no_samples(generation))
+            });
     }
 
     /// Lets writes through again and has the next one reported.
@@ -131,7 +145,7 @@ impl Cue {
     /// Samples heard since the last clear, across every channel, short by fewer than
     /// `REPORT_EVERY` of the chunk playing. A chunk that has ended has handed in all of its own.
     pub fn played(&self) -> u64 {
-        self.played.load(Ordering::Relaxed)
+        self.played.load(Ordering::Relaxed) & ((1 << COUNT_BITS) - 1)
     }
 
     /// Decides a write: refused after a clear, reported when armed, plain otherwise. A clear
@@ -212,9 +226,9 @@ impl Spares {
 /// its buffer goes back to the spares when it drops.
 ///
 /// It always ends on a whole frame. A clear can retire it between two samples of one, and the
-/// mixer deals the queue's samples out to the device's channels in turn, with nothing in between
-/// to fill a frame up. So a chunk cut inside a frame finishes it in silence, or everything
-/// queued behind it would play one channel over from there on.
+/// chain behind the queue takes its samples frame by frame: the equalizer and the limiter keep a
+/// state per channel, and the frame is what gets dealt out to the device's channels. So a chunk
+/// cut inside a frame finishes it in silence rather than leave the chain half of one.
 struct Chunk {
     samples: Vec<f32>,
     /// The next sample to hand out, counting the silence that finishes a frame cut short.
@@ -323,8 +337,8 @@ impl Chunk {
         if first && matches!(self.release, Some(Release::End { .. })) {
             played += self.samples.len().saturating_sub(self.at) as u64;
         }
-        if played > 0 && self.generation.load(Ordering::Relaxed) == self.born {
-            self.played.fetch_add(played, Ordering::Relaxed);
+        if played > 0 {
+            credit(&self.played, self.born, played);
         }
         if first && self.live.fetch_sub(1, Ordering::Relaxed) == 1 {
             self.format.clear();
@@ -355,8 +369,7 @@ impl Iterator for Chunk {
         self.unreported += 1;
         if self.unreported == REPORT_EVERY {
             self.unreported = 0;
-            self.played
-                .fetch_add(u64::from(REPORT_EVERY), Ordering::Relaxed);
+            credit(&self.played, self.born, u64::from(REPORT_EVERY));
         }
         Some(sample)
     }
@@ -973,6 +986,26 @@ pub fn packet(samples: Vec<f32>, channels: u16, rate: u32) -> Option<Packet> {
     })
 }
 
+/// The played count of `generation` with nothing played yet.
+fn no_samples(generation: u32) -> u64 {
+    u64::from(generation as u16) << COUNT_BITS
+}
+
+/// Whether `generation` comes after the one the played count `tally` is kept under.
+fn newer(generation: u32, tally: u64) -> bool {
+    (generation as u16).wrapping_sub((tally >> COUNT_BITS) as u16) as i16 > 0
+}
+
+/// Adds `samples` to the `played` count on behalf of a chunk born in generation `born`, unless
+/// a clear has moved the count on to another generation by now. Asking whether the chunk is
+/// still current and adding are one step, so a clear that lands in between cannot have what the
+/// old position played counted into the new one. It never waits: the audio thread calls it.
+fn credit(played: &AtomicU64, born: u32, samples: u64) {
+    let _ = played.try_update(Ordering::Relaxed, Ordering::Relaxed, |tally| {
+        (tally >> COUNT_BITS == u64::from(born as u16)).then(|| tally + samples)
+    });
+}
+
 /// Locks a mutex whose guarded value is still sound after a panic elsewhere.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1044,7 +1077,8 @@ mod tests {
         let (player, chain, format) = open();
         append(&player, &format, &mono[..3], 1);
         append(&player, &format, &stereo, 2);
-        let ended: Vec<f32> = chain.skip(3).take(stereo.len()).collect();
+        // each of the three mono samples plays on both of the device's channels
+        let ended: Vec<f32> = chain.skip(2 * 3).take(stereo.len()).collect();
 
         let (player, mut chain, format) = open();
         for _ in 0..3 {
@@ -1216,8 +1250,9 @@ mod tests {
         assert_eq!(joined, mono.len() + stereo.len());
         let written = joined + queue.release(cue.generation());
 
-        let first: Vec<f32> = chain.by_ref().take(HELD / 2 + mono.len()).collect();
-        assert!(first[HELD / 2..] == mono, "the mono end was lost");
+        // The mono track plays on both of the device's channels, so it takes twice its samples.
+        let first: Vec<f32> = chain.by_ref().take(HELD + 2 * mono.len()).collect();
+        assert!(first[HELD..] == on_both(&mono), "the mono end was lost");
         // The first of the stereo track is where the mono track's samples end.
         let second: Vec<f32> = chain.by_ref().take(HELD + stereo.len()).collect();
         assert!(second[..HELD].iter().all(|sample| *sample == 0.));
@@ -1235,9 +1270,9 @@ mod tests {
         queue.write(packet(mono.clone(), 1, 48_000).unwrap());
         queue.write(packet(stereo.clone(), 2, 48_000).unwrap());
 
-        let heard: Vec<f32> = chain.by_ref().take(mono.len() + 64).collect();
-        assert!(heard[..mono.len()] == mono);
-        assert!(heard[mono.len()..] == stereo[..64]);
+        let heard: Vec<f32> = chain.by_ref().take(2 * mono.len() + 64).collect();
+        assert!(heard[..2 * mono.len()] == on_both(&mono));
+        assert!(heard[2 * mono.len()..] == stereo[..64]);
         assert_eq!(cue.played(), (mono.len() + 64) as u64);
     }
 
@@ -1271,7 +1306,7 @@ mod tests {
     fn music_behind_a_release_under_way_keeps_its_channels() {
         for (channels, played) in [(2, 1), (2, 2), (6, 1), (6, 4), (6, 5)] {
             let held = 240 * channels;
-            let (cue, mut queue, mut chain, _writer) = playing(true);
+            let (cue, mut queue, mut chain, _writer) = playing_to(true, channels as u16);
             let one = ending_on_a_click(1_000, channels);
             // Every channel plays at a level of its own, so a sample in the wrong one shows.
             let two: Vec<f32> = (1..=700)
@@ -1378,11 +1413,24 @@ mod tests {
     /// A queue at 48 kHz and the chain it plays through at full volume, with a flat equalizer
     /// that is on and its limiter as given, and the writer that switches the limiter.
     fn playing(limiter: bool) -> (Cue, Queue, impl Iterator<Item = f32>, EqualizerWriter) {
+        playing_to(limiter, 2)
+    }
+
+    /// The same to a device of `channels` channels.
+    fn playing_to(
+        limiter: bool,
+        channels: u16,
+    ) -> (Cue, Queue, impl Iterator<Item = f32>, EqualizerWriter) {
         let writer = EqualizerWriter::new(true, limiter, Curve::bands(&[]));
         let (cue, _) = Cue::new();
-        let (player, chain, format) = through(writer.reader(), 1.);
+        let (player, chain, format) = through_to(writer.reader(), 1., channels);
         let queue = Queue::new(Arc::new(player), format, 48_000, cue.clone());
         (cue, queue, chain, writer)
+    }
+
+    /// A mono track as a stereo device plays it, every sample on both channels.
+    fn on_both(mono: &[f32]) -> Vec<f32> {
+        mono.iter().flat_map(|sample| [*sample; 2]).collect()
     }
 
     /// `frames` of a quiet tone in `channels` channels whose last frame is a click, the
@@ -1443,6 +1491,164 @@ mod tests {
         }
     }
 
+    /// A stereo track that follows a mono one, with no seek in between, plays in its own
+    /// channels. The mixer used to convert the mono track itself and lost its place in the frame
+    /// when the stereo one took over, which played that track's left channel on the right.
+    #[test]
+    fn a_stereo_track_after_a_mono_one_keeps_its_channels() {
+        for mono_frames in [255, 256, 300] {
+            let (cue, _) = Cue::new();
+            let (mut queue, mut device) = mixed(&cue, 2);
+            queue.write(packet(vec![0.25; mono_frames], 1, 48_000).unwrap());
+            let left_only: Vec<f32> = (0..2_048).flat_map(|_| [0.5, 0.]).collect();
+            queue.write(packet(left_only.clone(), 2, 48_000).unwrap());
+
+            let heard: Vec<f32> = device
+                .by_ref()
+                .take(2 * mono_frames + left_only.len())
+                .collect();
+            let (mono, stereo) = heard.split_at(2 * mono_frames);
+            assert!(
+                mono.chunks(2)
+                    .all(|frame| frame[0] != 0. && frame[0] == frame[1])
+            );
+            assert!(
+                stereo
+                    .chunks(2)
+                    .all(|frame| frame[0] != 0. && frame[1] == 0.),
+                "after {mono_frames} mono frames"
+            );
+        }
+    }
+
+    /// A seek or skip can land between tracks of different channel counts, at any sample. What
+    /// follows still plays in its own channels: the chain deals every frame out to the device
+    /// itself, so the mixer never has a shape to get wrong.
+    #[test]
+    fn a_clear_between_channel_counts_keeps_what_follows_in_its_own() {
+        // (device channels, old channels, new channels, samples the device pulled before the clear)
+        for (device_channels, old, new, pulled) in [
+            (2, 1, 2, 102),
+            (2, 1, 2, 101),
+            (6, 2, 6, 101),
+            (2, 2, 1, 37),
+            (2, 6, 2, 51),
+            (2, 2, 6, 33),
+        ] {
+            let (cue, _) = Cue::new();
+            let (mut queue, mut device) = mixed(&cue, device_channels);
+            queue.write(packet(vec![0.25; 4_096 * usize::from(old)], old, 48_000).unwrap());
+            let mut heard: Vec<f32> = device.by_ref().take(pulled).collect();
+            cue.clear();
+            cue.arm();
+            // Sound in the first channel only, so a sample dealt to another one shows.
+            let first_only: Vec<f32> = (0..2_048)
+                .flat_map(|_| (0..new).map(|channel| if channel == 0 { 0.5 } else { 0. }))
+                .collect();
+            for _ in 0..4 {
+                queue.write(packet(first_only.clone(), new, 48_000).unwrap());
+            }
+
+            // Framed from the device's first sample, as the device frames it.
+            heard.extend(
+                device
+                    .by_ref()
+                    .take(5 * 2_048 * usize::from(device_channels) - pulled),
+            );
+            let frames: Vec<&[f32]> = heard.chunks(usize::from(device_channels)).collect();
+            // The old track plays at a quarter of full scale and the new one at half.
+            let start = frames
+                .iter()
+                .position(|frame| frame.contains(&0.5))
+                .expect("the new track plays");
+            // A mono track plays on the device's first two channels, any other in its own.
+            let sounding = match new {
+                1 => 2,
+                _ => 1,
+            };
+            let wrong = frames[start..start + 4 * 2_048].iter().position(|frame| {
+                frame[..sounding].contains(&0.) || frame[sounding..].iter().any(|s| *s != 0.)
+            });
+            assert_eq!(
+                wrong.map(|at| frames[start + at]),
+                None,
+                "{old} to {new} channels on {device_channels}, cleared after {pulled} samples"
+            );
+            assert!(
+                heard[(start + 4 * 2_048) * usize::from(device_channels)..]
+                    .iter()
+                    .all(|sample| *sample == 0.)
+            );
+        }
+    }
+
+    /// A track at another rate than the device's is resampled as it is written, so the queue
+    /// holds one rate only, also across a clear, and the track lasts as long as it should.
+    #[test]
+    fn a_clear_between_rates_keeps_what_follows_at_its_own() {
+        let (cue, _) = Cue::new();
+        let (mut queue, mut device) = mixed(&cue, 2);
+        queue.write(packet(vec![0.; 2 * 4_096], 2, 48_000).unwrap());
+        let mut heard: Vec<f32> = device.by_ref().take(101).collect();
+        cue.clear();
+        cue.arm();
+        let frames = 8_192;
+        let left_only: Vec<f32> = (0..frames).flat_map(|_| [0.5, 0.]).collect();
+        let born = cue.generation();
+        let written = queue.write(packet(left_only, 2, 24_000).unwrap()) + queue.flush(born);
+
+        heard.extend(device.by_ref().take(2 * 3 * frames - 101));
+        assert!(heard.chunks(2).all(|frame| frame[1] == 0.));
+        // Half the rate lasts twice as long on the device, give or take the resampler's edges.
+        let sounding = heard
+            .chunks(2)
+            .filter(|frame| frame[0].abs() > 0.01)
+            .count();
+        assert!(sounding.abs_diff(2 * frames) < 64, "{sounding} frames");
+        assert!(
+            (written / 2).abs_diff(2 * frames) < 64,
+            "{written} samples written"
+        );
+    }
+
+    /// The audio thread checks that its chunk is current and then hands in what it played. A
+    /// clear that lands between the two has moved the count on, and the late batch is dropped
+    /// rather than counted into the new position.
+    #[test]
+    fn a_count_from_before_a_clear_is_not_taken_for_the_new_position() {
+        let (cue, _) = Cue::new();
+        let born = cue.generation();
+        credit(&cue.played, born, 64);
+        assert_eq!(cue.played(), 64);
+
+        cue.clear();
+        credit(&cue.played, born, 64);
+        assert_eq!(cue.played(), 0);
+        credit(&cue.played, cue.generation(), 10);
+        assert_eq!(cue.played(), 10);
+
+        // Of two clears that race, the later generation keeps the count whichever lands last.
+        let later = cue.generation() + 2;
+        cue.played.store(no_samples(later), Ordering::Relaxed);
+        assert!(!newer(later - 1, cue.played.load(Ordering::Relaxed)));
+        assert!(newer(later + 1, cue.played.load(Ordering::Relaxed)));
+        // The generation is kept as sixteen bits, and stays in order where they wrap round.
+        assert!(newer(0x1_0000, no_samples(0xffff)));
+        assert!(!newer(0xffff, no_samples(0x1_0000)));
+    }
+
+    /// A queue at 48 kHz, playing a flat chain at full volume into the mixer of a device with
+    /// `channels` channels, and what that device is handed.
+    fn mixed(cue: &Cue, channels: u16) -> (Queue, impl Iterator<Item = f32>) {
+        let writer = EqualizerWriter::new(false, false, Curve::bands(&[]));
+        let (player, chain, format) = through_to(writer.reader(), 1., channels);
+        let rate = SampleRate::new(48_000).unwrap();
+        let (mixer, device) = rodio::mixer::mixer(ChannelCount::new(channels).unwrap(), rate);
+        mixer.add(chain);
+        let queue = Queue::new(Arc::new(player), format, 48_000, cue.clone());
+        (queue, device)
+    }
+
     /// A player and the chain its queue plays through, as an output opens them.
     fn open() -> (
         rodio::Player,
@@ -1453,10 +1659,25 @@ mod tests {
         through(writer.reader(), 0.5)
     }
 
-    /// A player and the chain its queue plays through at `volume`, playing `equalizer`.
+    /// A player and the chain its queue plays through at `volume` to a stereo device, playing
+    /// `equalizer`.
     fn through(
         equalizer: equalizer::Equalizer,
         volume: f32,
+    ) -> (
+        rodio::Player,
+        impl Source<Item = f32> + Send + 'static,
+        PublishedFormat,
+    ) {
+        through_to(equalizer, volume, 2)
+    }
+
+    /// A player and the chain its queue plays through at `volume` to a device of `channels`
+    /// channels, playing `equalizer`.
+    fn through_to(
+        equalizer: equalizer::Equalizer,
+        volume: f32,
+        channels: u16,
     ) -> (
         rodio::Player,
         impl Source<Item = f32> + Send + 'static,
@@ -1473,7 +1694,13 @@ mod tests {
         };
         (
             player,
-            chain.apply(queue, format.clone(), 48_000, false),
+            chain.apply(
+                queue,
+                format.clone(),
+                48_000,
+                ChannelCount::new(channels).unwrap(),
+                false,
+            ),
             format,
         )
     }

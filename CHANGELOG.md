@@ -303,6 +303,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The other translations name Musicat where English does and no longer mention services it does not support, and the Korean prompt to delete song files says how many files go.
 - When saving an album date stops at a hard-linked file, the library reads that file again instead of showing tags it may no longer have.
 - A seek or skip at an unlucky instant no longer plays the left channel on the right and the right on the left until the next one.
+- A stereo song that follows a mono one plays its left and right channels the right way round, and a seek or skip between songs with different channel counts no longer garbles the next one.
 - Pausing or seeking right after skipping a song on a YouTube Music cast screen now applies to the new song.
 - A YouTube Music cast screen you moved playback away from, or left by playing a local file here, no longer starts playing again from a skip, play or pause still on its way to it, and pausing after a skip no longer waits for songs you queued after it.
 - A YouTube Music cast screen you moved playback away from while it was reconnecting no longer acts on a skip, play or pause once it reconnects.

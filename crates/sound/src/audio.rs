@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::num::NonZero;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -200,15 +201,24 @@ impl Chain {
     /// `source` run through the equalizer and then the volume ramp, with the spectrum tap at the
     /// end, ready for the mixer. Every chunk queued on `source` publishes into `format`, and
     /// `clamped` holds it within full scale, for a device whose integer samples would wrap.
-    /// `rate` is what the device runs at, which every chunk is resampled to before it is queued.
+    /// `rate` is what the device runs at, which every chunk is resampled to before it is queued,
+    /// and `channels` how many channels it takes, which every frame is dealt out to here.
     pub(crate) fn apply<S: Source>(
         &self,
         source: S,
         format: PublishedFormat,
         rate: u32,
+        channels: ChannelCount,
         clamped: bool,
     ) -> Chained<S> {
-        Chained::new(source, self, format, SampleRate::new(rate), clamped)
+        Chained::new(
+            source,
+            self,
+            format,
+            SampleRate::new(rate),
+            channels,
+            clamped,
+        )
     }
 }
 
@@ -216,9 +226,16 @@ impl Chain {
 /// volume ramps it and the limiter holds it under full scale, then the tap and the meter hear
 /// it, and an integer device gets it held within full scale. One frame count places every sample
 /// for all of them.
+///
+/// What comes out is always whole frames of the device's own channel count, whatever plays: a
+/// mono track, a 5.1 one, or nothing. The mixer behind it reads a source's shape once per span
+/// and loses its place when the shape changes under it, which left a stereo track that followed
+/// a mono one playing its left channel on the right. So the chain deals every frame out to the
+/// device's channels itself and tells the mixer one shape that never changes.
 pub(crate) struct Chained<I> {
     input: I,
     frames: Frames,
+    dealing: Dealing,
     probe: Probe,
     equalizer: FilterStage,
     limiter: Limiter,
@@ -258,12 +275,14 @@ impl<I: Source> Chained<I> {
         chain: &Chain,
         format: PublishedFormat,
         idle_rate: Option<SampleRate>,
+        channels: ChannelCount,
         clamped: bool,
     ) -> Self {
         let gain = chain.volume.get();
         Self {
             input,
             frames: Frames::new(format),
+            dealing: Dealing::new(channels),
             probe: chain.analyzer.probe(),
             equalizer: FilterStage::new(chain.equalizer.clone()),
             limiter: Limiter::new(),
@@ -317,12 +336,30 @@ impl<I: Source> Iterator for Chained<I> {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (sample, place) = self.frames.pull(&mut self.input)?;
-        let Some(place) = place else {
-            self.limiter.interrupt();
-            return Some(sample);
-        };
+        loop {
+            if let Some(sample) = self.dealing.waiting() {
+                return Some(sample);
+            }
+            let (sample, place) = self.frames.pull(&mut self.input)?;
+            let Some(place) = place else {
+                self.limiter.interrupt();
+                return Some(self.dealing.idle(sample));
+            };
+            let output = self.play(sample, &place);
+            let dealt = self
+                .dealing
+                .deal(place.channel, self.frames.channels(), output);
+            // a channel the device has no place for is played through the chain and dropped
+            if let Some(sample) = dealt {
+                return Some(sample);
+            }
+        }
+    }
+}
 
+impl<I: Source> Chained<I> {
+    /// One sample of the music through every stage, as the device is to hear it.
+    fn play(&mut self, sample: f32, place: &Place) -> f32 {
         if place.changed {
             self.resync();
         }
@@ -368,20 +405,22 @@ impl<I: Source> Iterator for Chained<I> {
             self.meter.record(output);
         }
 
-        Some(match self.clamped {
+        match self.clamped {
             true => output.clamp(-1., FULL_SCALE),
             false => output,
-        })
+        }
     }
 }
 
 impl<I: Source> Source for Chained<I> {
+    /// No span at all: the shape told here never changes, so the mixer has nothing to read
+    /// again.
     fn current_span_len(&self) -> Option<usize> {
-        self.input.current_span_len()
+        None
     }
 
     fn channels(&self) -> NonZero<u16> {
-        self.input.channels()
+        self.dealing.to
     }
 
     fn sample_rate(&self) -> NonZero<u32> {
@@ -400,6 +439,84 @@ impl<I: Source> Source for Chained<I> {
         self.equalizer.reset();
         self.limiter.reset();
         Ok(())
+    }
+}
+
+/// Deals the frames of whatever plays out to the channels of the device, one sample at a time,
+/// so that what leaves the chain is whole device frames in step with the mixer. It does what
+/// the mixer's own converter did: a mono track plays on the first two channels, any other on as
+/// many of its own as the device has, and the rest of the device's stay silent.
+struct Dealing {
+    /// How many channels the device takes.
+    to: ChannelCount,
+    /// Which channel of the device's frame the next sample dealt lands in.
+    slot: u16,
+    /// Samples dealt and still to hand out. It is sized once for the most a single sample of
+    /// the music can deal, so nothing is allocated on the audio thread.
+    waiting: VecDeque<f32>,
+    /// The first channel of the frame under way, which a mono track repeats.
+    first: f32,
+}
+
+impl Dealing {
+    fn new(to: ChannelCount) -> Self {
+        Self {
+            to,
+            slot: 0,
+            waiting: VecDeque::with_capacity(2 * usize::from(to.get())),
+            first: 0.,
+        }
+    }
+
+    /// The next sample dealt earlier, if any is waiting.
+    fn waiting(&mut self) -> Option<f32> {
+        self.waiting.pop_front()
+    }
+
+    /// A sample of the silence an empty queue plays, which goes out as it is.
+    fn idle(&mut self, sample: f32) -> f32 {
+        self.step();
+        sample
+    }
+
+    /// Takes `sample`, channel `channel` of a frame of `channels`, and returns the next sample
+    /// for the device, or nothing when the device has no channel for it. A frame of the music
+    /// always starts a frame of the device: one that silence or a cut left open is filled up
+    /// first.
+    fn deal(&mut self, channel: u16, channels: u16, sample: f32) -> Option<f32> {
+        let to = self.to.get();
+        if channel == 0 {
+            while self.slot != 0 {
+                self.push(0.);
+            }
+            self.first = sample;
+        }
+        if channel < to {
+            self.push(sample);
+        }
+        if channel + 1 == channels {
+            for extra in channels..to {
+                let repeated = channels == 1 && extra == 1;
+                self.push(match repeated {
+                    true => self.first,
+                    false => 0.,
+                });
+            }
+        }
+        self.waiting.pop_front()
+    }
+
+    fn push(&mut self, sample: f32) {
+        self.waiting.push_back(sample);
+        self.step();
+    }
+
+    /// Moves on to the device's next channel.
+    fn step(&mut self) {
+        self.slot += 1;
+        if self.slot == self.to.get() {
+            self.slot = 0;
+        }
     }
 }
 
@@ -563,7 +680,7 @@ mod tests {
         let (rate, channels) = (SampleRate::new(RATE), ChannelCount::new(CHANNELS));
         format.publish(rate.unwrap(), channels.unwrap(), 0);
         let source = SamplesBuffer::new(channels.unwrap(), rate.unwrap(), input);
-        chain.apply(source, format, RATE, false)
+        chain.apply(source, format, RATE, channels.unwrap(), false)
     }
 
     /// What the chain made of `input` before it had a limiter: the equalizer, then the volume.
@@ -627,6 +744,69 @@ mod tests {
         let heard: Vec<f32> = chain.take(held + 64).collect();
         assert!(heard[..held].iter().all(|sample| *sample == 0.));
         assert_eq!(heard[held..], input[2 * 4_800..2 * 4_800 + 64]);
+    }
+
+    /// What `frames` of `channels` channels come out as on a device of `to` channels.
+    fn dealt(to: u16, channels: u16, frames: &[f32]) -> Vec<f32> {
+        let mut dealing = Dealing::new(ChannelCount::new(to).unwrap());
+        let mut out = Vec::new();
+        for frame in frames.chunks(usize::from(channels)) {
+            for (channel, &sample) in frame.iter().enumerate() {
+                out.extend(dealing.deal(channel as u16, channels, sample));
+                out.extend(std::iter::from_fn(|| dealing.waiting()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_frame_is_dealt_out_to_the_channels_the_device_has() {
+        // the device's own shape goes through as it is
+        assert_eq!(dealt(2, 2, &[1., 2., 3., 4.]), [1., 2., 3., 4.]);
+        // a mono track plays on the first two channels and no further
+        assert_eq!(dealt(2, 1, &[1., 2.]), [1., 1., 2., 2.]);
+        assert_eq!(dealt(4, 1, &[1., 2.]), [1., 1., 0., 0., 2., 2., 0., 0.]);
+        assert_eq!(dealt(1, 1, &[1., 2.]), [1., 2.]);
+        // fewer channels than the device leave the rest silent
+        assert_eq!(
+            dealt(4, 2, &[1., 2., 3., 4.]),
+            [1., 2., 0., 0., 3., 4., 0., 0.]
+        );
+        // more channels than the device are played as far as it goes
+        assert_eq!(
+            dealt(2, 6, &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.]),
+            [1., 2., 7., 8.]
+        );
+        assert_eq!(dealt(1, 2, &[1., 2., 3., 4.]), [1., 3.]);
+    }
+
+    #[test]
+    fn a_frame_of_the_music_always_starts_a_frame_of_the_device() {
+        let mut dealing = Dealing::new(ChannelCount::new(4).unwrap());
+        // An empty queue plays its silence one sample at a time, here three of them, which
+        // leaves the device's frame open. So does a frame of the music cut short.
+        let mut out: Vec<f32> = (0..3).map(|_| dealing.idle(0.)).collect();
+        for (channel, sample) in [(0, 1.), (1, 2.), (0, 3.), (1, 4.)] {
+            out.extend(dealing.deal(channel, 2, sample));
+            out.extend(std::iter::from_fn(|| dealing.waiting()));
+        }
+        assert_eq!(out, [0., 0., 0., 0., 1., 2., 0., 0., 3., 4., 0., 0.]);
+
+        let mut dealing = Dealing::new(ChannelCount::new(2).unwrap());
+        let mut out = Vec::new();
+        for (channel, sample) in [(0, 1.), (0, 3.), (1, 4.)] {
+            out.extend(dealing.deal(channel, 2, sample));
+            out.extend(std::iter::from_fn(|| dealing.waiting()));
+        }
+        assert_eq!(out, [1., 0., 3., 4.]);
+    }
+
+    #[test]
+    fn the_chain_tells_the_mixer_one_shape_whatever_plays() {
+        let writer = EqualizerWriter::new(true, false, boost());
+        let chain = over(&writer, 1., &loud());
+        assert_eq!(chain.current_span_len(), None);
+        assert_eq!(chain.channels().get(), CHANNELS);
     }
 
     #[test]
