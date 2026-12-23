@@ -3,14 +3,15 @@ use std::sync::Arc;
 use anyhow::Result;
 use gpui::{App, Context, Entity, Task};
 use logic::smart::{self, Feed, Mixed, Seen, Source, Step};
-use logic::station::{recommendations, unheard};
+use logic::station::recommendations;
 use music::Track;
 use music::connect::Shuffle;
 use music::features::AiMarks;
 
 use crate::ai_filter::drop_marked;
 use crate::{
-    AppSettings, Devices, Io, Network, Origin, Playback, Queue, Session, SessionEvent, Whence,
+    AppSettings, Devices, Halt, Io, Network, Origin, Playback, Queue, Session, SessionEvent,
+    Whence, join,
 };
 
 /// Keeps a queue that shuffles smartly supplied with recommendations. It watches the queue and
@@ -25,7 +26,8 @@ pub struct SmartShuffle {
     devices: Entity<Devices>,
     /// The run being supplied and how far its recommendations have been drawn.
     feed: Feed<Run>,
-    /// The draw under way. One runs at a time, and dropping it calls it off.
+    /// The draw under way. One runs at a time, and dropping it calls it off: the answer does
+    /// not land and the request stops on the runtime.
     drawing: Option<Task<()>>,
 }
 
@@ -132,21 +134,27 @@ impl SmartShuffle {
         };
         let mixed = mixed(&run.origin, self.queue.read(cx));
         log::debug!("smart shuffle: drawing recommendations");
-        self.drawing = Some(Io::global(cx).load(
-            async move {
-                let (mut tracks, next) =
-                    smart::draw(&*client, &features, &mixed, source, include_videos).await?;
-                drop_marked(marks, &mut tracks).await;
-                anyhow::Ok((tracks, next))
-            },
-            move |this, drawn, cx| this.land(&run, drawn, cx),
-            cx,
-        ));
+        let work = Io::global(cx).spawn(async move {
+            let (mut tracks, next) =
+                smart::draw(&*client, &features, &mixed, source, include_videos).await?;
+            drop_marked(marks, &mut tracks).await;
+            anyhow::Ok((tracks, next))
+        });
+        let halt = Halt::of(&work);
+        self.drawing = Some(cx.spawn(async move |this, cx| {
+            let _halt = halt;
+            let drawn = join(work).await;
+            this.update(cx, |this, cx| this.land(&run, drawn, cx)).ok();
+        }));
     }
 
     /// Takes the answer of the draw for `run`. One that comes back after the queue became
-    /// another, started a new pass or stopped being mixed into is thrown away. A draw that
-    /// fails is noted, and the rules say when the next one may be tried.
+    /// another, started a new pass or stopped being mixed into is thrown away, and so is one
+    /// that comes back while a handover's songs are still being read in, which nothing else may
+    /// add to. A draw that fails is noted, and the rules say when the next one may be tried.
+    ///
+    /// An answer that comes back after the network went still lands: it is for this run, and
+    /// the songs are already here. The look that follows starts no other draw while offline.
     fn land(
         &mut self,
         run: &Run,
@@ -154,7 +162,7 @@ impl SmartShuffle {
         cx: &mut Context<Self>,
     ) {
         self.drawing = None;
-        if self.run(cx).as_ref() != Some(run) {
+        if self.run(cx).as_ref() != Some(run) || self.devices.read(cx).filling() {
             log::debug!("smart shuffle: the queue moved on while its recommendations were drawn");
             return self.follow(cx);
         }
@@ -169,10 +177,7 @@ impl SmartShuffle {
         };
         // the videos setting may have changed while the draw was out
         recommendations(&mut tracks, self.settings.read(cx).include_music_videos());
-        // nothing the queue holds or the collection has is a recommendation for it
-        let mut heard = queue.ids();
-        heard.extend(queue.collection().filter_map(|song| song.id.clone()));
-        unheard(&mut tracks, &heard);
+        // the queue leaves out what it holds and what the collection has as it takes them
         let origin = run.origin.clone();
         let mixed = self
             .queue

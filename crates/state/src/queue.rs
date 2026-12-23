@@ -229,11 +229,11 @@ impl Queue {
         self.edit(cx, |order| order.recommend(tracks, origin))
     }
 
-    /// Takes smart shuffle's recommendations out of what is ahead while leaving the mode as it
-    /// is, as a listen together session taking the queue over does, since the room hears what
-    /// plays here.
-    pub(crate) fn unmix(&mut self, cx: &mut Context<Self>) {
-        self.edit(cx, Order::unmix);
+    /// Closes the queue to smart shuffle's recommendations, or opens it to them again, leaving
+    /// the mode as it is. A listen together session closes it for as long as it plays through
+    /// the queue, since the room hears what is ahead here.
+    pub(crate) fn set_mixable(&mut self, mixable: bool, cx: &mut Context<Self>) {
+        self.edit(cx, |order| order.set_mixable(mixable));
     }
 
     /// Remove only automatic occurrences, even if the same ID was also queued by hand.

@@ -10,15 +10,15 @@ use logic::home::{library_mix, quick_picks};
 use music::features::{AiMarks, EditorsPicks, Radio, ShelfPicks};
 use music::{Album, GenreDetail, GenreItem, GenreSection, HomeFeed, MusicApi, SectionLink, Track};
 use serde::{Deserialize, Serialize};
-use tokio::task::{AbortHandle, JoinError};
+use tokio::task::JoinError;
 
 use self::deck::{Deck, Pick, Shelved, continues, marked, sent};
 use crate::ai_filter::drop_marked;
 use crate::kept_pages::Kept;
 use crate::releases::account;
 use crate::{
-    Io, Library, LibraryPart, LibraryState, Musicat, Network, Releases, Session, SessionEvent,
-    SessionState, Shelf, join,
+    Halt, Io, Library, LibraryPart, LibraryState, Musicat, Network, Releases, Session,
+    SessionEvent, SessionState, Shelf, join,
 };
 
 /// How long to wait before asking for the feed again after nothing of it arrived, per try;
@@ -239,16 +239,6 @@ impl Gate {
     /// With none, signed out or offline, there is no feed to wait for.
     fn open(&self, connection: Option<u64>) -> bool {
         !self.feeding() && connection.is_none_or(|connection| self.fed == Some(connection))
-    }
-}
-
-/// Stops the work of a mix on the runtime when the task waiting for it is dropped, so a mix
-/// nobody waits for any more asks the radio nothing further.
-struct Halt(AbortHandle);
-
-impl Drop for Halt {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
@@ -1177,7 +1167,7 @@ impl Home {
             let mix = library_mix(&songs, &albums, radio.as_deref(), include_videos, sift).await;
             marked(mix, &songs, &albums)
         });
-        let halt = Halt(work.abort_handle());
+        let halt = Halt::of(&work);
         self.mixing = Some(cx.spawn(async move |this, cx| {
             let _halt = halt;
             let mix = work.await;
@@ -1378,7 +1368,7 @@ mod tests {
     use music::HomeFeed;
 
     use super::deck::{Deck, Shelved};
-    use super::{Gate, Halt, Keep, KeptFeed, Pick, Settled, Turns, shelf_tracks};
+    use super::{Gate, Keep, KeptFeed, Pick, Settled, Turns, shelf_tracks};
 
     fn track(index: usize, playable: bool) -> Track {
         Track {
@@ -1679,16 +1669,6 @@ mod tests {
 
         // a turn taken after that still lands
         assert!(turns.next().take(|| page.push("later")));
-    }
-
-    #[tokio::test]
-    async fn a_mix_nobody_waits_for_is_stopped() {
-        let work = tokio::spawn(std::future::pending::<()>());
-        let halt = Halt(work.abort_handle());
-
-        drop(halt);
-
-        assert!(work.await.unwrap_err().is_cancelled());
     }
 
     #[test]

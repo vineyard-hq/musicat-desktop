@@ -1502,7 +1502,17 @@ impl Devices {
                     return;
                 }
                 match loaded {
-                    Ok((tracks, index, origin, window, gaps)) => {
+                    Ok((tracks, index, origin, mut window, gaps)) => {
+                        // a device that hands back bare songs cannot say which of them smart
+                        // shuffle picked, and the restart replaces the only queue that can
+                        if restart && let Some((past, current, next)) = window.as_mut() {
+                            let rows = past
+                                .iter_mut()
+                                .map(|(_, row)| row)
+                                .chain(current.as_mut())
+                                .chain(next.iter_mut().map(|(_, row)| row));
+                            this.queue.read(cx).name_recommended(rows);
+                        }
                         let applied = apply_loaded(
                             &mut (&mut *this, &mut *cx),
                             restart,

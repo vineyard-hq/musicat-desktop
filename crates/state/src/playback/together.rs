@@ -72,8 +72,8 @@ impl Playback {
         self.queue.update(cx, |queue, cx| {
             queue.hold_saving(true);
             // the room hears what plays here, so nothing smart shuffle picked for the listener
-            // stays ahead in a queue that goes on playing as the room's
-            queue.unmix(cx);
+            // stays ahead in a queue that goes on playing as the room's, or gets there again
+            queue.set_mixable(false, cx);
         });
         self.clear_sync(cx);
         if clear {
@@ -104,7 +104,11 @@ impl Playback {
         // stopped while saving is still held, so the session's queue never replaces the saved one
         self.idle(cx);
         self.together = false;
-        self.queue.update(cx, |queue, _| queue.hold_saving(false));
+        self.queue.update(cx, |queue, cx| {
+            // the queue is the listener's alone again, whichever one comes back to it below
+            queue.set_mixable(true, cx);
+            queue.hold_saving(false);
+        });
         let owner = self.owner(cx);
         let deleted = std::mem::take(&mut self.together_deleted);
         match hold.filter(|hold| hold_returns(&hold.owner, &owner)) {

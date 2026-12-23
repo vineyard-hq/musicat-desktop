@@ -258,6 +258,24 @@ pub(crate) async fn join<T>(handle: JoinHandle<Result<T>>) -> Result<T> {
     handle.await?
 }
 
+/// Stops work on the runtime when the task waiting for it is dropped, so work nobody waits for
+/// any more asks its provider nothing further. Dropping a GPUI task alone only stops the answer
+/// from landing.
+pub(crate) struct Halt(tokio::task::AbortHandle);
+
+impl Halt {
+    /// The guard of `work`, to be held by whatever awaits it.
+    pub(crate) fn of<T>(work: &JoinHandle<T>) -> Self {
+        Self(work.abort_handle())
+    }
+}
+
+impl Drop for Halt {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Waits for library work to go quiet before taking the allocator lock on a blocking thread.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 async fn trim_when_quiet(mut requests: tokio::sync::watch::Receiver<()>) {
@@ -960,6 +978,16 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+
+    #[tokio::test]
+    async fn work_nobody_waits_for_is_stopped() {
+        let work = tokio::spawn(std::future::pending::<()>());
+        let halt = Halt::of(&work);
+
+        drop(halt);
+
+        assert!(work.await.unwrap_err().is_cancelled());
+    }
 
     #[test]
     fn quit_waiters_proceed_notifies_all_and_keeps_flush_signals() {
