@@ -30,8 +30,9 @@ use crate::chrome::{Chrome, PlayerBar};
 use crate::shared::{effects, quiet};
 
 use super::body::{BodyPlan, BreakItem, CreditItem, Item, ScrollerLook, SheetBody, VerseItem};
+use super::follow::{self, Followed};
 use super::placed::Placed;
-use super::reading::{self, Arrival, Fades, Rewrites, Script};
+use super::reading::{Arrival, Fades, Rewrites, Script};
 use super::rows::{RowLook, VerseRow, VerseRows};
 use super::verse::{
     Drag, Haze as _, LaidRows, RowSlot, Wrapped, active_instrumental, active_lyrics_row,
@@ -205,7 +206,7 @@ pub(crate) struct LyricsSheet {
     lyrics: Entity<Lyrics>,
     settings: Entity<AppSettings>,
     verse_bar: Entity<Scrollbar>,
-    followed: Option<usize>,
+    followed: Followed,
     nudges: u64,
     pinned: bool,
     nudged: Option<Instant>,
@@ -376,7 +377,7 @@ impl LyricsSheet {
             lyrics,
             settings,
             verse_bar,
-            followed: None,
+            followed: Followed::default(),
             nudges: 0,
             pinned: true,
             nudged: None,
@@ -858,7 +859,7 @@ impl LyricsSheet {
         // stand, and whether it did while the play goes on. `left` is the row the sheet followed
         // until now, when it was following.
         let (mut adopted, mut stands) = (false, false);
-        let left = self.followed.filter(|_| self.pinned);
+        let left = self.followed.row().filter(|_| self.pinned);
         if let Some(following) = following {
             self.verse_of = following;
             self.verse_take = take;
@@ -940,7 +941,11 @@ impl LyricsSheet {
             // lines the new sheet added or dropped above leave it at. A sheet its reader scrolled
             // is left at the offset they chose.
             if stands && self.pinned {
-                sung_place = reading::held(left, focus, lyric_row_count(lines));
+                sung_place = follow::held(left, focus, lyric_row_count(lines));
+            }
+            // the springs the rows lag on go with the sung row, so no line takes over another's
+            if let Some((left, now)) = sung_place {
+                self.drifts = follow::moved_with(std::mem::take(&mut self.drifts), left, now);
             }
         }
         let plain = state == LyricsState::Ready
@@ -1401,7 +1406,7 @@ impl LyricsSheet {
         };
         // A sheet following the sung line holds that line in place when it reflows, in the same
         // frame, and a sheet the listener scrolled holds its top.
-        let kept = self.followed.filter(|_| self.pinned && lines.is_some());
+        let kept = (self.followed.row()).filter(|_| self.pinned && lines.is_some());
         let look = ScrollerLook {
             synced: lines.is_some(),
             shown,
@@ -1891,7 +1896,7 @@ impl LyricsSheet {
         self.pinned = true;
         self.aiming = false;
         self.rested = None;
-        self.followed = None;
+        self.followed.forget();
         self.nudged = None;
         self.plain_laid = false;
     }
@@ -1976,8 +1981,7 @@ impl LyricsSheet {
         // rather than scrolled across everything in between.
         let away = self.drawn.elapsed() >= AWAY;
         self.drawn = Instant::now();
-        let far =
-            matches!((self.followed, sung), (Some(left), Some(now)) if left.abs_diff(now) > 1);
+        let far = matches!((self.followed.row(), sung), (Some(left), Some(now)) if left.abs_diff(now) > 1);
         if away && far {
             self.flying = false;
             self.drifts.clear();
@@ -1992,7 +1996,7 @@ impl LyricsSheet {
             self.nudged = Some(Instant::now());
         }
         if !self.pinned {
-            self.followed = sung;
+            self.followed.follow(sung);
             // Keep the reader in charge for as long as they keep moving: the timer counts from the
             // last scroll, not from the first one.
             if self.rested != Some(resting) {
@@ -2005,13 +2009,13 @@ impl LyricsSheet {
                 return;
             }
         }
+        let moved = self.followed.follow(sung);
         if sung.is_none() {
             return;
         }
         // The rows a verse sits among change on the very frame it starts being sung, and their
         // bounds only settle once that frame has been laid out. Aim on the next one.
-        if self.followed != sung {
-            self.followed = sung;
+        if moved {
             self.aiming = true;
             window.request_animation_frame();
             return;
