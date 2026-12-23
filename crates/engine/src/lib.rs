@@ -2430,6 +2430,7 @@ fn audio_loop<F: Fetch>(
                             &mut joining,
                             &mut queued,
                             &heard,
+                            |taken| taken.announce(fetch.as_ref(), normalise, &events),
                         )
                     {
                         continue;
@@ -2847,6 +2848,11 @@ fn settle_failed_join<F: Fetch>(
 
 /// Updates the play request on every audio-thread slot belonging to `load` and its queued gapless
 /// successor. Returns whether `load` is still active on the audio thread.
+///
+/// A decoder that `load` takes over as its own, under a request it did not have yet, is handed
+/// to `announce`, which reports its sound again as its open did. A load answered this way opens
+/// nothing, so without it the app would hear nothing of the sound of a track it carries on, and
+/// could not put back a report it dropped. The same adoption run again announces nothing.
 fn adopt_request<F: Fetch>(
     (load, request): (LoadId, PlayRequest),
     current: &mut Option<Playing<F>>,
@@ -2854,6 +2860,7 @@ fn adopt_request<F: Fetch>(
     joining: &mut Option<Join<F>>,
     queued: &mut Option<(Active, F::Loaded)>,
     heard: &Heard,
+    announce: impl FnOnce(&Playing<F>),
 ) -> bool {
     let mut matched = heard.adopt(load, request);
     if let Some((active, _, _)) = pending_start
@@ -2864,10 +2871,14 @@ fn adopt_request<F: Fetch>(
         matched = true;
     }
     if let Some(held) = current.as_mut().filter(|held| held.load == load) {
+        let taken = held.request != request;
         held.request = request;
         held.awaiting = false;
         if let Some((next, _)) = queued.as_mut() {
             next.request = request;
+        }
+        if taken {
+            announce(held);
         }
         matched = true;
     }
@@ -3934,6 +3945,7 @@ mod tests {
             &mut joining,
             &mut queued,
             &heard,
+            |_| {},
         ));
         let held = current.as_ref().unwrap();
         assert_eq!(held.request, carried);
@@ -3951,6 +3963,7 @@ mod tests {
             &mut joining,
             &mut queued,
             &heard,
+            |_| {},
         ));
         let held = current.as_ref().unwrap();
         assert_eq!(held.request, adopted);
@@ -4440,6 +4453,104 @@ mod tests {
         );
     }
 
+    /// A load answered by a decoder that is already open, as after a gapless handoff, opens
+    /// nothing, so the adoption is what reports the track's sound: once, as the open did, and
+    /// not again when the same job is run a second time after waiting on the cue. An adoption
+    /// aimed at the track ahead, or at a load that is gone, reports nothing.
+    #[test]
+    fn a_load_that_adopts_an_open_decoder_reports_its_sound_once() {
+        let fetch = Clips::default();
+        let (events, mut event_rx) = unbounded_channel();
+        let heard = Heard::default();
+        let (ended, carried, adopted) = (
+            PlayRequest::fresh(),
+            PlayRequest::fresh(),
+            PlayRequest::fresh(),
+        );
+        let clip = Clip {
+            load: 1,
+            spoiled: Arc::new(AtomicBool::new(false)),
+        };
+        let follower = Playing::open(
+            &fetch,
+            &active(2, "two", ended),
+            clip,
+            Opening::Provider(Duration::ZERO),
+            0,
+            false,
+            &events,
+        )
+        .unwrap()
+        .following();
+        let opened = event_rx.try_recv().unwrap();
+        let two = TrackId::from("two");
+        assert!(
+            matches!(&opened, PlaybackEvent::Signal { id, .. } if *id == two),
+            "{opened:?}"
+        );
+        let mut current = Some(follower);
+        let mut pending_start = None;
+        let mut joining = Some(test_join(
+            active(1, "one", ended),
+            Some((active(2, "two", ended), None)),
+            4096,
+            None,
+        ));
+        let mut queued = None;
+        let announce = |taken: &Playing<Clips>| taken.announce(&fetch, false, &events);
+
+        // the track ahead is loaded seamlessly: its request is carried on, and nothing is new
+        assert!(adopt_request(
+            (LoadId(1), carried),
+            &mut current,
+            &mut pending_start,
+            &mut joining,
+            &mut queued,
+            &heard,
+            announce,
+        ));
+        assert!(event_rx.try_recv().is_err());
+
+        // the join is heard, and the load of the follower itself takes its decoder over
+        heard.set(current.as_ref().map(|held| held.mark(44_100)));
+        joining = None;
+        assert!(adopt_request(
+            (LoadId(2), adopted),
+            &mut current,
+            &mut pending_start,
+            &mut joining,
+            &mut queued,
+            &heard,
+            announce,
+        ));
+        assert_eq!(event_rx.try_recv().ok(), Some(opened));
+        assert!(event_rx.try_recv().is_err());
+
+        // the same job run again, as after waiting on the cue, adopts nothing new
+        assert!(adopt_request(
+            (LoadId(2), adopted),
+            &mut current,
+            &mut pending_start,
+            &mut joining,
+            &mut queued,
+            &heard,
+            announce,
+        ));
+        assert!(event_rx.try_recv().is_err());
+
+        // a load that is no longer on the audio thread adopts nothing
+        assert!(!adopt_request(
+            (LoadId(7), PlayRequest::fresh()),
+            &mut current,
+            &mut pending_start,
+            &mut joining,
+            &mut queued,
+            &heard,
+            announce,
+        ));
+        assert!(event_rx.try_recv().is_err());
+    }
+
     /// A seamless load after a gapless handoff adopts the newly issued request on the audio thread
     /// and its queued successor, while ignoring stale loads that are no longer active.
     #[test]
@@ -4488,6 +4599,7 @@ mod tests {
             &mut joining,
             &mut queued,
             &heard,
+            |_| {},
         ));
         assert_eq!(current.as_ref().unwrap().request, old);
         assert_eq!(heard.get().unwrap().request, old);
@@ -4502,6 +4614,7 @@ mod tests {
             &mut joining,
             &mut queued,
             &heard,
+            |_| {},
         ));
         assert_eq!(current.as_ref().unwrap().request, fresh);
         assert_eq!(heard.get().unwrap().request, fresh);
@@ -4554,6 +4667,7 @@ mod tests {
             &mut joining,
             &mut queued,
             &heard,
+            |_| {},
         ));
         assert_eq!(heard.get().unwrap().request, newest);
         assert_eq!(joining.as_ref().unwrap().ended.request, newest);
