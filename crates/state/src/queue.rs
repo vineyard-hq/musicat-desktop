@@ -4,14 +4,14 @@ use std::rc::{Rc, Weak};
 
 use gpui::{App, Context, Entity};
 use logic::queue::{Order, QueueEntry, Removed};
-use music::connect::QueuedTrack;
+use music::connect::{QueuedTrack, Shuffle};
 use music::{ItemId, Track, TrackId};
 
 use crate::{AppSettings, Origin, Outcome, Session, SessionEvent, Toast, Toasts, Whence};
 
 mod view;
+pub(crate) use logic::queue::{Closed, Reach, gap_target};
 pub use logic::queue::{QueueKind, QueuePlacement, QueuePosition, QueueSections, QueueSlot, Stub};
-pub(crate) use logic::queue::{Reach, gap_target};
 pub use view::{QueueView, RemoteQueuePick};
 
 /// A queue as it is saved for the next launch.
@@ -52,6 +52,8 @@ pub struct Queue {
     order: Order<Origin>,
     /// The toast counting tracks removed one by one while it may still be up.
     removed: Option<Reported<Vec<Taken>>>,
+    /// The toasts of the clears whose Undo may still be on offer.
+    cleared: Vec<Reported<Vec<Taken>>>,
     session: Entity<Session>,
     settings: Entity<AppSettings>,
     /// Whether a listen together session plays through the queue, so what it holds is not saved
@@ -93,11 +95,17 @@ impl Queue {
         })
         .detach();
 
+        // an Undo stops being on offer when its toast goes, used, expired or dismissed
+        let toasts = Toasts::entity(cx);
+        cx.observe(&toasts, |this, _, cx| this.keep_pause(cx))
+            .detach();
+
         let shuffle = settings.read(cx).shuffle();
 
         Self {
             order: Order::new(shuffle),
             removed: None,
+            cleared: Vec::new(),
             session,
             settings,
             held: false,
@@ -111,7 +119,34 @@ impl Queue {
     pub(crate) fn hold_saving(&mut self, held: bool) {
         self.held = held;
         self.era += 1;
+        self.forget_offers();
+    }
+
+    /// Lets go of every Undo posted so far, which goes dead with the queue it was posted for,
+    /// so smart shuffle's mixing stops waiting for them.
+    fn forget_offers(&mut self) {
         self.removed = None;
+        self.cleared.clear();
+        self.order.set_paused(false);
+    }
+
+    /// Whether an Undo of rows taken out of the queue is still on offer: its toast is up and
+    /// its Undo unused.
+    fn offering(&mut self, cx: &mut App) -> bool {
+        self.cleared.retain(|reported| reported.live(cx).is_some());
+        let removed = self.removed.as_ref();
+        !self.cleared.is_empty() || removed.is_some_and(|reported| reported.live(cx).is_some())
+    }
+
+    /// Makes smart shuffle's mixing wait for as long as an Undo is on offer, and lets it go on
+    /// once none is. It asks the toasts each time, rather than keeping count of the offers made
+    /// and ended, so no way an offer ends, be it Undo, the toast expiring or being dismissed,
+    /// a sign-out or a session, can leave mixing waiting. Every edit of the queue asks again.
+    fn keep_pause(&mut self, cx: &mut Context<Self>) {
+        let paused = self.offering(cx);
+        if self.order.set_paused(paused) {
+            cx.notify();
+        }
     }
 
     /// A copy of the whole order, history and suggestions included, to give back later with
@@ -120,9 +155,15 @@ impl Queue {
         self.order.clone()
     }
 
-    /// Puts back an order [`Self::hold`] copied, whole.
+    /// Puts back an order [`Self::hold`] copied, whole. One that shuffled smartly comes back
+    /// doing so, which is remembered for the next launch like any other change of shuffle.
     pub(crate) fn take_back(&mut self, held: Order<Origin>, cx: &mut Context<Self>) {
         self.edit(cx, |order| order.take_back(held));
+        let mode = self.order.shuffle_mode();
+        if self.settings.read(cx).shuffle() != mode {
+            self.settings
+                .update(cx, |settings, cx| settings.set_shuffle(mode, cx));
+        }
     }
 
     /// Forgets the collection of every song queued from one `gone` names: in the queue, in the
@@ -132,7 +173,8 @@ impl Queue {
     pub(crate) fn forget_origins(&mut self, gone: fn(&Origin) -> bool, cx: &mut Context<Self>) {
         self.edit(cx, |order| order.forget_origins(gone));
         self.era += 1;
-        self.removed = None;
+        self.forget_offers();
+        cx.notify();
         // while a listen together session holds the queue the saved one is not written again,
         // and a shelved one is never looked at until its account is back
         self.settings
@@ -161,6 +203,7 @@ impl Queue {
             self.remember(cx);
             cx.notify();
         }
+        self.keep_pause(cx);
         answer
     }
 
@@ -194,13 +237,41 @@ impl Queue {
             .update(cx, |settings, cx| settings.set_resume(resume, cx));
     }
 
+    /// Turns shuffle on or off. A queue that already shuffles keeps the way it does, so a
+    /// control that knows no smart shuffle never ends it by asking for shuffle.
     pub fn set_shuffle(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.order.shuffle() == on {
+        if self.order.shuffle() != on {
+            self.set_shuffle_mode(on.into(), cx);
+        }
+    }
+
+    /// Switches how the queue shuffles and remembers it for the next launch.
+    pub fn set_shuffle_mode(&mut self, mode: Shuffle, cx: &mut Context<Self>) {
+        if self.order.shuffle_mode() == mode {
             return;
         }
         self.settings
-            .update(cx, |settings, cx| settings.set_shuffle(on, cx));
-        self.edit(cx, |order| order.set_shuffle(on));
+            .update(cx, |settings, cx| settings.set_shuffle(mode, cx));
+        self.edit(cx, |order| order.set_shuffle_mode(mode));
+    }
+
+    /// Mixes `tracks` into what is ahead as smart shuffle's recommendations from `origin` and
+    /// says how many went in.
+    pub(crate) fn recommend(
+        &mut self,
+        tracks: Vec<Track>,
+        origin: Origin,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        self.edit(cx, |order| order.recommend(tracks, origin))
+    }
+
+    /// Closes the queue to smart shuffle's recommendations for the reason `why`, or opens it
+    /// to them as far as that reason goes, leaving the mode as it is. A listen together session
+    /// closes it for as long as it plays through the queue, and so does playback being on
+    /// another device, since either is given what is ahead here.
+    pub(crate) fn set_closed(&mut self, why: Closed, closed: bool, cx: &mut Context<Self>) {
+        self.edit(cx, |order| order.set_closed(why, closed));
     }
 
     /// Remove only automatic occurrences, even if the same ID was also queued by hand.
@@ -297,12 +368,15 @@ impl Queue {
             return;
         }
         let snapshot = Rc::new(RefCell::new(Some(removed)));
+        let undo = Rc::downgrade(&snapshot);
         let toast = self.undo_toast(
             Toast::new(Outcome::Plain, "toast-queue-cleared"),
             snapshot,
             cx,
         );
-        Toasts::post(toast, cx);
+        let toast = Toasts::post(toast, cx);
+        self.cleared.push(Reported { toast, undo });
+        self.keep_pause(cx);
     }
 
     pub fn reset(&mut self, cx: &mut Context<Self>) -> Option<Track> {
@@ -425,6 +499,7 @@ impl Queue {
                 self.removed = Some(Reported { toast, undo });
             }
         }
+        self.keep_pause(cx);
     }
 
     /// The toast for tracks removed one by one, naming one and counting several. Its Undo hands
@@ -459,6 +534,8 @@ impl Queue {
                     if queue.era == era {
                         queue.put_back(removed, cx);
                     }
+                    // the offer is used up, whether or not it still had a queue to act on
+                    queue.keep_pause(cx);
                 })
                 .ok();
         })
@@ -514,7 +591,8 @@ fn put_back_order(order: &mut Order<Origin>, removed: Vec<Taken>, include_videos
 }
 
 /// Whether a queue entry is an automatic radio video or unclassified recommendation candidate
-/// that `filter_radio` excludes from future playback.
+/// that `filter_radio` excludes from future playback. Smart shuffle's recommendations come from
+/// the radio too, whatever collection they are mixed into.
 fn is_filtered_radio_entry(entry: QueueEntry<'_, Origin>) -> bool {
     if entry.manual {
         return false;
@@ -522,9 +600,12 @@ fn is_filtered_radio_entry(entry: QueueEntry<'_, Origin>) -> bool {
     let automatic = match entry.kind {
         QueueKind::Queued => false,
         QueueKind::Suggested => true,
-        QueueKind::Context => entry
-            .origin
-            .is_some_and(|origin| origin.is_radio() && !is_radio_seed(entry.track, origin)),
+        QueueKind::Context => {
+            entry.recommended
+                || entry
+                    .origin
+                    .is_some_and(|origin| origin.is_radio() && !is_radio_seed(entry.track, origin))
+        }
     };
     automatic && !logic::station::automatic(entry.track, false)
 }
@@ -615,12 +696,92 @@ fn start_order_in_place(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gpui::AppContext as _;
     use music::{ContentKind, ItemId, RadioSeed, Track, TrackId};
 
     use super::{
-        Order, Origin, QueuePlacement, QueuePosition, filter_radio_order, forget_foreign,
+        Order, Origin, QueuePlacement, QueuePosition, Reported, filter_radio_order, forget_foreign,
         holds_linked, name_linked, put_back_order, start_order_in_place,
     };
+    use crate::{Outcome, Toast, Toasts};
+
+    /// Posts a toast with an Undo the way the queue does, and answers the queue's handle on it.
+    fn offer(cx: &mut gpui::TestAppContext) -> Reported<Vec<u8>> {
+        cx.update(|cx| {
+            let snapshot = Rc::new(RefCell::new(Some(vec![1])));
+            let undo = Rc::downgrade(&snapshot);
+            let toast = Toast::new(Outcome::Plain, "toast-queue-cleared").undo(move |_| {
+                snapshot.borrow_mut().take();
+            });
+            Reported {
+                toast: Toasts::post(toast, cx),
+                undo,
+            }
+        })
+    }
+
+    /// Whether the Undo behind `reported` is still on offer, which is what makes smart
+    /// shuffle's mixing wait.
+    fn on_offer(reported: &Reported<Vec<u8>>, cx: &mut gpui::TestAppContext) -> bool {
+        cx.update(|cx| reported.live(cx).is_some())
+    }
+
+    #[gpui::test]
+    fn an_undo_is_on_offer_until_it_is_used_dismissed_or_runs_out(cx: &mut gpui::TestAppContext) {
+        // used: the handler takes what it puts back, though the toast may still be up
+        let used = offer(cx);
+        assert!(on_offer(&used, cx));
+        cx.update(|cx| {
+            let toasts = Toasts::entity(cx);
+            let shown = toasts.read(cx).shown().to_vec();
+            let toast = shown.iter().find(|toast| toast.id == used.toast).unwrap();
+            toast.action.as_ref().unwrap().run(cx);
+        });
+        assert!(!on_offer(&used, cx));
+
+        // dismissed by the listener
+        let dismissed = offer(cx);
+        assert!(on_offer(&dismissed, cx));
+        cx.update(|cx| Toasts::discard(dismissed.toast, cx));
+        assert!(!on_offer(&dismissed, cx));
+
+        // taken down with every toast of the account as it signs out
+        let signed_out = offer(cx);
+        cx.update(Toasts::clear_account);
+        assert!(!on_offer(&signed_out, cx));
+
+        // left alone until its time is up
+        let expired = offer(cx);
+        cx.executor().advance_clock(Duration::from_secs(9));
+        cx.run_until_parked();
+        assert!(on_offer(&expired, cx));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(!on_offer(&expired, cx));
+
+        // held by the stack of a window that then closes: the offer stands for as long as it
+        // is held, and runs out on its own once the stack is gone
+        let held = offer(cx);
+        let stack = cx.new(|_| ());
+        let holder = gpui::AnyWeakEntity::from(stack.downgrade());
+        let toasts = cx.update(Toasts::entity);
+        toasts.update(cx, |toasts, cx| toasts.hold(&holder, &[held.toast], cx));
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert!(on_offer(&held, cx));
+        drop(stack);
+        toasts.update(cx, |toasts, cx| toasts.hold(&holder, &[], cx));
+        cx.executor().advance_clock(Duration::from_secs(9));
+        cx.run_until_parked();
+        assert!(on_offer(&held, cx));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(!on_offer(&held, cx));
+    }
 
     fn track(id: &str, content_kind: ContentKind) -> Track {
         Track {
@@ -900,6 +1061,39 @@ mod tests {
         filter_radio_order(&mut collection_radio);
         let names: Vec<_> = collection_radio.tracks().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["audio"]);
+    }
+
+    #[test]
+    fn filter_radio_takes_out_smart_shuffle_video_picks_and_keeps_the_playlists_own_videos() {
+        let playlist = Origin::playlist(ItemId::provider("pl1"));
+        let mut order = Order::new(crate::Shuffle::Smart);
+        let mut songs = vec![
+            track("own-0", ContentKind::Song),
+            track("own-video", ContentKind::Video),
+        ];
+        songs.extend((1..=8).map(|index| track(&format!("own-{index}"), ContentKind::Song)));
+        order.start(songs, 0, Some(playlist.clone()));
+        let picks = vec![
+            track("pick-video", ContentKind::Video),
+            track("pick-song", ContentKind::Song),
+            track("pick-undone", ContentKind::Video),
+        ];
+        assert_eq!(order.recommend(picks, playlist), 3);
+        let at = |order: &Order<Origin>, name: &str| {
+            order.upcoming().position(|track| track.name == name)
+        };
+        let undone = at(&order, "pick-undone").unwrap();
+        let removed = order.remove(QueuePosition::Upcoming(undone)).unwrap();
+
+        // videos are switched off: the picks that are videos go, the playlist's own stay
+        filter_radio_order(&mut order);
+        assert_eq!(at(&order, "pick-video"), None);
+        assert!(at(&order, "pick-song").is_some());
+        assert!(at(&order, "own-video").is_some());
+
+        // and an Undo does not bring back the one removed before
+        put_back_order(&mut order, vec![removed], false);
+        assert_eq!(at(&order, "pick-undone"), None);
     }
 
     #[test]

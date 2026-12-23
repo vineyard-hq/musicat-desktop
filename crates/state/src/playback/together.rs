@@ -12,7 +12,7 @@ use music::TrackId;
 use super::preview::End;
 use super::{Intent, Lane, Playback, PlaybackState};
 use crate::Origin;
-use crate::queue::filter_radio_order;
+use crate::queue::{Closed, filter_radio_order};
 
 /// The listener's own queue and place in it, as they were when a session started.
 pub(crate) struct Hold {
@@ -69,7 +69,12 @@ impl Playback {
         // checking is checked again once it comes back
         let vetting = self.vetting.is_some();
         let unvetted = self.unvetted || vetting;
-        self.queue.update(cx, |queue, _| queue.hold_saving(true));
+        self.queue.update(cx, |queue, cx| {
+            queue.hold_saving(true);
+            // the room hears what plays here, so nothing smart shuffle picked for the listener
+            // stays ahead in a queue that goes on playing as the room's, or gets there again
+            queue.set_closed(Closed::Session, true, cx);
+        });
         self.clear_sync(cx);
         if clear {
             self.idle(cx);
@@ -99,7 +104,11 @@ impl Playback {
         // stopped while saving is still held, so the session's queue never replaces the saved one
         self.idle(cx);
         self.together = false;
-        self.queue.update(cx, |queue, _| queue.hold_saving(false));
+        self.queue.update(cx, |queue, cx| {
+            // the queue is the listener's alone again, whichever one comes back to it below
+            queue.set_closed(Closed::Session, false, cx);
+            queue.hold_saving(false);
+        });
         let owner = self.owner(cx);
         let deleted = std::mem::take(&mut self.together_deleted);
         match hold.filter(|hold| hold_returns(&hold.owner, &owner)) {

@@ -46,7 +46,7 @@ use crate::panels::{Item, Panels, StoredPanels};
 use crate::pins::PinSort;
 use crate::queue::{QueueKind, Resume, Stub, gap_target};
 use crate::updates::{Channel, updates_itself};
-use crate::{Hit, Musicat, Outcome, Repeat, Toasts, Whence};
+use crate::{Hit, Musicat, Outcome, Repeat, Shuffle, Toasts, Whence};
 
 /// The small picture on the Discord status's cover. `Artist` is the track's first artist's
 /// picture and `Musicat` Musicat's icon. Settings saved before the choice existed, and ones that
@@ -1207,7 +1207,12 @@ struct StateValues {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sidebar_right_comments: bool,
     fullscreen_tab: Option<SideTab>,
+    /// How the queue shuffles, kept as two switches since an older build reads the first one as
+    /// a plain on or off.
     shuffle: bool,
+    /// Whether that shuffle is smart shuffle. An older build ignores it and shuffles plainly.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    smart_shuffle: bool,
     repeat: Repeat,
     radio: bool,
     provider: String,
@@ -1255,6 +1260,7 @@ impl Default for StateValues {
             sidebar_right_comments: false,
             fullscreen_tab: None,
             shuffle: false,
+            smart_shuffle: false,
             repeat: Repeat::Off,
             radio: true,
             // a new profile starts at Musicat's welcome
@@ -1296,6 +1302,20 @@ impl StateValues {
             SideTab::Comments => SideTab::Queue,
             other => other,
         };
+    }
+
+    /// How the queue shuffles. Smart shuffle without shuffle, as nothing here saves, is none.
+    fn shuffle(&self) -> Shuffle {
+        match self.shuffle && self.smart_shuffle {
+            true => Shuffle::Smart,
+            false => self.shuffle.into(),
+        }
+    }
+
+    /// Keeps the shuffle field readable by versions that predate smart shuffle.
+    fn set_shuffle(&mut self, shuffle: Shuffle) {
+        self.shuffle = shuffle.shuffles();
+        self.smart_shuffle = shuffle == Shuffle::Smart;
     }
 }
 
@@ -2058,8 +2078,8 @@ impl AppSettings {
             .filter(|tab| *tab != SideTab::Lyrics || self.lyrics_enabled())
     }
 
-    pub fn shuffle(&self) -> bool {
-        self.state.shuffle
+    pub fn shuffle(&self) -> Shuffle {
+        self.state.shuffle()
     }
 
     pub fn repeat(&self) -> Repeat {
@@ -3167,8 +3187,8 @@ impl AppSettings {
         self.schedule_state_save(cx);
     }
 
-    pub fn set_shuffle(&mut self, shuffle: bool, cx: &mut Context<Self>) {
-        self.state.shuffle = shuffle;
+    pub fn set_shuffle(&mut self, shuffle: Shuffle, cx: &mut Context<Self>) {
+        self.state.set_shuffle(shuffle);
         self.schedule_state_save(cx);
     }
 
@@ -6139,6 +6159,47 @@ server_side_decorations = true
                 .sidebar_tab(),
             SideTab::Queue
         );
+    }
+
+    #[test]
+    fn smart_shuffle_is_saved_so_an_older_build_reads_plain_shuffle() {
+        #[derive(Deserialize)]
+        struct PreviousState {
+            shuffle: bool,
+        }
+
+        let saved = |shuffle| {
+            let mut state = StateValues::default();
+            state.set_shuffle(shuffle);
+            serde_json::to_value(&state).unwrap()
+        };
+        for (mode, plain) in [
+            (Shuffle::Off, false),
+            (Shuffle::On, true),
+            (Shuffle::Smart, true),
+        ] {
+            let value = saved(mode);
+            let old: PreviousState = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(old.shuffle, plain, "{mode:?}");
+            let restored: StateValues = serde_json::from_value(value).unwrap();
+            assert_eq!(restored.shuffle(), mode);
+        }
+        // only smart shuffle writes the second switch, and switching it off takes it back out
+        assert!(saved(Shuffle::On).get("smart_shuffle").is_none());
+        let mut state: StateValues = serde_json::from_value(saved(Shuffle::Smart)).unwrap();
+        state.set_shuffle(Shuffle::Off);
+        let off = serde_json::to_value(&state).unwrap();
+        assert!(off.get("smart_shuffle").is_none());
+
+        // what an older build saved has no second switch
+        let old: StateValues = serde_json::from_str(r#"{"shuffle":true}"#).unwrap();
+        assert_eq!(old.shuffle(), Shuffle::On);
+        let old: StateValues = serde_json::from_str(r#"{"shuffle":false}"#).unwrap();
+        assert_eq!(old.shuffle(), Shuffle::Off);
+        // and one it wrote after switching shuffle off over a newer build's smart shuffle
+        let mixed: StateValues =
+            serde_json::from_str(r#"{"shuffle":false,"smart_shuffle":true}"#).unwrap();
+        assert_eq!(mixed.shuffle(), Shuffle::Off);
     }
 
     /// A well-formed lyric offset key made of `c`.

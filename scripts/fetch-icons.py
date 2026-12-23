@@ -133,6 +133,9 @@ MIRROR = {
 # Lucide icons the pack has no counterpart for, redrawn at the pack's own stroke width.
 RESTROKE = {"guitar"}
 
+# Icons drawn by hand over one of the pack's own, which a rebuild leaves where they are.
+DRAWN = {"shuffle-smart"}
+
 STROKE = {
     "iconoir": 1.5,
     "solar": 1.5,
@@ -228,9 +231,10 @@ def main():
         folder = ICONS / pack
         folder.mkdir(parents=True, exist_ok=True)
         for path in folder.glob("*.svg"):
-            path.unlink()
+            if path.stem not in DRAWN:
+                path.unlink()
 
-        written = 0
+        written = sum((folder / f"{name}.svg").exists() for name in DRAWN)
         for name, source in sorted(picked.items()):
             icon = icons.get(source)
             if icon is None:

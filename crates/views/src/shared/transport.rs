@@ -3,7 +3,7 @@ use gpui::prelude::*;
 use gpui::{App, Entity, SharedString, Window, div};
 use i18n::t;
 use music::MediaKind;
-use state::{ListenMode, Musicat, Playback, Repeat, Shelf};
+use state::{ListenMode, Musicat, Playback, Repeat, Shelf, Shuffle};
 use ui::{ActiveTheme as _, Button, Side};
 
 use crate::shared::ambient;
@@ -226,9 +226,13 @@ fn toggle(playback: &Entity<Playback>, big: bool, frosted: bool, cx: &App) -> Bu
         })
 }
 
+/// The shuffle button, which a press moves from off to shuffle, to smart shuffle where the
+/// queue can take it, and off again. One id for all three, so the button keeps its press and
+/// its place in the tab order while the icon and the name change.
 fn shuffle(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
     let theme = *cx.theme();
-    let on = playback.read(cx).shown_shuffle(cx);
+    let mode = playback.read(cx).shown_shuffle_mode(cx);
+    let on = mode.shuffles();
     let live = playback.read(cx).shown_listen_mode(cx).live();
     let playback = playback.clone();
 
@@ -237,17 +241,25 @@ fn shuffle(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
         .ghost()
         .when(frosted, Button::frosted)
         .small()
-        .icon("icons/shuffle.svg")
+        .icon(match mode {
+            Shuffle::Smart => "icons/shuffle-smart.svg",
+            Shuffle::Off | Shuffle::On => "icons/shuffle.svg",
+        })
+        .blending()
         .indicator(on)
         .aria_toggled(Toggled::from(on))
-        .tooltip_above("player-shuffle")
+        .tooltip_above(match mode {
+            Shuffle::Off => "player-shuffle",
+            Shuffle::On => "player-shuffle-on",
+            Shuffle::Smart => "player-shuffle-smart",
+        })
         .tint(match on {
             true => theme.primary,
             false => theme.muted_foreground,
         })
         .disabled(live)
         .on_click(move |_, _, cx| {
-            playback.update(cx, |playback, cx| playback.toggle_shuffle(cx));
+            playback.update(cx, |playback, cx| playback.cycle_shuffle(cx));
         })
 }
 
