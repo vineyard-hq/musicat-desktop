@@ -121,6 +121,10 @@ pub struct Stub {
     /// Whether the service marked the track as made by AI when it listed it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ai: bool,
+    /// The recording's ISRC, which scrobbles and listen-together sessions match the track by
+    /// after a restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isrc: Option<String>,
     /// Whether the track was saved before it could be looked up, so it has no details yet and is
     /// looked up again once restored.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -441,6 +445,7 @@ fn stub(track: &Track) -> Option<Stub> {
         occurrence: None,
         released: track.release_date,
         ai: track.meta.ai,
+        isrc: track.meta.isrc.clone(),
         bare: false,
         ordinal: None,
     })
@@ -463,6 +468,7 @@ fn hydrate(stub: Stub) -> Track {
         explicit: stub.explicit,
         meta: TrackMeta {
             ai: stub.ai,
+            isrc: stub.isrc,
             ..TrackMeta::default()
         }
         .into(),
@@ -2963,6 +2969,26 @@ mod tests {
         assert_eq!(restored.duration, source.duration);
         assert!(restored.explicit);
         assert!(restored.playable);
+    }
+
+    #[test]
+    fn a_saved_track_keeps_its_isrc() {
+        let mut source = track("abc");
+        source
+            .meta
+            .edit(|meta| meta.isrc = Some("USQW18300001".to_owned()));
+
+        let saved = stub(&source).expect("a track with an id");
+        let json = serde_json::to_string(&saved).expect("a serializable stub");
+        let restored = hydrate(serde_json::from_str(&json).expect("a readable stub"));
+        assert_eq!(restored.meta.isrc.as_deref(), Some("USQW18300001"));
+
+        // a track without one writes no field, and a queue saved before the field reads as none
+        let plain = stub(&track("abc")).expect("a track with an id");
+        let json = serde_json::to_string(&plain).expect("a serializable stub");
+        assert!(!json.contains("isrc"));
+        let restored = hydrate(serde_json::from_str(&json).expect("a readable stub"));
+        assert_eq!(restored.meta.isrc, None);
     }
 
     #[test]
