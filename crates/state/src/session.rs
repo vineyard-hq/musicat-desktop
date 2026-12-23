@@ -252,6 +252,13 @@ pub struct Session {
 
 impl EventEmitter<SessionEvent> for Session {}
 
+/// A Musicat account was signed out by a listener who asked for the account connected beside it
+/// to leave with it. It is emitted after the sign-out's own event, so whoever ends that
+/// connection can still tell the listener when its sign-in could not be removed.
+pub(crate) struct LinkedLeft;
+
+impl EventEmitter<LinkedLeft> for Session {}
+
 impl CookieWindow for Session {
     fn window(&mut self) -> &mut Option<webview::Page> {
         &mut self.window
@@ -1600,15 +1607,7 @@ impl Session {
         // The account connected beside a Musicat account leaves with it only when the listener
         // asked for that. Otherwise it stays stored for when the same account signs back in.
         let together = self.settings.read(cx).linked_sign_out();
-        if ends_linked(self.providers[index].is_musicat_account(), together)
-            && let Some(linked) = self.linked()
-        {
-            // after the sign-out's own event has cleared the account's toasts, or the one that
-            // says the sign-in could not be removed would go with them
-            cx.defer(move |cx| {
-                crate::linked::end(&linked, cx).ok();
-            });
-        }
+        let ends_linked = ends_linked(self.providers[index].is_musicat_account(), together);
         let mut purges: Vec<Purge> = Vec::new();
         for account in accounts {
             let scope = format!("{slug}/{account}");
@@ -1625,6 +1624,10 @@ impl Session {
             self.leave(cx);
         } else {
             self.sign_out_of(index, cx);
+        }
+        // after the sign-out's own event, which clears the account's toasts
+        if ends_linked {
+            cx.emit(LinkedLeft);
         }
         for forget in purges {
             drop(self.io.spawn_blocking(forget));

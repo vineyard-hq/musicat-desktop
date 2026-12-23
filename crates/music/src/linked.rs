@@ -28,6 +28,28 @@ pub enum Link {
     Stale,
 }
 
+/// Found in the error of a [`LinkedLibrary::disconnect`] that could neither remove what is
+/// stored nor make sure it is never read again, as when its folder can be read and not written.
+/// The connection is over for this run, and a later run may bring it back, so whoever finds
+/// this says so rather than that the sign-in is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CouldReturn;
+
+impl CouldReturn {
+    /// Whether `error` is, or was caused by, a removal that left the sign-in readable.
+    pub fn of(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some()
+    }
+}
+
+impl std::fmt::Display for CouldReturn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the stored sign-in could be read again")
+    }
+}
+
+impl std::error::Error for CouldReturn {}
+
 /// An account connected beside the one the app runs on. The provider that has one hands it out
 /// through [`crate::MusicProvider::linked`] before any session exists, and the same handle
 /// serves every account the app signs in to, one owner at a time.
@@ -63,10 +85,18 @@ pub trait LinkedLibrary: Send + Sync {
     /// Gives up the connect in flight or not yet kept, so that nothing it found is stored.
     fn abandon(&self);
 
-    /// Tries the connection stored for `owner`. One stored for another owner answers
-    /// [`Link::Absent`] and is left as it is. An error means the service could not be reached,
-    /// which says nothing about the connection. Must run on the tokio runtime.
-    async fn restore(&self, owner: &str) -> Result<Link>;
+    /// Where the connection stands in its own history. Every sign-in, sign-out, release and
+    /// disconnect moves it on, so work that was asked for at one epoch can tell that it has been
+    /// overtaken before it asks the service anything.
+    fn epoch(&self) -> u64;
+
+    /// Tries the connection stored for `owner`, as asked at `epoch`, which the caller reads
+    /// with [`LinkedLibrary::epoch`] before it hands the work to another thread. Once the
+    /// connection has moved on from that epoch this asks the service nothing and answers
+    /// [`Link::Absent`], as it does for a connection stored for another owner, which is left as
+    /// it is. An error means the service could not be reached or was busy, which says nothing
+    /// about the connection. Must run on the tokio runtime.
+    async fn restore(&self, owner: &str, epoch: u64) -> Result<Link>;
 
     /// Lets go of the live connection and keeps what is stored, as when the app's own account
     /// signs out or goes offline. [`LinkedLibrary::restore`] brings it back.
@@ -75,7 +105,8 @@ pub trait LinkedLibrary: Send + Sync {
     /// Ends the connection and removes everything it stored. Nothing on the service changes.
     /// The connection is over for this run either way. An error means something it stored could
     /// not be removed: it is then marked so that no later run brings it back, and calling this
-    /// again tries the removal again.
+    /// again tries the removal again. An error that carries [`CouldReturn`] means even that
+    /// mark could not be made.
     fn disconnect(&self) -> Result<()>;
 
     /// What is stored, whether or not it is live. `None` when nothing is connected.

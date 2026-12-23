@@ -116,6 +116,7 @@ toast-download-clear-failed = Musicat couldn’t save the request to remove down
 toast-sign-out-failed = { $name } could not be forgotten on this computer, so it may sign back in next time
 toast-session-invalidated = Your { $name } session was invalidated
 toast-linked-remove-failed = Your { $name } sign-in could not be removed from this computer. Musicat will not use it again
+toast-linked-may-return = Your { $name } sign-in could not be removed from this computer and may connect again the next time Musicat starts
 toast-linked-removed = Your { $name } sign-in was removed from this computer
 toast-sign-in = Sign in
 toast-track-unplayable = { $name } could not be played

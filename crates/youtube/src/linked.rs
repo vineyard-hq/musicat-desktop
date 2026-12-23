@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
-use music::linked::{Link, LinkedLibrary, Stored};
+use music::linked::{CouldReturn, Link, LinkedLibrary, Stored};
 use music::{
     InputSource, PromptSink, SignIn, SignInFailure, SignInProblem, SignInPrompt, UserProfile,
     WebSignIn, credentials,
@@ -141,10 +141,17 @@ impl Linked {
             remove,
             state: Mutex::default(),
         };
-        if linked.ending_file().exists()
+        if linked.marked()
             && let Err(error) = linked.purge()
         {
             log::warn!("youtube: {error:#}");
+        }
+        // With no record there is no connection, and whatever else lies in the folder is what a
+        // crash or a removal that half failed left of one.
+        if matches!(linked.record_file().try_exists(), Ok(false))
+            && let Err(error) = linked.sweep(None)
+        {
+            log::warn!("youtube: an earlier connection's files are still on disk: {error:#}");
         }
         linked
     }
@@ -161,10 +168,17 @@ impl Linked {
         self.folder.join(ENDING)
     }
 
+    /// Whether the folder carries the mark of an ended connection. When that cannot be told,
+    /// as when the folder cannot be looked into, it counts as marked: nothing is read from a
+    /// folder that may hold a sign-in the listener ended.
+    fn marked(&self) -> bool {
+        !matches!(self.ending_file().try_exists(), Ok(false))
+    }
+
     /// The stored record, or nothing when there is none, it cannot be trusted, or the connection
     /// was ended and is only still on disk because it could not be removed.
     fn record(&self) -> Option<Record> {
-        if self.ending_file().exists() {
+        if self.marked() {
             return None;
         }
         let body = std::fs::read(self.record_file()).ok()?;
@@ -230,9 +244,18 @@ impl Linked {
     fn install(&self, state: &mut State, record: &Record) -> Result<()> {
         let body =
             serde_json::to_vec_pretty(record).context("cannot encode the youtube connection")?;
-        // the mark of a connection ended earlier would hide this one from the next launch
-        (self.remove)(&self.ending_file()).context("cannot store the youtube connection")?;
         (self.write)(&self.record_file(), &body).context("cannot store the youtube connection")?;
+        // The mark of a connection ended earlier hides whatever lies in the folder, so it goes
+        // only once this record has taken the old one's place. A crash in between leaves the
+        // mark, and the next launch removes the new record rather than read the old one. A
+        // mark that will not go would do the same, so the record is taken back and nothing
+        // connects.
+        if let Err(error) = (self.remove)(&self.ending_file()) {
+            if let Err(left) = (self.remove)(&self.record_file()) {
+                log::warn!("youtube: {left:#}");
+            }
+            return Err(error.context("cannot store the youtube connection"));
+        }
         state.ended = false;
         state.retire();
         if let Err(error) = self.sweep(Some(&record.store)) {
@@ -250,8 +273,10 @@ impl Linked {
         self.state().serial == serial && !live.left()
     }
 
-    /// Removes every cookie store in the folder but `keep`, the one the record names, and
-    /// answers whether all of them are gone.
+    /// Removes everything in the folder but the record, the mark of an ended connection and
+    /// `keep`, the cookie store the record names, and answers whether all of it is gone. That
+    /// takes the cookie stores of earlier connections and the half-written files a crash left
+    /// behind, which nothing reads and which still hold a sign-in.
     fn sweep(&self, keep: Option<&str>) -> Result<()> {
         let entries = match std::fs::read_dir(&self.folder) {
             Ok(entries) => entries,
@@ -271,9 +296,10 @@ impl Linked {
                     continue;
                 }
             };
-            if is_store(&name)
-                && Some(name.as_str()) != keep
-                && let Err(error) = (self.remove)(&self.folder.join(name))
+            let kept = name == credentials::FILE || name == ENDING || Some(name.as_str()) == keep;
+            if !kept
+                && self.folder.join(&name).is_file()
+                && let Err(error) = (self.remove)(&self.folder.join(&name))
             {
                 swept = Err(error);
             }
@@ -283,27 +309,39 @@ impl Linked {
 
     /// Removes everything the connection stored and answers whether it is all gone. The folder
     /// is marked first, so that whatever cannot be removed now is never read again, by this run
-    /// or a later one, and the next launch tries the removal again.
+    /// or a later one, and the next launch tries the removal again. When the record can be
+    /// neither removed nor marked nor emptied where it lies, the error carries [`CouldReturn`].
     fn purge(&self) -> Result<()> {
-        if !self.folder.exists() {
+        // only a folder known to be absent has nothing in it to remove
+        if matches!(self.folder.try_exists(), Ok(false)) {
             return Ok(());
         }
         let marked = (self.write)(&self.ending_file(), b"");
         // both are tried, so one that is stuck does not leave the other behind
         let record = (self.remove)(&self.record_file());
-        let stores = self.sweep(None);
-        let removed = record.and(stores);
-        match (removed, marked) {
-            (Ok(()), _) => {
-                if let Err(error) = (self.remove)(&self.ending_file()) {
-                    log::debug!("youtube: the ended connection's mark stays: {error:#}");
-                }
-                Ok(())
+        let rest = self.sweep(None);
+        let Err(error) = record.and(rest) else {
+            if let Err(error) = (self.remove)(&self.ending_file()) {
+                log::debug!("youtube: the ended connection's mark stays: {error:#}");
             }
-            (Err(error), Ok(())) => Err(error.context("cannot remove the youtube connection")),
-            (Err(error), Err(mark)) => {
-                log::warn!("youtube: cannot mark the connection as ended: {mark:#}");
-                Err(error.context("cannot remove the youtube connection"))
+            return Ok(());
+        };
+        let error = error.context("cannot remove the youtube connection");
+        let gone = matches!(self.record_file().try_exists(), Ok(false));
+        if gone || marked.is_ok() {
+            return Err(error);
+        }
+        // Neither removed nor hidden behind a mark. Emptying the record where it lies needs no
+        // room in the folder, and an empty record connects nothing.
+        let emptied = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(self.record_file());
+        match emptied {
+            Ok(_) => Err(error),
+            Err(_) => {
+                log::warn!("youtube: the ended connection's sign-in is still readable on disk");
+                Err(error.context(CouldReturn))
             }
         }
     }
@@ -339,8 +377,11 @@ impl LinkedLibrary for Linked {
 
         // Only a refusal says the cookies are no good. Anything else YouTube answers with, or
         // no answer at all, leaves them untried.
-        let found = match accounts::discover(&cookies).await {
+        let proceed = || self.state().serial == serial;
+        let found = match accounts::discover(&cookies, &proceed).await {
             Ok(found) => found,
+            // given up while an account was being asked: nothing more is sent or kept
+            Err(_) if !proceed() => return Err(failure(SignInProblem::Cancelled)),
             Err(error) if auth::rejected(&error) => Vec::new(),
             Err(error) => return Err(out_of_reach(error)),
         };
@@ -383,10 +424,15 @@ impl LinkedLibrary for Linked {
         state.staged = None;
     }
 
-    async fn restore(&self, owner: &str) -> Result<Link> {
+    fn epoch(&self) -> u64 {
+        self.state().serial
+    }
+
+    async fn restore(&self, owner: &str, epoch: u64) -> Result<Link> {
         let (live, serial, rotated) = {
             let mut state = self.state();
-            if state.ended {
+            // a sign-out or disconnect that came before this first ran leaves nothing to try
+            if state.ended || state.serial != epoch {
                 return Ok(Link::Absent);
             }
             let Some(record) = self.record() else {
@@ -621,7 +667,8 @@ mod tests {
         assert_eq!(linked.stored(), Some(stored.clone()));
 
         // another Musicat account neither sees the connection nor disturbs it
-        assert_eq!(linked.restore("second").await.unwrap(), Link::Absent);
+        let asked = linked.epoch();
+        assert_eq!(linked.restore("second", asked).await.unwrap(), Link::Absent);
         assert_eq!(linked.stored(), Some(stored));
         assert!(linked.state().live.is_some());
     }
@@ -731,7 +778,8 @@ mod tests {
         // the cookies are still on disk, and nothing reads them: not this run
         assert!(linked.record_file().exists());
         assert_eq!(linked.stored(), None);
-        assert_eq!(linked.restore("owner").await.unwrap(), Link::Absent);
+        let asked = linked.epoch();
+        assert_eq!(linked.restore("owner", asked).await.unwrap(), Link::Absent);
         assert!(linked.state().live.is_none());
         // trying again fails the same way while the file is held
         assert!(linked.disconnect().is_err());
@@ -740,13 +788,147 @@ mod tests {
         let relaunched = Linked::at(folder.clone(), plain, stuck_record);
         assert!(relaunched.record_file().exists());
         assert_eq!(relaunched.stored(), None);
-        assert_eq!(relaunched.restore("owner").await.unwrap(), Link::Absent);
+        let asked = relaunched.epoch();
+        assert_eq!(
+            relaunched.restore("owner", asked).await.unwrap(),
+            Link::Absent
+        );
 
         // and a launch that can remove it does, before anything asks
         let relaunched = Linked::at(folder, plain, credentials::try_remove);
         assert!(!relaunched.record_file().exists());
         assert!(!relaunched.ending_file().exists());
         assert_eq!(relaunched.stored(), None);
+    }
+
+    /// A write that cannot put the mark of an ended connection down, as in a folder that can be
+    /// read and not written.
+    fn no_mark(path: &Path, body: &[u8]) -> Result<()> {
+        if path.file_name().is_some_and(|name| name == ENDING) {
+            bail!("cannot write credentials: permission denied");
+        }
+        plain(path, body)
+    }
+
+    /// A write that cannot store a record.
+    fn no_record(path: &Path, body: &[u8]) -> Result<()> {
+        if path
+            .file_name()
+            .is_some_and(|name| name == credentials::FILE)
+        {
+            bail!("cannot write credentials: permission denied");
+        }
+        plain(path, body)
+    }
+
+    fn read_only(path: &Path, locked: bool) {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(locked);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_record_that_can_be_neither_removed_nor_hidden_is_emptied_or_said_to_return() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(SERVICE);
+        let linked = Linked::at(folder.clone(), no_mark, stuck_record);
+        connect(&linked, record("owner")).unwrap();
+
+        // with no mark to hide it, the record is emptied where it lies
+        let error = linked.disconnect().unwrap_err();
+        assert!(!CouldReturn::of(&error));
+        assert!(!linked.ending_file().exists());
+        let relaunched = Linked::at(folder.clone(), no_mark, stuck_record);
+        assert_eq!(relaunched.stored(), None);
+        let asked = relaunched.epoch();
+        assert_eq!(
+            relaunched.restore("owner", asked).await.unwrap(),
+            Link::Absent
+        );
+
+        // when even that fails the sign-in is still readable, and the error says so
+        let linked = Linked::at(folder.clone(), plain, credentials::try_remove);
+        connect(&linked, record("owner")).unwrap();
+        let linked = Linked::at(folder.clone(), no_mark, stuck_record);
+        read_only(&linked.record_file(), true);
+        let error = linked.disconnect().unwrap_err();
+        read_only(&linked.record_file(), false);
+        // a run that may write anything anywhere, as root does, empties it after all
+        let readable = std::fs::metadata(linked.record_file()).unwrap().len() > 0;
+        assert_eq!(CouldReturn::of(&error), readable);
+        // this run still reads nothing of it
+        assert_eq!(linked.stored(), None);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_that_cannot_be_stored_leaves_the_ended_connection_hidden() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(SERVICE);
+        let linked = Linked::at(folder.clone(), plain, stuck_record);
+        connect(&linked, record("owner")).unwrap();
+        assert!(linked.disconnect().is_err());
+        assert!(linked.ending_file().exists());
+
+        // the listener connects again, and the new record cannot be written
+        let linked = Linked::at(folder.clone(), no_record, stuck_record);
+        assert!(connect(&linked, record("owner")).is_err());
+        // the mark is still there, so the old record stays out of reach, now and after a restart
+        assert!(linked.ending_file().exists());
+        assert_eq!(linked.stored(), None);
+        let relaunched = Linked::at(folder, plain, stuck_record);
+        assert_eq!(relaunched.stored(), None);
+    }
+
+    #[tokio::test]
+    async fn disconnecting_takes_the_half_written_files_a_crash_left() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = linked(&root);
+        connect(&linked, record("owner")).unwrap();
+        let staged = linked.folder.join(".tmpAb12Cd");
+        let rotating = linked.folder.join(".cookies-9f8e7d");
+        std::fs::write(&staged, b"{}").unwrap();
+        std::fs::write(&rotating, b"{}").unwrap();
+
+        linked.disconnect().unwrap();
+        assert!(!staged.exists() && !rotating.exists());
+        assert!(!linked.record_file().exists());
+    }
+
+    #[tokio::test]
+    async fn a_launch_with_no_connection_takes_what_an_earlier_one_left() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(SERVICE);
+        std::fs::create_dir_all(&folder).unwrap();
+        let orphan = folder.join(fresh_store());
+        let staged = folder.join(".cookies-9f8e7d");
+        std::fs::write(&orphan, b"{}").unwrap();
+        std::fs::write(&staged, b"{}").unwrap();
+
+        let linked = Linked::at(folder, plain, credentials::try_remove);
+        assert!(!orphan.exists() && !staged.exists());
+        assert_eq!(linked.stored(), None);
+    }
+
+    #[tokio::test]
+    async fn a_restore_overtaken_before_it_runs_asks_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = linked(&root);
+        connect(&linked, record("owner")).unwrap();
+        // asked for, then the account signs out before the work first runs
+        let asked = linked.epoch();
+        linked.release();
+        assert_eq!(linked.restore("owner", asked).await.unwrap(), Link::Absent);
+        assert!(linked.state().live.is_none());
+        assert!(
+            linked
+                .state()
+                .opened
+                .iter()
+                .all(|live| live.strong_count() == 0)
+        );
+
+        // a sign-in given up while its accounts are being asked sends nothing more
+        assert!(accounts::discover("SAPISID=test", &|| false).await.is_err());
     }
 
     #[tokio::test]

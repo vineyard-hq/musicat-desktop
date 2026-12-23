@@ -28,8 +28,23 @@ pub fn header(input: &str) -> Result<String> {
 pub(crate) fn rejected(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         let said = cause.to_string();
-        said.contains("(401 ") || said.contains("status 401") || said.contains("no SAPISID")
+        said == NO_SIGNING_COOKIE || status(&said).is_some_and(|status| status.starts_with("401"))
     })
+}
+
+/// What the pinned `ytmusic` fails a request with when the cookie store holds no SAPISID.
+const NO_SIGNING_COOKIE: &str = "cookies have no SAPISID";
+
+/// The HTTP status in one of the pinned `ytmusic`'s request failures, read from the place the
+/// client writes it. Google's own message follows it in the same text and may name any status,
+/// so nothing after that place is read.
+fn status(said: &str) -> Option<&str> {
+    if let Some((_, rest)) = said.split_once(" failed (") {
+        return rest.split_once(')').map(|(status, _)| status);
+    }
+    said.split_once(" failed with status ")
+        .or_else(|| said.split_once(" returned non-json response with status "))
+        .map(|(_, status)| status)
 }
 
 #[cfg(test)]
@@ -51,6 +66,11 @@ mod tests {
             ));
         }
         for other in [
+            // Google's own words after the status may name any status at all
+            "account/account_menu failed (503 Service Unavailable): upstream answered status 401",
+            "account/account_menu failed (500 Internal Server Error): backend failed (401 Unauthorized)",
+            "browse failed with status 503 Service Unavailable",
+            "the listener has no SAPISID left to give",
             "account/account_menu failed (429 Too Many Requests): Resource has been exhausted",
             "account/account_menu failed (403 Forbidden): The caller does not have permission",
             "account/account_menu failed with status 500 Internal Server Error",

@@ -2,17 +2,17 @@
 //! connected, the sign-in that connects it, and what lets go of it or ends it. The connection
 //! never replaces the session and never plays anything; songs keep streaming as they did.
 
-use std::mem::DropGuard;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Error, Result};
-use gpui::{App, Context, Entity, Task};
+use gpui::{Context, Entity, Task};
 use i18n::t;
-use music::linked::{Link, LinkedLibrary, Stored};
+use music::linked::{CouldReturn, Link, LinkedLibrary, Stored};
 use music::{PromptSink, SignIn, SignInPrompt, UserProfile};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::AbortHandle;
 
+use crate::session::LinkedLeft;
 use crate::sign_in_window::{self, CookieWindow, SecretInput};
 use crate::{
     Failure, Io, Network, Outcome, Reconnected, Session, SessionEvent, Toast, Toasts, join,
@@ -67,12 +67,30 @@ pub struct Linked {
     error: Option<Failure>,
     /// The status a sign-in started from, which a cancelled or failed one goes back to.
     resume: Option<LinkedStatus>,
+    /// The request a restore or sign-in runs on the runtime. Letting go of it here stops the
+    /// request at once, before the task that waits for its answer is taken apart.
+    request: Option<Stop>,
     task: Option<Task<()>>,
+    /// Counts the removals and the sign-ins begun. A "Try again" holds the count its failed
+    /// removal was made at and does nothing once that has moved on, so it never removes a
+    /// connection made after it.
+    generation: u64,
+    /// The toast up for a removal that failed, taken down when a sign-in or removal begins.
+    removal_toast: Option<usize>,
     prompt_task: Option<Task<()>>,
     input: Option<UnboundedSender<String>>,
     /// The browser window a `SignInPrompt::Secret` opened, while it is up.
     window: Option<webview::Page>,
     window_task: Option<Task<()>>,
+}
+
+/// A request running on the runtime, stopped when this is dropped.
+struct Stop(AbortHandle);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl CookieWindow for Linked {
@@ -108,6 +126,14 @@ impl Linked {
             SessionEvent::Reconnected | SessionEvent::LocalChanged => {}
         })
         .detach();
+        // The account connected beside a Musicat account leaves with it when the listener asked
+        // for that. The session says so after its sign-out event, so the notice of a removal
+        // that failed is not cleared with the account's other toasts.
+        cx.subscribe(session, |this, _, _: &LinkedLeft, cx| {
+            // a failure is said in the toast, since the card went with the account
+            this.remove_stored(cx).ok();
+        })
+        .detach();
         cx.subscribe(network, |this, _, _: &Reconnected, cx| this.retry(cx))
             .detach();
         let owner = session.read(cx).linked_owner();
@@ -124,7 +150,10 @@ impl Linked {
             status: LinkedStatus::Off,
             error: None,
             resume: None,
+            request: None,
             task: None,
+            generation: 0,
+            removal_toast: None,
             prompt_task: None,
             input: None,
             window: None,
@@ -210,10 +239,7 @@ impl Linked {
     /// Ends the connection and removes everything it stored on this device. Nothing changes on
     /// the service or in the Musicat account.
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self.source.clone() else {
-            return;
-        };
-        if self.owner.is_none() {
+        if self.source.is_none() || self.owner.is_none() {
             return;
         }
         self.settle();
@@ -221,8 +247,71 @@ impl Linked {
         self.status = LinkedStatus::Off;
         // the connection is over either way, and what could not be removed is said on the card
         // and in a toast that offers to try again
-        self.error = end(&source, cx).err().map(|error| Failure::new(&error));
+        self.error = self
+            .remove_stored(cx)
+            .err()
+            .map(|error| Failure::new(&error));
         cx.notify();
+    }
+
+    /// Removes what the connection stored on this device. When something could not be removed
+    /// the sign-in is still on disk, so a toast that stays says so and offers to try again, and
+    /// says it plainly when a later run could bring the connection back. The connection is over
+    /// for this run either way.
+    fn remove_stored(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let Some(source) = self.source.clone() else {
+            return Ok(());
+        };
+        self.supersede_removal(cx);
+        let Err(error) = source.library.disconnect() else {
+            return Ok(());
+        };
+        log::warn!("linked: {error:#}");
+        let generation = self.generation;
+        let linked = cx.entity().downgrade();
+        let said = match CouldReturn::of(&error) {
+            true => "toast-linked-may-return",
+            false => "toast-linked-remove-failed",
+        };
+        let toast = Toast::new(Outcome::Failed, said)
+            .name(source.name)
+            .action("trouble-retry", move |cx| {
+                linked
+                    .update(cx, |linked, cx| linked.retry_removal(generation, cx))
+                    .ok();
+            })
+            .lasting();
+        self.removal_toast = Some(Toasts::post(toast, cx));
+        Err(error)
+    }
+
+    /// Tries again the removal that failed at `generation`. A sign-in or another removal begun
+    /// since has taken its place, and then this does nothing: what is stored now is not what
+    /// that removal was after.
+    fn retry_removal(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.generation != generation {
+            return;
+        }
+        let name = self.source.as_ref().map(|source| source.name);
+        if self.remove_stored(cx).is_ok() {
+            self.error = None;
+            if let Some(name) = name {
+                Toasts::post(
+                    Toast::new(Outcome::Done, "toast-linked-removed").name(name),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ends the claim of an earlier removal's "Try again" on what is stored, as a sign-in or a
+    /// new removal begins, and takes its toast down.
+    fn supersede_removal(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        if let Some(toast) = self.removal_toast.take() {
+            Toasts::close(toast, cx);
+        }
     }
 
     /// Tries a stored connection again after the service could not be reached.
@@ -263,7 +352,7 @@ impl Linked {
             Adopt::Nothing => {}
             Adopt::Discard => {
                 log::info!("linked: discarding the connection another account made");
-                end(&source, cx).ok();
+                self.remove_stored(cx).ok();
             }
             Adopt::Restore(name) => self.restore(name, cx),
         }
@@ -294,14 +383,14 @@ impl Linked {
         self.status = LinkedStatus::Restoring(name.clone());
         cx.notify();
         let asked = owner.clone();
+        // Read here, before the work is handed over: a sign-out or disconnect that lands before
+        // the work first runs moves the connection on, and the work then asks nothing.
+        let epoch = source.library.epoch();
         let request = self
             .io
-            .spawn(async move { source.library.restore(&asked).await });
-        // Dropping the task stops the request with it, so a sign-out or disconnect leaves
-        // nothing behind that still asks the service with the stored sign-in.
-        let abort = DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
+            .spawn(async move { source.library.restore(&asked, epoch).await });
+        self.request = Some(Stop(request.abort_handle()));
         self.task = Some(cx.spawn(async move |this, cx| {
-            let _abort = abort;
             let link = join(request).await;
             this.update(cx, |this, cx| {
                 let waiting = matches!(this.status, LinkedStatus::Restoring(_));
@@ -326,6 +415,8 @@ impl Linked {
             return;
         }
         self.settle();
+        // whatever an earlier removal could not take away is no longer what "Try again" means
+        self.supersede_removal(cx);
         self.error = None;
         self.resume = Some(std::mem::replace(
             &mut self.status,
@@ -365,9 +456,8 @@ impl Linked {
                 .connect(&owner, SignIn::Secret, prompt, input_rx)
                 .await
         });
-        let abort = DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
+        self.request = Some(Stop(request.abort_handle()));
         self.task = Some(cx.spawn(async move |this, cx| {
-            let _abort = abort;
             let connected = join(request).await;
             this.update(cx, |this, cx| this.connected(connected, cx))
                 .ok();
@@ -381,6 +471,7 @@ impl Linked {
         if !matches!(self.status, LinkedStatus::Connecting(_)) {
             return;
         }
+        self.request = None;
         self.prompt_task = None;
         self.input = None;
         self.window = None;
@@ -443,6 +534,7 @@ impl Linked {
         }
         // Dropping the request closes its prompt channel, which ends the prompt task on its own.
         // This runs inside that task, so it must not drop it here.
+        self.request = None;
         self.task = None;
         self.input = None;
         self.status = self.resume.take().unwrap_or(LinkedStatus::Off);
@@ -452,34 +544,14 @@ impl Linked {
 
     /// Drops whatever is in flight: a restore or sign-in, its prompts and its window.
     fn settle(&mut self) {
+        // the request first, so it stops now and not when its waiting task is taken apart
+        self.request = None;
         self.task = None;
         self.prompt_task = None;
         self.input = None;
         self.window = None;
         self.window_task = None;
     }
-}
-
-/// Ends `source`'s connection and removes what it stored on this device. When something could
-/// not be removed the sign-in is still on disk, so a toast that stays says so and offers to try
-/// again. The connection is over for this run either way, and no later run reads what is left.
-pub(crate) fn end(source: &Source, cx: &mut App) -> Result<()> {
-    let Err(error) = source.library.disconnect() else {
-        return Ok(());
-    };
-    log::warn!("linked: {error:#}");
-    let again = source.clone();
-    let toast = Toast::new(Outcome::Failed, "toast-linked-remove-failed")
-        .name(source.name)
-        .action("trouble-retry", move |cx| {
-            if end(&again, cx).is_ok() {
-                let removed = Toast::new(Outcome::Done, "toast-linked-removed").name(again.name);
-                Toasts::post(removed, cx);
-            }
-        })
-        .lasting();
-    Toasts::post(toast, cx);
-    Err(error)
 }
 
 /// What the account `owner` does with what is stored. A connection is bound to the Musicat
@@ -569,7 +641,11 @@ mod tests {
             self.abandoned.fetch_add(1, Ordering::Relaxed);
         }
 
-        async fn restore(&self, _owner: &str) -> Result<Link> {
+        fn epoch(&self) -> u64 {
+            0
+        }
+
+        async fn restore(&self, _owner: &str, _epoch: u64) -> Result<Link> {
             std::future::pending().await
         }
 
@@ -755,6 +831,82 @@ mod tests {
             assert_eq!(linked.status(), &LinkedStatus::Off);
         });
         assert_eq!(fake.disconnected.load(Ordering::Relaxed), 2);
+    }
+
+    #[gpui::test]
+    fn an_old_try_again_leaves_a_connection_made_since(cx: &mut TestAppContext) {
+        let fake = Fake::owned_by("musicat-a");
+        fake.stuck.store(true, Ordering::Relaxed);
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            linked.attach(Some("musicat-a".to_owned()), cx);
+            linked.disconnect(cx);
+            let failed = linked.generation;
+            assert!(linked.removal_toast.is_some());
+
+            // the file comes free and the listener connects another account
+            fake.stuck.store(false, Ordering::Relaxed);
+            linked.connect_with_cookies(cx);
+            assert!(linked.removal_toast.is_none());
+            linked.connected(Ok(profile()), cx);
+            assert_eq!(linked.status(), &LinkedStatus::Connected(profile()));
+
+            // the old toast's button, pressed late, removes nothing
+            linked.retry_removal(failed, cx);
+            assert_eq!(linked.status(), &LinkedStatus::Connected(profile()));
+            linked.settle();
+        });
+        assert_eq!(fake.disconnected.load(Ordering::Relaxed), 1);
+    }
+
+    #[gpui::test]
+    fn a_try_again_that_works_clears_the_failure(cx: &mut TestAppContext) {
+        let fake = Fake::owned_by("musicat-a");
+        fake.stuck.store(true, Ordering::Relaxed);
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            linked.attach(Some("musicat-a".to_owned()), cx);
+            linked.disconnect(cx);
+            assert!(linked.error().is_some());
+
+            fake.stuck.store(false, Ordering::Relaxed);
+            linked.retry_removal(linked.generation, cx);
+            assert!(linked.error().is_none());
+            assert!(linked.removal_toast.is_none());
+        });
+        assert_eq!(fake.disconnected.load(Ordering::Relaxed), 2);
+        assert_eq!(fake.stored(), None);
+    }
+
+    #[gpui::test]
+    fn a_removal_that_fails_at_sign_out_is_still_said(cx: &mut TestAppContext) {
+        let fake = Fake::owned_by("musicat-a");
+        fake.stuck.store(true, Ordering::Relaxed);
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            linked.attach(Some("musicat-a".to_owned()), cx);
+            // the sign-out's own event lets go first, and the removal comes after it
+            linked.detach(cx);
+            assert!(linked.remove_stored(cx).is_err());
+            assert!(linked.removal_toast.is_some());
+        });
+        assert_eq!(fake.disconnected.load(Ordering::Relaxed), 1);
+    }
+
+    #[gpui::test]
+    fn letting_go_stops_the_request_at_once(cx: &mut TestAppContext) {
+        let fake = Fake::owned_by("musicat-a");
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            linked.attach(Some("musicat-a".to_owned()), cx);
+            assert!(linked.request.is_some());
+            linked.detach(cx);
+            assert!(linked.request.is_none());
+
+            linked.attach(Some("musicat-a".to_owned()), cx);
+            linked.disconnect(cx);
+            assert!(linked.request.is_none());
+        });
     }
 
     #[test]

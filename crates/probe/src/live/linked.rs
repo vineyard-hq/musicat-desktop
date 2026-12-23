@@ -19,10 +19,11 @@ async fn youtube_connection_answers_its_owner_alone() -> Result<()> {
         .stored()
         .context("no YouTube account is connected in this instance")?;
 
-    if linked.restore("another-musicat-account").await? != Link::Absent {
+    let another = linked.restore("another-musicat-account", linked.epoch());
+    if another.await? != Link::Absent {
         bail!("another Musicat account was handed the connection");
     }
-    match linked.restore(&stored.owner).await? {
+    match linked.restore(&stored.owner, linked.epoch()).await? {
         Link::Connected(_) => Ok(()),
         Link::Stale => bail!("YouTube no longer accepts the stored connection"),
         Link::Absent => bail!("the connection was not found for the account that made it"),
