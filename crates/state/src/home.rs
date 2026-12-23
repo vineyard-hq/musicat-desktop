@@ -1175,8 +1175,7 @@ impl Home {
                 }
             };
             let mix = library_mix(&songs, &albums, radio.as_deref(), include_videos, sift).await;
-            let from = (songs.len(), albums.len());
-            (marked(mix, &songs, &albums), from)
+            marked(mix, &songs, &albums)
         });
         let halt = Halt(work.abort_handle());
         self.mixing = Some(cx.spawn(async move |this, cx| {
@@ -1187,30 +1186,27 @@ impl Home {
         cx.notify();
     }
 
-    /// Hands the deck the mix `mixing` made, with how many songs and albums it was made from,
-    /// and keeps it for the next run whether or not it could go on the page yet.
-    fn mixed(
-        &mut self,
-        mix: Result<(Vec<Pick>, (usize, usize)), JoinError>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Hands the deck the mix `mixing` made, and keeps it for the next run whether or not it
+    /// could go on the page yet.
+    fn mixed(&mut self, mix: Result<Vec<Pick>, JoinError>, cx: &mut Context<Self>) {
         self.mixing = None;
         cx.notify();
-        let (mix, from) = match mix {
+        let mix = match mix {
             Ok(mix) => mix,
             Err(error) => {
                 log::warn!("home: cannot mix the library: {error}");
                 return;
             }
         };
+        if mix.is_empty() {
+            log::warn!("home: a library with something to mix gave an empty mix");
+        }
         let before = self.deck.shown().clone();
-        self.deck.mixed(mix, from);
+        self.deck.mixed(mix);
         if !Rc::ptr_eq(&before, self.deck.shown()) {
             self.merge();
         }
         self.keep();
-        // a mix that came out empty leaves the library to settle on none, which is kept too
-        self.mix(cx);
     }
 
     /// Keeps what the deck has for the next run with the feed this run kept whole, as soon as
