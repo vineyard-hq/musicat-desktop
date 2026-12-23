@@ -11,15 +11,15 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use music::linked::{CouldReturn, Link, LinkedLibrary, NotConnected, Stored};
 use music::{
-    Album, InputSource, ItemId, Playlist, PlaylistDetail, PromptSink, SignIn, SignInFailure,
-    SignInProblem, SignInPrompt, Track, UserProfile, WebSignIn, credentials,
+    Album, ContentKind, InputSource, ItemId, Playlist, PlaylistDetail, PromptSink, SignIn,
+    SignInFailure, SignInProblem, SignInPrompt, Track, UserProfile, WebSignIn, credentials,
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::AbortHandle;
 use ytmusic::YtMusic;
 use ytmusic::library::LIKED_SONGS;
 
-use crate::client::{EPISODES, YouTubeClient, whole_playlist};
+use crate::client::{EPISODES, Pages, YouTubeClient, whole_playlist};
 use crate::{accounts, auth, wire};
 
 /// The accounts folder every connected account is kept under, apart from the providers' own
@@ -313,14 +313,27 @@ impl Linked {
         self.state().serial == serial && !live.left()
     }
 
-    /// The connection live for `owner`, or [`NotConnected`] when there is none or it is live
-    /// for another account.
-    fn live(&self, owner: &str) -> Result<Arc<Live>> {
-        self.state()
+    /// A read through the connection live for `owner`, or [`NotConnected`] when there is none
+    /// or it is live for another account.
+    fn reading(&self, owner: &str) -> Result<Reading<'_>> {
+        let live = self
+            .state()
             .live
             .clone()
             .filter(|live| live.owner == owner)
-            .ok_or_else(|| anyhow::Error::new(NotConnected))
+            .ok_or_else(|| anyhow::Error::new(NotConnected))?;
+        Ok(Reading { linked: self, live })
+    }
+
+    /// Whether `live` is still the connection in use: not ended, not let go at a sign-out and
+    /// not replaced by another sign-in.
+    fn holds(&self, live: &Arc<Live>) -> bool {
+        !live.left()
+            && self
+                .state()
+                .live
+                .as_ref()
+                .is_some_and(|now| Arc::ptr_eq(now, live))
     }
 
     /// Tells a read that failed because the sign-in is over from one that only failed: a refusal
@@ -589,39 +602,34 @@ impl LinkedLibrary for Linked {
     }
 
     async fn playlists(&self, owner: &str) -> Result<Vec<Playlist>> {
-        let live = self.live(owner)?;
-        let playlists = Self::judged(live.api.library_playlists().await)?;
+        let reading = self.reading(owner)?;
+        let playlists = Self::judged(reading.api()?.library_playlists().await)?;
         // The library grid leaves Liked Music out, so its page is read for its name, cover and
-        // count. Without it the list still stands.
-        let liked = match live.api.playlist_page(LIKED_SONGS).await {
-            Ok(page) => Some(read_only(wire::playlist(page.playlist, false, false))),
-            Err(error) => {
-                log::warn!(
-                    "youtube: cannot read the connected account's liked songs: {}",
-                    music::trouble::log_category(error)
-                );
-                None
-            }
-        };
-        Ok(liked
-            .into_iter()
-            .chain(playlists.into_iter().filter_map(listed))
-            .collect())
+        // count. A list without it would take the place of a fuller one read earlier, so a read
+        // that cannot get it fails whole and the next one tries again.
+        let liked = Self::judged(reading.api()?.playlist_page(LIKED_SONGS).await)?;
+        let liked = read_only(wire::playlist(liked.playlist, false, false));
+        reading.done(
+            std::iter::once(liked)
+                .chain(playlists.into_iter().filter_map(listed))
+                .collect(),
+        )
     }
 
     async fn albums(&self, owner: &str) -> Result<Vec<Album>> {
-        let live = self.live(owner)?;
-        let albums = Self::judged(live.api.library_albums().await)?;
-        Ok(albums.into_iter().map(wire::album).collect())
+        let reading = self.reading(owner)?;
+        let albums = Self::judged(reading.api()?.library_albums().await)?;
+        reading.done(albums.into_iter().map(wire::album).collect())
     }
 
     async fn playlist(&self, owner: &str, id: &str) -> Result<PlaylistDetail> {
-        let live = self.live(owner)?;
-        let mut page = Self::judged(live.api.playlist_page(id).await)?;
-        page.tracks = self.guest.swap_playable(page.tracks).await;
+        let reading = self.reading(owner)?;
+        let mut page = reading.pages().first(id).await?;
+        let tracks = reading.rows(std::mem::take(&mut page.tracks)).await?;
         let mut detail = wire::playlist_detail(page);
         detail.playlist = read_only(detail.playlist);
-        Ok(detail)
+        detail.tracks = tracks;
+        reading.done(detail)
     }
 
     async fn playlist_continuation(
@@ -629,17 +637,95 @@ impl LinkedLibrary for Linked {
         owner: &str,
         token: &str,
     ) -> Result<(Vec<Track>, Option<String>)> {
-        let live = self.live(owner)?;
-        let mut page = Self::judged(live.api.playlist_continuation(token).await)?;
-        page.tracks = self.guest.swap_playable(page.tracks).await;
-        Ok(wire::playlist_page(page))
+        let reading = self.reading(owner)?;
+        let page = reading.pages().more(token).await?;
+        let tracks = reading.rows(page.tracks).await?;
+        reading.done((tracks, page.continuation))
     }
 
     async fn playlist_tracks(&self, owner: &str, id: &str) -> Result<Vec<Track>> {
-        let live = self.live(owner)?;
-        let mut whole = Self::judged(whole_playlist(&live.api, id).await)?;
-        whole.tracks = self.guest.swap_playable(whole.tracks).await;
-        Ok(wire::playlist_detail(whole).tracks)
+        let reading = self.reading(owner)?;
+        let whole = whole_playlist(&reading.pages(), id).await?;
+        let tracks = reading.rows(whole.tracks).await?;
+        reading.done(tracks)
+    }
+}
+
+/// One read through the connection, holding its client for as long as the read runs. The
+/// connection can end, be let go or be replaced while it does, so every request of the read
+/// first checks that it has not, and so does the answer before it is handed back: a read
+/// overtaken that way asks nothing more and answers [`NotConnected`].
+struct Reading<'a> {
+    linked: &'a Linked,
+    live: Arc<Live>,
+}
+
+impl Reading<'_> {
+    /// Fails once the connection this read began under is no longer the one in use.
+    fn holds(&self) -> Result<()> {
+        match self.linked.holds(&self.live) {
+            true => Ok(()),
+            false => Err(anyhow::Error::new(NotConnected)),
+        }
+    }
+
+    /// The client, for the one request that follows.
+    fn api(&self) -> Result<&YtMusic> {
+        self.holds()?;
+        Ok(&self.live.api)
+    }
+
+    /// The pages of a playlist, each asked of the client only while the connection holds.
+    fn pages(&self) -> Fenced<'_, YtMusic> {
+        Fenced {
+            reading: self,
+            pages: &self.live.api,
+        }
+    }
+
+    /// `answer`, unless the connection went while it was read.
+    fn done<T>(&self, answer: T) -> Result<T> {
+        self.holds()?;
+        Ok(answer)
+    }
+
+    /// The rows of a playlist as the app lists them. A guest matches each video to the public
+    /// song it plays as, which asks the public catalogue about the row's title, so that is
+    /// left out too once the connection has gone.
+    async fn rows(&self, rows: Vec<ytmusic::Track>) -> Result<Vec<Track>> {
+        self.holds()?;
+        let rows = self.linked.guest.swap_playable(rows).await;
+        Ok(rows.into_iter().map(row).collect())
+    }
+}
+
+/// A playlist's pages as `pages` answers them, asked for only while `reading` holds.
+struct Fenced<'a, P> {
+    reading: &'a Reading<'a>,
+    pages: &'a P,
+}
+
+#[async_trait]
+impl<P: Pages> Pages for Fenced<'_, P> {
+    async fn first(&self, playlist_id: &str) -> Result<ytmusic::PlaylistDetail> {
+        self.reading.holds()?;
+        Linked::judged(self.pages.first(playlist_id).await)
+    }
+
+    async fn more(&self, token: &str) -> Result<ytmusic::PlaylistPage> {
+        self.reading.holds()?;
+        Linked::judged(self.pages.more(token).await)
+    }
+}
+
+/// A row of the connected account's playlist once the guest has matched it. A row that is still
+/// a video is one the public catalogue has no song for: a file the account uploaded, or a video
+/// that may be private. Either is the account's own as far as anyone can tell, so it is marked
+/// as an upload, which nothing shares outside this device.
+fn row(source: ytmusic::Track) -> Track {
+    match source.is_video() {
+        true => wire::track_with_kind(source, ContentKind::Upload),
+        false => wire::track(source),
     }
 }
 
@@ -1396,9 +1482,126 @@ mod tests {
         }
 
         connect(&linked, record("owner")).unwrap();
-        assert!(linked.live("owner").is_ok());
+        assert!(linked.reading("owner").is_ok());
         let stranger = linked.playlists("another").await.unwrap_err();
         assert!(NotConnected::of(&stranger));
+    }
+
+    /// A playlist of three pages, counting the requests made of it. Something can be run as
+    /// the first page is asked for, as a disconnect that lands while a read is under way.
+    struct Paged<'a> {
+        asked: std::sync::atomic::AtomicUsize,
+        meanwhile: &'a (dyn Fn() + Sync),
+    }
+
+    impl<'a> Paged<'a> {
+        fn new(meanwhile: &'a (dyn Fn() + Sync)) -> Self {
+            Self {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+                meanwhile,
+            }
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl Pages for Paged<'_> {
+        async fn first(&self, _playlist_id: &str) -> Result<ytmusic::PlaylistDetail> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            (self.meanwhile)();
+            Ok(ytmusic::PlaylistDetail {
+                playlist: ytmusic::Playlist {
+                    id: "PLprivate".to_owned(),
+                    title: "Late nights".to_owned(),
+                    author: None,
+                    owned: true,
+                    public: Some(false),
+                    track_count: Some(3),
+                    thumbnails: Vec::new(),
+                },
+                public: false,
+                tracks: vec![ytmusic::Track::default()],
+                continuation: Some("second".to_owned()),
+            })
+        }
+
+        async fn more(&self, token: &str) -> Result<ytmusic::PlaylistPage> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            Ok(ytmusic::PlaylistPage {
+                tracks: vec![ytmusic::Track::default()],
+                continuation: (token == "second").then(|| "third".to_owned()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_asks_every_page_of_the_connection_it_began_under() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = linked(&root);
+        connect(&linked, record("owner")).unwrap();
+        let reading = linked.reading("owner").unwrap();
+        let paged = Paged::new(&|| {});
+        let fenced = Fenced {
+            reading: &reading,
+            pages: &paged,
+        };
+        let whole = whole_playlist(&fenced, "PLprivate").await.unwrap();
+        assert_eq!(whole.tracks.len(), 3);
+        assert_eq!(paged.asked(), 3);
+        assert!(reading.done(()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_read_overtaken_by_the_end_of_its_connection_asks_nothing_more() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = linked(&root);
+        // a disconnect, a sign-out that lets go and another sign-in taking its place
+        let ends: [&(dyn Fn() + Sync); 3] = [
+            &|| linked.disconnect().unwrap(),
+            &|| linked.release(),
+            &|| connect(&linked, record("owner")).unwrap(),
+        ];
+        for end in ends {
+            connect(&linked, record("owner")).unwrap();
+            let reading = linked.reading("owner").unwrap();
+            let paged = Paged::new(end);
+            let fenced = Fenced {
+                reading: &reading,
+                pages: &paged,
+            };
+            let overtaken = whole_playlist(&fenced, "PLprivate").await.unwrap_err();
+            assert!(NotConnected::of(&overtaken));
+            // the page that was on its way came back, and no other was asked for
+            assert_eq!(paged.asked(), 1);
+
+            // nothing more is asked of the client or the guest, and nothing is handed back
+            assert!(reading.api().is_err());
+            assert!(reading.rows(vec![ytmusic::Track::default()]).await.is_err());
+            assert!(NotConnected::of(&reading.done(()).unwrap_err()));
+        }
+    }
+
+    #[test]
+    fn a_row_the_public_catalogue_cannot_name_is_the_accounts_own() {
+        let listed = |kind| ytmusic::Track {
+            video_id: Some("dQw4w9WgXcQ".to_owned()),
+            title: "A song".to_owned(),
+            kind,
+            ..ytmusic::Track::default()
+        };
+        // a song of the catalogue, as listed or as the guest matched a video to it
+        assert_eq!(
+            row(listed(ytmusic::TrackKind::Song)).content_kind,
+            ContentKind::Unknown
+        );
+        // an upload or a video nothing public was found for, which may be private
+        assert_eq!(
+            row(listed(ytmusic::TrackKind::Video)).content_kind,
+            ContentKind::Upload
+        );
     }
 
     #[test]
