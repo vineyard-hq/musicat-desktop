@@ -7,7 +7,7 @@ use futures::StreamExt as _;
 use gpui::{App, Context, Entity, Task};
 use music::connect::{
     Collection, Command, Connect, Device, Elsewhere, Event, Mode, QueuedTrack, Repeat, Request,
-    Roster, Snapshot, Start,
+    Roster, Shuffle, Snapshot, Start,
 };
 use music::features::Radio;
 use music::{Contributor, Features, ItemId, MusicApi, Track, TrackId};
@@ -1272,7 +1272,10 @@ impl Devices {
             }
             Command::Seek(at) => self.seek(at, cx),
             Command::Volume(level) => self.here(cx, |playback, cx| playback.set_volume(level, cx)),
-            Command::Shuffle(on) => self.queue.update(cx, |queue, cx| queue.set_shuffle(on, cx)),
+            // no other device knows smart shuffle, so what one asks for is shuffle or none
+            Command::Shuffle(mode) => self
+                .queue
+                .update(cx, |queue, cx| queue.set_shuffle(mode.shuffles(), cx)),
             Command::Repeat(mode) => self.here(cx, |playback, cx| playback.set_repeat(mode, cx)),
             Command::Enqueue { id, added_by } => self.enqueue(vec![id], added_by, cx),
             Command::EnqueueBatch { ids, added_by } => self.enqueue(ids, added_by, cx),
@@ -1511,7 +1514,7 @@ impl Devices {
                                                 index,
                                                 origin,
                                                 state.live_position(),
-                                                state.shuffle,
+                                                state.shuffle.map(Shuffle::shuffles),
                                                 cx,
                                             )
                                         },
@@ -1659,7 +1662,7 @@ impl Devices {
             position: playback.live_position(),
             duration: track.duration,
             volume: playback.volume(),
-            shuffle: Some(queue.shuffle()),
+            shuffle: Some(queue.shuffle().into()),
             repeat: Some(playback.repeat()),
             stamp: Some(SystemTime::now()),
         })

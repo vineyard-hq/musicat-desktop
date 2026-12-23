@@ -11,7 +11,7 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Ta
 use logic::live::ListenMode;
 use logic::queue::Order;
 use logic::station::{self, unheard};
-use music::connect::{self, Command, Repeat};
+use music::connect::{self, Command, Repeat, Shuffle};
 use music::features::{AiMarks, CollectionRadio, Radio};
 use music::vault::Vault;
 use music::{
@@ -5600,7 +5600,7 @@ impl Playback {
 
     /// Turns shuffle on or off, on the other device when one has playback.
     pub fn set_shuffle(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.steer(|_| Command::Shuffle(on), cx) {
+        if self.steer(|_| Command::Shuffle(on.into()), cx) {
             return;
         }
         if !self.listen_mode().reorders() {
@@ -5619,7 +5619,7 @@ impl Playback {
     pub fn shown_shuffle(&self, cx: &App) -> bool {
         self.steered(cx).map_or_else(
             || self.queue.read(cx).shuffle(),
-            |remote| remote.state.shuffle.unwrap_or_default(),
+            |remote| remote.state.shuffle.is_some_and(Shuffle::shuffles),
         )
     }
 

@@ -32,6 +32,33 @@ pub enum Repeat {
     One,
 }
 
+/// How a queue shuffles. Smart shuffle is a kind of shuffle, so switching shuffle off ends it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shuffle {
+    #[default]
+    Off,
+    On,
+    /// Shuffled, with songs the collection lacks mixed in as recommendations.
+    Smart,
+}
+
+impl Shuffle {
+    /// Whether the queue plays out of order at all.
+    pub fn shuffles(self) -> bool {
+        self != Self::Off
+    }
+}
+
+/// Plain shuffle or none, for a control that knows no smart shuffle.
+impl From<bool> for Shuffle {
+    fn from(on: bool) -> Self {
+        match on {
+            true => Self::On,
+            false => Self::Off,
+        }
+    }
+}
+
 /// A particular occurrence of a provider track in the queue, stable as it moves through playback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedTrack {
@@ -77,7 +104,7 @@ pub struct Snapshot {
     pub duration: Duration,
     /// From 0 to 1.
     pub volume: f32,
-    pub shuffle: Option<bool>,
+    pub shuffle: Option<Shuffle>,
     pub repeat: Option<Repeat>,
     /// The wall-clock time at which `position` was measured, absent for play commands.
     pub stamp: Option<SystemTime>,
@@ -155,7 +182,7 @@ pub enum Command {
     Seek(Duration),
     /// From 0 to 1.
     Volume(f32),
-    Shuffle(bool),
+    Shuffle(Shuffle),
     Repeat(Repeat),
     /// Adds a track to the end of the hand-made queue, with the id of whoever queued it when
     /// the provider says who that is. Sent to another device, `added_by` is left out. The id is
