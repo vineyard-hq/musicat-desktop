@@ -1536,7 +1536,7 @@ impl SettingsView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let name = SharedString::from(format!("{slot:?}"));
+        let name = row_name(slot);
         let mut context = KeyContext::default();
         context.add(SETTINGS_ROW);
         context.set(SETTINGS_ROW, name.clone());
@@ -1946,12 +1946,21 @@ impl Render for SettingsView {
             self.arrange_keybinds(window, cx);
         }
         // a row loses its claim on the scroll once the keyboard leaves every row
-        if !window
+        let keyboard_row = window
             .context_stack()
             .iter()
-            .any(|context| context.contains(SETTINGS_ROW))
-        {
+            .find_map(|context| context.get(SETTINGS_ROW).cloned());
+        if keyboard_row.is_none() {
             self.keyboard_row.set(None);
+        }
+        if let Some(held) = self.reveal
+            && lets_go(
+                held,
+                keyboard_row.as_ref(),
+                window.last_input_was_keyboard(),
+            )
+        {
+            self.reveal = None;
         }
         let body = match self.searching() {
             true => self.results(window, cx),
@@ -1993,6 +2002,19 @@ impl Render for SettingsView {
                 this.child(div().track_focus(&self.dialog_area).child(modal))
             })
     }
+}
+
+/// The name a row's key context carries, which tells the page which row holds the keyboard.
+fn row_name(slot: Slot) -> SharedString {
+    format!("{slot:?}").into()
+}
+
+/// Whether the page lets go of `held`, the row it keeps in view. The keyboard walking into
+/// another row takes the page in hand as a scroll or a click does, so that row can scroll itself
+/// into view. `keyboard_row` is the row the focus is in, none when it is outside every row, as it
+/// is right after a search result opens, and `by_keyboard` whether a key moved it there.
+fn lets_go(held: Slot, keyboard_row: Option<&SharedString>, by_keyboard: bool) -> bool {
+    by_keyboard && keyboard_row.is_some_and(|row| *row != row_name(held))
 }
 
 /// What tells one search result from another, as its element id and across the panel's frames.
@@ -2038,5 +2060,28 @@ impl RenderOnce for Beside {
             }))
             .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keyboard_in_another_row_lets_go_of_the_held_row() {
+        let font = row_name(Slot::Font);
+        assert!(lets_go(Slot::Scale, Some(&font), true));
+        assert!(lets_go(Slot::Font, Some(&row_name(Slot::Opacity)), true));
+    }
+
+    #[test]
+    fn the_held_row_stays_while_nothing_walks_away_from_it() {
+        let scale = row_name(Slot::Scale);
+        // Enter on the stepper keeps the focus in the row it resizes.
+        assert!(!lets_go(Slot::Scale, Some(&scale), true));
+        // A search result opened with Enter leaves the focus outside every row.
+        assert!(!lets_go(Slot::Scale, None, true));
+        // A click on the stepper while the focus rests in another row is no walk.
+        assert!(!lets_go(Slot::Scale, Some(&row_name(Slot::Font)), false));
     }
 }
