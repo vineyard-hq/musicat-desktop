@@ -210,9 +210,14 @@ impl Spares {
 /// One packet in the output queue, which ends once the cue moves on a generation and counts
 /// itself out of `live` as it ends or drops. The last one out clears the published format, and
 /// its buffer goes back to the spares when it drops.
+///
+/// It always ends on a whole frame. A clear can retire it between two samples of one, and the
+/// mixer deals the queue's samples out to the device's channels in turn, with nothing in between
+/// to fill a frame up. So a chunk cut inside a frame finishes it in silence, or everything
+/// queued behind it would play one channel over from there on.
 struct Chunk {
     samples: Vec<f32>,
-    /// The next sample to hand out.
+    /// The next sample to hand out, counting the silence that finishes a frame cut short.
     at: usize,
     channels: ChannelCount,
     rate: SampleRate,
@@ -293,6 +298,22 @@ impl Chunk {
         }
     }
 
+    /// How many samples of silence finish the frame the chunk is in, were it to end now. None
+    /// on a whole frame.
+    fn owed(&self) -> usize {
+        let channels = usize::from(self.channels.get());
+        self.at.next_multiple_of(channels) - self.at
+    }
+
+    /// How many samples of silence finish the last frame of a chunk that plays to its end,
+    /// counted from wherever it is. None for a packet of whole frames, which every decoder and
+    /// the resampler hand over.
+    fn owed_at_the_end(&self) -> usize {
+        let channels = usize::from(self.channels.get());
+        let end = self.samples.len().max(self.at);
+        end.next_multiple_of(channels) - end
+    }
+
     /// Hands in what was played and counts the chunk out, once. What a retired chunk played
     /// belongs to the old position, whose count the clear has set back to zero, so it is dropped.
     fn end(&mut self) {
@@ -300,7 +321,7 @@ impl Chunk {
         let first = std::mem::replace(&mut self.queued, false);
         // the release behind the end counts in full, also the part of it that never played
         if first && matches!(self.release, Some(Release::End { .. })) {
-            played += (self.samples.len() - self.at) as u64;
+            played += self.samples.len().saturating_sub(self.at) as u64;
         }
         if played > 0 && self.generation.load(Ordering::Relaxed) == self.born {
             self.played.fetch_add(played, Ordering::Relaxed);
@@ -315,11 +336,12 @@ impl Iterator for Chunk {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        if self.generation.load(Ordering::Relaxed) != self.born || self.stands_down() {
-            self.end();
-            return None;
-        }
-        let Some(&sample) = self.samples.get(self.at) else {
+        let over = self.generation.load(Ordering::Relaxed) != self.born || self.stands_down();
+        let Some(&sample) = self.samples.get(self.at).filter(|_| !over) else {
+            if self.owed() > 0 {
+                self.at += 1;
+                return Some(0.);
+            }
             self.end();
             return None;
         };
@@ -341,9 +363,9 @@ impl Iterator for Chunk {
 }
 
 impl Source for Chunk {
-    /// What is left of the packet, and nothing once a clear has retired it. rodio reads the
-    /// format again only where a span ends, so a span that ran on past this packet would play
-    /// the next one in this one's channel count.
+    /// What is left of the packet, and once a clear has retired it only what finishes the frame
+    /// it was in. rodio reads the format again only where a span ends, so a span that ran on
+    /// past this packet would play the next one in this one's channel count.
     ///
     /// Note a rodio bug: rodio's trait docs ask for the whole span, but its queue and mixer
     /// read this as what is left, so thats what we do here.
@@ -351,8 +373,8 @@ impl Source for Chunk {
     /// TODO: When updating rodio, check if this behavior changed, and adjust this code accordingly.
     fn current_span_len(&self) -> Option<usize> {
         match self.generation.load(Ordering::Relaxed) == self.born && !self.stands_down() {
-            true => Some(self.samples.len() - self.at),
-            false => Some(0),
+            true => Some(self.samples.len().saturating_sub(self.at) + self.owed_at_the_end()),
+            false => Some(self.owed()),
         }
     }
 
@@ -1376,8 +1398,57 @@ mod tests {
         music
     }
 
+    /// A seek clears the cue whenever the listener acts, which can be while the audio thread is
+    /// between the two samples of a frame. The device's mixer deals the queue's samples out to
+    /// the channels in turn, so the audio after the seek has to start on a whole frame, or its
+    /// left channel plays on the right from there on.
+    #[test]
+    fn a_clear_inside_a_frame_keeps_what_follows_in_its_channels() {
+        for (channels, pulled) in [(2, 101), (2, 100), (6, 13), (6, 17)] {
+            let (cue, _) = Cue::new();
+            let (player, chain, format) = open();
+            let rate = SampleRate::new(48_000).unwrap();
+            let (mixer, mut device) =
+                rodio::mixer::mixer(ChannelCount::new(channels).unwrap(), rate);
+            mixer.add(chain);
+            let mut queue = Queue::new(Arc::new(player), format, 48_000, cue.clone());
+            // A tone in the first channel only, so a sample in another channel shows.
+            let first_only: Vec<f32> = (1..=2_000)
+                .flat_map(|i| {
+                    let tone = (i as f32 * 0.05).sin();
+                    (0..channels).map(move |channel| if channel == 0 { tone } else { 0. })
+                })
+                .collect();
+
+            queue.write(packet(first_only.clone(), channels, 48_000).unwrap());
+            let mut heard: Vec<f32> = device.by_ref().take(pulled).collect();
+            cue.clear();
+            cue.arm();
+            queue.write(packet(first_only.clone(), channels, 48_000).unwrap());
+            heard.extend(device.by_ref().take(first_only.len()));
+
+            let strayed = heard
+                .chunks(usize::from(channels))
+                .position(|frame| frame[1..].iter().any(|sample| *sample != 0.));
+            assert_eq!(
+                strayed, None,
+                "{channels} channels, cleared after {pulled} samples"
+            );
+            let after = pulled.next_multiple_of(usize::from(channels));
+            assert!(heard[after..].iter().any(|sample| *sample != 0.));
+            // The silence that finished the frame counts for nothing: the position after the
+            // seek is the samples of the new audio that played, reported in batches.
+            let played = (first_only.len() - (after - pulled)) as u64;
+            assert!(cue.played() <= played && played - cue.played() < u64::from(REPORT_EVERY));
+        }
+    }
+
     /// A player and the chain its queue plays through, as an output opens them.
-    fn open() -> (rodio::Player, impl Iterator<Item = f32>, PublishedFormat) {
+    fn open() -> (
+        rodio::Player,
+        impl Source<Item = f32> + Send + 'static,
+        PublishedFormat,
+    ) {
         let writer = EqualizerWriter::new(true, false, Curve::bands(&[12.; 10]));
         through(writer.reader(), 0.5)
     }
@@ -1386,7 +1457,11 @@ mod tests {
     fn through(
         equalizer: equalizer::Equalizer,
         volume: f32,
-    ) -> (rodio::Player, impl Iterator<Item = f32>, PublishedFormat) {
+    ) -> (
+        rodio::Player,
+        impl Source<Item = f32> + Send + 'static,
+        PublishedFormat,
+    ) {
         let (player, queue) = rodio::Player::new();
         let format = PublishedFormat::default();
         let chain = Chain {
