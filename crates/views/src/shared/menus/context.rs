@@ -1061,7 +1061,7 @@ fn set_download_tile(saved: Saved, cx: &App) -> Option<Tile> {
         Saved::Album(album) => (Collection::Album, album.id.clone()),
         Saved::Playlist(playlist) => (Collection::Playlist, playlist.id.clone()),
     };
-    if id.is_local() || id.soundcloud_id().is_some() {
+    if id.is_local() || id.soundcloud_id().is_some() || id.is_linked() {
         return None;
     }
     let musicat = Musicat::global(cx);
@@ -1337,6 +1337,8 @@ fn playlist_menu(
     let copied = playlist.id.clone();
     let public = playlist.public;
     let imported = playlist.id.is_local();
+    // neither a local playlist nor one of the connected account has an address to share
+    let unshared = imported || playlist.id.is_linked();
     let tiles = playlist_tiles(&playlist, cx);
     let filing = Musicat::global(cx)
         .library
@@ -1467,7 +1469,7 @@ fn playlist_menu(
                 .collect(),
             filing.into_iter().collect(),
             actions,
-            match imported {
+            match unshared {
                 true => Vec::new(),
                 false => vec![copy_link_item(
                     "copy-playlist-link",
@@ -1823,6 +1825,10 @@ fn radio_item(
     playback: &Entity<Playback>,
     cx: &App,
 ) -> Option<MenuItem> {
+    // a playlist of the connected account seeds none: its id means nothing to a guest
+    if id.is_linked() {
+        return None;
+    }
     let stations = Musicat::global(cx)
         .session
         .read(cx)

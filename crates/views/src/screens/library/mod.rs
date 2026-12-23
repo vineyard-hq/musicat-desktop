@@ -37,6 +37,7 @@ use ui::{
 
 use crate::shared::album_grid::{AlbumTiles, CardGrid, TileLook};
 use crate::shared::blend::{self, Joined};
+use crate::shared::cells::Mark;
 use crate::shared::grid_walk::{self, DeckRow, Press, Reach, Walk};
 use crate::shared::hero::{HeroMetaStrip, HeroPlayButton, PageHero};
 use crate::shared::page::Page;
@@ -310,6 +311,9 @@ pub struct LibraryView {
     /// The playlists arriving from imports as the Playlists rows last counted them, so the rows
     /// are read again only when one comes or goes, not on every song an import adds.
     arriving: Vec<ItemId>,
+    /// The revision of the connected account's lists the Albums and Playlists rows were last
+    /// read at, so they are read again only when those lists change.
+    linked_seen: u64,
     /// The playlist arriving from an import whose tile was pressed before the library listed
     /// it, opened as soon as the library does.
     awaited: Option<Awaiting>,
@@ -502,6 +506,21 @@ impl LibraryView {
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         cx.observe(&Scan::global(cx), |_, _, cx| cx.notify())
             .detach();
+        // The connected account's playlists and albums are rows of two pages. The entity also
+        // changes with its sign-in, which moves no row, so the rows follow its revision alone.
+        cx.observe(&Musicat::global(cx).linked.clone(), |this, linked, cx| {
+            let revision = linked.read(cx).revision();
+            if revision != this.linked_seen {
+                this.linked_seen = revision;
+                this.invalidate(
+                    Section::ALL
+                        .map(|section| matches!(section, Section::Albums | Section::Playlists)),
+                    cx,
+                );
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&Musicat::global(cx).imports.clone(), |this, imports, cx| {
             let arriving: Vec<ItemId> = imports
                 .read(cx)
@@ -642,6 +661,7 @@ impl LibraryView {
             sliders: Section::ALL.map(|_| Sliders::default()),
             me: me.downgrade(),
             arriving: Vec::new(),
+            linked_seen: 0,
             awaited: None,
             moves: 0,
         };
@@ -898,6 +918,10 @@ impl LibraryView {
             library.refresh(Shelf::Streaming, cx);
             library.refresh(Shelf::Local, cx);
         });
+        Musicat::global(cx)
+            .linked
+            .clone()
+            .update(cx, |linked, cx| linked.refresh(cx));
     }
 
     /// Deals the Random sort of songs, albums and artists a new order, so a refresh of the page
@@ -930,6 +954,11 @@ impl LibraryView {
         }
         self.section = section;
         self.freshen(cx);
+        // the connected account's lists are read again when the library opens on an old copy
+        Musicat::global(cx)
+            .linked
+            .clone()
+            .update(cx, |linked, cx| linked.refresh_if_old(cx));
         cx.notify();
     }
 
@@ -1066,7 +1095,12 @@ impl LibraryView {
         let albums: Vec<_> = {
             let state = self.albums.read(cx);
             let source = state.delegate().source();
-            rows.iter().filter_map(|&row| source.at(row, cx)).collect()
+            rows.iter()
+                // An album listed from the connected account is not in the Musicat library, so
+                // the key that takes albums out would put it in.
+                .filter(|&&row| source.mark(row, cx) != Some(Mark::Linked))
+                .filter_map(|&row| source.at(row, cx))
+                .collect()
         };
         if albums.is_empty() {
             return;
@@ -1115,7 +1149,8 @@ impl LibraryView {
             let source = state.delegate().source();
             rows.iter()
                 .filter_map(|&row| source.at(row, cx))
-                .filter(|playlist| !playlist.owned)
+                // a playlist of the connected account is in no library the app can change
+                .filter(|playlist| !playlist.owned && !playlist.id.is_linked())
                 .map(|playlist| playlist.id)
                 .collect::<Vec<ItemId>>()
         };
@@ -1450,7 +1485,6 @@ impl LibraryView {
     ) -> Vec<TileLook> {
         let delegate = self.albums.read(cx).delegate();
         let source = delegate.source();
-        let marks = source.marks_local(cx);
 
         cards
             .iter()
@@ -1458,7 +1492,7 @@ impl LibraryView {
                 let album = source.at(row, cx)?;
                 Some(TileLook {
                     playing: cards::album_playing(&album, &self.playback, cx),
-                    local: marks && Shelf::of(&album.id).local(),
+                    mark: source.mark(row, cx),
                     width,
                     position: display,
                     caret: caret == Some(display),
@@ -1505,8 +1539,7 @@ impl LibraryView {
             );
         }
         let playlist = self.playlists.read(cx).delegate().source().at(row, cx)?;
-        let local = self.playlists.read(cx).delegate().source().marks_local(cx)
-            && Shelf::of(&playlist.id).local();
+        let mark = self.playlists.read(cx).delegate().source().mark(row, cx);
         let build = match Shelf::of(&playlist.id).local() {
             true => cards::imported_playlist_card,
             false => cards::playlist_card,
@@ -1515,7 +1548,7 @@ impl LibraryView {
 
         Some(
             build(id, &playlist, &self.playback, cx)
-                .map(|card| cards::marked_local(card, local))
+                .map(|card| cards::marked(card, mark))
                 .map(|card| cards::importing_playlist(card, &playlist, cx))
                 .tile(card)
                 .flat()
@@ -2136,6 +2169,16 @@ fn sort_folded<T>(rows: &mut [usize], direction: Sort, items: Joined<'_, T>, pic
     sort_folded_by(rows, direction, |row| items.get(*row).map(pick));
 }
 
+/// Keeps the rows of the slice behind `items`' two lists at the end of `rows`, in the order the
+/// slice lists them, and answers the rows before them for the page's own sort to order. That
+/// slice is what the account connected beside the Musicat account lists, which comes last and
+/// keeps the service's order under every sort, as it does with none.
+fn trailing<'r, T>(rows: &'r mut [usize], items: Joined<'_, T>) -> &'r mut [usize] {
+    rows.sort_by_key(|&row| (items.in_after(row), row));
+    let own = rows.partition_point(|&row| !items.in_after(row));
+    &mut rows[..own]
+}
+
 /// Sorts `rows` by the folded text `name` gives each, a row without one reading as empty.
 fn sort_folded_by<'a>(
     rows: &mut [usize],
@@ -2161,6 +2204,30 @@ fn deck_heights(rows: &[DeckRow], tile: Pixels, heading: Pixels) -> Vec<Pixels> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_connected_accounts_rows_come_last_in_the_services_order() {
+        // rows 0 to 2 are the listener's streaming items, 3 a local one, and 4 and 5 the
+        // connected account's
+        let (own, connected, local) = ([1, 2, 3], [10, 11], [20]);
+        let items = Joined::new(&own, &local).with_after(&connected);
+        // with no sort on, the rows stand as they are listed: the listener's own, streaming
+        // and local, and then the connected account's
+        assert_eq!(items.to_vec(), [1, 2, 3, 20, 10, 11]);
+        assert!(!items.in_after(3) && items.in_after(4) && items.in_after(5));
+        assert!(items.mixed());
+
+        let mut rows = vec![5, 4, 0, 3, 2, 1];
+        let sorted = trailing(&mut rows, items);
+        // whatever the page sorts its own rows by
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(rows, [3, 2, 1, 0, 4, 5]);
+
+        // with nothing connected every row is the page's own to sort
+        let items = Joined::new(&own, &local);
+        let mut rows = vec![3, 1, 0, 2];
+        assert_eq!(trailing(&mut rows, items).len(), 4);
+    }
 
     #[test]
     fn an_awaited_playlist_opens_only_on_the_visit_to_the_playlists_page_that_pressed_it() {

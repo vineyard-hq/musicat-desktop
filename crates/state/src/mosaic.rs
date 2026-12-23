@@ -56,6 +56,9 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub(crate) fn cached(&self, id: &ItemId, stamp: u32) -> Option<String> {
+        if !kept(id) {
+            return None;
+        }
         let name = name(id.as_str(), stamp);
         self.holds(&name).then(|| located(&self.folder.join(name)))
     }
@@ -214,7 +217,7 @@ pub(crate) fn paint<E: 'static>(
     Rc::new_cyclic(|task| {
         let task = task.clone();
         io.load(
-            async move { build(http, built_for.as_str(), stamp, covers).await },
+            async move { build(http, &built_for, stamp, covers).await },
             move |this, result, cx| {
                 let Some(task) = task.upgrade() else { return };
                 let pending = store(this);
@@ -269,12 +272,24 @@ fn located(path: &Path) -> String {
     format!("file://{}", path.display())
 }
 
+/// Whether a mosaic is painted and kept for the playlist `id`. A file is named after the id and
+/// the count alone, and a playlist of the account connected beside the Musicat account shares
+/// both with the same playlist of any other account connected later, as every Liked Music
+/// does. So none is kept for one: its covers would outlast the connection on disk and show for
+/// the next.
+pub(crate) fn kept(id: &ItemId) -> bool {
+    !id.is_linked()
+}
+
 pub(crate) async fn build(
     http: Arc<dyn HttpClient>,
-    id: &str,
+    id: &ItemId,
     stamp: u32,
     covers: Vec<String>,
 ) -> Result<String> {
+    if !kept(id) {
+        bail!("no mosaic is kept for a playlist of the connected account");
+    }
     if covers.len() < TILES {
         bail!("cannot build a mosaic from {} covers", covers.len());
     }
@@ -286,7 +301,7 @@ pub(crate) async fn build(
         tiles.push(tokio::task::spawn_blocking(move || tile(&bytes)).await??);
     }
 
-    let path = path(id, stamp);
+    let path = path(id.as_str(), stamp);
     tokio::task::spawn_blocking(move || {
         let canvas = compose(&tiles);
         let _writing = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -392,6 +407,24 @@ mod tests {
         assert!(!cache.painted("https://covers.example/playlist.jpg"));
         let elsewhere = tempfile::tempdir().unwrap();
         assert!(!cache.painted(&located(&elsewhere.path().join("own.png"))));
+    }
+
+    /// Every channel's Liked Music carries one id, so a mosaic kept for one would show for the
+    /// next account connected. None is kept, and one a build before this left is never shown.
+    #[test]
+    fn no_mosaic_is_kept_for_a_playlist_of_the_connected_account() {
+        let folder = tempfile::tempdir().unwrap();
+        let liked = ItemId::linked("LM");
+        let own = ItemId::provider("PLown");
+        assert!(!kept(&liked) && kept(&own));
+
+        let names = [&liked, &own].map(|id| name(id.as_str(), 4));
+        let cache = Cache {
+            folder: folder.path().to_path_buf(),
+            names: Some(names.into_iter().collect()),
+        };
+        assert!(cache.cached(&own, 4).is_some());
+        assert_eq!(cache.cached(&liked, 4), None);
     }
 
     /// A mosaic deleted within the tick its folder was listed in leaves the folder's time as it

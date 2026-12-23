@@ -30,6 +30,14 @@ pub(crate) struct Hold {
     taken: Option<(TrackId, String)>,
 }
 
+impl Hold {
+    /// Forgets the collection of every song in the queue put aside that was queued from one
+    /// `gone` names, as the live queue does, so it comes back naming none of them.
+    pub(crate) fn forget_origins(&mut self, gone: fn(&Origin) -> bool) {
+        self.order.forget_origins(gone);
+    }
+}
+
 /// The provider and account playback here belongs to.
 pub(super) type Owner = (Option<&'static str>, Option<String>);
 

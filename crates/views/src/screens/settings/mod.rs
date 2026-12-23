@@ -316,6 +316,9 @@ pub struct SettingsView {
     linked_choosing: bool,
     /// Whether its sign-in takes pasted cookies rather than the browser window's.
     linked_pasting: bool,
+    /// Whether settings are the page on show, which is when a sign-in asked for elsewhere can
+    /// be started here.
+    open: bool,
     /// Holds the key focus while a dialog is up, so escape reaches the page and closes it,
     /// and is where the language and typeface pickers put it back when they close.
     focus: FocusHandle,
@@ -380,8 +383,11 @@ impl SettingsView {
         cx.observe(&scrobbling, |this, _, cx| this.remeasure(cx))
             .detach();
         let linked = Musicat::global(cx).linked.clone();
-        cx.observe(&linked, |this, _, cx| this.remeasure(cx))
-            .detach();
+        cx.observe(&linked, |this, _, cx| {
+            this.answer_linked_ask(cx);
+            this.remeasure(cx);
+        })
+        .detach();
         cx.observe(&settings, |this, _, cx| {
             this.show_filter_shortcut(cx);
             this.remeasure(cx);
@@ -503,6 +509,7 @@ impl SettingsView {
             linked_secret: cx.new(|cx| Input::new("login-cookie-hint", cx).masked()),
             linked_choosing: false,
             linked_pasting: false,
+            open: false,
             languages,
             typefaces,
             typeface_faced: RefCell::new(HashSet::new()),
@@ -599,11 +606,13 @@ impl SettingsView {
         if !std::mem::take(&mut self.keep_search) {
             self.clear_search(cx);
         }
+        self.answer_linked_ask(cx);
         cx.notify();
     }
 
     /// Starts the preview clock on opening and stops preview activity on closing.
     pub(crate) fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.open = open;
         match open {
             true => {
                 self.previews.opened();

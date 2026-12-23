@@ -35,16 +35,16 @@ const COVER_LIMITS: CoverLimits = CoverLimits {
     side: 1200,
     bytes: 1024 * 1024,
 };
-const EPISODES: &str = "SE";
+pub(crate) const EPISODES: &str = "SE";
 /// How many times a reorder reads the playlist while waiting for YouTube's listing to catch up
 /// with an earlier edit, and how long it waits between reads.
 const LISTING_READS: usize = 6;
 const LISTING_RETRY: Duration = Duration::from_secs(1);
 /// How many rows the first early batch of a playlist waits on, one round of song matches. Each
 /// later batch is twice the last, so the match cache is written only a few times a page.
-const FIRST_BATCH: usize = 6;
+pub(crate) const FIRST_BATCH: usize = 6;
 /// The most continuation pages read for a whole playlist, matching what `ytmusic` itself reads.
-const MAX_CONTINUATIONS: usize = 50;
+pub(crate) const MAX_CONTINUATIONS: usize = 50;
 /// How long a song's page waits on the song's watch panel once the player has answered, before
 /// it opens without what the panel adds.
 const PANEL_GRACE: Duration = Duration::from_secs(2);
@@ -103,22 +103,7 @@ impl YouTubeClient {
     /// page and the read stops after `MAX_CONTINUATIONS` more, which is logged, since the list
     /// the caller gets is then cut short.
     async fn whole_playlist(&self, playlist_id: &str) -> Result<ytmusic::PlaylistDetail> {
-        let mut detail = self.api.playlist_page(playlist_id).await?;
-        for _ in 0..MAX_CONTINUATIONS {
-            let Some(token) = detail.continuation.take() else {
-                return Ok(detail);
-            };
-            let page = self.api.playlist_continuation(&token).await?;
-            detail.tracks.extend(page.tracks);
-            detail.continuation = page.continuation;
-        }
-        if detail.continuation.take().is_some() {
-            log::warn!(
-                "youtube: stopped reading a playlist after {} rows, the rest is left out",
-                detail.tracks.len()
-            );
-        }
-        Ok(detail)
+        whole_playlist(self.api.as_ref(), playlist_id).await
     }
 
     async fn hydrate_durations(&self, tracks: &mut [ytmusic::Track]) {
@@ -937,6 +922,49 @@ fn collect_thumbnails(node: &serde_json::Value) -> Vec<ytmusic::Thumbnail> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Where a playlist's rows are asked for, a page at a time. The client is one, and a read that
+/// may be overtaken wraps it in another that checks before every request.
+#[async_trait]
+pub(crate) trait Pages: Sync {
+    async fn first(&self, playlist_id: &str) -> Result<ytmusic::PlaylistDetail>;
+    async fn more(&self, token: &str) -> Result<ytmusic::PlaylistPage>;
+}
+
+#[async_trait]
+impl Pages for YtMusic {
+    async fn first(&self, playlist_id: &str) -> Result<ytmusic::PlaylistDetail> {
+        self.playlist_page(playlist_id).await
+    }
+
+    async fn more(&self, token: &str) -> Result<ytmusic::PlaylistPage> {
+        self.playlist_continuation(token).await
+    }
+}
+
+/// Every row of a playlist as `pages` reads it, a page at a time. The read stops after
+/// `MAX_CONTINUATIONS` pages past the first, which is logged, since the list is then cut short.
+pub(crate) async fn whole_playlist(
+    pages: &impl Pages,
+    playlist_id: &str,
+) -> Result<ytmusic::PlaylistDetail> {
+    let mut detail = pages.first(playlist_id).await?;
+    for _ in 0..MAX_CONTINUATIONS {
+        let Some(token) = detail.continuation.take() else {
+            return Ok(detail);
+        };
+        let page = pages.more(&token).await?;
+        detail.tracks.extend(page.tracks);
+        detail.continuation = page.continuation;
+    }
+    if detail.continuation.take().is_some() {
+        log::warn!(
+            "youtube: stopped reading a playlist after {} rows, the rest is left out",
+            detail.tracks.len()
+        );
+    }
+    Ok(detail)
 }
 
 /// A playlist of the library as Musicat lists it: one the user made is theirs by name, and the

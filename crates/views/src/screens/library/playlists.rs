@@ -16,7 +16,9 @@ use ui::{Cell, ColumnSpec, Menu, Pin, PinKind, Playing, Sort, TableSource, Width
 
 use crate::shared::blend::{self, Joined, Reach};
 use crate::shared::cards::{folder_pin, holding, playlist_cover};
-use crate::shared::cells::{ArtworkCell, DATE, IndexCell, LinkCell, NUMBER, TRAILING, TextCell};
+use crate::shared::cells::{
+    ArtworkCell, DATE, IndexCell, LinkCell, Mark, NUMBER, TRAILING, TextCell,
+};
 use crate::shared::format;
 use crate::shared::import::ImportLine;
 use crate::shared::menus::{Item, ItemMenu};
@@ -24,7 +26,7 @@ use crate::shared::pins::Pinned as _;
 use crate::shared::text::{folded, holds};
 
 use super::albums::stops;
-use super::{sort_folded, sort_folded_by};
+use super::{sort_folded, sort_folded_by, trailing};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlaylistField {
@@ -143,9 +145,21 @@ impl PlaylistSource {
         self.folder(row, cx).cloned()
     }
 
-    /// The playlists of both shelves, the streaming ones first.
+    /// The playlists of both shelves, the streaming ones first, with the playlists of the
+    /// YouTube account connected beside the Musicat account after all of the listener's own,
+    /// the one of its liked songs first.
     fn playlists<'a>(&self, cx: &'a App) -> Joined<'a, Playlist> {
         blend::joined(self.library.read(cx), LibraryState::playlists)
+            .with_after(Musicat::global(cx).linked.read(cx).playlists())
+    }
+
+    /// The badge the playlist at `row` carries for where it comes from, if any.
+    pub(super) fn mark(&self, row: usize, cx: &App) -> Option<Mark> {
+        let playlist = self.playlist(row, cx)?;
+        if playlist.id.is_linked() {
+            return Some(Mark::Linked);
+        }
+        (Shelf::of(&playlist.id).local() && self.marks_local(cx)).then_some(Mark::Local)
     }
 
     /// The top-level folders of both shelves, the streaming ones first. They take the rows after
@@ -389,6 +403,9 @@ impl TableSource for PlaylistSource {
     /// date of their own. The playlists arriving from an import keep the order they started in,
     /// ahead of the folders. The table puts both ahead of the playlists through `leads`.
     fn sort(&self, field: PlaylistField, direction: Sort, rows: &mut [usize], cx: &App) {
+        // The connected account's playlists come last and keep the service's order, the one of
+        // its liked songs first, whatever the page is sorted by.
+        let rows = trailing(rows, self.playlists(cx));
         let listed = self.playlists(cx).len();
         let arriving = self.arrivals(cx).len();
         let group = |row: usize| match row {
@@ -564,7 +581,7 @@ impl TableSource for PlaylistSource {
             }
             PlaylistField::Name => TextCell::new(&cell, playlist.name.clone())
                 .text_color(theme.foreground)
-                .local(self.marks_local(cx) && Shelf::of(&playlist.id).local())
+                .mark(self.mark(cell.row, cx))
                 .into_any_element(),
             // the progress line takes the owner's place, the widest of the row's quiet columns
             PlaylistField::Owner if importing(&playlist.id, cx) => cell

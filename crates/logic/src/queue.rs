@@ -74,6 +74,52 @@ pub struct Resume<O> {
     pub manual: usize,
 }
 
+impl<O> Resume<O> {
+    /// Forgets the collections `gone` names in a saved queue, as [`Order::forget_origins`] does
+    /// in a live one, and reports whether it held any. They leave the list of origins too, so
+    /// nothing of them stays in the file.
+    pub fn forget_origins(&mut self, gone: impl Fn(&O) -> bool) -> bool {
+        let legacy = self.origin.as_ref().is_some_and(&gone);
+        if legacy {
+            self.origin = None;
+        }
+        // where each origin stands once the forgotten ones are out
+        let mut kept = 0;
+        let places: Vec<Option<usize>> = self
+            .origins
+            .iter()
+            .map(|origin| {
+                (!gone(origin)).then(|| {
+                    kept += 1;
+                    kept - 1
+                })
+            })
+            .collect();
+        if kept == self.origins.len() {
+            return legacy;
+        }
+        self.origins.retain(|origin| !gone(origin));
+        let moved = |from: &mut Option<usize>| {
+            *from = from.and_then(|index| places.get(index).copied().flatten());
+        };
+        for stub in self
+            .current
+            .iter_mut()
+            .chain(&mut self.past)
+            .chain(&mut self.upcoming)
+        {
+            moved(&mut stub.from);
+        }
+        for mark in self.later.iter_mut().chain(&mut self.source) {
+            moved(&mut mark.from);
+            if let Some(details) = mark.details.as_deref_mut() {
+                moved(&mut details.from);
+            }
+        }
+        true
+    }
+}
+
 /// A track as a saved queue keeps it: what the queue and the player bar show of it, which is
 /// enough to list it and to ask the provider for it again.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1246,6 +1292,30 @@ impl<O: Clone + PartialEq> Order<O> {
                     changed = true;
                 }
                 entry.bare = false;
+            }
+        }
+        if changed {
+            self.changed();
+        }
+        changed
+    }
+
+    /// Forgets the collection of every song queued from one `gone` names, and reports whether
+    /// any was. The songs stay where they are and go on playing: they are only no longer that
+    /// collection's, so nothing takes the queue for it, as when the collection's id has come to
+    /// name something else.
+    pub fn forget_origins(&mut self, gone: impl Fn(&O) -> bool) -> bool {
+        let mut changed = false;
+        for entry in self
+            .past
+            .iter_mut()
+            .chain(self.current.iter_mut())
+            .chain(self.upcoming.iter_mut())
+            .chain(self.source.iter_mut())
+        {
+            if entry.origin.as_ref().is_some_and(&gone) {
+                entry.origin = None;
+                changed = true;
             }
         }
         if changed {
@@ -2626,6 +2696,62 @@ mod tests {
         );
         assert_eq!(restored.upcoming().filter(|t| t.name == "clip").count(), 1);
         assert_eq!(restored.upcoming().filter(|t| t.name == "audio").count(), 1);
+    }
+
+    /// A collection's id can come to name something else, as the Liked Music of one connected
+    /// channel does when another channel is connected. The songs queued from it go on playing
+    /// in the order they were in, and stop being that collection's, live and as saved.
+    #[test]
+    fn a_forgotten_origin_leaves_its_songs_playing_as_nobodys() {
+        let mut order = super::Order::new(false);
+        order.start(vec![track("a"), track("b"), track("c")], 1, Some("liked"));
+        order.insert([track("d")], Some("album"), super::QueuePlacement::End);
+        let names = |order: &super::Order<&str>| {
+            order
+                .tracks()
+                .map(|track| track.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let before = names(&order);
+        let revision = order.revision();
+        assert_eq!(order.origin(), Some(&"liked"));
+        assert_eq!(order.context_origin(), Some(&"liked"));
+
+        // nothing of another collection is touched
+        assert!(!order.forget_origins(|origin| *origin == "radio"));
+        assert_eq!(order.revision(), revision);
+
+        assert!(order.forget_origins(|origin| *origin == "liked"));
+        assert_eq!(order.origin(), None);
+        assert_eq!(order.context_origin(), None);
+        assert_eq!(names(&order), before);
+        assert_eq!(order.current().map(|track| track.name.as_str()), Some("b"));
+        assert_ne!(order.revision(), revision);
+        // and a queue saved now names the collection nowhere
+        let saved = order.record("provider").unwrap();
+        assert_eq!(saved.origins, ["album"]);
+        assert!(!order.forget_origins(|origin| *origin == "liked"));
+
+        // a queue saved before the change forgets it the same way
+        let mut order = super::Order::new(false);
+        order.start(vec![track("a"), track("b"), track("c")], 1, Some("liked"));
+        order.insert([track("d")], Some("album"), super::QueuePlacement::End);
+        let mut saved = order.record("provider").unwrap();
+        assert_eq!(saved.origins, ["liked", "album"]);
+        assert!(saved.forget_origins(|origin| *origin == "liked"));
+        assert_eq!(saved.origins, ["album"]);
+        let mut revived = super::Order::new(false);
+        revived.revive(saved.clone());
+        assert_eq!(revived.origin(), None);
+        assert_eq!(names(&revived), before);
+        // the song queued from the album is still the album's
+        let from_album = revived
+            .upcoming
+            .iter()
+            .find(|entry| entry.track.name == "d")
+            .and_then(|entry| entry.origin);
+        assert_eq!(from_album, Some("album"));
+        assert!(!saved.forget_origins(|origin| *origin == "liked"));
     }
 
     /// Taking out one hand-queued row keeps the collection whole, even when the row holds a

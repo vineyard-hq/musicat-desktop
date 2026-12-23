@@ -40,7 +40,13 @@ impl Pinned for Album {
 }
 
 impl Pinned for Playlist {
+    /// A playlist of the account connected beside the Musicat account has no pin, so it is
+    /// neither pinned nor dragged to the sidebar: it is listed for as long as that account is
+    /// connected, and never kept on its own.
     fn pin(&self) -> Option<Pin> {
+        if self.id.is_linked() {
+            return None;
+        }
         Some(
             Pin::new(PinKind::Playlist, self.id.to_string(), self.name.clone())
                 .cover(self.cover.clone()),
@@ -90,6 +96,9 @@ impl Pinned for Hit {
 pub(crate) fn origin_tag(origin: &Origin) -> Option<DragOrigin> {
     let leaving = match origin.whence {
         Whence::Saved => Leaving::Liked,
+        // a song picked up from a playlist of the connected account is copied wherever it is
+        // dropped, since nothing can be taken out of that playlist
+        Whence::Playlist if origin.id.is_linked() => return None,
         Whence::Playlist => Leaving::Playlist(origin.id.clone()),
         _ => return None,
     };
@@ -110,9 +119,33 @@ pub(crate) fn carried_track(pin: &Pin) -> Option<&Track> {
 mod tests {
     use std::sync::Arc;
 
-    use music::{Contributor, Track, TrackId};
+    use music::{Contributor, ItemId, Playlist, Track, TrackId};
 
     use super::{Pinned as _, carried_track};
+
+    #[test]
+    fn a_song_dragged_out_of_a_connected_playlist_leaves_it_where_it_is() {
+        let linked = state::Origin::playlist(ItemId::linked("PLprivate"));
+        assert!(super::origin_tag(&linked).is_none());
+        let own = state::Origin::playlist(ItemId::provider("2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11"));
+        assert!(super::origin_tag(&own).is_some());
+    }
+
+    #[test]
+    fn a_playlist_of_the_connected_account_has_no_pin() {
+        let playlist = |id: ItemId| Playlist {
+            id,
+            name: "Late nights".into(),
+            ..Playlist::default()
+        };
+        // neither pinned from its menu nor dragged to the sidebar from a row, a card or its page
+        assert!(playlist(ItemId::linked("PLprivate")).pin().is_none());
+        assert!(playlist(ItemId::linked("LM")).pin().is_none());
+        // the same playlist opened as a guest, and a Musicat playlist, pin as before
+        assert!(playlist(ItemId::provider("PLprivate")).pin().is_some());
+        let own = ItemId::provider("2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11");
+        assert!(playlist(own).pin().is_some());
+    }
 
     #[test]
     fn dragged_song_pin_clears_contributor_but_keeps_other_metadata() {

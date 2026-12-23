@@ -4,8 +4,12 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
+use tokio::sync::mpsc::Sender;
 
-use crate::{InputSource, PromptSink, SignIn, UserProfile, WebSignIn};
+use crate::{
+    Album, InputSource, Playlist, PlaylistDetail, PlaylistPreview, PromptSink, SignIn, UserProfile,
+    WebSignIn,
+};
 
 /// What a connection keeps on disk, read with no network.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,6 +18,11 @@ pub struct Stored {
     pub owner: String,
     /// The connected account's name as it was when the connection was made.
     pub name: String,
+    /// A name for this connection alone: new with every sign-in, and the same for as long as
+    /// the connection is stored. It is no secret. Whatever is saved on this device of what was
+    /// read through a connection carries it, so that nothing saved under one is ever shown
+    /// under another, whatever else went wrong between the two.
+    pub connection: String,
 }
 
 /// Where a stored connection stands once it has been tried.
@@ -49,6 +58,27 @@ impl std::fmt::Display for CouldReturn {
 }
 
 impl std::error::Error for CouldReturn {}
+
+/// A read asked of an account that is not connected for the app's own account, or whose
+/// connection the service no longer accepts. Whoever finds this in the error's chain offers to
+/// connect again, rather than treating the item as gone or the network as lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotConnected;
+
+impl NotConnected {
+    /// Whether `error` is, or was caused by, a read with no usable connection behind it.
+    pub fn of(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some()
+    }
+}
+
+impl std::fmt::Display for NotConnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the connected account is not signed in")
+    }
+}
+
+impl std::error::Error for NotConnected {}
 
 /// An account connected beside the one the app runs on. The provider that has one hands it out
 /// through [`crate::MusicProvider::linked`] before any session exists, and the same handle
@@ -111,4 +141,36 @@ pub trait LinkedLibrary: Send + Sync {
 
     /// What is stored, whether or not it is live. `None` when nothing is connected.
     fn stored(&self) -> Option<Stored>;
+
+    /// The connected account's playlists in the service's own order, the one of its liked songs
+    /// first. Each carries an [`crate::ItemId::linked`] id, belongs to nobody the app can edit as
+    /// and is read-only, so no screen offers to change it.
+    ///
+    /// Every read names `owner`, the app's own account it is made for, and answers
+    /// [`NotConnected`] in its error's chain when no usable connection is live for that owner,
+    /// so one account never reads through a connection another made.
+    async fn playlists(&self, owner: &str) -> Result<Vec<Playlist>>;
+
+    /// The albums the connected account saved. They are albums of the public catalog, under the
+    /// ids that catalog knows them by, and open as any album does.
+    async fn albums(&self, owner: &str) -> Result<Vec<Album>>;
+
+    /// The whole playlist the connected account knows as `id`, which is the
+    /// [`crate::ItemId::linked_id`] of the id it was listed under, read a page at a time and
+    /// answered with no page left to ask for.
+    ///
+    /// It lists only songs of the public catalog: a row that already is one, or a video a guest
+    /// matched to one. They are what a guest's search would answer and play as any other. A row
+    /// nothing public plays, as a file the account uploaded or a video with no such song, never
+    /// becomes a track: nothing of it is listed, and [`Playlist::left_out`] counts how many
+    /// there were. A video whose song could not be looked up is neither listed nor counted, and
+    /// the answer then says it is [`Playlist::incomplete`], as it does when the read stopped
+    /// short. With `preview` the rows go out in order as they are matched, before the whole
+    /// list is answered, and the read stops once nobody listens to them.
+    async fn playlist(
+        &self,
+        owner: &str,
+        id: &str,
+        preview: Option<Sender<PlaylistPreview>>,
+    ) -> Result<PlaylistDetail>;
 }

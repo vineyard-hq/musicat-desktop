@@ -1418,6 +1418,14 @@ impl Listening {
         cx.notify();
     }
 
+    /// Forgets the collections `gone` names in the listener's own queue while a session has it
+    /// put aside, where the queue itself cannot reach it.
+    pub(crate) fn forget_held_origins(&mut self, gone: fn(&crate::Origin) -> bool) {
+        if let Some(hold) = self.hold.as_mut() {
+            hold.forget_origins(gone);
+        }
+    }
+
     /// Drops the session, or the start or join on its way, because the account signed out. The
     /// seat is given up, and the queue put aside is not brought back, since it belongs to the
     /// account that went.

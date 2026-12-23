@@ -239,6 +239,11 @@ impl Ahead {
         if id.is_local() || Network::lost(cx) {
             return Err("a file or no network");
         }
+        // a playlist of the connected account is read whole and through its sign-in, which a
+        // pointer resting on a link is no reason for
+        if id.is_linked() {
+            return Err("read through the connected account");
+        }
         let session = self.session.read(cx);
         let shelf = Shelf::of(id);
         let allowed = session

@@ -30,6 +30,9 @@ pub struct BrowserProvider {
     /// A fresh public catalog session for each account that restores or signs in.
     catalog: Catalog,
     soundcloud_search: Arc<AtomicBool>,
+    /// The account another provider offers to connect beside this one, whose playlists each
+    /// session reads under linked ids.
+    linked: Option<Arc<dyn music::linked::LinkedLibrary>>,
     /// A fresh account-scoped guest playback engine for online or offline playback.
     playback: Playback,
     /// The newest sign-in, shared with [`MusicProvider::abandon`] so a cancel and the keeping
@@ -140,6 +143,7 @@ impl BrowserProvider {
             pages,
             catalog,
             soundcloud_search: Arc::new(AtomicBool::new(true)),
+            linked: None,
             playback,
             pending: Mutex::default(),
             active: Mutex::default(),
@@ -152,6 +156,13 @@ impl BrowserProvider {
     /// Shares the desktop's search preference with existing and future Musicat sessions.
     pub fn with_soundcloud_search(mut self, include: Arc<AtomicBool>) -> Self {
         self.soundcloud_search = include;
+        self
+    }
+
+    /// Reads the playlists of the account `linked` connects beside this one, when a provider
+    /// offers one. The session only ever reads through it, as the account signed in.
+    pub fn with_linked(mut self, linked: Option<Arc<dyn music::linked::LinkedLibrary>>) -> Self {
+        self.linked = linked;
         self
     }
 
@@ -192,7 +203,10 @@ impl BrowserProvider {
             (self.catalog)(),
             playback,
             covers,
-            self.soundcloud_search.clone(),
+            crate::api::Beside {
+                soundcloud_search: self.soundcloud_search.clone(),
+                linked: self.linked.clone(),
+            },
         )
     }
 

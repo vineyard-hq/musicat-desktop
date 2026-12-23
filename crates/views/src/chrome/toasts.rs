@@ -1049,6 +1049,7 @@ fn destination(target: Target) -> Destination {
         Target::Artist(id) => Destination::Artist(id),
         Target::Playlist(id) => Destination::Playlist(id),
         Target::MusicFolders => Destination::Settings(SettingsPage::MusicFolders),
+        Target::Account => Destination::Settings(SettingsPage::Account),
         Target::Search(_) => Destination::Search,
     }
 }

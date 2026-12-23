@@ -11,7 +11,7 @@ use gpui::{
 use i18n::t;
 use music::features::PlaylistArrival;
 use music::{Album, AlbumDetail, Arrival, ItemId, MediaKind, Playlist, ReleaseType, Track};
-use router::{Destination, navigate};
+use router::{Destination, SettingsPage, navigate};
 use state::{
     AppSettings, Collection, Detail, DownloadsChanged, LibraryEvent, Musicat, Origin, Outcome,
     Playback, Progress, Reorder, Shelf, Toasts,
@@ -22,7 +22,7 @@ use ui::{
 };
 use ui::{
     ColumnSpec, FilterChange, Listing as _, MIN_CONTENT, Pending, Pin, PinKind, Scrollbar,
-    TableDelegate, TableEvent, TableState, Text, runtime,
+    TableDelegate, TableEvent, TableState, Text, Vacancy, runtime,
 };
 
 use crate::shared::artist_links::ArtistLinks as _;
@@ -714,6 +714,8 @@ impl DetailView {
             Collection::Album => detail.album().map(|album| &album.id),
             Collection::Playlist => detail.id(),
         }
+        // a playlist of the connected account is not pinned, so its hero is not dragged either
+        .filter(|id| !id.is_linked())
         .map(|id| {
             let kind = match kind {
                 Collection::Album => PinKind::Album,
@@ -881,7 +883,9 @@ impl DetailView {
         let downloads = musicat.downloads.clone();
         let detail = self.detail.read(cx);
         let id = detail.id()?.clone();
-        if id.is_local() || id.soundcloud_id().is_some() {
+        // A playlist of the connected account is not downloaded whole: its songs download one by
+        // one like any other, and a copy saved to Musicat downloads as a playlist.
+        if id.is_local() || id.soundcloud_id().is_some() || id.is_linked() {
             return None;
         }
         let kind = detail.header()?.kind;
@@ -1000,11 +1004,19 @@ impl DetailView {
         rails
     }
 
-    /// The album's copyright and label lines under the table, or nothing on a playlist and on
-    /// an album whose provider names neither.
+    /// The quiet lines under the table: an album's copyright and label, and on a playlist of
+    /// the connected YouTube account how many of its rows are not listed because nothing public
+    /// plays them, and whether the read could not finish it. The number is all the app knows of
+    /// those rows, and it is known only once the whole playlist is read. Nothing on any other
+    /// playlist and on an album whose provider names neither.
     fn notices(&self, cx: &App) -> Option<AnyElement> {
         let theme = cx.theme();
-        let notices = copyright_notices(self.detail.read(cx).album()?);
+        let detail = self.detail.read(cx);
+        let notices = match (detail.album(), detail.playlist()) {
+            (Some(album), _) => copyright_notices(album),
+            (_, Some(playlist)) => playlist_notices(playlist.incomplete, playlist.left_out),
+            _ => Vec::new(),
+        };
         if notices.is_empty() {
             return None;
         }
@@ -1296,9 +1308,36 @@ impl DetailView {
     /// happens to hold, and the failure of its own load otherwise. A downloaded album or
     /// playlist opens from its kept copy instead, network or not, and so does a playlist shown
     /// from the copy kept when it was last opened.
+    /// What a playlist of the connected YouTube account shows in place of its songs once that
+    /// account has to sign in again: why, and the button that opens the account page of
+    /// Settings and starts the sign-in there. Settings alone draws what a sign-in asks for, as
+    /// the choice of a channel, so the sign-in never runs behind this page. The page reads the
+    /// playlist again by itself once the account is connected.
+    fn reconnect(&self) -> Vacancy {
+        Vacancy::new(t!("detail-linked-signed-out"))
+            .spoken("detail-linked-signed-out")
+            .icon(crate::shared::blend::LINKED_MARK)
+            .action(
+                Button::new("detail-linked-reconnect")
+                    .reachable()
+                    .label(t!("detail-linked-reconnect"))
+                    .primary()
+                    .on_click(|_, _, cx| {
+                        let linked = Musicat::global(cx).linked.clone();
+                        linked.update(cx, |linked, cx| linked.ask_to_sign_in(cx));
+                        navigate(Destination::Settings(SettingsPage::Account), cx);
+                    }),
+            )
+    }
+
     fn failure(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let detail = self.detail.read(cx);
         let id = detail.id()?.to_owned();
+        // A playlist of the connected YouTube account with nothing kept of it: the sign-in is
+        // gone, so the page offers a new one rather than another try that would fail the same.
+        if detail.unlinked() && detail.error().is_some() {
+            return Some(self.reconnect().size_full().into_any_element());
+        }
         let kept = detail.kind().is_some_and(|kind| {
             Musicat::global(cx)
                 .downloads
@@ -1464,11 +1503,30 @@ fn since(area: Bounds<Pixels>, seen: Pixels, scrolled: Pixels) -> Bounds<Pixels>
     }
 }
 
+/// What a connected playlist says under its rows: that it could not be read in full, when
+/// that is so, and how many of its rows are not listed, when any are. Those rows never become
+/// tracks, so there is no more to say of them. Nothing when every row is listed.
+fn playlist_notices(incomplete: bool, left_out: u32) -> Vec<SharedString> {
+    let unfinished = incomplete.then(|| t!("detail-linked-incomplete"));
+    let unlisted = (left_out > 0).then(|| t!("detail-linked-left-out", count = left_out));
+    unfinished.into_iter().chain(unlisted).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{Bounds, point, px, size};
     use ui::into_view;
+
+    #[test]
+    fn a_playlist_says_how_many_rows_it_leaves_out_only_when_it_leaves_some() {
+        assert!(playlist_notices(false, 0).is_empty());
+        assert_eq!(playlist_notices(false, 1).len(), 1);
+        assert_eq!(playlist_notices(false, 3).len(), 1);
+        // one that could not be read in full says so first, whatever it counted
+        assert_eq!(playlist_notices(true, 0).len(), 1);
+        assert_eq!(playlist_notices(true, 3).len(), 2);
+    }
 
     #[test]
     fn a_song_added_above_the_focused_review_moves_the_page_by_its_height() {

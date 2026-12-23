@@ -90,7 +90,7 @@ pub use library::{
     Addition, CoverEdit, Leaving, Library, LibraryEvent, LibraryPart, LibraryState, Problem,
     QueuePlan, Ready, Shelf, cover_problem,
 };
-pub use linked::{Linked, LinkedStatus};
+pub use linked::{Linked, LinkedChanged, LinkedStatus};
 pub use links::{Links, Opened};
 pub use listening::{
     CODE_LENGTH as SESSION_CODE_LENGTH, HeldSong, Listening, Member as RoomMember, Room,
@@ -713,9 +713,9 @@ pub fn init(
         }
     })
     .detach();
-    let linked = cx.new(|cx| Linked::new(&session, &network, io.clone(), cx));
     let cache = storage::Cache::standard();
     let library = cx.new(|cx| Library::new(session.clone(), io.clone(), cache, cx));
+    let linked = cx.new(|cx| Linked::new(&session, &network, &library, &settings, io.clone(), cx));
     let queue = cx.new(|cx| Queue::new(session.clone(), settings.clone(), cx));
     // Playback starts no engine until a provider is up, so the saved device is handed over
     // before any stream opens.
@@ -859,6 +859,19 @@ pub fn init(
             cx,
         )
     });
+    // The queue forgets the playlists of a connection that ended or was signed in to anew, and
+    // the one a listen together session put aside does too, where the queue cannot reach it.
+    cx.subscribe(&linked, {
+        let listening = listening.clone();
+        move |_, change: &LinkedChanged, cx| {
+            if *change == LinkedChanged::Account {
+                listening.update(cx, |listening, _| {
+                    listening.forget_held_origins(Origin::is_linked);
+                });
+            }
+        }
+    })
+    .detach();
     let links = cx.new(|cx| Links::new(session.clone(), settings.clone(), cx));
     let ahead = cx.new(|cx| Ahead::new(session.clone(), library.clone(), settings.clone(), cx));
     let control = cx.new(|cx| Control::new(session.clone(), playback.clone(), library.clone(), cx));

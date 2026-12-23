@@ -422,8 +422,37 @@ pub(crate) struct TextCell {
     id: ElementId,
     value: SharedString,
     tabular: bool,
-    local: bool,
+    mark: Option<Mark>,
     credit: Option<Arc<Contributor>>,
+}
+
+/// Where a row comes from, as the badge after its name says on a page that lists rows of more
+/// than one origin together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// A file of the music folders.
+    Local,
+    /// Something read through the account connected beside the Musicat account, which can be
+    /// played and never changed.
+    Linked,
+}
+
+impl Mark {
+    /// The badge's glyph.
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Self::Local => crate::shared::blend::LOCAL_MARK,
+            Self::Linked => crate::shared::blend::LINKED_MARK,
+        }
+    }
+
+    /// What a screen reader hears for the badge. Resolved at render.
+    pub(crate) fn label(self) -> SharedString {
+        match self {
+            Self::Local => t!("song-local"),
+            Self::Linked => t!("library-linked"),
+        }
+    }
 }
 
 impl TextCell {
@@ -436,7 +465,7 @@ impl TextCell {
             id: Location::caller().into(),
             value: value.into(),
             tabular: false,
-            local: false,
+            mark: None,
             credit: None,
         }
     }
@@ -451,8 +480,13 @@ impl TextCell {
 
     /// Follows the text with the badge of a local file, on a library page that mixes both
     /// shelves.
-    pub(crate) fn local(mut self, local: bool) -> Self {
-        self.local = local;
+    pub(crate) fn local(self, local: bool) -> Self {
+        self.mark(local.then_some(Mark::Local))
+    }
+
+    /// Follows the text with the badge of where the row comes from, or with none.
+    pub(crate) fn mark(mut self, mark: Option<Mark>) -> Self {
+        self.mark = mark;
         self
     }
 
@@ -478,11 +512,11 @@ impl RenderOnce for TextCell {
             id,
             value,
             tabular,
-            local,
+            mark,
             credit,
         } = self;
         let base = base.when(tabular, |this| this.font_features(ui::tabular()));
-        match (credit, local) {
+        match (credit, mark) {
             (Some(added), _) => base
                 .flex()
                 .items_center()
@@ -495,28 +529,38 @@ impl RenderOnce for TextCell {
                     tipped,
                 ))
                 .into_any_element(),
-            (None, true) => base
+            (None, Some(mark)) => base
                 .flex()
                 .items_center()
                 .gap_1p5()
                 .child(said(div().min_w_0().truncate(), id, value, tipped))
-                .child(LocalBadge::new(row))
+                .child(LocalBadge::new(row).of(mark))
                 .into_any_element(),
-            (None, false) => said(base, id, value, tipped),
+            (None, None) => said(base, id, value, tipped),
         }
     }
 }
 
-/// The badge a local file carries beside its name on a page that mixes both shelves, announced
-/// as a local file.
+/// The badge a row carries beside its name on a page that lists rows of more than one origin,
+/// announced as what it marks. It is a local file's unless told otherwise.
 #[derive(IntoElement)]
 pub(crate) struct LocalBadge {
     row: usize,
+    mark: Mark,
 }
 
 impl LocalBadge {
     pub(crate) fn new(row: usize) -> Self {
-        Self { row }
+        Self {
+            row,
+            mark: Mark::Local,
+        }
+    }
+
+    /// Draws the badge of `mark` instead of a local file's.
+    pub(crate) fn of(mut self, mark: Mark) -> Self {
+        self.mark = mark;
+        self
     }
 }
 
@@ -525,9 +569,9 @@ impl RenderOnce for LocalBadge {
         div()
             .id(("local-badge", self.row))
             .role(Role::Image)
-            .aria_label(t!("song-local"))
+            .aria_label(self.mark.label())
             .flex_none()
-            .child(Badge::icon(crate::shared::blend::LOCAL_MARK))
+            .child(Badge::icon(self.mark.icon()))
     }
 }
 

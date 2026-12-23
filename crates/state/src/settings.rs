@@ -3052,6 +3052,23 @@ impl AppSettings {
         }
     }
 
+    /// Forgets the collections `gone` names in the queue saved for the next launch and in
+    /// every queue shelved for an account signed out of, as the live queue forgets them.
+    pub(crate) fn forget_resume_origins(
+        &mut self,
+        gone: fn(&crate::Origin) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut forgot = false;
+        for resume in self.state.resume.iter_mut().chain(&mut self.state.shelved) {
+            // every one of them, whether or not an earlier one held any
+            forgot |= resume.forget_origins(gone);
+        }
+        if forgot {
+            self.save_state_quietly(cx);
+        }
+    }
+
     /// Saves quietly, since playback calls this every few seconds while it plays. Only the
     /// position is written, not the whole state with the queue it carries.
     pub fn set_resume_position(&mut self, position: f32, cx: &mut Context<Self>) {

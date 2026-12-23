@@ -536,9 +536,24 @@ pub struct Playlist {
     /// The provider chooses the tracks itself, as for a Navidrome smart playlist, so none can
     /// be added, removed or moved by hand even by its owner.
     pub read_only: bool,
+    /// How many of the playlist's rows the read left out because nothing public plays them, as
+    /// a file its account uploaded. They are never tracks here, so a page can only say how many
+    /// there are. Zero for every provider that lists all it reads.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub left_out: u32,
+    /// Whether the read that listed the playlist could not finish it: it stopped at its limit
+    /// of pages, or could not find out what some of its rows are. What came is shown, and is
+    /// never kept as the whole playlist in place of a fuller copy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     /// Revision of the provider snapshot used to build this playlist.
     #[serde(skip)]
     pub revision: Option<Vec<u8>>,
+}
+
+/// Whether a count is zero, which a stored row then leaves out.
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 impl Playlist {

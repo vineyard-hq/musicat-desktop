@@ -16,8 +16,8 @@ use tokio::task::AbortHandle;
 use crate::catalog::album_release_ended;
 use crate::kept_pages::Kept;
 use crate::{
-    Io, Library, LibraryEvent, LibraryPart, Musicat, Network, Outcome, Session, SessionEvent,
-    SessionState, Shelf, Toasts, join, mosaic,
+    Io, Library, LibraryEvent, LibraryPart, LinkedChanged, Musicat, Network, Outcome, Session,
+    SessionEvent, SessionState, Shelf, Toasts, join, mosaic,
 };
 
 /// How long a released album waits before asking again while its provider still holds tracks
@@ -45,6 +45,22 @@ struct KeptPlaylist {
     playlist: Playlist,
     tracks: Vec<Track>,
     listed: bool,
+    /// For a playlist of the account connected beside the Musicat account, the connection it
+    /// was read through, as that connection is named on this device. A copy kept under any
+    /// other connection is another channel's and is dropped unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connection: Option<String>,
+}
+
+/// Whether a kept playlist of the connected account must not be shown: it was kept under
+/// `kept`, and the connection stored for the account now is `stored`. Only a copy that names
+/// the very connection there is now is shown. One that names none, as a copy kept before
+/// copies were named, is as foreign as one that names another.
+fn foreign(kept: Option<&str>, stored: Option<&str>) -> bool {
+    match (kept, stored) {
+        (Some(kept), Some(stored)) => kept != stored,
+        _ => true,
+    }
 }
 
 /// Whether the tracks on a page can be dragged into a new order.
@@ -281,6 +297,10 @@ pub struct Detail {
     loaded: bool,
     filling: bool,
     error: Option<String>,
+    /// Whether the page failed to load because it is a playlist of the account connected beside
+    /// the Musicat account and that account's sign-in is gone, so the page offers to sign in
+    /// again rather than saying it could not be loaded.
+    unlinked: bool,
     session: Entity<Session>,
     library: Entity<Library>,
     io: Io,
@@ -293,6 +313,12 @@ pub struct Detail {
     release: Option<Task<()>>,
     /// How many quiet reloads the released album has had.
     release_tries: u32,
+    /// Whether the page is the one on show, a dialog over it or not, as the screen that draws
+    /// it says through [`Detail::set_shown`].
+    shown: bool,
+    /// The page that was let go of while it was not on show and is opened again once it is, so
+    /// nothing is read for a page nobody is looking at.
+    asleep: Option<(Collection, ItemId)>,
     /// Whether a load of the playlist was put off while its new order waits to be written, so it
     /// runs once the order is written.
     reload_after_order: bool,
@@ -364,6 +390,19 @@ impl Detail {
             }
         })
         .detach();
+
+        // A linked id names a playlist and not the connection it was read through, so the page
+        // of one is read again from nothing whenever that connection changes.
+        if let Some(linked) = cx
+            .try_global::<Musicat>()
+            .map(|musicat| musicat.linked.clone())
+        {
+            // either kind of change: the rows may be another account's, or readable at last
+            cx.subscribe(&linked, |this, _, _: &LinkedChanged, cx| {
+                this.linked_changed(cx);
+            })
+            .detach();
+        }
 
         // A page that opened while the account was still signing back in waits for it. Once the
         // session settles anywhere but signed in, there is nothing coming to wait for.
@@ -561,6 +600,7 @@ impl Detail {
             loaded: false,
             filling: false,
             error: None,
+            unlinked: false,
             session,
             library,
             io,
@@ -571,6 +611,8 @@ impl Detail {
             mosaic: None,
             release: None,
             release_tries: 0,
+            shown: false,
+            asleep: None,
             reload_after_order: false,
             reload_after_removal: false,
             reload_after_scan: false,
@@ -850,6 +892,51 @@ impl Detail {
         self.error.as_deref()
     }
 
+    /// Whether the page could not be read because it is a playlist of the connected account
+    /// and that account has to sign in again.
+    pub fn unlinked(&self) -> bool {
+        self.unlinked
+    }
+
+    /// Lets go of the open page when it is one of the connected account's, as the connection
+    /// it was read through ends, is replaced or comes up. What it held was read through the
+    /// connection before: the rows of an account now disconnected, or of another channel whose
+    /// playlist carries the same id, as every Liked Music does.
+    ///
+    /// A page on show is opened again at once, and shows the playlist of the connection there
+    /// is now or offers to sign in. A page that is not on show is only let go of and opened
+    /// again when it is shown, so a playlist nobody opened is never read whole through the new
+    /// sign-in, with a search for each of its videos.
+    fn linked_changed(&mut self, cx: &mut Context<Self>) {
+        let (Some(kind), Some(id)) = (self.kind, self.id.clone().filter(ItemId::is_linked)) else {
+            return;
+        };
+        self.clear();
+        self.asleep = Some((kind, id));
+        self.wake(cx);
+        cx.notify();
+    }
+
+    /// Says whether the page is the one on show, a dialog over it or not. The screen that draws
+    /// the page calls this as the listener moves, and never from its drawing. A page let go of
+    /// while it was away is opened again here, as it comes back.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
+        self.wake(cx);
+    }
+
+    /// Opens again the page that was let go of while it was away, once it is on show.
+    fn wake(&mut self, cx: &mut Context<Self>) {
+        let Some((kind, id)) = self.asleep.take_if(|_| self.shown) else {
+            return;
+        };
+        match kind {
+            Collection::Album => self.open_album(&id, cx),
+            Collection::Playlist => self.open_playlist(&id, cx),
+        }
+        cx.notify();
+    }
+
     /// Loads what the page already shows again, which is how a screen retries after a failure.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let (Some(kind), Some(id)) = (self.kind, self.id.clone()) else {
@@ -1109,10 +1196,23 @@ impl Detail {
     /// the copy was kept. A listing that failed or still shows the last run's snapshot proves
     /// nothing, so the copy stays.
     fn let_go(&self, id: &ItemId, page: &KeptPlaylist, cx: &App) -> bool {
+        // a playlist of the connected account kept under another connection, as a run that
+        // ended in the middle of a new sign-in can leave, is not this connection's to show
+        if id.is_linked() && foreign(page.connection.as_deref(), self.connection(cx).as_deref()) {
+            return true;
+        }
         let library = self.library.read(cx);
         page.listed
             && library.listed(Shelf::of(id), LibraryPart::Playlists)
             && library.playlist(id).is_none()
+    }
+
+    /// The name of the connection stored for the account whose pages are in use, signed in or
+    /// on its way back, which a kept playlist of that connection carries.
+    fn connection(&self, cx: &App) -> Option<String> {
+        let owner = self.session.read(cx).saved_account()?;
+        let linked = cx.try_global::<Musicat>()?.linked.read(cx);
+        linked.stored_connection(&owner)
     }
 
     /// Puts a kept playlist on the page as it was kept: whole, with no page left to ask for.
@@ -1150,10 +1250,23 @@ impl Detail {
         {
             return;
         }
+        // a read that could not finish the playlist never takes the place of a fuller copy
+        if playlist.incomplete {
+            return;
+        }
+        let connection = match playlist.id.is_linked() {
+            // kept only under the name of the connection it was read through
+            true => match self.connection(cx) {
+                Some(connection) => Some(connection),
+                None => return,
+            },
+            false => None,
+        };
         let page = KeptPlaylist {
             listed: self.library.read(cx).playlist(&playlist.id).is_some(),
             playlist,
             tracks: self.tracks.clone(),
+            connection,
         };
         drop(self.io.spawn_blocking(move || kept.keep(&page)));
     }
@@ -1205,6 +1318,7 @@ impl Detail {
 
         self.loading = true;
         self.error = None;
+        self.unlinked = false;
         self.loading_kept = match kind {
             Collection::Playlist => Kept::playlist(self.session.read(cx), &id),
             Collection::Album => None,
@@ -1356,6 +1470,10 @@ impl Detail {
                     cx.notify();
                     return;
                 }
+                // A playlist of the connected account whose sign-in is gone. What is kept of it
+                // stays up as for any page that cannot be asked, and a page with nothing kept
+                // offers to sign in again.
+                this.unlinked = loaded.as_ref().is_err_and(music::linked::NotConnected::of);
                 match crate::settled(loaded, cx) {
                     Ok(Some(detail)) => {
                         if matches!(&detail, Loaded::Playlist(page) if page.continuation.is_some())
@@ -1504,6 +1622,10 @@ impl Detail {
     }
 
     fn paint_mosaic(&mut self, playlist: &Playlist, tracks: &[Track], cx: &mut Context<Self>) {
+        // a mosaic is kept on disk under the playlist's id, which a connected playlist never is
+        if !mosaic::kept(&playlist.id) {
+            return;
+        }
         let covers = music::distinct_covers(tracks, mosaic::TILES);
         if covers.len() < mosaic::TILES {
             return;
@@ -1514,10 +1636,8 @@ impl Detail {
         let io = self.io.clone();
         let http = cx.http_client();
         self.mosaic = Some(cx.spawn(async move |this, cx| {
-            let built = join(
-                io.spawn(async move { mosaic::build(http, id.as_str(), stamp, covers).await }),
-            )
-            .await;
+            let built =
+                join(io.spawn(async move { mosaic::build(http, &id, stamp, covers).await })).await;
 
             this.update(cx, |this, cx| match built {
                 Ok(cover) => {
@@ -1613,11 +1733,14 @@ impl Detail {
         self.loading = false;
         self.loading_more = false;
         self.error = None;
+        self.unlinked = false;
         self.stale = false;
         self.restored = false;
     }
 
     fn clear(&mut self) {
+        // whatever opens next is what the page shows, not the one it was waiting to reopen
+        self.asleep = None;
         self.task = None;
         self.reload_after_removal = false;
         self.reload_after_scan = false;
@@ -1650,6 +1773,7 @@ impl Detail {
         self.loaded = false;
         self.filling = false;
         self.error = None;
+        self.unlinked = false;
         self.restoring = None;
         // a page's handle names that page alone, so the next page never writes through it
         self.kept = None;
@@ -1920,6 +2044,38 @@ fn kept(kind: Collection, id: &ItemId, cx: &App) -> Option<Loaded> {
 mod tests {
     use super::*;
 
+    /// A playlist of the connected account kept on this device is shown only under the
+    /// connection it was read through, by that connection's name. A run that ended while a new
+    /// sign-in took the place of the old one leaves the old copy behind under the same account,
+    /// service and playlist id, as every Liked Music shares one.
+    #[test]
+    fn a_kept_connected_playlist_is_shown_only_under_its_own_connection() {
+        assert!(!foreign(Some("first"), Some("first")));
+        assert!(foreign(Some("first"), Some("second")));
+        // nothing stored now, a copy kept before copies were named, or both
+        assert!(foreign(Some("first"), None));
+        assert!(foreign(None, Some("first")));
+        assert!(foreign(None, None));
+
+        // the name is kept with the page and read back, and a page of another kind has none
+        let kept = |connection: Option<&str>| {
+            let page = KeptPlaylist {
+                playlist: playlist(false),
+                tracks: Vec::new(),
+                listed: false,
+                connection: connection.map(str::to_owned),
+            };
+            serde_json::to_string(&page).unwrap()
+        };
+        let read = |text: &str| serde_json::from_str::<KeptPlaylist>(text).unwrap();
+        assert_eq!(
+            read(&kept(Some("first"))).connection.as_deref(),
+            Some("first")
+        );
+        assert!(!kept(None).contains("connection"));
+        assert_eq!(read(&kept(None)).connection, None);
+    }
+
     fn playlist(owned: bool) -> Playlist {
         Playlist {
             revision: None,
@@ -1937,6 +2093,8 @@ mod tests {
             track_count: 3,
             modified_at: None,
             read_only: false,
+            left_out: 0,
+            incomplete: false,
         }
     }
 
