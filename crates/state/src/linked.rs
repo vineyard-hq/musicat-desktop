@@ -3,20 +3,37 @@
 //! never replaces the session and never plays anything; songs keep streaming as they did.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Error, Result};
 use gpui::{Context, Entity, Task};
 use i18n::t;
-use music::linked::{CouldReturn, Link, LinkedLibrary, Stored};
-use music::{PromptSink, SignIn, SignInPrompt, UserProfile};
+use music::linked::{CouldReturn, Link, LinkedLibrary, NotConnected, Stored};
+use music::{Album, Playlist, PromptSink, SignIn, SignInPrompt, UserProfile};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::AbortHandle;
 
 use crate::session::LinkedLeft;
+use crate::settings::AppSettings;
 use crate::sign_in_window::{self, CookieWindow, SecretInput};
 use crate::{
-    Failure, Io, Network, Outcome, Reconnected, Session, SessionEvent, Toast, Toasts, join,
+    Failure, Io, Library, Network, Outcome, Reconnected, Session, SessionEvent, Toast, Toasts, join,
 };
+
+/// How old the lists may grow before opening the library reads them again.
+const FRESH: Duration = Duration::from_secs(10 * 60);
+/// Where the lists of one Musicat account's connection are kept, under the kind of the provider
+/// that offers it and that account's id, so no other account on this device reads them.
+const LISTS: &str = "linked-lists-v1/";
+
+/// The connected account's lists as they are saved between runs, so the library shows them at
+/// launch before the service has answered.
+#[derive(Serialize, Deserialize)]
+struct Lists {
+    playlists: Vec<Playlist>,
+    albums: Vec<Album>,
+}
 
 /// The account a provider offers to connect beside the Musicat account.
 #[derive(Clone)]
@@ -77,6 +94,29 @@ pub struct Linked {
     generation: u64,
     /// The toast up for a removal that failed, taken down when a sign-in or removal begins.
     removal_toast: Option<usize>,
+    /// Where the lists are saved between runs. `None` keeps nothing, as in a test.
+    cache: Option<storage::Cache>,
+    /// The Musicat library, which tells which of the connected account's albums it holds too.
+    library: Option<Entity<Library>>,
+    /// Whether the listener wants the connected account's library among their own.
+    shown: bool,
+    /// The connected account's playlists, the one of its liked songs first, and its saved
+    /// albums, as last read or as saved by an earlier run.
+    playlists: Vec<Playlist>,
+    albums: Vec<Album>,
+    /// The saved albums the Musicat library does not hold itself, which are the ones a page
+    /// lists after the listener's own, so that no album shows twice.
+    apart: Vec<Album>,
+    /// Moves on whenever what the pages list changes, so a page rebuilds only then.
+    revision: u64,
+    lists_request: Option<Stop>,
+    lists_task: Option<Task<()>>,
+    /// The read of the saved copy at sign-in.
+    peek: Option<Task<()>>,
+    /// When the lists were last read from the service in this run.
+    read_at: Option<Instant>,
+    /// Whether this run has already said that the connection needs a new sign-in.
+    told_stale: bool,
     prompt_task: Option<Task<()>>,
     input: Option<UnboundedSender<String>>,
     /// The browser window a `SignInPrompt::Secret` opened, while it is up.
@@ -111,9 +151,17 @@ impl Linked {
     pub fn new(
         session: &Entity<Session>,
         network: &Entity<Network>,
+        library: &Entity<Library>,
+        settings: &Entity<AppSettings>,
         io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe(settings, |this, settings, cx| {
+            let shown = settings.read(cx).linked_library();
+            this.show(shown, cx);
+        })
+        .detach();
+        cx.observe(library, |this, _, cx| this.part(cx)).detach();
         cx.subscribe(session, |this, session, event, cx| match event {
             SessionEvent::SignedIn => {
                 let owner = session.read(cx).linked_owner();
@@ -138,6 +186,9 @@ impl Linked {
             .detach();
         let owner = session.read(cx).linked_owner();
         let mut this = Self::over(session.read(cx).linked(), io);
+        this.cache = Some(storage::Cache::standard());
+        this.library = Some(library.clone());
+        this.shown = settings.read(cx).linked_library();
         this.attach(owner, cx);
         this
     }
@@ -154,6 +205,18 @@ impl Linked {
             task: None,
             generation: 0,
             removal_toast: None,
+            cache: None,
+            library: None,
+            shown: true,
+            playlists: Vec::new(),
+            albums: Vec::new(),
+            apart: Vec::new(),
+            revision: 0,
+            lists_request: None,
+            lists_task: None,
+            peek: None,
+            read_at: None,
+            told_stale: false,
             prompt_task: None,
             input: None,
             window: None,
@@ -185,6 +248,43 @@ impl Linked {
     /// removed from this device.
     pub fn error(&self) -> Option<&Failure> {
         self.error.as_ref()
+    }
+
+    /// The connected account's playlists as the library lists them after the listener's own:
+    /// the one of its liked songs first, then the rest in the service's order. Empty while
+    /// nothing is connected or the listener keeps its library out of theirs.
+    pub fn playlists(&self) -> &[Playlist] {
+        match self.shown {
+            true => &self.playlists,
+            false => &[],
+        }
+    }
+
+    /// The connected account's saved albums that the Musicat library does not hold itself, in
+    /// the service's order. One the listener saved in both shows once, as their own.
+    pub fn albums(&self) -> &[Album] {
+        match self.shown {
+            true => &self.apart,
+            false => &[],
+        }
+    }
+
+    /// Moves on whenever [`Linked::playlists`] or [`Linked::albums`] answer something else.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Reads the lists again, as the listener asks for by refreshing the library.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load_lists(cx);
+    }
+
+    /// Reads the lists again when the library opens on a copy older than [`FRESH`].
+    pub fn refresh_if_old(&mut self, cx: &mut Context<Self>) {
+        let fresh = self.read_at.is_some_and(|at| at.elapsed() < FRESH);
+        if !fresh && self.lists_request.is_none() {
+            self.load_lists(cx);
+        }
     }
 
     /// Whether the sign-in can run in the app's own browser window, rather than by pasting
@@ -243,6 +343,7 @@ impl Linked {
             return;
         }
         self.settle();
+        self.clear_lists();
         self.resume = None;
         self.status = LinkedStatus::Off;
         // the connection is over either way, and what could not be removed is said on the card
@@ -263,6 +364,14 @@ impl Linked {
             return Ok(());
         };
         self.supersede_removal(cx);
+        // What was saved of its library goes with the sign-in, for whichever account made it.
+        let owners = [
+            self.owner.clone(),
+            source.library.stored().map(|stored| stored.owner),
+        ];
+        for owner in owners.into_iter().flatten() {
+            self.forget_copies(&source, &owner);
+        }
         let Err(error) = source.library.disconnect() else {
             return Ok(());
         };
@@ -346,6 +455,7 @@ impl Linked {
             source.library.abandon();
         }
         self.settle();
+        self.clear_lists();
         self.resume = None;
         self.error = None;
         self.status = LinkedStatus::Off;
@@ -356,7 +466,11 @@ impl Linked {
                 log::info!("linked: discarding the connection another account made");
                 self.remove_stored(cx).ok();
             }
-            Adopt::Restore(name) => self.restore(name, cx),
+            Adopt::Restore(name) => {
+                // the lists an earlier run saved show at once, and the service is asked behind
+                self.peek_lists(&source, &owner, cx);
+                self.restore(name, cx);
+            }
         }
         cx.notify();
     }
@@ -370,11 +484,229 @@ impl Linked {
             source.library.release();
         }
         self.settle();
+        self.clear_lists();
         self.owner = None;
         self.resume = None;
         self.error = None;
         self.status = LinkedStatus::Off;
         cx.notify();
+    }
+
+    /// Shows or hides the connected account's library among the listener's own.
+    fn show(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.shown, shown) == shown {
+            return;
+        }
+        self.revision += 1;
+        if shown {
+            self.refresh_if_old(cx);
+        }
+        cx.notify();
+    }
+
+    /// Reads the two lists through the live connection. Nothing is read while the listener
+    /// keeps the library out of theirs, or while no connection is live.
+    fn load_lists(&mut self, cx: &mut Context<Self>) {
+        let (Some(source), Some(owner)) = (self.source.clone(), self.owner.clone()) else {
+            return;
+        };
+        if !self.shown || !matches!(self.status, LinkedStatus::Connected(_)) {
+            return;
+        }
+        let started = now();
+        let library = source.library.clone();
+        let asked = owner.clone();
+        let request = self.io.spawn(async move {
+            let (playlists, albums) =
+                tokio::join!(library.playlists(&asked), library.albums(&asked));
+            Ok(Lists {
+                playlists: playlists?,
+                albums: albums?,
+            })
+        });
+        self.lists_request = Some(Stop(request.abort_handle()));
+        self.lists_task = Some(cx.spawn(async move |this, cx| {
+            let lists = join(request).await;
+            this.update(cx, |this, cx| {
+                this.lists_request = None;
+                if this.owner.as_deref() != Some(owner.as_str()) {
+                    return;
+                }
+                this.listed(&source, &owner, lists, started, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Takes the answer of a read of the lists. A sign-in the service no longer accepts keeps
+    /// what is listed and asks for a new one. Any other failure keeps what is listed and says
+    /// nothing: the next read tries again.
+    fn listed(
+        &mut self,
+        source: &Source,
+        owner: &str,
+        lists: Result<Lists>,
+        started: i64,
+        cx: &mut Context<Self>,
+    ) {
+        match lists {
+            Ok(lists) => {
+                self.read_at = Some(Instant::now());
+                self.keep_lists(source, owner, &lists, started);
+                self.set_lists(lists, cx);
+            }
+            Err(error) if NotConnected::of(&error) => self.went_stale(cx),
+            Err(error) => log::warn!(
+                "linked: cannot read the connected account's library: {}",
+                music::trouble::log_category(&error)
+            ),
+        }
+    }
+
+    fn set_lists(&mut self, lists: Lists, cx: &mut Context<Self>) {
+        self.playlists = lists.playlists;
+        self.albums = lists.albums;
+        self.apart = self.apart_now(cx);
+        self.revision += 1;
+        cx.notify();
+    }
+
+    /// The saved albums the Musicat library does not hold itself.
+    fn apart_now(&self, cx: &Context<Self>) -> Vec<Album> {
+        let library = self.library.as_ref().map(|library| library.read(cx));
+        self.albums
+            .iter()
+            .filter(|album| !library.is_some_and(|library| library.saved_album(&album.id)))
+            .cloned()
+            .collect()
+    }
+
+    /// Works out again which saved albums the Musicat library holds too, as that library
+    /// changes, and says so only when the answer did.
+    fn part(&mut self, cx: &mut Context<Self>) {
+        if self.albums.is_empty() {
+            return;
+        }
+        let apart = self.apart_now(cx);
+        let same = apart.len() == self.apart.len()
+            && apart
+                .iter()
+                .zip(&self.apart)
+                .all(|(now, then)| now.id == then.id);
+        if same {
+            return;
+        }
+        self.apart = apart;
+        self.revision += 1;
+        cx.notify();
+    }
+
+    /// Forgets the lists and stops whatever reads them.
+    fn clear_lists(&mut self) {
+        self.lists_request = None;
+        self.lists_task = None;
+        self.peek = None;
+        self.read_at = None;
+        let held = !self.playlists.is_empty() || !self.albums.is_empty();
+        self.playlists.clear();
+        self.albums.clear();
+        self.apart.clear();
+        if held {
+            self.revision += 1;
+        }
+    }
+
+    /// Shows the lists an earlier run saved for `owner`, unless the service answered first.
+    fn peek_lists(&mut self, source: &Source, owner: &str, cx: &mut Context<Self>) {
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
+        let key = lists_key(source.kind, owner);
+        let owner = owner.to_owned();
+        let read = self.io.spawn_blocking(move || saved_lists(&cache, &key));
+        self.peek = Some(cx.spawn(async move |this, cx| {
+            let saved = read.await.ok().flatten();
+            this.update(cx, |this, cx| {
+                let waiting = this.read_at.is_none() && this.playlists.is_empty();
+                if let Some(saved) = saved
+                    && waiting
+                    && this.owner.as_deref() == Some(owner.as_str())
+                {
+                    this.set_lists(saved, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Saves the lists read from `started` on for `owner`, off the main thread.
+    fn keep_lists(&self, source: &Source, owner: &str, lists: &Lists, started: i64) {
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
+        let key = lists_key(source.kind, owner);
+        let Ok(value) = serde_json::to_string(lists) else {
+            return;
+        };
+        drop(self.io.spawn_blocking(move || {
+            if let Err(error) = cache.write_newer(&key, &value, started) {
+                log::warn!("linked: cannot save the connected account's lists: {error:#}");
+            }
+        }));
+    }
+
+    /// Removes what was saved of `owner`'s connected library: the lists, and the pages of its
+    /// playlists, which are private and must not outlast the sign-in that showed them.
+    fn forget_copies(&self, source: &Source, owner: &str) {
+        // nothing is kept where there is nowhere to keep it, as in a test
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
+        let scope = format!("{}/{owner}", music::MUSICAT_ACCOUNT);
+        let pages = crate::kept_pages::forget_linked(&scope);
+        let key = lists_key(source.kind, owner);
+        drop(self.io.spawn_blocking(move || {
+            pages();
+            if let Err(error) = cache.forget_exactly(&key) {
+                log::warn!("linked: cannot remove the connected account's saved lists: {error:#}");
+            }
+        }));
+    }
+
+    /// Marks the connection as one the service no longer accepts, after a read said so. What is
+    /// listed stays, read from the copy, until the listener signs in again or disconnects.
+    fn went_stale(&mut self, cx: &mut Context<Self>) {
+        let LinkedStatus::Connected(profile) = &self.status else {
+            return;
+        };
+        self.status = LinkedStatus::Stale(profile.display_name.clone());
+        if let Some(source) = &self.source {
+            source.library.release();
+        }
+        self.tell_stale(cx);
+        cx.notify();
+    }
+
+    /// Says once per run that the connection needs a new sign-in, with a button that starts it
+    /// where the app has a browser window to sign in with. The card in Settings says it too.
+    fn tell_stale(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.told_stale, true) {
+            return;
+        }
+        let Some(name) = self.source.as_ref().map(|source| source.name) else {
+            return;
+        };
+        let toast = Toast::new(Outcome::Warning, "toast-linked-stale").name(name);
+        let toast = match self.web_sign_in() {
+            true => {
+                let linked = cx.entity().downgrade();
+                toast.action("toast-linked-reconnect", move |cx| {
+                    linked.update(cx, |linked, cx| linked.connect(cx)).ok();
+                })
+            }
+            false => toast,
+        };
+        Toasts::post(toast, cx);
     }
 
     /// Tries the stored connection made as `name` for the account signed in now.
@@ -400,6 +732,11 @@ impl Linked {
                     return;
                 }
                 this.status = settled(name, link);
+                match this.status {
+                    LinkedStatus::Connected(_) => this.load_lists(cx),
+                    LinkedStatus::Stale(_) => this.tell_stale(cx),
+                    _ => {}
+                }
                 cx.notify();
             })
             .ok();
@@ -489,6 +826,13 @@ impl Linked {
             Ok(profile) => {
                 self.resume = None;
                 self.status = LinkedStatus::Connected(profile);
+                // another channel may have taken the place of the one the lists were read for
+                self.clear_lists();
+                self.revision += 1;
+                if let (Some(source), Some(owner)) = (self.source.clone(), self.owner.clone()) {
+                    self.forget_copies(&source, &owner);
+                }
+                self.load_lists(cx);
             }
             Err(error) => {
                 log::warn!(
@@ -554,6 +898,30 @@ impl Linked {
         self.window = None;
         self.window_task = None;
     }
+}
+
+/// The key the lists of `owner`'s connection through the provider `kind` are saved under.
+fn lists_key(kind: &str, owner: &str) -> String {
+    format!("{LISTS}{kind}/{owner}")
+}
+
+/// The lists saved under `key`, or nothing when none were saved or they cannot be read. This
+/// blocks on sqlite.
+fn saved_lists(cache: &storage::Cache, key: &str) -> Option<Lists> {
+    match cache.read(key, |text| serde_json::from_str::<Lists>(text).ok()) {
+        Ok(saved) => saved.flatten(),
+        Err(error) => {
+            log::warn!("linked: cannot read the connected account's saved lists: {error:#}");
+            None
+        }
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 /// What the account `owner` does with what is stored. A connection is bound to the Musicat
@@ -797,8 +1165,9 @@ mod tests {
 
             linked.connected(Ok(profile()), cx);
             assert_eq!(linked.status(), &LinkedStatus::Connected(profile()));
-            // the answer came from the test, so the request it stood in for is put away here
+            // the answer came from the test, so the requests it set off are put away here
             linked.settle();
+            linked.clear_lists();
         });
         assert_eq!(fake.kept.load(Ordering::Relaxed), 1);
     }
@@ -881,6 +1250,7 @@ mod tests {
             linked.retry_removal(failed, cx);
             assert_eq!(linked.status(), &LinkedStatus::Connected(profile()));
             linked.settle();
+            linked.clear_lists();
         });
         assert_eq!(fake.disconnected.load(Ordering::Relaxed), 1);
     }
@@ -951,6 +1321,128 @@ mod tests {
             linked.attach(Some("musicat-a".to_owned()), cx);
             linked.disconnect(cx);
             assert!(linked.request.is_none());
+        });
+    }
+
+    fn lists() -> Lists {
+        Lists {
+            playlists: vec![
+                Playlist {
+                    id: music::ItemId::linked("LM"),
+                    name: "Liked Music".to_owned(),
+                    read_only: true,
+                    ..Playlist::default()
+                },
+                Playlist {
+                    id: music::ItemId::linked("PLprivate"),
+                    name: "Late nights".to_owned(),
+                    read_only: true,
+                    ..Playlist::default()
+                },
+            ],
+            albums: vec![Album {
+                id: music::ItemId::provider("MPREb_album"),
+                name: "An album".to_owned(),
+                ..Album::default()
+            }],
+        }
+    }
+
+    fn connected_with_lists(linked: &mut Linked, cx: &mut Context<Linked>) {
+        linked.attach(Some("musicat-a".to_owned()), cx);
+        linked.settle();
+        linked.status = LinkedStatus::Connected(profile());
+        linked.set_lists(lists(), cx);
+    }
+
+    #[gpui::test]
+    fn the_lists_show_only_while_the_listener_wants_them(cx: &mut TestAppContext) {
+        let fake = Fake::owned_by("musicat-a");
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            connected_with_lists(linked, cx);
+            assert_eq!(linked.playlists().len(), 2);
+            // Liked Music leads, as the service lists it
+            assert_eq!(linked.playlists()[0].id, music::ItemId::linked("LM"));
+            assert_eq!(linked.albums().len(), 1);
+
+            let before = linked.revision();
+            linked.show(false, cx);
+            assert!(linked.playlists().is_empty() && linked.albums().is_empty());
+            assert_ne!(linked.revision(), before);
+            // hidden, not disconnected
+            assert_eq!(linked.status(), &LinkedStatus::Connected(profile()));
+
+            linked.show(true, cx);
+            assert_eq!(linked.playlists().len(), 2);
+            linked.settle();
+            linked.clear_lists();
+        });
+        assert_eq!(fake.disconnected.load(Ordering::Relaxed), 0);
+    }
+
+    #[gpui::test]
+    fn a_read_the_service_refuses_keeps_the_rows_and_asks_for_a_sign_in_once(
+        cx: &mut TestAppContext,
+    ) {
+        let fake = Fake::owned_by("musicat-a");
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            connected_with_lists(linked, cx);
+            let source = linked.source.clone().unwrap();
+
+            // a busy service changes nothing
+            let busy = Err(anyhow::anyhow!("browse failed with status 503"));
+            linked.listed(&source, "musicat-a", busy, 0, cx);
+            assert_eq!(linked.status(), &LinkedStatus::Connected(profile()));
+            assert_eq!(linked.playlists().len(), 2);
+
+            let refused = || Err(Error::new(NotConnected));
+            linked.listed(&source, "musicat-a", refused(), 0, cx);
+            assert_eq!(
+                linked.status(),
+                &LinkedStatus::Stale("A channel".to_owned())
+            );
+            // the rows stay, read from what was already there
+            assert_eq!(linked.playlists().len(), 2);
+
+            // a second refusal in the same run says nothing more
+            linked.status = LinkedStatus::Connected(profile());
+            linked.listed(&source, "musicat-a", refused(), 0, cx);
+        });
+        cx.update(|cx| {
+            let toasts = Toasts::entity(cx);
+            let said: Vec<_> = toasts
+                .read(cx)
+                .shown()
+                .iter()
+                .filter(|toast| toast.key.as_ref() == "toast-linked-stale")
+                .collect();
+            assert_eq!(said.len(), 1);
+        });
+        assert!(fake.released.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[gpui::test]
+    fn the_lists_leave_with_the_account_and_with_the_connection(cx: &mut TestAppContext) {
+        let fake = Fake::owned_by("musicat-a");
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            connected_with_lists(linked, cx);
+            linked.detach(cx);
+            assert!(linked.playlists().is_empty() && linked.albums().is_empty());
+
+            connected_with_lists(linked, cx);
+            linked.disconnect(cx);
+            assert!(linked.playlists().is_empty() && linked.albums().is_empty());
+
+            // another channel connected in place of the first starts from nothing
+            connected_with_lists(linked, cx);
+            linked.status = LinkedStatus::Connecting(None);
+            linked.connected(Ok(profile()), cx);
+            assert!(linked.playlists().is_empty());
+            linked.settle();
+            linked.clear_lists();
         });
     }
 

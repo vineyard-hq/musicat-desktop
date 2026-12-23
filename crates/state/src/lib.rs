@@ -713,9 +713,9 @@ pub fn init(
         }
     })
     .detach();
-    let linked = cx.new(|cx| Linked::new(&session, &network, io.clone(), cx));
     let cache = storage::Cache::standard();
     let library = cx.new(|cx| Library::new(session.clone(), io.clone(), cache, cx));
+    let linked = cx.new(|cx| Linked::new(&session, &network, &library, &settings, io.clone(), cx));
     let queue = cx.new(|cx| Queue::new(session.clone(), settings.clone(), cx));
     // Playback starts no engine until a provider is up, so the saved device is handed over
     // before any stream opens.
