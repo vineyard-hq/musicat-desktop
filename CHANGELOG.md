@@ -298,6 +298,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SoundCloud songs start sooner, sets with many removed songs still open, and seeking in a SoundCloud song no longer stops it with an error.
 - SoundCloud likes and uploads with more than 5,000 songs open in full, and SoundCloud recovers sooner when it stops accepting Musicat.
 - Simplified Chinese names Musicat where English does and no longer mentions services it does not support.
+- The Windows installer puts the font and icon licences in Musicat's folder next to its own licence and the third-party notices.
 - A YouTube Music upload credited only by its album plays your own file instead of a public song with the same name, and its album opens.
 - The other translations name Musicat where English does and no longer mention services it does not support, and the Korean prompt to delete song files says how many files go.
 - When saving an album date stops at a hard-linked file, the library reads that file again instead of showing tags it may no longer have.

@@ -215,6 +215,10 @@ jobs:
         shell: pwsh
         run: choco install innosetup --yes --no-progress
 
+      - name: stage the licences
+        shell: bash
+        run: scripts/install-licenses.sh target/licenses
+
       - name: build the Windows installer
         shell: pwsh
         env:
@@ -234,6 +238,7 @@ jobs:
           $env:MUSICAT_BUILD_METADATA = (Resolve-Path build.json).Path
           $env:MUSICAT_EXE = (Resolve-Path "dist/musicat-$env:VERSION-$env:TARGET.exe").Path
           $env:MUSICAT_DIST = (Resolve-Path "dist").Path
+          $env:MUSICAT_LICENSES = (Resolve-Path "target/licenses").Path
           & "packaging/windows/check-executable.ps1" -Executable $env:MUSICAT_EXE
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/musicat.iss"
 
@@ -317,24 +322,7 @@ jobs:
             assets/macos/Assets.car \
             Musicat.app/Contents/Resources/
 
-          cp \
-            COPYING \
-            Musicat.app/Contents/Resources/LICENSE
-
-          cp \
-            docs/THIRD-PARTY.md \
-            Musicat.app/Contents/Resources/
-
-          cp \
-            assets/fonts/LICENSE.txt \
-            Musicat.app/Contents/Resources/LICENSE.Inter
-
-          mkdir -p Musicat.app/Contents/Resources/icons
-          cp assets/icons/LICENSE Musicat.app/Contents/Resources/icons/LICENSE
-          for licence in assets/icons/*/LICENSE; do
-            pack="$(basename "$(dirname "$licence")")"
-            cp "$licence" "Musicat.app/Contents/Resources/icons/LICENSE.$pack"
-          done
+          scripts/install-licenses.sh Musicat.app/Contents/Resources
 
           sed \
             "s/@VERSION@/$NUMBER/g" \
@@ -658,15 +646,7 @@ jobs:
           # this old paired with a current driver is how an AppImage stops starting.
           rm -f AppDir/usr/lib/libvulkan.so.1*
 
-          mkdir -p AppDir/usr/share/doc/musicat/icons
-          cp COPYING AppDir/usr/share/doc/musicat/LICENSE
-          cp docs/THIRD-PARTY.md AppDir/usr/share/doc/musicat/
-          cp assets/fonts/LICENSE.txt AppDir/usr/share/doc/musicat/LICENSE.Inter
-          cp assets/icons/LICENSE AppDir/usr/share/doc/musicat/icons/LICENSE
-          for licence in assets/icons/*/LICENSE; do
-            pack="$(basename "$(dirname "$licence")")"
-            cp "$licence" "AppDir/usr/share/doc/musicat/icons/LICENSE.$pack"
-          done
+          scripts/install-licenses.sh AppDir/usr/share/doc/musicat
 
       - name: build the AppImage
         env:
@@ -753,7 +733,7 @@ jobs:
             -f tag_name="$TAG" --jq .body > notes.md
           printf '\n[Code signing policy](https://github.com/%s#code-signing-policy)\n' "$GITHUB_REPOSITORY" >> notes.md
 
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: dist/*
           body_path: notes.md

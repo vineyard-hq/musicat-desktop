@@ -25,7 +25,27 @@ if (-not $iscc) {
     throw "Inno Setup 6 is not installed"
 }
 
+# The licences are staged by the script every other package uses, which is a bash script.
+$bash = @(
+    (Join-Path $env:ProgramFiles "Git/bin/bash.exe")
+    (Join-Path $env:LOCALAPPDATA "Programs/Git/bin/bash.exe")
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $bash) {
+    throw "Git for Windows is not installed, its bash stages the licences"
+}
+Push-Location $root
+try {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target/licenses
+    & $bash scripts/install-licenses.sh target/licenses
+    if ($LASTEXITCODE -ne 0) {
+        throw "install-licenses.sh failed with exit code $LASTEXITCODE"
+    }
+} finally {
+    Pop-Location
+}
+
 $env:MUSICAT_VERSION = $Version.TrimStart("v")
+$env:MUSICAT_LICENSES = (Resolve-Path (Join-Path $root "target/licenses")).Path
 $env:MUSICAT_EXE = $source.Path
 $env:MUSICAT_DIST = (Resolve-Path $outputPath).Path
 # CI sets these per target; a local build gets the x64 installer.

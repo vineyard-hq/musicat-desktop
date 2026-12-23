@@ -197,7 +197,7 @@ jobs:
 
       # nextest runs the tests of every binary in parallel instead of one binary after another,
       # and skips the rustdoc pass for doctests the workspace does not have.
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         if: matrix.task == 'test'
         with:
           tool: cargo-nextest
@@ -451,6 +451,11 @@ jobs:
         shell: pwsh
         run: choco install innosetup --yes --no-progress
 
+      - name: stage the licences
+        if: runner.os == 'Windows' && vars.MUSICAT_INSTALLER == 'true'
+        shell: bash
+        run: scripts/install-licenses.sh target/licenses
+
       - name: build the Windows installer
         if: runner.os == 'Windows' && vars.MUSICAT_INSTALLER == 'true'
         shell: pwsh
@@ -462,6 +467,7 @@ jobs:
           $env:MUSICAT_VERSION = "0.0.0"
           $env:MUSICAT_EXE = (Resolve-Path "target/$env:TARGET/release/musicat.exe").Path
           $env:MUSICAT_DIST = (Resolve-Path "dist").Path
+          $env:MUSICAT_LICENSES = (Resolve-Path "target/licenses").Path
           & "packaging/windows/check-executable.ps1" -Executable $env:MUSICAT_EXE
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "packaging/windows/musicat.iss"
 
