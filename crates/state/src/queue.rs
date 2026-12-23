@@ -144,6 +144,14 @@ impl Queue {
         self.edit(cx, Order::empty);
     }
 
+    /// The name of the connection stored for the account whose queue this is, which a saved
+    /// queue carries for every song it holds from one of that connection's playlists.
+    fn connection(&self, cx: &App) -> Option<String> {
+        let owner = self.session.read(cx).saved_account()?;
+        let linked = cx.try_global::<crate::Musicat>()?.linked.read(cx);
+        linked.stored_connection(&owner)
+    }
+
     /// Runs `edit` on the order. When it changed anything, the queue is saved and redrawn.
     fn edit<T>(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Order<Origin>) -> T) -> T {
         let before = self.order.revision();
@@ -173,10 +181,13 @@ impl Queue {
         }
         let session = self.session.read(cx);
         let account = session.saved_account();
-        let resume = session
+        let mut resume = session
             .playback_slug()
             .and_then(|slug| self.order.record(slug))
             .map(|resume| Resume { account, ..resume });
+        if let Some(resume) = resume.as_mut().filter(|resume| holds_linked(resume)) {
+            name_linked(resume, self.connection(cx));
+        }
         self.settings
             .update(cx, |settings, cx| settings.set_resume(resume, cx));
     }
@@ -198,7 +209,15 @@ impl Queue {
     /// Restores a saved queue. A queue saved by an older version has one origin for all of it,
     /// which goes to every track except the ones queued by hand.
     /// Files kept by id alone take their tags from the library at once.
-    pub(crate) fn revive(&mut self, resume: Resume, cx: &mut Context<Self>) -> Option<Track> {
+    ///
+    /// A song queued from a playlist of the connected account comes back as that playlist's
+    /// only when the queue was saved under the connection stored now. Under any other, or under
+    /// none, the song comes back and its origin does not: the same id may name another
+    /// channel's playlist by now, as when a run ended between a new sign-in and the next save.
+    pub(crate) fn revive(&mut self, mut resume: Resume, cx: &mut Context<Self>) -> Option<Track> {
+        if holds_linked(&resume) {
+            forget_foreign(&mut resume, self.connection(cx).as_deref());
+        }
         let revived = self.edit(cx, |order| order.revive(resume));
         self.refresh_local(cx);
         revived
@@ -544,6 +563,34 @@ fn sync_stub(track: Track) -> Option<Stub> {
 
 /// Replaces `order` with `tracks` in their exact order without changing `order.shuffle()`.
 /// Leaves `order` untouched when `tracks` has no playable or identifiable opener.
+/// Whether a saved queue holds a song from a playlist of the connected account.
+fn holds_linked(resume: &Resume) -> bool {
+    resume
+        .origin
+        .iter()
+        .chain(&resume.origins)
+        .any(Origin::is_linked)
+}
+
+/// Writes the name of the connection a queue is saved under into every origin of it that is a
+/// playlist of the connected account.
+fn name_linked(resume: &mut Resume, connection: Option<String>) {
+    for origin in resume.origin.iter_mut().chain(&mut resume.origins) {
+        if origin.is_linked() {
+            origin.connection.clone_from(&connection);
+        }
+    }
+}
+
+/// Forgets, in a saved queue, every origin that is a playlist of the connected account and was
+/// not saved under `stored`, the connection there is now, and reports whether there was one.
+/// One saved under no name, or checked when no connection is stored, is forgotten too.
+fn forget_foreign(resume: &mut Resume, stored: Option<&str>) -> bool {
+    resume.forget_origins(|origin| {
+        origin.is_linked() && (stored.is_none() || origin.connection.as_deref() != stored)
+    })
+}
+
 fn start_order_in_place(
     order: &mut Order<Origin>,
     tracks: Vec<Track>,
@@ -567,8 +614,8 @@ mod tests {
     use music::{ContentKind, ItemId, RadioSeed, Track, TrackId};
 
     use super::{
-        Order, Origin, QueuePlacement, QueuePosition, filter_radio_order, put_back_order,
-        start_order_in_place,
+        Order, Origin, QueuePlacement, QueuePosition, filter_radio_order, forget_foreign,
+        holds_linked, name_linked, put_back_order, start_order_in_place,
     };
 
     fn track(id: &str, content_kind: ContentKind) -> Track {
@@ -634,6 +681,85 @@ mod tests {
         public.start(vec![named_track("c", "Third")], 0, Some(album.clone()));
         assert!(!public.forget_origins(Origin::is_linked));
         assert_eq!(public.origin(), Some(&album));
+    }
+
+    /// A saved queue says under which connection a song was queued from a connected playlist.
+    /// A run can end after a new sign-in reached the disk and before the queue was saved again:
+    /// the next launch then finds the first channel's queue beside the second channel's
+    /// connection, and only that name tells them apart.
+    #[test]
+    fn a_saved_queue_keeps_a_connected_origin_only_under_the_connection_it_was_saved_under() {
+        let liked = Origin::playlist(ItemId::linked("LM"));
+        let album = Origin::album(ItemId::provider("MPREb_album"));
+        let saved = |connection: Option<&str>| {
+            let mut order: Order<Origin> = Order::new(false);
+            order.start(
+                vec![named_track("a", "First"), named_track("b", "Second")],
+                0,
+                Some(liked.clone()),
+            );
+            order.insert(
+                [named_track("c", "Third")],
+                Some(album.clone()),
+                QueuePlacement::End,
+            );
+            let mut resume = order.record("musicat-account").unwrap();
+            assert!(holds_linked(&resume));
+            name_linked(&mut resume, connection.map(str::to_owned));
+            resume
+        };
+        let named = |resume: &super::Resume| {
+            let of = |origin: &Origin| (origin.id.clone(), origin.connection.clone());
+            resume.origins.iter().map(of).collect::<Vec<_>>()
+        };
+
+        // only the connected playlist is named, and the name is written with the queue
+        let resume = saved(Some("first"));
+        assert_eq!(
+            named(&resume),
+            [
+                (liked.id.clone(), Some("first".to_owned())),
+                (album.id.clone(), None)
+            ]
+        );
+        let written = serde_json::to_string(&resume).unwrap();
+        let mut read: super::Resume = serde_json::from_str(&written).unwrap();
+        assert_eq!(named(&read), named(&resume));
+
+        // restored under the same connection, the queue is still that playlist's
+        assert!(!forget_foreign(&mut read, Some("first")));
+        let mut order: Order<Origin> = Order::new(false);
+        order.revive(read);
+        assert_eq!(order.origin(), Some(&liked));
+        let playing: Vec<_> = order.tracks().map(|track| track.name.clone()).collect();
+        assert_eq!(playing.len(), 3);
+
+        // under another connection, under none, or saved with no name, the songs come back and
+        // the playlist does not
+        for (saved_under, stored) in [
+            (Some("first"), Some("second")),
+            (Some("first"), None),
+            (None, Some("first")),
+            (None, None),
+        ] {
+            let mut resume = saved(saved_under);
+            assert!(forget_foreign(&mut resume, stored));
+            assert!(!holds_linked(&resume));
+            assert_eq!(named(&resume), [(album.id.clone(), None)]);
+            let mut order: Order<Origin> = Order::new(false);
+            order.revive(resume);
+            assert_eq!(order.origin(), None);
+            // every song is where it was
+            let names: Vec<_> = order.tracks().map(|track| track.name.clone()).collect();
+            assert_eq!(names, playing);
+        }
+
+        // a queue with nothing from a connected playlist is never looked at
+        let mut public: Order<Origin> = Order::new(false);
+        public.start(vec![named_track("c", "Third")], 0, Some(album.clone()));
+        let mut resume = public.record("musicat-account").unwrap();
+        assert!(!holds_linked(&resume));
+        assert!(!forget_foreign(&mut resume, None));
     }
 
     fn named_track(id: &str, name: &str) -> Track {

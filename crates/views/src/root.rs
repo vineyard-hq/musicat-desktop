@@ -1405,6 +1405,9 @@ impl Root {
             self.screens
                 .song_detail
                 .update(cx, |detail, cx| detail.set_shown(false, cx));
+            if let Some(detail) = &self.screens.playlist_detail {
+                detail.update(cx, |detail, cx| detail.set_shown(false, cx));
+            }
             self.view = RootView::Fullscreen;
             self.announce_fullscreen(true, cx);
             self.pending = Some(Focus::Fullscreen);
@@ -1439,6 +1442,13 @@ impl Root {
                 .song_detail
                 .update(cx, |detail, cx| detail.set_shown(false, cx));
         }
+        // The playlist page reads nothing while another page shows. It counts as shown with
+        // settings standing over it, and `open_playlist` below or the kept page says so again.
+        if !matches!(page, Destination::Playlist(_))
+            && let Some(detail) = &self.screens.playlist_detail
+        {
+            detail.update(cx, |detail, cx| detail.set_shown(false, cx));
+        }
         let kept = (settings || closing) && self.screens.beneath.as_ref() == Some(&page);
         let recalled = self.page_spots.arrive(&page);
         // Only explicit search actions focus the field, so coming back to the page from
@@ -1465,6 +1475,13 @@ impl Root {
                 self.screens
                     .song_detail
                     .update(cx, |detail, cx| detail.set_shown(true, cx));
+            }
+            // a playlist page under settings is on show, so one let go of while the listener
+            // signed in to another account there is read again now, not when they come back
+            if matches!(page, Destination::Playlist(_))
+                && let Some(detail) = &self.screens.playlist_detail
+            {
+                detail.update(cx, |detail, cx| detail.set_shown(true, cx));
             }
             cx.notify();
             return shell;
@@ -1521,7 +1538,10 @@ impl Root {
             }
             Destination::Playlist(id) => {
                 let (playlist, detail) = self.playlist(cx);
-                detail.update(cx, |detail, cx| detail.open_playlist(&routed(&id), cx));
+                detail.update(cx, |detail, cx| {
+                    detail.open_playlist(&routed(&id), cx);
+                    detail.set_shown(true, cx);
+                });
                 toolbar = Some(playlist.read(cx).toolbar());
                 playlist.into()
             }

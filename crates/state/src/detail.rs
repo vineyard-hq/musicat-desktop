@@ -313,6 +313,12 @@ pub struct Detail {
     release: Option<Task<()>>,
     /// How many quiet reloads the released album has had.
     release_tries: u32,
+    /// Whether the page is the one on show, a dialog over it or not, as the screen that draws
+    /// it says through [`Detail::set_shown`].
+    shown: bool,
+    /// The page that was let go of while it was not on show and is opened again once it is, so
+    /// nothing is read for a page nobody is looking at.
+    asleep: Option<(Collection, ItemId)>,
     /// Whether a load of the playlist was put off while its new order waits to be written, so it
     /// runs once the order is written.
     reload_after_order: bool,
@@ -605,6 +611,8 @@ impl Detail {
             mosaic: None,
             release: None,
             release_tries: 0,
+            shown: false,
+            asleep: None,
             reload_after_order: false,
             reload_after_removal: false,
             reload_after_scan: false,
@@ -890,16 +898,38 @@ impl Detail {
         self.unlinked
     }
 
-    /// Lets go of the open page when it is one of the connected account's and opens it again,
-    /// as the connection it was read through ends, is replaced or comes up. What it held was
-    /// read through the connection before: the rows of an account now disconnected, or of
-    /// another channel whose playlist carries the same id, as every Liked Music does. Opened
-    /// again it shows the playlist of the connection there is now, or offers to sign in.
+    /// Lets go of the open page when it is one of the connected account's, as the connection
+    /// it was read through ends, is replaced or comes up. What it held was read through the
+    /// connection before: the rows of an account now disconnected, or of another channel whose
+    /// playlist carries the same id, as every Liked Music does.
+    ///
+    /// A page on show is opened again at once, and shows the playlist of the connection there
+    /// is now or offers to sign in. A page that is not on show is only let go of and opened
+    /// again when it is shown, so a playlist nobody opened is never read whole through the new
+    /// sign-in, with a search for each of its videos.
     fn linked_changed(&mut self, cx: &mut Context<Self>) {
         let (Some(kind), Some(id)) = (self.kind, self.id.clone().filter(ItemId::is_linked)) else {
             return;
         };
         self.clear();
+        self.asleep = Some((kind, id));
+        self.wake(cx);
+        cx.notify();
+    }
+
+    /// Says whether the page is the one on show, a dialog over it or not. The screen that draws
+    /// the page calls this as the listener moves, and never from its drawing. A page let go of
+    /// while it was away is opened again here, as it comes back.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
+        self.wake(cx);
+    }
+
+    /// Opens again the page that was let go of while it was away, once it is on show.
+    fn wake(&mut self, cx: &mut Context<Self>) {
+        let Some((kind, id)) = self.asleep.take_if(|_| self.shown) else {
+            return;
+        };
         match kind {
             Collection::Album => self.open_album(&id, cx),
             Collection::Playlist => self.open_playlist(&id, cx),
@@ -1709,6 +1739,8 @@ impl Detail {
     }
 
     fn clear(&mut self) {
+        // whatever opens next is what the page shows, not the one it was waiting to reopen
+        self.asleep = None;
         self.task = None;
         self.reload_after_removal = false;
         self.reload_after_scan = false;

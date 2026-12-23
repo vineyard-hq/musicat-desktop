@@ -634,6 +634,13 @@ pub struct Origin {
     pub id: ItemId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<SharedString>,
+    /// For a playlist of the account connected beside the Musicat account in a queue that was
+    /// saved, the name of the connection it was saved under. A linked id names a playlist and
+    /// not the connection, so a saved queue says which one, and a restore forgets the origin
+    /// when that is not the connection stored now. It is written as the queue is saved and
+    /// read as it is restored, and is no part of what makes two origins the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
 }
 
 impl PartialEq for Origin {
@@ -861,6 +868,7 @@ impl Origin {
             whence,
             id,
             name: None,
+            connection: None,
         }
     }
 }
@@ -4055,7 +4063,7 @@ impl Playback {
                 cx.background_executor().timer(dwell).await;
             }
             let from = origin.clone();
-            let loaded = crate::join(io.spawn(async move {
+            let read = io.spawn(async move {
                 match held {
                     // the library has every favorite already, so no page is read again
                     Some(tracks) => Ok((Arc::unwrap_or_clone(tracks), None)),
@@ -4064,8 +4072,10 @@ impl Playback {
                             .await
                     }
                 }
-            }))
-            .await;
+            });
+            // a read nobody waits for any more stops, rather than run on to its end unheard
+            let _stop = sync::AbortOnDrop::of(&read);
+            let loaded = crate::join(read).await;
             this.update(cx, |this, cx| this.collected(origin, token, loaded, cx))
                 .ok();
         })

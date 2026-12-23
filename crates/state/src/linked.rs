@@ -777,7 +777,9 @@ impl Linked {
                 return;
             };
             this.update(cx, |this, cx| {
-                if this.owner.as_deref() != Some(owner.as_str()) {
+                // The service has answered since: whatever this read found is older than what
+                // was saved from that answer, so it is neither shown nor a reason to remove.
+                if this.owner.as_deref() != Some(owner.as_str()) || this.read_at.is_some() {
                     return;
                 }
                 // A copy read through another connection is a former channel's, left by a
@@ -788,7 +790,7 @@ impl Linked {
                     this.forget_copies(&source, &owner);
                     return;
                 };
-                if this.read_at.is_none() && this.playlists.is_empty() {
+                if this.playlists.is_empty() {
                     this.set_lists(saved, cx);
                 }
             })

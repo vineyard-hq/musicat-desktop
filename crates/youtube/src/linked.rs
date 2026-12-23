@@ -714,8 +714,11 @@ impl Matching for Reading<'_> {
     async fn song_of(&self, video: &ytmusic::Track) -> Result<Option<ytmusic::Track>> {
         Reading::holds(self)?;
         let live = &self.live;
+        // an answer that comes back after the connection went is handed on and not kept
         live.matches
-            .through(video, live.guest.resolve_song(video))
+            .through(video, live.guest.resolve_song(video), || {
+                Reading::holds(self).is_ok()
+            })
             .await
     }
 }
@@ -731,11 +734,13 @@ impl Matches {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The answer kept for `video`, or the one `lookup` gives, which is kept when it is one.
+    /// The answer kept for `video`, or the one `lookup` gives, which is kept when it is one and
+    /// `keep` still says so once it has come.
     async fn through(
         &self,
         video: &ytmusic::Track,
         lookup: impl Future<Output = Result<Option<ytmusic::Track>>> + Send,
+        keep: impl Fn() -> bool + Send,
     ) -> Result<Option<ytmusic::Track>> {
         let Some(id) = video.video_id.as_ref() else {
             return lookup.await;
@@ -744,7 +749,9 @@ impl Matches {
             return Ok(known.clone());
         }
         let answer = lookup.await?;
-        self.answers().insert(id.clone(), answer.clone());
+        if keep() {
+            self.answers().insert(id.clone(), answer.clone());
+        }
         Ok(answer)
     }
 }
@@ -1970,31 +1977,51 @@ mod tests {
         let matches = Matches::default();
         let row = video("match0");
         let failed = matches
-            .through(&row, async { bail!("search failed with status 503") })
+            .through(
+                &row,
+                async { bail!("search failed with status 503") },
+                || true,
+            )
             .await;
         assert!(failed.is_err());
         assert!(matches.answers().is_empty());
 
         let found = matches
-            .through(&row, async { Ok(Some(catalogue_song("match0"))) })
+            .through(&row, async { Ok(Some(catalogue_song("match0"))) }, || true)
             .await
             .unwrap();
         assert_eq!(found, Some(catalogue_song("match0")));
         // answered from what is kept: this lookup is never run
         let again = matches
-            .through(&row, async { panic!("asked again") })
+            .through(&row, async { panic!("asked again") }, || true)
             .await
             .unwrap();
         assert_eq!(again, found);
 
         let alone = video("alone0");
-        let none = matches.through(&alone, async { Ok(None) }).await.unwrap();
+        let none = matches
+            .through(&alone, async { Ok(None) }, || true)
+            .await
+            .unwrap();
         assert_eq!(none, None);
         let still = matches
-            .through(&alone, async { panic!("asked again") })
+            .through(&alone, async { panic!("asked again") }, || true)
             .await
             .unwrap();
         assert_eq!(still, None);
+
+        // an answer that comes back once the connection is gone is handed on and not kept, so
+        // nothing is added to what a retired connection holds
+        let late = video("match1");
+        let answer = matches
+            .through(&late, async { Ok(Some(catalogue_song("match1"))) }, || {
+                false
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer, Some(catalogue_song("match1")));
+        assert_eq!(matches.answers().len(), 2);
+        assert!(!matches.answers().contains_key("match1"));
     }
 
     /// The guest and what it learnt belong to one connection: a connection that takes its
@@ -2009,7 +2036,7 @@ mod tests {
         first
             .live
             .matches
-            .through(&row, async { Ok(None) })
+            .through(&row, async { Ok(None) }, || true)
             .await
             .unwrap();
         assert_eq!(first.live.matches.answers().len(), 1);
