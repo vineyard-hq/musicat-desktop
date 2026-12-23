@@ -66,10 +66,11 @@ impl Found {
     }
 }
 
+/// A lyricsfile as LRCLIB stores it, which is as it was sent in: a list may be missing or `null`
+/// as well as empty, so each is read as an `Option`.
 #[derive(Deserialize)]
 struct LyricsFile {
-    #[serde(default)]
-    lines: Vec<FileLine>,
+    lines: Option<Vec<FileLine>>,
 }
 
 #[derive(Deserialize)]
@@ -77,8 +78,7 @@ struct FileLine {
     text: String,
     start_ms: u64,
     end_ms: Option<u64>,
-    #[serde(default)]
-    words: Vec<FileWord>,
+    words: Option<Vec<FileWord>>,
 }
 
 #[derive(Deserialize)]
@@ -176,11 +176,12 @@ fn filed(text: &str) -> Option<Vec<LyricsLine>> {
         .ok()?;
     let mut lines: Vec<LyricsLine> = file
         .lines
+        .unwrap_or_default()
         .into_iter()
         .map(|line| LyricsLine {
             start: Duration::from_millis(line.start_ms),
             end: line.end_ms.map(Duration::from_millis),
-            words: worded(line.words),
+            words: line.words.and_then(worded),
             text: line.text,
             romanized: None,
             secondary: Vec::new(),
@@ -313,6 +314,48 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].end, Some(Duration::from_millis(11_970)));
         assert_eq!(lines[1].start, Duration::from_millis(24_160));
+    }
+
+    #[test]
+    fn a_lyricsfile_line_with_null_words_keeps_the_words_of_the_others() {
+        let lines = filed(
+            "lines:\n- text: 'Paper boats again'\n  start_ms: 4000\n  end_ms: 6500\n  words: null\n- text: 'Lanterns drift'\n  start_ms: 6500\n  end_ms: 9000\n  words:\n- text: 'Slow tide'\n  start_ms: 9000\n  end_ms: 11000\n  words:\n  - text: 'Slow '\n    start_ms: 9000\n    end_ms: 9800\n  - text: 'tide'\n    start_ms: 9800\n    end_ms: 11000\n",
+        )
+        .expect("a line with words: null is valid");
+
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "Paper boats again");
+        assert!(lines[0].words.is_none());
+        assert!(lines[1].words.is_none());
+        let words = lines[2].words.as_deref().expect("the last line has words");
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "Slow ");
+        assert_eq!(words[1].start, Duration::from_millis(9800));
+        assert_eq!(words[1].end, Duration::from_millis(11_000));
+    }
+
+    #[test]
+    fn a_lyricsfile_with_null_lines_falls_back_to_the_lrc() {
+        let file: LyricsFile = serde_saphyr::from_str("version: '1.0'\nlines: null\n")
+            .expect("a file with lines: null is valid");
+        assert!(file.lines.is_none());
+        assert!(filed("version: '1.0'\nlines: null\n").is_none());
+        assert!(filed("version: '1.0'\nlines:\n").is_none());
+
+        let found = Found {
+            track_name: Some("Jaded".to_owned()),
+            artist_name: Some("Spiritbox".to_owned()),
+            album_name: None,
+            duration: Some(263.),
+            plain: None,
+            synced: Some("[00:01.00] line only".to_owned()),
+            lyricsfile: Some("version: '1.0'\nlines: null\n".to_owned()),
+            instrumental: false,
+        };
+
+        let lyrics = hit(found).unwrap().lyrics;
+        assert!(lyrics.synced());
+        assert!(!lyrics.worded());
     }
 
     #[test]
