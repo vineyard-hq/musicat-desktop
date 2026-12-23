@@ -57,6 +57,14 @@ where
     mixed(songs, albums, &similar, fastrand::u64(..))
 }
 
+/// Whether a mix of `songs` and `albums` would hold anything at all: a song that can play, or a
+/// saved album a mix takes. It answers from the library itself, so a caller asks it of the
+/// library it has now rather than remember what an earlier one gave, and spares making a mix
+/// that would come out empty.
+pub fn mixable(songs: &[Track], albums: &[Album]) -> bool {
+    songs.iter().any(plays) || albums.iter().any(fits)
+}
+
 /// What Quick picks shows: the recent items, then the picks that are not among them already, up to
 /// [`PICKS_LIMIT`].
 pub fn quick_picks<'a>(
@@ -138,10 +146,7 @@ where
 /// leaves the rows it cannot fill to the other. The same `seed` gives the same mix.
 fn mixed(songs: &[Track], albums: &[Album], similar: &[Track], seed: u64) -> Vec<GenreItem> {
     let mut random = fastrand::Rng::with_seed(seed);
-    let mut songs: Vec<&Track> = songs
-        .iter()
-        .filter(|track| track.playable && track.id.is_some())
-        .collect();
+    let mut songs: Vec<&Track> = songs.iter().filter(|track| plays(track)).collect();
     // A list without dates comes newest first and stays as it is.
     songs.sort_by_key(|track| Reverse(track.added_at));
     let mut similar: Vec<&Track> = similar.iter().collect();
@@ -223,15 +228,7 @@ fn mixed_albums(
 ) -> Vec<Album> {
     let mut seen: HashSet<ItemId> = HashSet::new();
     let mut kept: Vec<Album> = random
-        .choose_multiple(
-            saved.iter().filter(|album| {
-                matches!(
-                    album.release_type,
-                    ReleaseType::Album | ReleaseType::Ep | ReleaseType::Compilation
-                )
-            }),
-            ALBUM_COUNT,
-        )
+        .choose_multiple(saved.iter().filter(|album| fits(album)), ALBUM_COUNT)
         .into_iter()
         .filter(|album| seen.insert(album.id.clone()))
         .cloned()
@@ -267,6 +264,19 @@ fn mixed_albums(
     }
     random.shuffle(&mut albums);
     albums
+}
+
+/// Whether a mix may hold the library's `song`: it can play and has an id to play by.
+fn plays(song: &Track) -> bool {
+    song.playable && song.id.is_some()
+}
+
+/// Whether a mix takes the saved `album`: a release with more to it than one song.
+fn fits(album: &Album) -> bool {
+    matches!(
+        album.release_type,
+        ReleaseType::Album | ReleaseType::Ep | ReleaseType::Compilation
+    )
 }
 
 /// The album `track` is on, as far as the track tells. `None` when it names none, and when the
@@ -343,7 +353,7 @@ mod tests {
 
     use super::{
         ALBUM_COUNT, ALBUM_EVERY, LIMIT, SIMILAR_COUNT, SIMILAR_STRETCHES, SIMILAR_WAIT,
-        library_mix, mixed, quick_picks,
+        library_mix, mixable, mixed, quick_picks,
     };
 
     /// How many songs seed one stretch of a blended radio, as `station` sets it.
@@ -503,6 +513,51 @@ mod tests {
         let mix = mixed(&own, &saved, &[], 7);
         assert_eq!(songs(&mix, "own"), 20);
         assert!(album_names(&mix).is_empty());
+    }
+
+    #[test]
+    fn a_library_is_mixable_exactly_when_its_mix_holds_something() {
+        let kind = |release_type| Album {
+            release_type,
+            ..albums(1).remove(0)
+        };
+        let unplayable = Track {
+            playable: false,
+            ..track("own", 1, 1)
+        };
+        let nameless = Track {
+            id: None,
+            ..track("own", 2, 2)
+        };
+        let libraries: [(Vec<Track>, Vec<Album>, bool); 9] = [
+            (vec![], vec![], false),
+            (vec![unplayable.clone(), nameless.clone()], vec![], false),
+            (vec![], vec![kind(ReleaseType::Single)], false),
+            (vec![], vec![kind(ReleaseType::Podcast)], false),
+            (
+                vec![unplayable, nameless],
+                vec![kind(ReleaseType::Single)],
+                false,
+            ),
+            (vec![], vec![kind(ReleaseType::Album)], true),
+            (
+                vec![],
+                vec![kind(ReleaseType::Single), kind(ReleaseType::Ep)],
+                true,
+            ),
+            (vec![], vec![kind(ReleaseType::Compilation)], true),
+            (
+                vec![track("own", 3, 3)],
+                vec![kind(ReleaseType::Single)],
+                true,
+            ),
+        ];
+        for (songs, saved, holds) in libraries {
+            assert_eq!(mixable(&songs, &saved), holds);
+            for seed in 0..4 {
+                assert_eq!(!mixed(&songs, &saved, &[], seed).is_empty(), holds);
+            }
+        }
     }
 
     #[test]
