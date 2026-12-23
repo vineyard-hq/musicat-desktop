@@ -30,6 +30,10 @@ const SERVICE: &str = "youtube";
 /// bring back a file nothing reads.
 const STORE_PREFIX: &str = "cookies-";
 const STORE_SUFFIX: &str = ".json";
+/// How many hex digits name a cookie store, the width [`fresh_store`] writes.
+const STORE_STAMP: usize = 32;
+/// How many random characters end the name of a staged file.
+const STAGING: usize = 6;
 /// What the name of a file starts with while [`credentials::write`] stages it, before the rename.
 const STAGED: &str = ".tmp";
 /// What the name of a cookie store starts with while the pinned `ytmusic` stages it.
@@ -145,16 +149,30 @@ impl Linked {
             remove,
             state: Mutex::default(),
         };
-        // A folder with no record to use holds no connection, whether the record is missing,
-        // emptied, marked as ended or unreadable. Whatever credential files lie in it are what
-        // an ended connection or a crash left, and they go before anything can read them.
-        if linked.record().is_none()
-            && linked.leftovers()
-            && let Err(error) = linked.purge()
-        {
+        linked.tidy();
+        linked
+    }
+
+    /// Finishes at launch what an ended connection or a crash left, before anything can read
+    /// it, and only on what the folder plainly says: a mark of an ended connection or a record
+    /// emptied in its place ends the removal, and with no record at all the files left beside
+    /// one go. A record that is there and cannot be read or understood right now, as while
+    /// another program holds it, is left exactly as it is, with everything beside it.
+    fn tidy(&self) {
+        if self.elsewhere() {
+            return;
+        }
+        let marked = matches!(self.ending_file().try_exists(), Ok(true));
+        let emptied = std::fs::symlink_metadata(self.record_file())
+            .is_ok_and(|record| record.is_file() && record.len() == 0);
+        let tidied = match marked || emptied {
+            true => self.purge(),
+            false if matches!(self.record_file().try_exists(), Ok(false)) => self.sweep(None),
+            false => Ok(()),
+        };
+        if let Err(error) = tidied {
             log::warn!("youtube: {error:#}");
         }
-        linked
     }
 
     /// Whether something stands in the folder's place that is not a folder of the connection's
@@ -162,19 +180,6 @@ impl Linked {
     /// removed through one, since what lies behind it is not the connection's.
     fn elsewhere(&self) -> bool {
         std::fs::symlink_metadata(&self.folder).is_ok_and(|folder| !folder.is_dir())
-    }
-
-    /// Whether the folder holds any file of the connection's, of whatever kind.
-    fn leftovers(&self) -> bool {
-        if self.elsewhere() {
-            return false;
-        }
-        std::fs::read_dir(&self.folder).is_ok_and(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .any(|name| name == credentials::FILE || name == ENDING || artefact(&name))
-        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -359,13 +364,20 @@ impl Linked {
             return Err(error);
         }
         // Neither removed nor hidden behind a mark. Emptying the record where it lies needs no
-        // room in the folder, and an empty record connects nothing.
-        let emptied = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(self.record_file());
+        // room in the folder, and an empty record connects nothing. A link in the record's
+        // place is not emptied, since what it leads to is not the connection's.
+        let own =
+            std::fs::symlink_metadata(self.record_file()).is_ok_and(|record| record.is_file());
+        let emptied = match own {
+            true => std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(self.record_file())
+                .map(drop),
+            false => Err(std::io::ErrorKind::Unsupported.into()),
+        };
         match emptied {
-            Ok(_) => Err(error),
+            Ok(()) => Err(error),
             Err(_) => {
                 log::warn!("youtube: the ended connection's sign-in is still readable on disk");
                 Err(error.context(CouldReturn))
@@ -572,7 +584,7 @@ fn is_store(name: &str) -> bool {
     name.strip_prefix(STORE_PREFIX)
         .and_then(|rest| rest.strip_suffix(STORE_SUFFIX))
         .is_some_and(|stamp| {
-            !stamp.is_empty() && stamp.bytes().all(|byte| byte.is_ascii_hexdigit())
+            stamp.len() == STORE_STAMP && stamp.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
 }
 
@@ -580,7 +592,15 @@ fn is_store(name: &str) -> bool {
 /// cookie store, the file a record or a mark is staged in before it is renamed into place, or
 /// the one the pinned `ytmusic` stages a cookie store in.
 fn artefact(name: &str) -> bool {
-    is_store(name) || name.starts_with(STAGED) || name.starts_with(STAGED_STORE)
+    is_store(name) || staged(name, STAGED) || staged(name, STAGED_STORE)
+}
+
+/// Whether `name` is a file staged under `prefix`, which both writers follow with exactly
+/// [`STAGING`] letters or digits picked at random and nothing else.
+fn staged(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|random| {
+        random.len() == STAGING && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
 }
 
 /// Rotates the connection's cookies every `ROTATION` of wall-clock time, counted from `since`,
@@ -997,6 +1017,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_launch_leaves_a_record_it_cannot_understand_and_everything_beside_it() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(SERVICE);
+        std::fs::create_dir_all(&folder).unwrap();
+        // a record that is not this connection's, as another provider's would be, or one that
+        // another program keeps from being read whole at this moment
+        let record = folder.join(credentials::FILE);
+        std::fs::write(&record, br#"{"kind":"guest"}"#).unwrap();
+        let beside = [
+            folder.join("cookies.json"),
+            folder.join(fresh_store()),
+            folder.join(".tmpAb12Cd"),
+        ];
+        for file in &beside {
+            std::fs::write(file, b"keep me").unwrap();
+        }
+
+        let linked = Linked::at(folder.clone(), plain, credentials::try_remove);
+        assert_eq!(linked.stored(), None);
+        assert_eq!(std::fs::read(&record).unwrap(), br#"{"kind":"guest"}"#);
+        assert!(!linked.ending_file().exists());
+        for file in &beside {
+            assert_eq!(std::fs::read(file).unwrap(), b"keep me");
+        }
+
+        // and a healthy connection is as it was after a launch, and after another
+        let linked = self::linked(&root);
+        std::fs::remove_file(&record).unwrap();
+        connect(&linked, self::record("owner")).unwrap();
+        for _ in 0..2 {
+            let relaunched = Linked::at(folder.clone(), plain, credentials::try_remove);
+            assert!(relaunched.stored().is_some());
+            assert!(!relaunched.ending_file().exists());
+        }
+    }
+
+    #[tokio::test]
     async fn a_launch_finishes_the_removal_of_an_emptied_record() {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join(SERVICE);
@@ -1181,6 +1238,11 @@ mod tests {
     fn a_record_names_its_store_by_file_name_alone() {
         assert!(is_store(&fresh_store()));
         assert!(!is_store("cookies-.json"));
+        // only the forms the writers produce are the connection's
+        assert!(!is_store("cookies-a.json"));
+        assert!(artefact(".tmpAb12Cd") && artefact(".cookies-9f8e7d"));
+        assert!(!artefact(".tmp-backup") && !artefact(".tmp") && !artefact(".cookies-backup.json"));
+        assert!(!artefact("cookies.json") && !artefact(credentials::FILE));
         assert!(!is_store("cookies-../../credentials.json"));
         assert!(!is_store("credentials.json"));
         assert!(!is_store(ENDING));

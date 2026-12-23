@@ -309,6 +309,12 @@ impl Toast {
         self
     }
 
+    /// Whether the toast is a cleanup of this device that belongs to no account, which is all a
+    /// screen with nobody signed in shows.
+    pub fn is_device_retry(&self) -> bool {
+        self.device_retry
+    }
+
     /// Whether the toast stays until the user or the code dismisses it.
     pub fn is_lasting(&self) -> bool {
         self.linger().is_none()
