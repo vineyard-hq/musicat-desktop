@@ -27,9 +27,9 @@ use music::import::Stopped;
 use music::linked::{LinkedLibrary, NotConnected};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
-    Conflict, CoverOrigin, CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail,
-    GenreSection, Gone, HomeFeed, ItemId, MediaKind, MusicApi, PlaybackFactory, Playlist,
-    PlaylistDetail, PlaylistPreview, ProviderSession, RadioSeed, SOUNDCLOUD, SavedArtist,
+    Conflict, ContentKind, CoverOrigin, CoverSize, Credit, Features, Feed, Found, Genre,
+    GenreDetail, GenreSection, Gone, HomeFeed, ItemId, MediaKind, MusicApi, PlaybackFactory,
+    Playlist, PlaylistDetail, PlaylistPreview, ProviderSession, RadioSeed, SOUNDCLOUD, SavedArtist,
     SearchPart, Shape, SignInFailure, SignInProblem, Throttled, Track, TrackId, UserProfile,
 };
 use reqwest::header::ACCEPT;
@@ -759,18 +759,10 @@ impl ArtistReleases for AccountApi {
 }
 
 impl AccountApi {
-    /// The account connected beside this one. With none offered, a linked id answers
-    /// [`NotConnected`] like any read with no connection behind it.
-    fn linked(&self) -> Result<&dyn LinkedLibrary> {
-        self.0
-            .linked
-            .as_deref()
-            .ok_or_else(|| anyhow::Error::new(NotConnected))
-    }
-
-    /// The Musicat account every read through the connection is made for.
-    fn owner(&self) -> &str {
-        self.0.client.account_id()
+    /// The account connected beside this one, as this account reads it. With none offered, a
+    /// linked id answers [`NotConnected`] like any read with no connection behind it.
+    fn linked(&self) -> Result<Connection<'_>> {
+        Connection::of(self.0.linked.as_deref(), self.0.client.account_id())
     }
 
     fn guest(&self) -> Result<&dyn GuestCatalog> {
@@ -1403,11 +1395,7 @@ impl MusicApi for AccountApi {
         }
         match Held::read(playlist_id) {
             Held::Account(id) => Ok(self.detail(self.sheet(id).await?).await),
-            Held::Linked(id) => {
-                let mut detail = self.linked()?.playlist(self.owner(), id).await?;
-                detail.continuation = linked_page(detail.continuation);
-                Ok(detail)
-            }
+            Held::Linked(id) => self.linked()?.playlist(id).await,
             Held::Catalog(id) => self.0.catalog.playlist(id).await,
         }
     }
@@ -1432,14 +1420,10 @@ impl MusicApi for AccountApi {
         &self,
         continuation: &str,
     ) -> Result<(Vec<Track>, Option<String>)> {
-        let Some(token) = continuation.strip_prefix(LINKED_PAGE) else {
-            return self.0.catalog.playlist_continuation(continuation).await;
-        };
-        let (tracks, next) = self
-            .linked()?
-            .playlist_continuation(self.owner(), token)
-            .await?;
-        Ok((tracks, linked_page(next)))
+        match linked_token(continuation) {
+            Some(token) => self.linked()?.more(token).await,
+            None => self.0.catalog.playlist_continuation(continuation).await,
+        }
     }
 
     async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
@@ -1454,7 +1438,7 @@ impl MusicApi for AccountApi {
                 .iter()
                 .map(Row::track)
                 .collect()),
-            Held::Linked(id) => self.linked()?.playlist_tracks(self.owner(), id).await,
+            Held::Linked(id) => self.linked()?.tracks(id).await,
             Held::Catalog(id) => self.0.catalog.playlist_tracks(id).await,
         }
     }
@@ -1973,6 +1957,49 @@ fn linked_page(token: Option<String>) -> Option<String> {
     token.map(|token| format!("{LINKED_PAGE}{token}"))
 }
 
+/// The connection's own token inside one [`linked_page`] marked, or `None` for a token of the
+/// catalogue.
+fn linked_token(continuation: &str) -> Option<&str> {
+    continuation.strip_prefix(LINKED_PAGE)
+}
+
+/// The account connected beside the Musicat account, as that account reads it. Every read is
+/// made for the Musicat account's own id, which the connection checks against the account it
+/// was made for, and the token of a next page goes out marked so that it comes back here and
+/// never to the catalogue.
+struct Connection<'a> {
+    library: &'a dyn LinkedLibrary,
+    owner: &'a str,
+}
+
+impl<'a> Connection<'a> {
+    /// The connection `library` as `owner` reads it, or [`NotConnected`] when no provider
+    /// offers one.
+    fn of(library: Option<&'a dyn LinkedLibrary>, owner: &'a str) -> Result<Self> {
+        let library = library.ok_or_else(|| anyhow::Error::new(NotConnected))?;
+        Ok(Self { library, owner })
+    }
+
+    async fn playlist(&self, id: &str) -> Result<PlaylistDetail> {
+        let mut detail = self.library.playlist(self.owner, id).await?;
+        detail.continuation = linked_page(detail.continuation);
+        Ok(detail)
+    }
+
+    /// The page after the one that handed out `token`.
+    async fn more(&self, token: &str) -> Result<(Vec<Track>, Option<String>)> {
+        let (tracks, next) = self
+            .library
+            .playlist_continuation(self.owner, token)
+            .await?;
+        Ok((tracks, linked_page(next)))
+    }
+
+    async fn tracks(&self, id: &str) -> Result<Vec<Track>> {
+        self.library.playlist_tracks(self.owner, id).await
+    }
+}
+
 impl Row {
     /// The app's id for the song, whether or not it plays, so it can be named to remove or move
     /// it: a YouTube Music song as a song of the catalogue by its own id, and a SoundCloud song
@@ -2036,7 +2063,12 @@ impl Row {
     }
 
     /// Preserve the source and credits shown at add time. Undo also accepts opaque legacy ids.
+    /// A song that is an account's own is refused, as [`shared`] tells.
     fn of(track: &Track) -> Result<Self> {
+        anyhow::ensure!(
+            shared(track),
+            "a musicat playlist takes no song that is an account's own"
+        );
         let (source, id) = match &track.id {
             Some(TrackId::Provider(id)) if video_id(id) => (YOUTUBE_MUSIC, id),
             Some(TrackId::Outside(song)) if song.service == YOUTUBE && video_id(&song.id) => {
@@ -2541,6 +2573,14 @@ async fn catalogued(catalog: &dyn MusicApi, song: &TrackId) -> Result<Row> {
         "the catalogue answered for another song than the one to add"
     );
     Row::of(&track)
+}
+
+/// Whether `track` may be named to Musicat's servers at all. One that is an account's own, as a
+/// file it uploaded or a video of the connected account that nothing public was found for,
+/// stays on this device: it is never saved, synced, kept in the history or put in a playlist
+/// there. The provider that listed it says so in its kind, since its id reads like any other.
+pub(crate) fn shared(track: &Track) -> bool {
+    track.content_kind != ContentKind::Upload
 }
 
 /// Whether `id` has the form of a YouTube video id.
@@ -3511,9 +3551,161 @@ mod tests {
 
         // the next page of a linked playlist is asked of the connection that handed it out
         let token = linked_page(Some("4qmFsgI".to_owned())).unwrap();
-        assert_eq!(token.strip_prefix(LINKED_PAGE), Some("4qmFsgI"));
-        assert_eq!("4qmFsgI".strip_prefix(LINKED_PAGE), None);
+        assert_eq!(linked_token(&token), Some("4qmFsgI"));
+        assert_eq!(linked_token("4qmFsgI"), None);
         assert_eq!(linked_page(None), None);
+    }
+
+    /// A connection that answers for one Musicat account, as the real one does, until it is
+    /// ended, and notes what it was asked.
+    #[derive(Default)]
+    struct FakeConnection {
+        ended: std::sync::atomic::AtomicBool,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl FakeConnection {
+        fn answer<T>(&self, owner: &str, asked: String, answer: T) -> Result<T> {
+            let live = owner == "musicat-a" && !self.ended.load(Ordering::Relaxed);
+            anyhow::ensure!(live, NotConnected);
+            self.asked.lock().unwrap().push(asked);
+            Ok(answer)
+        }
+
+        fn row(id: &str) -> Track {
+            Track {
+                id: Some(TrackId::Provider(id.to_owned())),
+                name: "Song".to_owned(),
+                ..Track::default()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LinkedLibrary for FakeConnection {
+        fn sign_in_options(&self) -> Vec<music::SignIn> {
+            Vec::new()
+        }
+
+        async fn connect(
+            &self,
+            _owner: &str,
+            _method: music::SignIn,
+            _prompt: music::PromptSink,
+            _input: music::InputSource,
+        ) -> Result<UserProfile> {
+            anyhow::bail!("no sign-in here")
+        }
+
+        fn keep(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn abandon(&self) {}
+
+        fn epoch(&self) -> u64 {
+            0
+        }
+
+        async fn restore(&self, _owner: &str, _epoch: u64) -> Result<music::linked::Link> {
+            Ok(music::linked::Link::Absent)
+        }
+
+        fn release(&self) {
+            self.ended.store(true, Ordering::Relaxed);
+        }
+
+        fn disconnect(&self) -> Result<()> {
+            self.ended.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn stored(&self) -> Option<music::linked::Stored> {
+            None
+        }
+
+        async fn playlists(&self, owner: &str) -> Result<Vec<Playlist>> {
+            self.answer(owner, "playlists".to_owned(), Vec::new())
+        }
+
+        async fn albums(&self, owner: &str) -> Result<Vec<Album>> {
+            self.answer(owner, "albums".to_owned(), Vec::new())
+        }
+
+        async fn playlist(&self, owner: &str, id: &str) -> Result<PlaylistDetail> {
+            let detail = PlaylistDetail {
+                playlist: Playlist {
+                    id: ItemId::linked(id),
+                    ..Playlist::default()
+                },
+                tracks: vec![Self::row("aaaaaaaaaaa")],
+                continuation: Some("4qmFsgI".to_owned()),
+            };
+            self.answer(owner, format!("playlist {id}"), detail)
+        }
+
+        async fn playlist_continuation(
+            &self,
+            owner: &str,
+            token: &str,
+        ) -> Result<(Vec<Track>, Option<String>)> {
+            let page = (vec![Self::row("bbbbbbbbbbb")], None);
+            self.answer(owner, format!("more {token}"), page)
+        }
+
+        async fn playlist_tracks(&self, owner: &str, id: &str) -> Result<Vec<Track>> {
+            self.answer(
+                owner,
+                format!("tracks {id}"),
+                vec![Self::row("aaaaaaaaaaa")],
+            )
+        }
+    }
+
+    /// The account's client asks the connection as its own account alone, sends the next page
+    /// of a linked playlist back to the connection that handed its token out, and answers
+    /// [`NotConnected`] once the connection has ended or when none is offered.
+    #[tokio::test]
+    async fn a_linked_read_is_asked_of_the_connection_as_this_account() {
+        let fake = FakeConnection::default();
+        let connection = Connection::of(Some(&fake), "musicat-a").unwrap();
+
+        let detail = connection.playlist("PLprivate").await.unwrap();
+        assert_eq!(detail.playlist.id, ItemId::linked("PLprivate"));
+        // the token goes out marked, and comes back as the connection handed it out
+        let token = detail.continuation.unwrap();
+        let (more, next) = connection
+            .more(linked_token(&token).unwrap())
+            .await
+            .unwrap();
+        assert_eq!((more.len(), next), (1, None));
+        assert_eq!(connection.tracks("PLprivate").await.unwrap().len(), 1);
+        assert_eq!(
+            *fake.asked.lock().unwrap(),
+            ["playlist PLprivate", "more 4qmFsgI", "tracks PLprivate"]
+        );
+
+        // another Musicat account on this device reads nothing through it
+        let stranger = Connection::of(Some(&fake), "musicat-b").unwrap();
+        assert!(NotConnected::of(
+            &stranger.playlist("PLprivate").await.unwrap_err()
+        ));
+
+        // once it has ended, every read says so and nothing more is asked of it
+        fake.disconnect().unwrap();
+        for ended in [
+            connection.playlist("PLprivate").await.map(drop),
+            connection.more("4qmFsgI").await.map(drop),
+            connection.tracks("PLprivate").await.map(drop),
+        ] {
+            assert!(NotConnected::of(&ended.unwrap_err()));
+        }
+        assert_eq!(fake.asked.lock().unwrap().len(), 3);
+
+        // and with no provider that offers a connection
+        assert!(NotConnected::of(
+            &Connection::of(None, "musicat-a").err().unwrap()
+        ));
     }
 
     /// Playlist management is offered only when the API advertises it and only for a Musicat
