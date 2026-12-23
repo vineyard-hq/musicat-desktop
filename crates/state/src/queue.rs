@@ -52,6 +52,8 @@ pub struct Queue {
     order: Order<Origin>,
     /// The toast counting tracks removed one by one while it may still be up.
     removed: Option<Reported<Vec<Taken>>>,
+    /// The toasts of the clears whose Undo may still be on offer.
+    cleared: Vec<Reported<Vec<Taken>>>,
     session: Entity<Session>,
     settings: Entity<AppSettings>,
     /// Whether a listen together session plays through the queue, so what it holds is not saved
@@ -93,11 +95,17 @@ impl Queue {
         })
         .detach();
 
+        // an Undo stops being on offer when its toast goes, used, expired or dismissed
+        let toasts = Toasts::entity(cx);
+        cx.observe(&toasts, |this, _, cx| this.keep_pause(cx))
+            .detach();
+
         let shuffle = settings.read(cx).shuffle();
 
         Self {
             order: Order::new(shuffle),
             removed: None,
+            cleared: Vec::new(),
             session,
             settings,
             held: false,
@@ -111,7 +119,34 @@ impl Queue {
     pub(crate) fn hold_saving(&mut self, held: bool) {
         self.held = held;
         self.era += 1;
+        self.forget_offers();
+    }
+
+    /// Lets go of every Undo posted so far, which goes dead with the queue it was posted for,
+    /// so smart shuffle's mixing stops waiting for them.
+    fn forget_offers(&mut self) {
         self.removed = None;
+        self.cleared.clear();
+        self.order.set_paused(false);
+    }
+
+    /// Whether an Undo of rows taken out of the queue is still on offer: its toast is up and
+    /// its Undo unused.
+    fn offering(&mut self, cx: &mut App) -> bool {
+        self.cleared.retain(|reported| reported.live(cx).is_some());
+        let removed = self.removed.as_ref();
+        !self.cleared.is_empty() || removed.is_some_and(|reported| reported.live(cx).is_some())
+    }
+
+    /// Makes smart shuffle's mixing wait for as long as an Undo is on offer, and lets it go on
+    /// once none is. It asks the toasts each time, rather than keeping count of the offers made
+    /// and ended, so no way an offer ends, be it Undo, the toast expiring or being dismissed,
+    /// a sign-out or a session, can leave mixing waiting. Every edit of the queue asks again.
+    fn keep_pause(&mut self, cx: &mut Context<Self>) {
+        let paused = self.offering(cx);
+        if self.order.set_paused(paused) {
+            cx.notify();
+        }
     }
 
     /// A copy of the whole order, history and suggestions included, to give back later with
@@ -138,7 +173,8 @@ impl Queue {
     pub(crate) fn forget_origins(&mut self, gone: fn(&Origin) -> bool, cx: &mut Context<Self>) {
         self.edit(cx, |order| order.forget_origins(gone));
         self.era += 1;
-        self.removed = None;
+        self.forget_offers();
+        cx.notify();
         // while a listen together session holds the queue the saved one is not written again,
         // and a shelved one is never looked at until its account is back
         self.settings
@@ -167,6 +203,7 @@ impl Queue {
             self.remember(cx);
             cx.notify();
         }
+        self.keep_pause(cx);
         answer
     }
 
@@ -331,12 +368,15 @@ impl Queue {
             return;
         }
         let snapshot = Rc::new(RefCell::new(Some(removed)));
+        let undo = Rc::downgrade(&snapshot);
         let toast = self.undo_toast(
             Toast::new(Outcome::Plain, "toast-queue-cleared"),
             snapshot,
             cx,
         );
-        Toasts::post(toast, cx);
+        let toast = Toasts::post(toast, cx);
+        self.cleared.push(Reported { toast, undo });
+        self.keep_pause(cx);
     }
 
     pub fn reset(&mut self, cx: &mut Context<Self>) -> Option<Track> {
@@ -459,6 +499,7 @@ impl Queue {
                 self.removed = Some(Reported { toast, undo });
             }
         }
+        self.keep_pause(cx);
     }
 
     /// The toast for tracks removed one by one, naming one and counting several. Its Undo hands
@@ -493,6 +534,8 @@ impl Queue {
                     if queue.era == era {
                         queue.put_back(removed, cx);
                     }
+                    // the offer is used up, whether or not it still had a queue to act on
+                    queue.keep_pause(cx);
                 })
                 .ok();
         })
@@ -653,12 +696,72 @@ fn start_order_in_place(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
     use music::{ContentKind, ItemId, RadioSeed, Track, TrackId};
 
     use super::{
-        Order, Origin, QueuePlacement, QueuePosition, filter_radio_order, forget_foreign,
+        Order, Origin, QueuePlacement, QueuePosition, Reported, filter_radio_order, forget_foreign,
         holds_linked, name_linked, put_back_order, start_order_in_place,
     };
+    use crate::{Outcome, Toast, Toasts};
+
+    /// Posts a toast with an Undo the way the queue does, and answers the queue's handle on it.
+    fn offer(cx: &mut gpui::TestAppContext) -> Reported<Vec<u8>> {
+        cx.update(|cx| {
+            let snapshot = Rc::new(RefCell::new(Some(vec![1])));
+            let undo = Rc::downgrade(&snapshot);
+            let toast = Toast::new(Outcome::Plain, "toast-queue-cleared").undo(move |_| {
+                snapshot.borrow_mut().take();
+            });
+            Reported {
+                toast: Toasts::post(toast, cx),
+                undo,
+            }
+        })
+    }
+
+    /// Whether the Undo behind `reported` is still on offer, which is what makes smart
+    /// shuffle's mixing wait.
+    fn on_offer(reported: &Reported<Vec<u8>>, cx: &mut gpui::TestAppContext) -> bool {
+        cx.update(|cx| reported.live(cx).is_some())
+    }
+
+    #[gpui::test]
+    fn an_undo_is_on_offer_until_it_is_used_dismissed_or_runs_out(cx: &mut gpui::TestAppContext) {
+        // used: the handler takes what it puts back, though the toast may still be up
+        let used = offer(cx);
+        assert!(on_offer(&used, cx));
+        cx.update(|cx| {
+            let toasts = Toasts::entity(cx);
+            let shown = toasts.read(cx).shown().to_vec();
+            let toast = shown.iter().find(|toast| toast.id == used.toast).unwrap();
+            toast.action.as_ref().unwrap().run(cx);
+        });
+        assert!(!on_offer(&used, cx));
+
+        // dismissed by the listener
+        let dismissed = offer(cx);
+        assert!(on_offer(&dismissed, cx));
+        cx.update(|cx| Toasts::discard(dismissed.toast, cx));
+        assert!(!on_offer(&dismissed, cx));
+
+        // taken down with every toast of the account as it signs out
+        let signed_out = offer(cx);
+        cx.update(Toasts::clear_account);
+        assert!(!on_offer(&signed_out, cx));
+
+        // left alone until its time is up
+        let expired = offer(cx);
+        cx.executor().advance_clock(Duration::from_secs(9));
+        cx.run_until_parked();
+        assert!(on_offer(&expired, cx));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(!on_offer(&expired, cx));
+    }
 
     fn track(id: &str, content_kind: ContentKind) -> Track {
         Track {

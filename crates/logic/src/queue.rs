@@ -884,6 +884,10 @@ pub struct Order<O> {
     shared: bool,
     /// Whether the order is closed to recommendations because playback is on another device.
     away: bool,
+    /// Whether mixing waits though the order mixes, because an Undo is still on offer for rows
+    /// taken out of it. A recommendation mixed in meanwhile would stand where Undo is about to
+    /// put a row back. Unlike closing, the wait takes nothing out of what is ahead.
+    paused: bool,
 }
 
 impl<O: Clone + PartialEq> Order<O> {
@@ -908,6 +912,7 @@ impl<O: Clone + PartialEq> Order<O> {
             mixed: 0,
             shared: false,
             away: false,
+            paused: false,
         }
     }
 
@@ -995,6 +1000,16 @@ impl<O: Clone + PartialEq> Order<O> {
             self.bump_entries();
             self.changed();
         }
+    }
+
+    /// Makes mixing wait, or lets it go on, and says whether that changed anything. While it
+    /// waits no recommendation is wanted and none is taken, and the ones ahead stay where they
+    /// are. Whoever offers an Undo of rows taken out of the order holds it for as long as the
+    /// offer stands, so nothing is mixed in between a removal and its Undo.
+    pub fn set_paused(&mut self, paused: bool) -> bool {
+        let changed = self.paused != paused;
+        self.paused = paused;
+        changed
     }
 
     /// Rebuilds collection order while keeping additions and recommendations out of the source.
@@ -1315,11 +1330,12 @@ impl<O: Clone + PartialEq> Order<O> {
         let generation = self.generation;
         let suggested = self.suggested;
         let replaced = self.replaced;
-        let (shared, away) = (self.shared, self.away);
+        let (shared, away, paused) = (self.shared, self.away, self.paused);
         *self = held;
         self.shuffle = shuffle;
         self.shared = shared;
         self.away = away;
+        self.paused = paused;
         self.revision = revision;
         self.generation = generation;
         self.suggested = suggested.wrapping_add(1);
@@ -2294,19 +2310,23 @@ impl<O: Clone + PartialEq> Order<O> {
     }
 
     /// Whether smart shuffle needs more recommendations: the ones ahead reach fewer than
-    /// [`SMART_REACH`] songs, and enough of the collection follows them to take another.
+    /// [`SMART_REACH`] songs, and enough of the collection follows them to take another. None
+    /// are wanted while mixing waits for an Undo on offer.
     pub fn wants_recommendations(&self) -> bool {
-        self.mixes() && self.mixed_end() < SMART_REACH && self.unmixed() >= SMART_SPACING
+        self.mixes()
+            && !self.paused
+            && self.mixed_end() < SMART_REACH
+            && self.unmixed() >= SMART_SPACING
     }
 
     /// Mixes `tracks` into what is ahead as smart shuffle's recommendations from `origin`, one
     /// after every [`SMART_SPACING`] of the collection's songs, carrying on after the ones mixed
-    /// in before, and says how many went in. Only an order that mixes takes them, and what does
-    /// not fit before the suggestions is dropped. A song that cannot play, one the order holds
+    /// in before, and says how many went in. Only an order that mixes takes them, and none while
+    /// mixing waits for an Undo on offer. What does not fit before the suggestions is dropped. A song that cannot play, one the order holds
     /// already, played, playing or ahead, and one the collection has are no recommendation for
     /// it, so no song is ever ahead twice by this. The collection's own order stays as it is.
     pub fn recommend(&mut self, tracks: Vec<Track>, origin: O) -> usize {
-        if !self.mixes() {
+        if !self.mixes() || self.paused {
             return 0;
         }
         let mut held = self.ids();
@@ -2539,7 +2559,8 @@ impl<O: Clone + PartialEq> Order<O> {
 
     /// Whether Undo puts the recommendation `taken` back, asked of the order as it stands: it
     /// mixes, it has not been laid out afresh since the removal, nothing was mixed in since,
-    /// which may stand in its place now, the row that played then still plays, and its song is
+    /// which mixing waiting for the Undo already rules out and this guards, the row that played
+    /// then still plays, and its song is
     /// neither playing nor ahead in any way, as a recommendation, a suggestion, a song queued by
     /// hand or one of the collection.
     ///
@@ -6106,5 +6127,99 @@ mod tests {
 
         assert_eq!(upcoming_names(&order), before);
         assert_eq!(pick_places(&order), [3, 7]);
+    }
+
+    #[test]
+    fn nothing_is_mixed_in_between_a_removal_and_its_undo() {
+        // the last song and then the pick are taken out of A B C P D E
+        let mut order = smart(6);
+        order.recommend(vec![track("pick")], ());
+        let before = upcoming_names(&order);
+        let last = order.remove(super::QueuePosition::Upcoming(5)).unwrap();
+        // whoever offers the Undo makes mixing wait from the first removal on
+        assert!(order.set_paused(true));
+        let pick = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
+
+        // the queue is short of picks now, and neither wants nor takes one
+        assert!(!order.wants_recommendations());
+        let revision = order.revision();
+        assert_eq!(order.recommend(vec![track("other")], ()), 0);
+        assert_eq!(order.revision(), revision);
+
+        order.put_back(vec![last, pick]);
+
+        assert_eq!(upcoming_names(&order), before);
+        assert_eq!(pick_places(&order), [3]);
+    }
+
+    #[test]
+    fn a_suggestion_and_a_pick_taken_out_come_back_as_they_were() {
+        // A B C P X Y, with X and Y suggested
+        let mut order = with_smart_pick();
+        order.suggest(vec![track("x"), track("y")], ());
+        let before = upcoming_names(&order);
+        let suggestion = order.remove(super::QueuePosition::Upcoming(4)).unwrap();
+        order.set_paused(true);
+        let pick = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
+
+        // the radio's next pick is the song of the suggestion taken out, which waits
+        assert_eq!(order.recommend(vec![track("x")], ()), 0);
+
+        order.put_back(vec![suggestion, pick]);
+
+        assert_eq!(upcoming_names(&order), before);
+        assert_eq!(pick_places(&order), [3]);
+        let similar: Vec<&str> = order.similar().map(|song| song.name.as_str()).collect();
+        assert_eq!(similar, ["x", "y"]);
+    }
+
+    #[test]
+    fn mixing_that_waited_goes_on_once_the_offer_is_over() {
+        let mut order = two_picks();
+        let ahead = upcoming_names(&order);
+        order.set_paused(true);
+
+        // waiting takes nothing out, and a draw that lands meanwhile changes nothing
+        assert_eq!(upcoming_names(&order), ahead);
+        assert_eq!(order.recommend(vec![track("late")], ()), 0);
+        assert_eq!(upcoming_names(&order), ahead);
+        for _ in 0..4 {
+            order.advance();
+        }
+        assert!(!order.wants_recommendations());
+
+        // the offer ends unused, and the next want fills the gap
+        assert!(order.set_paused(false));
+        assert!(!order.set_paused(false));
+        assert!(order.wants_recommendations());
+        assert_eq!(order.recommend(vec![track("late")], ()), 1);
+        assert!(holds(&order, "late"));
+    }
+
+    #[test]
+    fn waiting_and_closing_stand_apart() {
+        // made to wait, then closed: closing still takes the picks out
+        let mut order = two_picks();
+        let own = own_ahead(&order);
+        order.set_paused(true);
+        order.set_closed(super::Closed::Device, true);
+        assert_eq!(upcoming_names(&order), own);
+        order.set_closed(super::Closed::Device, false);
+        assert!(!order.wants_recommendations());
+        order.set_paused(false);
+        assert!(order.wants_recommendations());
+
+        // closed, then made to wait: neither alone lets a pick in
+        let mut order = two_picks();
+        order.set_closed(super::Closed::Session, true);
+        order.set_paused(true);
+        order.set_paused(false);
+        assert!(!order.wants_recommendations());
+        assert_eq!(order.recommend(vec![track("late")], ()), 0);
+        order.set_paused(true);
+        order.set_closed(super::Closed::Session, false);
+        assert!(!order.wants_recommendations());
+        order.set_paused(false);
+        assert!(order.wants_recommendations());
     }
 }

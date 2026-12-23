@@ -175,6 +175,12 @@ impl SmartShuffle {
                 return crate::noted(&error, cx);
             }
         };
+        // a queue that wants nothing now takes nothing, as while it waits for an Undo on offer:
+        // the answer is thrown away uncounted, and the same stretch is drawn again once it wants
+        if !queue.wants_recommendations() {
+            log::debug!("smart shuffle: the queue wants no recommendations now");
+            return self.follow(cx);
+        }
         // the videos setting may have changed while the draw was out
         recommendations(&mut tracks, self.settings.read(cx).include_music_videos());
         // the queue leaves out what it holds and what the collection has as it takes them
