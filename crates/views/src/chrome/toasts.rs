@@ -88,6 +88,9 @@ pub struct ToastStack {
     /// over. A workspace page still drawn under fullscreen, as while fullscreen opens, may draw
     /// its viewer open and raise them, which fullscreen's footing has to win over.
     raisable: bool,
+    /// Whether nobody is signed in, as on the welcome screen. Only a cleanup of this device is
+    /// drawn there: whatever else is still up was said to the account that has just left.
+    signed_out: bool,
     /// Where the pile stands, following the footing so the toasts glide when it changes under
     /// them rather than jump. It is set afresh whenever the pile empties, so a toast on its own
     /// enters at the footing.
@@ -242,6 +245,7 @@ impl ToastStack {
             toasts,
             footing: Footing::bar(Pixels::ZERO),
             raisable: true,
+            signed_out: false,
             stand: None,
             slots: Vec::new(),
             measured: Rc::new(RefCell::new(HashMap::new())),
@@ -265,6 +269,14 @@ impl ToastStack {
         if self.footing != footing || self.raisable != raisable {
             self.footing = footing;
             self.raisable = raisable;
+            cx.notify();
+        }
+    }
+
+    /// Says whether the stack stands over the welcome screen, with nobody signed in.
+    pub(crate) fn over_welcome(&mut self, signed_out: bool, cx: &mut Context<Self>) {
+        if self.signed_out != signed_out {
+            self.signed_out = signed_out;
             cx.notify();
         }
     }
@@ -303,6 +315,12 @@ impl ToastStack {
             .filter(|slot| (expanded && slot.index < VISIBLE) || slot.focus.holds(window))
             .map(|slot| slot.toast.id)
             .collect();
+        self.release_to(held, cx);
+    }
+
+    /// Holds only the toasts in `held` from here on, running the clock of every other one, and
+    /// tells the toasts so when that changes what is held.
+    fn release_to(&mut self, held: Vec<usize>, cx: &mut Context<Self>) {
         if self.held != held {
             self.toasts.update(cx, |toasts, cx| toasts.hold(&held, cx));
             self.held = held;
@@ -391,7 +409,22 @@ impl ToastStack {
     /// Brings the slots in line with the toasts that are up: new ones get a slot, and the
     /// dismissed ones start leaving and are dropped once they have faded out.
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let shown = self.toasts.read(cx).shown().to_vec();
+        let shown = drawn(self.toasts.read(cx).shown(), self.signed_out);
+        // Over the welcome screen nothing of the account that left is drawn or read out, not
+        // even for the moment a toast takes to fade, so its slots go at once, the ones already
+        // on their way out included.
+        if self.signed_out {
+            self.slots.retain(|slot| slot.toast.is_device_retry());
+            // A toast whose slot went this way is still up for the account to come, and its
+            // clock must run again: nothing holds a toast that is not drawn.
+            let held: Vec<usize> = self
+                .held
+                .iter()
+                .copied()
+                .filter(|id| self.slots.iter().any(|slot| slot.toast.id == *id))
+                .collect();
+            self.release_to(held, cx);
+        }
         let expanded = self.expanded();
         // a leaving toast fades quicker than it slides, so it is gone partway through the slide
         let slide = Springs::FLIGHT;
@@ -749,7 +782,7 @@ impl Render for ToastStack {
         if self.slots.is_empty() {
             self.hovered = false;
             self.swipe = None;
-            self.held.clear();
+            self.release_to(Vec::new(), cx);
             self.stand = None;
             return div();
         }
@@ -963,6 +996,16 @@ impl Spring {
     }
 }
 
+/// The toasts the stack draws out of the ones that are up. With nobody signed in, as on the
+/// welcome screen, that is only a cleanup of this device, which belongs to no account: whatever
+/// else is still up was said to the account that has just left, and may name what was theirs.
+fn drawn(up: &[state::Toast], signed_out: bool) -> Vec<state::Toast> {
+    up.iter()
+        .filter(|toast| !signed_out || toast.is_device_retry())
+        .cloned()
+        .collect()
+}
+
 /// The space between the front toast and the top of the band the screen keeps at its foot.
 fn clearance(cx: &Context<ToastStack>) -> Pixels {
     cx.theme().metrics.pad * 2
@@ -1007,5 +1050,125 @@ fn destination(target: Target) -> Destination {
         Target::Playlist(id) => Destination::Playlist(id),
         Target::MusicFolders => Destination::Settings(SettingsPage::MusicFolders),
         Target::Search(_) => Destination::Search,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn the_accounts_toasts_leave_the_welcome_screen_at_once(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ui::Theme::dark());
+            router::init(Destination::Home, cx);
+        });
+        let stack = cx.new(ToastStack::new);
+        let fading = cx.update(|cx| {
+            let failed = |key: &'static str, name: &'static str| {
+                state::Toast::new(Outcome::Failed, key).name(name)
+            };
+            Toasts::post(failed("toast-import-failed", "Private mix"), cx);
+            let fading = Toasts::post(failed("toast-restore-failed", "Another mix"), cx);
+            let cleanup = failed("toast-linked-remove-failed", "YouTube Music")
+                .action("trouble-retry", |_| {})
+                .device_retry()
+                .lasting();
+            Toasts::post(cleanup, cx);
+            fading
+        });
+        stack.update(cx, |stack, cx| {
+            stack.sync(cx);
+            assert_eq!(stack.slots.len(), 3);
+            // all three have come fully into view, as a drawn frame leaves them
+            for slot in &mut stack.slots {
+                slot.opacity = Spring::at(1., LEVEL_REST);
+            }
+            // one of the account's toasts is already fading out as the account signs out
+            Toasts::close(fading, cx);
+            stack.sync(cx);
+            assert_eq!(stack.slots.len(), 3);
+            assert!(stack.slots.iter().any(|slot| slot.leaving));
+
+            stack.over_welcome(true, cx);
+            stack.sync(cx);
+            let left: Vec<String> = stack
+                .slots
+                .iter()
+                .map(|slot| slot.toast.key.to_string())
+                .collect();
+            assert_eq!(left, ["toast-linked-remove-failed"]);
+        });
+    }
+
+    #[gpui::test]
+    fn a_toast_dropped_from_the_welcome_screen_is_not_left_held(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ui::Theme::dark());
+            router::init(Destination::Home, cx);
+        });
+        let stack = cx.new(ToastStack::new);
+        let import = cx.update(|cx| {
+            let import = state::Toast::new(Outcome::Failed, "toast-import-failed");
+            Toasts::post(import.name("Private mix"), cx)
+        });
+        let held = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                let toasts = Toasts::entity(cx);
+                let shown = toasts.read(cx).shown();
+                shown
+                    .iter()
+                    .find(|toast| toast.id == import)
+                    .map(state::Toast::is_held)
+            })
+        };
+        stack.update(cx, |stack, cx| {
+            stack.sync(cx);
+            // the pointer rests on the toast, which stops its clock
+            stack.release_to(vec![import], cx);
+        });
+        assert_eq!(held(cx), Some(true));
+
+        // the account signs out with no cleanup toast up: the stack over the welcome is empty
+        stack.update(cx, |stack, cx| {
+            stack.over_welcome(true, cx);
+            stack.sync(cx);
+            assert!(stack.slots.is_empty());
+            assert!(stack.held.is_empty());
+        });
+        // the plain message is still up for the next account, with its clock running again
+        assert_eq!(held(cx), Some(false));
+
+        stack.update(cx, |stack, cx| {
+            stack.over_welcome(false, cx);
+            stack.sync(cx);
+            assert_eq!(stack.slots.len(), 1);
+        });
+        assert_eq!(held(cx), Some(false));
+    }
+
+    #[test]
+    fn the_welcome_screen_shows_only_cleanups_of_this_device() {
+        let cleanup = || {
+            state::Toast::new(Outcome::Failed, "toast-linked-remove-failed")
+                .name("YouTube Music")
+                .action("trouble-retry", |_| {})
+                .device_retry()
+                .lasting()
+        };
+        // what a failed import leaves up for a moment names the listener's playlist
+        let import =
+            || state::Toast::new(Outcome::Failed, "toast-import-failed").name("Private mix");
+        let up = [import(), cleanup()];
+
+        let signed_in: Vec<_> = drawn(&up, false);
+        assert_eq!(signed_in.len(), 2);
+
+        let welcome = drawn(&up, true);
+        let [only] = welcome.as_slice() else {
+            panic!("the welcome screen draws {} toasts", welcome.len());
+        };
+        assert_eq!(only.key.as_ref(), "toast-linked-remove-failed");
+        assert!(only.action.is_some());
     }
 }

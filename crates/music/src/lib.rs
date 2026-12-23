@@ -15,6 +15,7 @@ pub mod features;
 pub mod import;
 mod item_id;
 pub mod link;
+pub mod linked;
 pub mod lyrics_wire;
 mod models;
 pub mod musicbrainz;
@@ -1289,6 +1290,8 @@ pub enum SignInProblem {
     Blocked,
     Cancelled,
     Refused,
+    /// The cookies handed over for a cookie sign-in are not those of a signed-in account.
+    Cookies,
 }
 
 /// A provider refusing for now because too much was asked of it too quickly. Whoever asked can
@@ -1502,6 +1505,7 @@ impl std::fmt::Display for SignInFailure {
             SignInProblem::Blocked => "the provider refuses requests from this network",
             SignInProblem::Cancelled => "authorization was cancelled in the browser",
             SignInProblem::Refused => "the service refused the session",
+            SignInProblem::Cookies => "the cookies are not those of a signed-in account",
         };
         write!(f, "{reason}")
     }
@@ -1815,6 +1819,13 @@ pub trait MusicProvider: Send + Sync {
     /// How to run `SignIn::Secret` in a browser window. `None` means the provider has no cookie
     /// sign-in, and the app offers no `Secret` option for it.
     fn web_sign_in(&self) -> Option<WebSignIn> {
+        None
+    }
+    /// An account of this provider's service that can be connected beside the account the app
+    /// runs on and read without ever being written. It is asked before any session exists, and
+    /// the connection comes and goes while the session stays, so it is not a session feature.
+    /// Only a provider with such an account answers.
+    fn linked(&self) -> Option<Arc<dyn linked::LinkedLibrary>> {
         None
     }
 }

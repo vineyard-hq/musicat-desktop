@@ -18,6 +18,15 @@ leaves the song playing.
 Sign in to Musicat in your browser. Desktop saves the sign-in in your system keychain.
 Desktop connects to YouTube Music and SoundCloud as a guest. Neither receives your Musicat credentials.
 
+You can connect a YouTube account beside your Musicat account in **Settings → Account**.
+[The connection](../crates/youtube/src/linked.rs) keeps its own cookies in the instance's
+accounts folder, apart from any other sign-in. They are sent to YouTube with each request made
+as that account, and Musicat never uploads them to its own service or syncs them. It belongs to
+the Musicat account that made it: another Musicat account on the same device never sees it, and
+signing in as one removes it. Desktop only reads through it and songs keep streaming as a guest.
+Signing out of Musicat keeps the connection for the next sign-in to the same account unless
+**Sign out of YouTube when I sign out of Musicat** is on.
+
 [Search](../crates/state/src/search.rs) sends your query to YouTube Music and, when
 **Include SoundCloud songs** is on in **Settings → General → Library**, to SoundCloud
 for songs. Public SoundCloud links still open with this setting off.

@@ -22,6 +22,7 @@ mod import_said;
 mod imports;
 mod kept_pages;
 mod library;
+mod linked;
 mod links;
 mod listening;
 mod logging;
@@ -48,6 +49,7 @@ mod search;
 mod session;
 mod settings;
 mod sheets;
+mod sign_in_window;
 mod signal;
 mod snapshot;
 mod song;
@@ -88,6 +90,7 @@ pub use library::{
     Addition, CoverEdit, Leaving, Library, LibraryEvent, LibraryPart, LibraryState, Problem,
     QueuePlan, Ready, Shelf, cover_problem,
 };
+pub use linked::{Linked, LinkedStatus};
 pub use links::{Links, Opened};
 pub use listening::{
     CODE_LENGTH as SESSION_CODE_LENGTH, HeldSong, Listening, Member as RoomMember, Room,
@@ -572,6 +575,8 @@ pub struct Musicat {
     pub downloads: Entity<Downloads>,
     pub equalizer: Entity<Equalizer>,
     pub library: Entity<Library>,
+    /// The account connected beside the Musicat account, such as a YouTube account.
+    pub linked: Entity<Linked>,
     pub links: Entity<Links>,
     pub listening: Entity<Listening>,
     pub history: Entity<History>,
@@ -708,6 +713,7 @@ pub fn init(
         }
     })
     .detach();
+    let linked = cx.new(|cx| Linked::new(&session, &network, io.clone(), cx));
     let cache = storage::Cache::standard();
     let library = cx.new(|cx| Library::new(session.clone(), io.clone(), cache, cx));
     let queue = cx.new(|cx| Queue::new(session.clone(), settings.clone(), cx));
@@ -877,6 +883,7 @@ pub fn init(
         downloads,
         equalizer,
         library,
+        linked,
         links,
         listening,
         history,

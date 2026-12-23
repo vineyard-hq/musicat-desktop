@@ -2104,8 +2104,10 @@ impl Render for Root {
             RootView::Fullscreen => self.shells.fullscreen.read(cx).footing(window, cx),
         };
         let raisable = matches!(self.view, RootView::Workspace);
-        self.toasts
-            .update(cx, |toasts, cx| toasts.stand(footing, raisable, cx));
+        self.toasts.update(cx, |toasts, cx| {
+            toasts.stand(footing, raisable, cx);
+            toasts.over_welcome(show_sign_in, cx);
+        });
         // The shell on its way out keeps the theme it wore, so a light workspace stays light
         // under the dark fullscreen coming in and the dark player stays dark over the workspace.
         let parted = self.parted.unwrap_or(theme);
@@ -2428,7 +2430,20 @@ impl Render for Root {
                         )
                     }),
             )
-            .when(!show_sign_in, |this| this.child(shell));
+            .when(!show_sign_in, |this| this.child(shell))
+            // The welcome has no shell, and what a sign-out could not finish on this device is
+            // said in a toast with a button to try again, so the stack is drawn over it too. It
+            // shows those cleanups alone there, and nothing said to the account that left.
+            .when(show_sign_in, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(deferred(self.toasts.clone()).with_priority(TOAST_LAYER)),
+                )
+            });
         // A closed menu or dialog fades out here, over everything else in the window.
         let root = root.child(ui::lingers());
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]

@@ -80,7 +80,8 @@ impl LoginView {
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         Self {
             session,
-            secret: cx.new(|cx| Input::new("login-cookie-hint", cx)),
+            // the cookies are a sign-in, so they draw as dots and are never read out or copied
+            secret: cx.new(|cx| Input::new("login-cookie-hint", cx).masked()),
             manual_secret: None,
             choosing: None,
             choice_running: false,

@@ -517,6 +517,11 @@ struct Values {
     legacy_startup_provider: Option<String>,
     /// Whether listening history and queue continuation sync across devices through Musicat.
     playback_sync: bool,
+    /// Whether the library of the account connected beside the Musicat account shows among the
+    /// listener's own playlists and albums.
+    linked_library: bool,
+    /// Whether signing out of Musicat also ends the account connected beside it.
+    linked_sign_out: bool,
     /// Whether ordinary catalog searches include SoundCloud.
     include_soundcloud: bool,
     normalisation: bool,
@@ -1068,6 +1073,8 @@ impl Default for Values {
         Self {
             legacy_startup_provider: None,
             playback_sync: true,
+            linked_library: true,
+            linked_sign_out: false,
             include_soundcloud: true,
             normalisation: false,
             gapless: true,
@@ -1743,6 +1750,18 @@ impl AppSettings {
     /// Whether playback history and queue continuation sync across devices through Musicat.
     pub fn playback_sync(&self) -> bool {
         self.values.playback_sync
+    }
+
+    /// Whether the library of the account connected beside the Musicat account shows among the
+    /// listener's own playlists and albums.
+    pub fn linked_library(&self) -> bool {
+        self.values.linked_library
+    }
+
+    /// Whether signing out of Musicat also ends the account connected beside it. Off keeps the
+    /// connection on this device for when the same Musicat account signs back in.
+    pub fn linked_sign_out(&self) -> bool {
+        self.values.linked_sign_out
     }
 
     /// The installation's stable random anonymous UUID for Musicat playback sync.
@@ -2514,6 +2533,24 @@ impl AppSettings {
             return;
         }
         self.values.playback_sync = enabled;
+        self.schedule_save(cx);
+    }
+
+    /// Shows or hides the connected account's library and persists the preference.
+    pub fn set_linked_library(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.values.linked_library == shown {
+            return;
+        }
+        self.values.linked_library = shown;
+        self.schedule_save(cx);
+    }
+
+    /// Sets whether signing out of Musicat also ends the connected account, and persists it.
+    pub fn set_linked_sign_out(&mut self, together: bool, cx: &mut Context<Self>) {
+        if self.values.linked_sign_out == together {
+            return;
+        }
+        self.values.linked_sign_out = together;
         self.schedule_save(cx);
     }
 
@@ -6751,6 +6788,31 @@ server_side_decorations = true
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let after = AppSettings::load_from(path, store);
         assert!(!after.playback_sync());
+    }
+
+    #[test]
+    fn the_connected_account_rows_default_as_liner_has_them_and_persist() {
+        let values: Values = serde_json::from_str("{}").unwrap();
+        assert!(values.linked_library);
+        assert!(!values.linked_sign_out);
+
+        let root = tempfile::tempdir().unwrap();
+        let path = settings_file(&root);
+        fs::write(
+            &path,
+            "[youtube]\nshow_library = false\nsign_out_with_musicat = true\n",
+        )
+        .unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let before = AppSettings::load_from(path.clone(), store);
+        assert!(!before.linked_library());
+        assert!(before.linked_sign_out());
+
+        save(&path, &before.values);
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let after = AppSettings::load_from(path, store);
+        assert!(!after.linked_library());
+        assert!(after.linked_sign_out());
     }
 
     #[test]

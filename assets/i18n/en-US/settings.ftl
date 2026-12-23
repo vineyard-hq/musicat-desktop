@@ -590,3 +590,21 @@ settings-account-playback-sync-detail = Syncs up to 5,000 recent plays in your l
 settings-account-log-out = Log out of Musicat
 settings-account-log-out-detail = Sign out on this device only and come back to the welcome screen. Your library, settings and other services stay here
 settings-account-log-out-musicat-detail = Sign out on this device only and come back to the welcome screen. This deletes this Musicat account's downloads, cached audio and saved pages from this device, while your playlists, library, settings and other services stay intact
+
+# The YouTube account connected beside the Musicat account
+settings-group-youtube = YouTube
+settings-youtube = YouTube
+settings-youtube-connect = Connect
+settings-youtube-connecting = Waiting for you to sign in…
+settings-youtube-restoring = Checking the connection as { $name }…
+settings-youtube-connected = Connected as { $name }
+settings-youtube-stale = YouTube signed { $name } out on this device
+settings-youtube-unreachable = Connected as { $name } · Cannot reach YouTube right now
+settings-youtube-sign-in-again = Sign in again
+settings-youtube-retry = Try again
+settings-youtube-disconnect = Disconnect
+settings-youtube-failed = Something went wrong on this computer. Try again
+settings-youtube-library = Show my YouTube library
+settings-youtube-library-detail = Lists your YouTube playlists, Liked Music and saved albums in your library, where they can be played and never changed
+settings-youtube-sign-out = Sign out of YouTube when I sign out of Musicat
+settings-youtube-sign-out-detail = When off, the connection stays on this device and comes back when you sign in to the same Musicat account

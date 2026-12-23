@@ -10133,6 +10133,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "sound",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "ytmusic",

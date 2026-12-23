@@ -91,6 +91,7 @@ impl RenderOnce for CookiePrompt {
             .w(px(560.))
             .child(
                 Button::new("open-cookie-provider")
+                    .reachable()
                     .label(lookup("login-cookie-open", Some(&args)))
                     .icon("icons/external-link.svg")
                     .outline()
@@ -126,6 +127,7 @@ impl RenderOnce for CookiePrompt {
             )
             .action(
                 Button::new("cancel-cookies")
+                    .reachable()
                     .ghost()
                     .label(t!("common-cancel"))
                     .on_click(move |_, window, cx| {
@@ -136,6 +138,7 @@ impl RenderOnce for CookiePrompt {
             )
             .action(
                 Button::new("submit-cookies")
+                    .reachable()
                     .label(t!("login-cookie-submit"))
                     .primary()
                     .on_click(move |_, window, cx| {

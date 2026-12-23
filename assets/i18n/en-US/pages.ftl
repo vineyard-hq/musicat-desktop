@@ -30,6 +30,7 @@ login-problem-network = Musicat could not reach the music service. Check your in
 login-problem-blocked = The music service is refusing connections from your network. If you use a VPN, try another server or turn it off.
 login-problem-cancelled = The sign-in was not approved in the browser, or ran out of time. Start again to finish.
 login-problem-refused = The service turned down the sign-in. Wait a moment and try again.
+login-problem-cookies = Those cookies are not signed in to an account. Sign in first, then copy the whole Cookie header.
 login-problem-premium = This service requires a paid account for playback.
 login-problem-subscription = The subscription is unavailable.
 login-sign-in = Sign in with { $provider }

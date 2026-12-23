@@ -20,11 +20,10 @@ use tokio::task::AbortHandle;
 
 use crate::catalog::CatalogSource;
 use crate::settings::AppSettings;
+use crate::sign_in_window::{self, CookieWindow, SecretInput};
 use crate::{Io, Network, Outcome, Scan, Shelf, Target, Toast, Toasts, join};
 
 const HEARTBEAT: Duration = Duration::from_secs(30);
-/// How often the sign-in window is asked whether the user is through.
-const WINDOW_POLL: Duration = Duration::from_millis(300);
 const BACKOFF: [Duration; 5] = [
     Duration::ZERO,
     Duration::from_secs(5),
@@ -51,7 +50,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(error: &Error) -> Self {
+    pub(crate) fn new(error: &Error) -> Self {
         let reason = format!("{error:#}");
         let problem = error
             .downcast_ref::<SignInFailure>()
@@ -97,12 +96,6 @@ pub enum SessionEvent {
     /// network until the account signs in again.
     WentOffline,
     LocalChanged,
-}
-
-#[derive(Clone, Copy)]
-enum SecretInput {
-    Browser,
-    Manual,
 }
 
 pub struct ProviderInfo {
@@ -258,6 +251,27 @@ pub struct Session {
 }
 
 impl EventEmitter<SessionEvent> for Session {}
+
+/// A Musicat account was signed out by a listener who asked for the account connected beside it
+/// to leave with it. It is emitted after the sign-out's own event, so whoever ends that
+/// connection can still tell the listener when its sign-in could not be removed.
+pub(crate) struct LinkedLeft;
+
+impl EventEmitter<LinkedLeft> for Session {}
+
+impl CookieWindow for Session {
+    fn window(&mut self) -> &mut Option<webview::Page> {
+        &mut self.window
+    }
+
+    fn window_closed(&mut self, cx: &mut Context<Self>) {
+        self.cancel_sign_in(cx);
+    }
+
+    fn window_cookies(&mut self, header: String, cx: &mut Context<Self>) {
+        self.submit_input(header, cx);
+    }
+}
 
 impl Session {
     pub fn new(
@@ -774,6 +788,26 @@ impl Session {
     /// Musicat's own catalog covers is not taken away from another provider's account.
     pub fn on_musicat(&self) -> bool {
         self.identity().is_some() && self.on_identity()
+    }
+
+    /// The account that can be connected beside the Musicat account, from the first provider
+    /// that offers one, with that provider's name and kind.
+    pub(crate) fn linked(&self) -> Option<crate::linked::Source> {
+        self.providers.iter().find_map(|provider| {
+            Some(crate::linked::Source {
+                name: provider.name(),
+                kind: provider.kind(),
+                library: provider.linked()?,
+            })
+        })
+    }
+
+    /// The Musicat account a connection beside it would belong to: the one signed in now, when
+    /// the session runs on a Musicat account rather than as a guest or on local files alone.
+    pub(crate) fn linked_owner(&self) -> Option<String> {
+        (self.on_musicat() && self.authenticated)
+            .then(|| self.account_id().map(str::to_owned))
+            .flatten()
     }
 
     /// Each account slot's provider kind and whether it can be the identity provider, the
@@ -1361,16 +1395,8 @@ impl Session {
         let Some(sign_in) = provider.web_sign_in() else {
             return;
         };
-        let target = webview::Target {
-            url: sign_in.url.to_string(),
-            landing: sign_in.landing.to_string(),
-            domain: sign_in.domain.to_string(),
-            proof: sign_in.proof.iter().map(ToString::to_string).collect(),
-            title: t!("login-choose-title", provider = provider.name()).to_string(),
-            agent: sign_in.agent.map(str::to_owned),
-            script: None,
-        };
-        match webview::Page::open(target) {
+        let title = t!("login-choose-title", provider = provider.name()).to_string();
+        match sign_in_window::open(sign_in, title) {
             Ok(login) => self.window = Some(login),
             Err(error) => {
                 log::warn!("session: cannot open the sign-in window: {error:#}");
@@ -1381,32 +1407,7 @@ impl Session {
                 return self.failed(&error, cx);
             }
         }
-        self.window_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(WINDOW_POLL).await;
-                let open = this.update(cx, |this, cx| {
-                    let Some(login) = this.window.as_mut() else {
-                        return false;
-                    };
-                    match login.poll() {
-                        webview::Poll::Pending => true,
-                        webview::Poll::Closed => {
-                            this.window = None;
-                            this.cancel_sign_in(cx);
-                            false
-                        }
-                        webview::Poll::Cookies(header) => {
-                            this.window = None;
-                            this.submit_input(header, cx);
-                            false
-                        }
-                    }
-                });
-                if !open.unwrap_or(false) {
-                    break;
-                }
-            }
-        }));
+        self.window_task = Some(sign_in_window::watch(cx));
     }
 
     /// Opens a page the provider's sign-in finishes on. The window has no cookies to wait for:
@@ -1455,7 +1456,7 @@ impl Session {
         }
         self.window_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(WINDOW_POLL).await;
+                cx.background_executor().timer(sign_in_window::POLL).await;
                 let open = this.update(cx, |this, cx| {
                     let Some(page) = this.window.as_mut() else {
                         return false;
@@ -1603,6 +1604,10 @@ impl Session {
         cx: &mut Context<Self>,
     ) {
         let slug = self.providers[index].slug();
+        // The account connected beside a Musicat account leaves with it only when the listener
+        // asked for that. Otherwise it stays stored for when the same account signs back in.
+        let together = self.settings.read(cx).linked_sign_out();
+        let ends_linked = ends_linked(self.providers[index].is_musicat_account(), together);
         let mut purges: Vec<Purge> = Vec::new();
         for account in accounts {
             let scope = format!("{slug}/{account}");
@@ -1619,6 +1624,10 @@ impl Session {
             self.leave(cx);
         } else {
             self.sign_out_of(index, cx);
+        }
+        // after the sign-out's own event, which clears the account's toasts
+        if ends_linked {
+            cx.emit(LinkedLeft);
         }
         for forget in purges {
             drop(self.io.spawn_blocking(forget));
@@ -1694,6 +1703,9 @@ impl Session {
                         })
                         .ok();
                 })
+                // A cleanup of this device, so the welcome screen the sign-out leads to shows
+                // it. The count above keeps its button from touching a later sign-in.
+                .device_retry()
                 .lasting();
             let id = Toasts::post(toast, cx);
             session
@@ -2387,6 +2399,12 @@ fn launch_on(
 }
 
 /// Keep the live playback owner even if its credential is unreadable or has changed.
+/// Whether signing an account out also ends the account connected beside it: only a Musicat
+/// account has one, and only when the listener chose to sign out of both together.
+fn ends_linked(musicat_account: bool, together: bool) -> bool {
+    musicat_account && together
+}
+
 fn cleanup_owners(live: Option<String>, stored: Option<String>) -> Vec<String> {
     let mut owners: Vec<_> = live.into_iter().collect();
     if let Some(stored) = stored
@@ -2494,6 +2512,16 @@ mod tests {
             Some(("soundcloud", false))
         ));
         assert!(!stands_alone(soundcloud.service(), None));
+    }
+
+    #[test]
+    fn a_connected_account_leaves_with_musicat_only_when_asked() {
+        assert!(ends_linked(true, true));
+        // the default: the connection stays for when the same account signs back in
+        assert!(!ends_linked(true, false));
+        // signing another provider's account out never touches it
+        assert!(!ends_linked(false, true));
+        assert!(!ends_linked(false, false));
     }
 
     #[test]
