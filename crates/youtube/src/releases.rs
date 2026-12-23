@@ -250,8 +250,12 @@ impl Reading {
     /// be a song that came out ahead of its release. A release whose song names no day, or a
     /// day in another year than the release's own, keeps its year, which the feed leaves out.
     /// A row that names no year is placed by its song's day alone, and has no place in the feed
-    /// when the song names none either. A row without the playlist of its songs cannot be dated
-    /// at all, which no row YouTube lists is, so it fails the read.
+    /// when the song names none either. With no year to hold the day against, such a row's day
+    /// counts towards the two older ones even when it is a reissue's old song, which is safe
+    /// enough: YouTube was never seen to list a row without its year, `listed` refuses one
+    /// whose subtitle cannot be read, and it still takes two in a row to end the read. A row
+    /// without the playlist of its songs cannot be dated at all, which no row YouTube lists
+    /// is, so it fails the read.
     async fn take<F, Fut>(&mut self, page: Vec<ytmusic::Album>, mut day: F) -> Result<bool>
     where
         F: FnMut(String) -> Fut,
@@ -264,7 +268,8 @@ impl Reading {
                 self.older = true;
                 return Ok(false);
             }
-            let playlist = release.playlist_id.clone().with_context(|| {
+            let playlist = release.playlist_id.clone().filter(|id| named(id));
+            let playlist = playlist.with_context(|| {
                 let id = &release.browse_id;
                 format!("youtube lists release {id} without the playlist of its songs")
             })?;
@@ -328,7 +333,8 @@ fn listed(page: &Value) -> Option<(Vec<ytmusic::Album>, Option<String>)> {
     let mut releases = Vec::new();
     for row in array(grid, &["items"])? {
         match parse::two_row_album(row) {
-            Some(release) => releases.push(release),
+            Some(release) if release.year.is_some() || subtitled(row) => releases.push(release),
+            Some(_) => return None,
             None if opens_another_page(row) => {}
             None => return None,
         }
@@ -336,21 +342,31 @@ fn listed(page: &Value) -> Option<(Vec<ytmusic::Album>, Option<String>)> {
     Some((releases, continuation(grid)?))
 }
 
+/// Whether a release row's subtitle, where its kind and year stand, is one that can be read:
+/// a list of runs, each with its text. A row that names no year is then one that has none to
+/// name, rather than one whose year was lost with a subtitle that came in another shape.
+fn subtitled(row: &Value) -> bool {
+    let row = row.get("musicTwoRowItemRenderer").unwrap_or(row);
+    array(row, &["subtitle", "runs"])
+        .is_some_and(|runs| runs.iter().all(|run| run.str_at(&["text"]).is_some()))
+}
+
 /// The token of the page after `grid`'s. The last page names no continuation at all, which is
 /// `Some(None)`. One that names a continuation without a token to follow cannot be told from a
 /// page cut short, which is `None`.
 fn continuation(grid: &Value) -> Option<Option<String>> {
-    let Some(named) = grid.get("continuations") else {
+    let Some(continuations) = grid.get("continuations") else {
         return Some(None);
     };
-    let token = named
+    let token = continuations
         .str_at(&["0", "nextContinuationData", "continuation"])
-        .filter(|token| !token.is_empty())?;
+        .filter(|token| named(token))?;
     Some(Some(token.to_owned()))
 }
 
 /// Whether a grid row is one known not to be a release: it opens a page of another kind, such
-/// as a playlist. A row that opens a release's page, or one of no kind this knows, is not.
+/// as a playlist. A row that opens a release's page, one of no kind this knows, or one whose
+/// page has a blank id and so names no page at all, is not.
 fn opens_another_page(row: &Value) -> bool {
     row.str_at(&[
         "musicTwoRowItemRenderer",
@@ -358,15 +374,16 @@ fn opens_another_page(row: &Value) -> bool {
         "browseEndpoint",
         "browseId",
     ])
-    .is_some_and(|id| !RELEASE_PAGES.iter().any(|prefix| id.starts_with(prefix)))
+    .is_some_and(|id| named(id) && !RELEASE_PAGES.iter().any(|prefix| id.starts_with(prefix)))
 }
 
-/// Whether `page` is the one YouTube gives for a channel with no discography: a section list
-/// holding one section, with one notice in it, where the grid would be.
+/// Whether `page` is the one YouTube gives for a channel with no discography: its only section
+/// list holds one section, with one notice in it, where the grid would be.
 fn no_discography(page: &Value) -> bool {
-    let sections = parse::find_renderer(page, "sectionListRenderer")
-        .and_then(|list| array(list, &["contents"]));
-    let Some([section]) = sections else {
+    let [list] = parse::find_renderers(page, "sectionListRenderer")[..] else {
+        return false;
+    };
+    let Some([section]) = array(list, &["contents"]) else {
         return false;
     };
     let Some([notice]) = array(section, &["itemSectionRenderer", "contents"]) else {
@@ -384,7 +401,7 @@ fn watched(watch: &Value) -> Option<Watched> {
     if let Some(info) = parse::find_renderer(watch, "videoSecondaryInfoRenderer") {
         watch
             .str_at(&["currentVideoEndpoint", "watchEndpoint", "videoId"])
-            .filter(|video| !video.is_empty())?;
+            .filter(|video| named(video))?;
         return song(info.str_at(&["attributedDescription", "content"])?);
     }
     if watch.get("currentVideoEndpoint").is_some() {
@@ -417,14 +434,20 @@ fn watched(watch: &Value) -> Option<Watched> {
 /// for a release has none. `None` is a line that does not name a whole day, which is a
 /// description this cannot read rather than a release without a day.
 fn song(description: &str) -> Option<Watched> {
-    let named = description
+    let line = description
         .lines()
         .find_map(|line| line.trim().strip_prefix(RELEASED_ON));
-    let Some(named) = named else {
+    let Some(line) = line else {
         return Some(Watched::Song(None));
     };
-    let day = ReleaseDate::parse(named).filter(|day| day.full_day().is_some())?;
+    let day = ReleaseDate::parse(line).filter(|day| day.full_day().is_some())?;
     Some(Watched::Song(Some(day)))
+}
+
+/// Whether an id or a token from an answer names anything. A blank one is there and names
+/// nothing, so it is read as one that is missing.
+fn named(text: &str) -> bool {
+    !text.trim().is_empty()
 }
 
 /// The array at `path` in an answer. `None` when nothing is there or what is there is not an
@@ -637,6 +660,10 @@ mod tests {
         assert_eq!(watched(&watch_page(described(Some(dated)), None)), None);
         assert_eq!(watched(&watch_page(described(Some(dated)), Some(""))), None);
         assert_eq!(
+            watched(&watch_page(described(Some(dated)), Some(" "))),
+            None
+        );
+        assert_eq!(
             watched(&watch_page(described(None), Some("aaaaaaaaaaa"))),
             None
         );
@@ -811,6 +838,7 @@ mod tests {
         for continuations in [
             json!([{ "nextContinuationData": {} }]),
             json!([{ "nextContinuationData": { "continuation": "" } }]),
+            json!([{ "nextContinuationData": { "continuation": "  " } }]),
             json!([{ "nextContinuationData": { "continuation": 7 } }]),
             json!([{ "reloadContinuationData": { "continuation": "page-2" } }]),
             json!([]),
@@ -858,6 +886,12 @@ mod tests {
         }
         assert!(listed(&json!({ "contents": {} })).is_none());
         assert!(listed(&json!({ "responseContext": {} })).is_none());
+
+        // the notice counts only as the page's one section list, not beside another list
+        let shelved = json!({ "contents": { "sectionListRenderer": { "contents": [shelf()] } } });
+        let mut two_lists = page(json!([notice()]));
+        two_lists["more"] = shelved;
+        assert!(listed(&two_lists).is_none());
     }
 
     /// A row that should be a release and cannot be read as one fails the page, however many
@@ -894,6 +928,57 @@ mod tests {
         assert!(listed(&grid(json!([good(), null]))).is_none());
         let (releases, _) = listed(&grid(json!([playlist, good()]))).unwrap();
         assert_eq!(releases.len(), 1);
+
+        // a blank id names no page, so the row is not one that opens another kind of page
+        for blank in ["", " ", "\t\n"] {
+            let mut row = good();
+            row["musicTwoRowItemRenderer"]["navigationEndpoint"]["browseEndpoint"]["browseId"] =
+                json!(blank);
+            assert!(listed(&grid(json!([row.clone()]))).is_none(), "{blank:?}");
+            assert!(listed(&grid(json!([good(), row]))).is_none(), "{blank:?}");
+        }
+    }
+
+    /// A release whose subtitle names no year is still a release. One whose subtitle came in a
+    /// shape that cannot be read may have lost its year with it, and fails the page.
+    #[test]
+    fn a_release_whose_year_was_lost_with_its_subtitle_fails_the_page() {
+        let grid = |rows: Value| later_page(json!({ "items": rows }));
+        let with_subtitle = |subtitle: Value| {
+            let mut row = row("a", "First Light", "Album", "2026");
+            match subtitle.is_null() {
+                true => drop(
+                    row["musicTwoRowItemRenderer"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("subtitle"),
+                ),
+                false => row["musicTwoRowItemRenderer"]["subtitle"] = subtitle,
+            }
+            row
+        };
+
+        let yearless = with_subtitle(json!({ "runs": [{ "text": "Album" }] }));
+        let (releases, _) = listed(&grid(json!([yearless]))).unwrap();
+        assert_eq!(releases[0].year, None);
+        let empty = with_subtitle(json!({ "runs": [] }));
+        assert_eq!(listed(&grid(json!([empty]))).unwrap().0[0].year, None);
+
+        for subtitle in [
+            json!(null),
+            json!({}),
+            json!({ "runs": null }),
+            json!({ "runs": "Album" }),
+            json!({ "runs": [{ "text": "Album" }, { "text": 2026 }] }),
+            json!({ "runs": [{ "text": "Album" }, {}] }),
+            json!({ "simpleText": "Album - 2026" }),
+        ] {
+            let page = grid(json!([with_subtitle(subtitle.clone())]));
+            assert!(listed(&page).is_none(), "{subtitle}");
+        }
+        // a year that was read stands, whatever else the subtitle holds
+        let odd = with_subtitle(json!({ "runs": [{ "text": "2026" }, {}] }));
+        assert_eq!(listed(&grid(json!([odd]))).unwrap().0[0].year, Some(2026));
     }
 
     /// Releases keep the order YouTube lists them in, newest first, each with the day its song
@@ -1103,6 +1188,22 @@ mod tests {
         let page = vec![release("first", AlbumKind::Single, 2026), unlisted()];
         let failed = reading.take(page, dated).await.unwrap_err();
         assert!(format!("{failed:#}").contains("MPREb_no-playlist"));
+
+        for blank in ["", "  "] {
+            let mut unnamed = release("blank-playlist", AlbumKind::Single, 2026);
+            unnamed.playlist_id = Some(blank.to_owned());
+            let asked = Cell::new(false);
+            let mut reading = Reading::new(date(2026, 6, 22));
+            let failed = reading
+                .take(vec![unnamed], |_| {
+                    asked.set(true);
+                    async { Ok((None, true)) }
+                })
+                .await
+                .unwrap_err();
+            assert!(format!("{failed:#}").contains("MPREb_blank-playlist"));
+            assert!(!asked.get(), "{blank:?}");
+        }
 
         let mut old = unlisted();
         old.year = Some(2025);
