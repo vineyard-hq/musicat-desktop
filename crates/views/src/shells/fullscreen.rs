@@ -21,9 +21,9 @@ use state::{
     SideTab,
 };
 use ui::{
-    ActiveTheme as _, Artwork, Badge, Button, Flight, Label, Motion, Motioned as _, Popup, Room,
-    Scrollbar, Scrubber, ScrubberState, Springs, Sprung, TabBar, Text, Veiled as _, Zoom, clock,
-    snapped,
+    ActiveTheme as _, Artwork, Badge, Button, Flight, KeyboardStop as _, Label, Motion,
+    Motioned as _, Popup, Room, Scrollbar, Scrubber, ScrubberState, Springs, Sprung, Stop, TabBar,
+    Text, Veiled as _, Zoom, clock, snapped,
 };
 
 use crate::chrome::{
@@ -32,7 +32,7 @@ use crate::chrome::{
 };
 use crate::shared::artist_links::ArtistLinks as _;
 use crate::shared::menus::{CardMenu, ItemMenu};
-use crate::shared::now_playing::track_details;
+use crate::shared::now_playing::{title_page, track_details};
 use crate::shared::seek::{EndClock, SeekDrag, SeekTime, clock_ems, moved};
 use crate::shared::shell_swap::{COVER_FLIGHT, Phase, ShellSwap};
 use crate::shared::transport::{LikeButton, Transport};
@@ -874,8 +874,8 @@ impl FullscreenView {
             Some(track) => SharedString::from(track.name.clone()),
             None => t!("player-nothing-playing"),
         };
-        let album = track.and_then(|track| track.album_id.clone());
-        let opens = album.is_some();
+        let page = track.and_then(|track| title_page(track, cx));
+        let opens = page.is_some();
         let explicit = track.is_some_and(|track| track.explicit);
         let meta_bounds = self.meta_bounds.clone();
         let me = cx.entity_id();
@@ -958,10 +958,8 @@ impl FullscreenView {
                             .text_ellipsis()
                             .text_size(theme.text(Text::Title))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .when_some(album, |this, album| {
-                                this.cursor_pointer()
-                                    .hover(|style| style.underline())
-                                    .on_click(move |_, _, cx| open_album(album.as_str(), cx))
+                            .when_some(page, |this, page| {
+                                title_link(this, page, &self.title_focus, cx)
                             })
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -2458,9 +2456,102 @@ fn clock_width(text: SharedString, size: Pixels, window: &Window) -> Pixels {
         .width
 }
 
+/// Makes the title above the controls a link to `page` that the pointer and the keyboard both
+/// follow: a click opens the page, Tab stops on the title, which holds `focus`, and Enter
+/// follows it as a click does. The title brings its id, its link role and its name.
+fn title_link(
+    title: Stateful<Div>,
+    page: Destination,
+    focus: &FocusHandle,
+    cx: &App,
+) -> Stateful<Div> {
+    title
+        .cursor_pointer()
+        .hover(|style| style.underline())
+        .on_click(move |_, _, cx| navigate(page.clone(), cx))
+        .keyboard_stop(Stop::Link, focus, cx)
+}
+
 #[cfg(test)]
 mod tests {
+    use gpui::TestAppContext;
+
     use super::*;
+
+    /// The title as the wide layout draws it, a link when the song has a page to open.
+    struct Title {
+        focus: FocusHandle,
+        page: Option<Destination>,
+    }
+
+    impl Render for Title {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let name = SharedString::from("Song");
+            div()
+                .id("fullscreen-title")
+                .map(|this| match self.page.is_some() {
+                    true => this.role(Role::Link).aria_label(name.clone()),
+                    false => this.role(Role::Label).aria_value(name.clone()),
+                })
+                .when_some(self.page.clone(), |this, page| {
+                    title_link(this, page, &self.focus, cx)
+                })
+                .child(name)
+        }
+    }
+
+    /// Opens a window on the title alone, with the router on Home and Enter bound on a link
+    /// as the app binds it.
+    fn titled(
+        page: Option<Destination>,
+        cx: &mut TestAppContext,
+    ) -> (FocusHandle, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(ui::Theme::dark());
+            router::init(Destination::Home, cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "enter",
+                gpui::NoAction,
+                Some(ui::LINK_CONTEXT),
+            )]);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Title {
+            focus: cx.focus_handle().tab_stop(true),
+            page,
+        });
+        let focus = view.read_with(cx, |title, _| title.focus.clone());
+        (focus, cx)
+    }
+
+    #[gpui::test]
+    fn tab_stops_on_a_title_with_a_page_and_enter_follows_it(cx: &mut TestAppContext) {
+        let song = music::TrackId::outside("soundcloud", "123");
+        for page in [
+            Destination::Song(song.to_string().into()),
+            Destination::Album("al".into()),
+        ] {
+            let (focus, cx) = titled(Some(page.clone()), cx);
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            assert!(cx.update(|window, _| focus.is_focused(window)));
+
+            // a press and its release make the click, as on any control the keyboard holds
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").expect("a key"),
+            });
+            let current = cx.update(|_, cx| router::trail(cx).read(cx).current());
+            assert_eq!(current, page);
+        }
+    }
+
+    #[gpui::test]
+    fn tab_passes_a_title_with_no_page(cx: &mut TestAppContext) {
+        let (focus, cx) = titled(None, cx);
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|window, _| focus.is_focused(window)));
+    }
 
     #[test]
     fn a_pill_that_sinks_keeps_the_leave_buttons_room_open() {
