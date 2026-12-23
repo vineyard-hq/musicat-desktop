@@ -4,22 +4,23 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, Context, Entity, Task};
-use music::features::{EditorsPicks, ShelfPicks};
+use logic::home::{library_mix, quick_picks};
+use music::features::{AiMarks, EditorsPicks, Radio, ShelfPicks};
 use music::{
     Album, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MusicApi, SectionLink, Track,
     TrackId,
 };
 use serde::{Deserialize, Serialize};
+use tokio::task::{AbortHandle, JoinError};
 
+use crate::ai_filter::drop_marked;
 use crate::kept_pages::Kept;
 use crate::releases::account;
 use crate::{
-    Io, Library, LibraryPart, LibraryState, Network, Releases, Session, SessionEvent, SessionState,
-    Shelf, join,
+    Io, Library, LibraryPart, LibraryState, Musicat, Network, Releases, Session, SessionEvent,
+    SessionState, Shelf, join,
 };
 
-const GROUP_SIZE: usize = 10;
-const LIMIT: usize = GROUP_SIZE * 3;
 /// How long to wait before asking for the feed again after nothing of it arrived, per try;
 /// a provider that answers 503 for a moment is usually back by the second one.
 const RETRIES: [Duration; 3] = [
@@ -27,10 +28,6 @@ const RETRIES: [Duration; 3] = [
     Duration::from_secs(10),
     Duration::from_secs(30),
 ];
-
-/// How many rows Quick picks holds at most: the provider's own recent items first, then its
-/// picks up to here.
-const PICKS_LIMIT: usize = 30;
 
 /// How many of the provider's recent items lead Quick picks at most, whatever the provider
 /// lists.
@@ -55,13 +52,21 @@ pub struct Home {
     io: Io,
     /// What the provider listed as played lately, as it came.
     recent: Rc<Vec<GenreItem>>,
-    /// The tracks that follow the recent ones: the provider's Quick picks, or a mix from the
-    /// library when the provider has none.
-    picks: Rc<Vec<Track>>,
+    /// What follows the recent items: the provider's Quick picks, or a mix of the library when
+    /// the provider has none.
+    picks: Rc<Vec<Pick>>,
     /// `recent` and then `picks`, up to `PICKS_LIMIT`, which is what the page draws as Quick
     /// picks.
     quick_picks: Rc<Vec<GenreItem>>,
-    picks_seed: u64,
+    /// Mixes picks from the library and the radio of its songs. Dropping it stops the radio
+    /// being asked, and nothing of the mix lands after.
+    mixing: Option<Task<()>>,
+    /// The mix this run made while other picks were in view, held for the moment the page is
+    /// out of sight.
+    made: Option<Rc<Vec<Pick>>>,
+    /// How many songs and albums the library held when a mix of it came out empty, so the same
+    /// library is not mixed over and over.
+    barren: Option<(usize, usize)>,
     /// The provider's shelves, as its feed listed them.
     sections: Rc<Vec<GenreSection>>,
     /// `sections` with the shelves Musicat adds among them, which is what the page draws.
@@ -109,16 +114,50 @@ pub struct Home {
     /// with it.
     whole: Option<(Kept, KeptFeed)>,
     /// The mix last kept with the feed, so the same one is not written twice.
-    mix_kept: Rc<Vec<Track>>,
+    mix_kept: Rc<Vec<Pick>>,
     /// The picks last taken from the feed's own shelves, which are never kept as a mix since
     /// the kept shelves bring them back.
-    from_shelves: Rc<Vec<Track>>,
+    from_shelves: Rc<Vec<Pick>>,
     /// Whether Quick picks are a mix kept from an earlier run that the library has not been
     /// checked against yet.
     kept_mix: bool,
-    /// Whether a new mix waits for the page to go out of sight, so the kept one does not change
+    /// Whether Quick picks are a mix kept from an earlier run that this run's mix takes the
+    /// place of, once it is made and the page is out of sight, so the kept one does not change
     /// under the listener's eyes.
     remix: bool,
+}
+
+/// One row of Quick picks after the recent ones.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Pick {
+    item: GenreItem,
+    /// Whether the library held the row itself when a mix took it: one of its songs, or one of
+    /// its saved albums. A later run checks such a row against the library. Any other row, a
+    /// song the radio brought or an album one of the mix's songs is on, stands until that run's
+    /// own mix takes its place.
+    #[serde(default)]
+    own: bool,
+}
+
+impl Pick {
+    /// A song the library does not vouch for: one the provider picked, one off its shelves or
+    /// one a radio brought.
+    fn beyond(track: Track) -> Self {
+        Self {
+            item: GenreItem::Track(track),
+            own: false,
+        }
+    }
+}
+
+/// Stops the work of a mix on the runtime when the task waiting for it is dropped, so a mix
+/// nobody waits for any more asks the radio nothing further.
+struct Halt(AbortHandle);
+
+impl Drop for Halt {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Home's feed as `cache.sqlite` keeps it between runs.
@@ -127,10 +166,32 @@ struct KeptFeed {
     recent: Vec<GenreItem>,
     picks: Option<Vec<Track>>,
     sections: Vec<GenreSection>,
-    /// The Quick picks mixed from the library, for a provider with no picks of its own, so the
-    /// next run shows the same ones before its library is ready.
-    #[serde(default)]
+    /// The mix as builds kept it that mixed the library's songs alone. It is read, so a feed
+    /// one of them kept still opens with its Quick picks, and never written.
+    #[serde(default, skip_serializing)]
     mixed: Option<Vec<Track>>,
+    /// The Quick picks mixed from the library, for a provider with no picks of its own, so the
+    /// next run shows them before its library is ready. It has a name of its own because an
+    /// older build reads `mixed` as songs, and would draw these rows as songs without a name.
+    #[serde(default)]
+    mix: Option<Vec<Pick>>,
+}
+
+impl KeptFeed {
+    /// The mix kept with the feed, whichever build kept it. An older build's is the library's
+    /// songs alone.
+    fn take_mix(&mut self) -> Option<Vec<Pick>> {
+        let songs = self.mixed.take().map(|songs| {
+            songs
+                .into_iter()
+                .map(|song| Pick {
+                    item: GenreItem::Track(song),
+                    own: true,
+                })
+                .collect()
+        });
+        self.mix.take().or(songs)
+    }
 }
 
 /// The shelf of editors' picks as `cache.sqlite` keeps it.
@@ -148,8 +209,6 @@ impl Home {
         io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
-        let picks_seed = fastrand::u64(..);
-
         cx.subscribe(&session, |this, _, event, cx| match event {
             // a feed put up while the account signed back in stays when it is the account's,
             // and the provider's takes its place once it has all come
@@ -175,7 +234,14 @@ impl Home {
                     this.reload(cx);
                 }
             }
-            SessionEvent::Reconnected | SessionEvent::WentOffline => {}
+            // A mix still on its way may be asking the radio, so it is made again without it.
+            SessionEvent::WentOffline => {
+                if this.mixing.take().is_some() {
+                    this.mix(cx);
+                    cx.notify();
+                }
+            }
+            SessionEvent::Reconnected => {}
         })
         .detach();
 
@@ -218,7 +284,9 @@ impl Home {
             recent: Rc::new(Vec::new()),
             picks: Rc::new(Vec::new()),
             quick_picks: Rc::new(Vec::new()),
-            picks_seed,
+            mixing: None,
+            made: None,
+            barren: None,
             sections: Rc::new(Vec::new()),
             page: Rc::new(Vec::new()),
             releases,
@@ -263,10 +331,11 @@ impl Home {
     }
 
     /// Why the page is empty, when the feed failed rather than came back empty. Nothing while
-    /// a fetch is in flight or the page has anything to draw, Quick picks mixed from the library
-    /// included, so the failure only shows where there is nothing else.
+    /// a fetch or a mix of the library is in flight or the page has anything to draw, Quick picks
+    /// mixed from the library included, so the failure only shows where there is nothing else.
     pub fn error(&self) -> Option<&str> {
-        match self.feeding || !self.sections.is_empty() || !self.quick_picks.is_empty() {
+        let filling = self.feeding || self.mixing.is_some();
+        match filling || !self.sections.is_empty() || !self.quick_picks.is_empty() {
             true => None,
             false => self.error.as_deref(),
         }
@@ -294,6 +363,9 @@ impl Home {
     fn clear(&mut self) {
         self.task = None;
         self.naming = None;
+        self.mixing = None;
+        self.made = None;
+        self.barren = None;
         self.picking = None;
         self.unpicked = false;
         self.recent = Rc::new(Vec::new());
@@ -418,6 +490,7 @@ impl Home {
                     picks: feed.quick_picks,
                     sections: feed.sections,
                     mixed: None,
+                    mix: None,
                 };
                 // a provider that answered with nothing replaces what was kept, so the next run
                 // does not start from a feed the account no longer has
@@ -511,16 +584,17 @@ impl Home {
 
     /// Puts a kept feed on the page as it was, marking it kept, so the provider's lands whole
     /// in its place.
-    fn show_kept(&mut self, feed: KeptFeed, scope: String) {
+    fn show_kept(&mut self, mut feed: KeptFeed, scope: String) {
         self.restored = true;
         self.primed = Some(scope);
+        let mix = feed.take_mix();
         let mut recent = feed.recent;
         recent.truncate(RECENT_LIMIT);
         self.recent = Rc::new(recent);
-        match (feed.picks, feed.mixed) {
-            (Some(picks), _) => self.picks = Rc::new(picks),
-            (None, Some(mixed)) if !mixed.is_empty() => {
-                self.picks = Rc::new(mixed);
+        match (feed.picks, mix) {
+            (Some(picks), _) => self.picks = Rc::new(beyond(picks)),
+            (None, Some(mix)) if !mix.is_empty() => {
+                self.picks = Rc::new(mix);
                 self.kept_mix = true;
             }
             (None, _) => {}
@@ -563,7 +637,7 @@ impl Home {
         let quick_picks = feed
             .quick_picks
             .clone()
-            .filter(|picks| picks.starts_with(&self.picks));
+            .filter(|picks| continues(picks, &self.picks));
         held |= !grown || (feed.quick_picks.is_some() && quick_picks.is_none());
 
         self.pending = held.then_some(feed);
@@ -583,10 +657,13 @@ impl Home {
         recent.truncate(RECENT_LIMIT);
         self.recent = Rc::new(recent);
         if let Some(quick_picks) = feed.quick_picks {
-            self.picks = Rc::new(quick_picks);
-            // the provider's picks are not a kept mix to check against the library
+            self.picks = Rc::new(beyond(quick_picks));
+            // the provider's picks are not a kept mix to check against the library, and no mix
+            // of the library takes their place
             self.kept_mix = false;
             self.remix = false;
+            self.mixing = None;
+            self.made = None;
         }
         self.sections = Rc::new(pruned(&feed.sections));
         self.refresh_shelf_picks();
@@ -598,7 +675,7 @@ impl Home {
     /// Replace temporary picks only after the new shelves are accepted and out of view.
     fn refresh_shelf_picks(&mut self) {
         if !self.visible && provisional(&self.picks, &self.from_shelves) {
-            self.picks = Rc::new(shelf_tracks(&self.sections));
+            self.picks = Rc::new(beyond(shelf_tracks(&self.sections)));
             self.from_shelves = self.picks.clone();
         }
     }
@@ -732,27 +809,8 @@ impl Home {
     /// Rebuilds what the page draws as Quick picks: the recent items, then the picks that are
     /// not among them already, up to `PICKS_LIMIT`.
     fn merge(&mut self) {
-        let mut quick_picks = self.recent.as_ref().clone();
-        let played: HashSet<&TrackId> = self
-            .recent
-            .iter()
-            .filter_map(|item| match item {
-                GenreItem::Track(track) => track.id.as_ref(),
-                _ => None,
-            })
-            .collect();
-        let room = PICKS_LIMIT.saturating_sub(quick_picks.len());
-        let picks: Vec<GenreItem> = self
-            .picks
-            .iter()
-            .filter(|track| track.id.as_ref().is_none_or(|id| !played.contains(id)))
-            .take(room)
-            .cloned()
-            .map(GenreItem::Track)
-            .collect();
-        quick_picks.extend(picks);
-        quick_picks.truncate(PICKS_LIMIT);
-        self.quick_picks = Rc::new(quick_picks);
+        let picks = self.picks.iter().map(|pick| &pick.item);
+        self.quick_picks = Rc::new(quick_picks(&self.recent, picks));
     }
 
     /// Tells the feed whether the home page is on screen. Leaving it lands whatever was held
@@ -762,14 +820,11 @@ impl Home {
         if visible {
             return;
         }
-        if std::mem::take(&mut self.remix) {
-            let shelf = self.shelf(cx);
-            // a library with nothing left to mix leaves the picks held as they are
-            let mixed = picks(&self.library, shelf, self.picks_seed, cx);
-            if !mixed.is_empty() {
-                self.picks = mixed;
+        if let Some(mix) = self.made.take() {
+            // picks the provider sent since are not a mix's to take the place of
+            if self.mixable() {
+                self.place(mix);
             }
-            self.merge();
             self.keep_mix();
         }
         match self.pending.take() {
@@ -864,111 +919,221 @@ impl Home {
     }
 
     /// Whether Quick picks are still on their way: the account is still being restored with no
-    /// kept picks to show meanwhile, the feed is in flight and nothing of it has landed yet, or
-    /// the library the picks would otherwise be mixed from is.
+    /// kept picks to show meanwhile, the feed is in flight and nothing of it has landed yet, the
+    /// library the picks would otherwise be mixed from is still arriving, or the mix itself is.
     pub fn is_loading(&self, cx: &App) -> bool {
         let shelf = self.shelf(cx);
         let waiting = self.quick_picks.is_empty();
+        let library = self.library.read(cx);
         (self.session.read(cx).is_pending() && waiting)
             || (self.feeding && waiting)
-            || self.library.read(cx).loading(shelf, LibraryPart::Tracks)
+            || library.loading(shelf, LibraryPart::Tracks)
+            || (waiting && (self.mixing.is_some() || library.filling(shelf)))
     }
 
     /// Mixes picks from the library, but only in place of a provider's that never came: not
     /// while the account is still being restored or the feed is in flight, and never over picks
-    /// already there. A signed-out run has no feed, so it mixes as soon as the library is ready.
+    /// the provider sent or a mix this run already made. The mix is made once, off this thread,
+    /// since it asks the radio of a few of the library's songs for songs like them, so the songs
+    /// and albums of the library have to be in first: the last run's while this run's are read
+    /// behind them, never a first sync that is still arriving page by page. A signed-out run has
+    /// no feed, so it mixes as soon as the library is ready.
     ///
-    /// A mix kept from an earlier run stands until the library is ready. Then songs the library
-    /// no longer holds leave it, and a new mix takes its place once the page is out of sight.
-    /// A provider with [`ShelfPicks`] whose library has nothing to mix either has its picks
-    /// taken from the playable songs on its own shelves.
+    /// A mix kept from an earlier run stands until the library is ready. Then the songs and saved
+    /// albums the library no longer holds leave it, and this run's mix takes its place once it is
+    /// made and the page is out of sight. A provider with [`ShelfPicks`] whose library has no
+    /// song to mix has its picks taken from the playable songs on its own shelves, which stand
+    /// in the same way until saved songs arrive.
     fn mix(&mut self, cx: &mut Context<Self>) {
         if self.feeding || self.session.read(cx).is_pending() {
             return;
         }
         let shelf = self.shelf(cx);
-        let ready = matches!(self.library.read(cx).state(shelf), LibraryState::Ready(_));
-        if !ready {
+        let checked = {
+            let library = self.library.read(cx);
+            let LibraryState::Ready(ready) = library.state(shelf) else {
+                return;
+            };
+            // a kept mix is checked only against songs the provider listed whole this run, and
+            // once its saved albums have come or failed
+            let listed = library.listed(shelf, LibraryPart::Tracks)
+                && !library.loading(shelf, LibraryPart::Albums);
+            if self.kept_mix && !listed {
+                return;
+            }
+            self.kept_mix.then(|| {
+                // saved albums that failed to list say nothing about the ones kept
+                let albums = library
+                    .listed(shelf, LibraryPart::Albums)
+                    .then(|| ready.albums.as_slice());
+                standing(&self.picks, ready.tracks.as_slice(), albums)
+            })
+        };
+        if let Some(standing) = checked {
+            self.kept_mix = false;
+            if standing.len() != self.picks.len() {
+                self.picks = Rc::new(standing);
+                self.merge();
+                cx.notify();
+            }
+            self.remix = !self.picks.is_empty();
+        }
+        if !self.mixable() {
+            self.keep_mix();
             return;
         }
-        // a kept mix is checked only against songs the provider listed whole this run
-        if self.kept_mix && !self.library.read(cx).listed(shelf, LibraryPart::Tracks) {
+        if self.mixing.is_some() || self.made.is_some() {
             return;
         }
-        let checking = std::mem::take(&mut self.kept_mix);
-        if !checking && !self.picks.is_empty() {
-            // picks taken from the shelves stand in until saved tracks arrive, and then give way
-            // to a mix of them, once the page is out of sight when it is in view
-            if !provisional(&self.picks, &self.from_shelves) {
-                self.keep_mix();
+        let (songs, albums) = {
+            let library = self.library.read(cx);
+            let LibraryState::Ready(ready) = library.state(shelf) else {
+                return;
+            };
+            // rows shared while pages still land are copied whole by every page
+            if library.filling(shelf) {
                 return;
             }
-            let mixed = picks(&self.library, shelf, self.picks_seed, cx);
-            if mixed.is_empty() {
-                return;
-            }
-            if self.visible {
-                self.remix = true;
-                return;
-            }
-            self.picks = mixed;
+            (ready.tracks.share(), ready.albums.share())
+        };
+        if self.barren == Some((songs.len(), albums.len())) {
+            return;
         }
-        if checking {
-            let held: HashSet<&TrackId> = self
-                .library
-                .read(cx)
-                .state(shelf)
-                .tracks()
-                .iter()
-                .filter_map(|track| track.id.as_ref())
-                .collect();
-            let kept: Vec<Track> = self
-                .picks
-                .iter()
-                .filter(|track| track.id.as_ref().is_some_and(|id| held.contains(id)))
-                .cloned()
-                .collect();
-            if kept.len() != self.picks.len() {
-                self.picks = Rc::new(kept);
-            }
-            self.remix = self.visible && !self.picks.is_empty();
-            if !self.remix {
+
+        let features = self.session.read(cx).features_of(shelf);
+        let shelf_picks = features.has::<ShelfPicks>();
+        let radio = match Network::lost(cx) {
+            true => None,
+            false => features.get::<dyn Radio>(),
+        };
+        let settings = Musicat::global(cx).settings.read(cx);
+        let include_videos = settings.include_music_videos();
+        let marks = settings
+            .skip_ai_music()
+            .then(|| features.get::<dyn AiMarks>())
+            .flatten();
+
+        if !songs.iter().any(|song| song.playable && song.id.is_some()) {
+            // what the radio brought to a kept mix has no library left to be like
+            let mut changed = std::mem::take(&mut self.remix);
+            if changed {
                 self.picks = Rc::new(Vec::new());
             }
-        }
-        if self.picks.is_empty() {
-            self.picks = picks(&self.library, shelf, self.picks_seed, cx);
-        }
-        if self.picks.is_empty() && self.session.read(cx).features_of(shelf).has::<ShelfPicks>() {
-            let found = shelf_tracks(&self.sections);
-            if !found.is_empty() {
-                self.picks = Rc::new(found);
-                self.from_shelves = self.picks.clone();
+            if self.picks.is_empty() && shelf_picks {
+                let found = shelf_tracks(&self.sections);
+                if !found.is_empty() {
+                    self.picks = Rc::new(beyond(found));
+                    self.from_shelves = self.picks.clone();
+                    changed = true;
+                }
+            }
+            if changed {
+                self.merge();
+                cx.notify();
+            }
+            // saved albums alone make a mix only where there are no songs on the shelves either
+            if !self.picks.is_empty() || albums.is_empty() {
+                return;
             }
         }
-        self.merge();
+
+        // a kept mix stays kept, without what left it, until this run's mix is made
         self.keep_mix();
+        let work = self.io.spawn(async move {
+            // the same sift a station's songs go through before they reach the queue
+            let sift = move |mut tracks: Vec<Track>| {
+                let marks = marks.clone();
+                async move {
+                    drop_marked(marks, &mut tracks).await;
+                    tracks
+                }
+            };
+            let mix = library_mix(&songs, &albums, radio.as_deref(), include_videos, sift).await;
+            let mixed = (songs.len(), albums.len());
+            (marked(mix, &songs, &albums), mixed)
+        });
+        let halt = Halt(work.abort_handle());
+        self.mixing = Some(cx.spawn(async move |this, cx| {
+            let _halt = halt;
+            let mix = work.await;
+            this.update(cx, |this, cx| this.mixed(mix, cx)).ok();
+        }));
         cx.notify();
     }
 
-    /// Keeps Quick picks mixed from the library with the feed this run kept whole, so the next
-    /// run starts from them. Picks the provider sent are kept with its feed already.
+    /// Takes the mix `mixing` made, with how many songs and albums it was made from. It goes on
+    /// the page at once where no picks are, and when the page is out of sight. Picks already in
+    /// view stay until it is, and picks the provider sent meanwhile stay for good.
+    fn mixed(
+        &mut self,
+        mix: Result<(Vec<Pick>, (usize, usize)), JoinError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mixing = None;
+        cx.notify();
+        let (mix, from) = match mix {
+            Ok(mix) => mix,
+            Err(error) => {
+                log::warn!("home: cannot mix the library: {error}");
+                return;
+            }
+        };
+        if mix.is_empty() {
+            self.barren = Some(from);
+            return;
+        }
+        if !self.mixable() {
+            return;
+        }
+        let mix = Rc::new(mix);
+        match self.visible && !self.picks.is_empty() {
+            true => self.made = Some(mix),
+            false => self.place(mix),
+        }
+        self.keep_mix();
+    }
+
+    /// Whether a mix of the library may take the place of the picks on the page: there are
+    /// none, they are a mix an earlier run kept, or they were taken from the feed's shelves.
+    /// Picks the provider sent and a mix this run made stay.
+    fn mixable(&self) -> bool {
+        self.picks.is_empty() || self.remix || provisional(&self.picks, &self.from_shelves)
+    }
+
+    /// Puts the mix this run made on the page.
+    fn place(&mut self, mix: Rc<Vec<Pick>>) {
+        self.picks = mix;
+        self.remix = false;
+        self.merge();
+    }
+
+    /// Keeps the mix of the library with the feed this run kept whole, so the next run starts
+    /// from it: the one this run made, even while it still waits for the page to go out of
+    /// sight, so a listener who never leaves the page sees it on the next run, or else the one
+    /// on the page. Picks the provider sent are kept with its feed already, a kept mix is not
+    /// kept again before the library was checked against it, and picks taken from the shelves
+    /// come back with the kept shelves.
     fn keep_mix(&mut self) {
         let Some((kept, feed)) = self.whole.as_ref() else {
             return;
         };
+        let stand_in = self.kept_mix || Rc::ptr_eq(&self.picks, &self.from_shelves);
+        let mix = match (&self.made, stand_in) {
+            (Some(made), _) => made,
+            (None, false) => &self.picks,
+            (None, true) => return,
+        };
         if feed.picks.is_some()
             || self.restored
-            || self.picks.is_empty()
-            || Rc::ptr_eq(&self.picks, &self.mix_kept)
-            || Rc::ptr_eq(&self.picks, &self.from_shelves)
+            || mix.is_empty()
+            || Rc::ptr_eq(mix, &self.mix_kept)
         {
             return;
         }
-        self.mix_kept = self.picks.clone();
+        self.mix_kept = mix.clone();
         let kept = kept.clone();
         let feed = KeptFeed {
-            mixed: Some(self.picks.as_ref().clone()),
+            mix: Some(mix.as_ref().clone()),
             ..feed.clone()
         };
         drop(self.io.spawn_blocking(move || kept.keep(&feed)));
@@ -984,8 +1149,65 @@ fn blank(item: &GenreItem) -> bool {
 
 /// Whether `held` are the picks last taken from the feed's own shelves, which saved tracks
 /// replace when they arrive. Picks the provider sent are another list and never are.
-fn provisional(held: &Rc<Vec<Track>>, from_shelves: &Rc<Vec<Track>>) -> bool {
+fn provisional(held: &Rc<Vec<Pick>>, from_shelves: &Rc<Vec<Pick>>) -> bool {
     !held.is_empty() && Rc::ptr_eq(held, from_shelves)
+}
+
+/// Songs as picks the library does not vouch for.
+fn beyond(tracks: Vec<Track>) -> Vec<Pick> {
+    tracks.into_iter().map(Pick::beyond).collect()
+}
+
+/// Whether the provider's `tracks` go on from the `picks` on the page, so putting them there
+/// only adds rows at the end.
+fn continues(tracks: &[Track], picks: &[Pick]) -> bool {
+    tracks.len() >= picks.len()
+        && picks
+            .iter()
+            .zip(tracks)
+            .all(|(pick, track)| matches!(&pick.item, GenreItem::Track(shown) if shown == track))
+}
+
+/// The rows of a `mix`, each marked with whether the library it was mixed from holds it: one of
+/// its `songs`, or one of its saved `albums`.
+fn marked(mix: Vec<GenreItem>, songs: &[Track], albums: &[Album]) -> Vec<Pick> {
+    let songs: HashSet<&TrackId> = songs.iter().filter_map(|song| song.id.as_ref()).collect();
+    let albums: HashSet<&ItemId> = albums.iter().map(|album| &album.id).collect();
+    mix.into_iter()
+        .map(|item| {
+            let own = match &item {
+                GenreItem::Track(track) => track.id.as_ref().is_some_and(|id| songs.contains(id)),
+                GenreItem::Album(album) => albums.contains(&album.id),
+                _ => false,
+            };
+            Pick { item, own }
+        })
+        .collect()
+}
+
+/// The rows of a kept mix that still stand now that the library is in. A row the library held
+/// when the mix was made leaves once the library no longer holds it: a song against `songs`, a
+/// saved album against `albums`, which is `None` when this run did not list them whole and so
+/// cannot tell. Every other row stands until this run's mix takes the place of the kept one:
+/// the radio brought it, and the library never held it to drop it.
+fn standing(picks: &[Pick], songs: &[Track], albums: Option<&[Album]>) -> Vec<Pick> {
+    let songs: HashSet<&TrackId> = songs.iter().filter_map(|song| song.id.as_ref()).collect();
+    let albums: Option<HashSet<&ItemId>> =
+        albums.map(|albums| albums.iter().map(|album| &album.id).collect());
+    picks
+        .iter()
+        .filter(|pick| match (&pick.item, pick.own) {
+            (_, false) => true,
+            (GenreItem::Track(track), true) => {
+                track.id.as_ref().is_some_and(|id| songs.contains(id))
+            }
+            (GenreItem::Album(album), true) => albums
+                .as_ref()
+                .is_none_or(|albums| albums.contains(&album.id)),
+            (_, true) => true,
+        })
+        .cloned()
+        .collect()
 }
 
 /// The playable songs on the shelves, in the order the page shows them, each once.
@@ -1088,80 +1310,17 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn picks(library: &Entity<Library>, shelf: Shelf, seed: u64, cx: &App) -> Rc<Vec<Track>> {
-    let tracks = library.read(cx).state(shelf).tracks();
-    Rc::new(mixed_tracks(tracks, seed))
-}
-
-fn mixed_tracks(tracks: &[Track], seed: u64) -> Vec<Track> {
-    let mut random = fastrand::Rng::with_seed(seed);
-    let mut selected = tracks
-        .iter()
-        .enumerate()
-        .filter(|(_, track)| track.playable && track.id.is_some())
-        .map(|(index, _)| index)
-        .take(GROUP_SIZE)
-        .collect::<Vec<_>>();
-    let recent = selected.iter().copied().collect::<HashSet<_>>();
-    let mut remaining = tracks
-        .iter()
-        .enumerate()
-        .filter(|(index, track)| track.playable && track.id.is_some() && !recent.contains(index))
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    random.shuffle(&mut remaining);
-
-    let random_count = GROUP_SIZE.min(remaining.len());
-    selected.extend(remaining.drain(..random_count));
-
-    let mut artists = selected
-        .iter()
-        .map(|index| artist_key(&tracks[*index]))
-        .collect::<HashSet<_>>();
-    let mut fallback = Vec::new();
-    let mut diverse_count = 0;
-    for index in remaining {
-        if diverse_count < GROUP_SIZE && artists.insert(artist_key(&tracks[index])) {
-            selected.push(index);
-            diverse_count += 1;
-        } else {
-            fallback.push(index);
-        }
-    }
-
-    selected.extend(fallback.into_iter().take(LIMIT - selected.len()));
-    let mut mixed = selected
-        .into_iter()
-        .map(|index| tracks[index].clone())
-        .collect::<Vec<_>>();
-    random.shuffle(&mut mixed);
-    mixed
-}
-
-fn artist_key(track: &Track) -> &str {
-    track
-        .artist_refs
-        .first()
-        .map(|artist| {
-            artist
-                .id
-                .as_ref()
-                .map(ItemId::as_str)
-                .unwrap_or(&artist.name)
-        })
-        .unwrap_or(&track.artists)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::rc::Rc;
     use std::time::Duration;
 
     use music::{Album, ArtistRef, GenreItem, GenreSection, ItemId, Track, TrackId};
+    use serde::{Deserialize, Serialize};
 
-    use std::rc::Rc;
-
-    use super::{GROUP_SIZE, LIMIT, mixed_tracks, provisional, shelf_tracks};
+    use super::{
+        Halt, KeptFeed, Pick, beyond, continues, marked, provisional, shelf_tracks, standing,
+    };
 
     fn track(index: usize, artist: usize, playable: bool) -> Track {
         Track {
@@ -1179,12 +1338,38 @@ mod tests {
         }
     }
 
+    fn album(index: usize) -> Album {
+        Album {
+            id: ItemId::provider(format!("album-{index}")),
+            name: format!("Album {index}"),
+            ..Album::default()
+        }
+    }
+
+    fn shelf(items: Vec<GenreItem>) -> GenreSection {
+        GenreSection {
+            title: "Shelf".to_owned(),
+            items,
+            more: None,
+        }
+    }
+
+    /// The feed as the build before this one kept it, with a mix of the library's songs alone.
+    #[derive(Serialize, Deserialize)]
+    struct Before {
+        recent: Vec<GenreItem>,
+        picks: Option<Vec<Track>>,
+        sections: Vec<GenreSection>,
+        #[serde(default)]
+        mixed: Option<Vec<Track>>,
+    }
+
     #[test]
     fn only_picks_taken_from_the_shelves_give_way_to_saved_tracks() {
-        let shelf = Rc::new(vec![track(0, 0, true)]);
+        let shelf = Rc::new(beyond(vec![track(0, 0, true)]));
         let same = shelf.clone();
         // the provider's own picks, equal in content but another list
-        let provider = Rc::new(vec![track(0, 0, true)]);
+        let provider = Rc::new(beyond(vec![track(0, 0, true)]));
         let none = Rc::new(Vec::new());
 
         assert!(provisional(&same, &shelf));
@@ -1193,61 +1378,170 @@ mod tests {
     }
 
     #[test]
-    fn mixed_selection_is_stable_and_has_no_duplicates() {
-        let tracks = (0..60)
-            .map(|index| track(index, index, true))
-            .collect::<Vec<_>>();
+    fn a_feed_kept_before_mixes_held_albums_still_reads() {
+        let before = Before {
+            recent: vec![GenreItem::Album(album(9))],
+            picks: None,
+            sections: vec![shelf(vec![GenreItem::Track(track(7, 7, true))])],
+            mixed: Some(vec![track(1, 1, true), track(2, 2, true)]),
+        };
+        let text = serde_json::to_string(&before).unwrap();
 
-        let first = mixed_tracks(&tracks, 42);
-        let second = mixed_tracks(&tracks, 42);
-        let ids = first
+        let mut feed: KeptFeed = serde_json::from_str(&text).unwrap();
+        assert_eq!(feed.recent, before.recent);
+        assert_eq!(feed.sections, before.sections);
+        assert!(feed.picks.is_none());
+        let mix = feed.take_mix().unwrap();
+        let songs: Vec<Track> = mix
             .iter()
-            .filter_map(|track| track.id.as_ref())
-            .collect::<HashSet<_>>();
-
-        assert_eq!(first, second);
-        assert_eq!(first.len(), LIMIT);
-        assert_eq!(ids.len(), LIMIT);
-        for index in 0..GROUP_SIZE {
-            let expected = format!("track-{index}");
-            assert!(first.iter().any(|track| track.has_id(&expected)));
-        }
+            .filter_map(|pick| match &pick.item {
+                GenreItem::Track(track) => Some(track.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(songs, [track(1, 1, true), track(2, 2, true)]);
+        assert!(
+            mix.iter().all(|pick| pick.own),
+            "every row of an older mix is the library's, so each is checked against it"
+        );
     }
 
     #[test]
-    fn mixed_selection_excludes_unavailable_tracks() {
-        let tracks = (0..50)
-            .map(|index| track(index, index, index % 2 == 0))
-            .collect::<Vec<_>>();
+    fn a_kept_mix_of_songs_and_albums_comes_back_as_it_was_kept() {
+        let mix = vec![
+            Pick {
+                item: GenreItem::Track(track(1, 1, true)),
+                own: true,
+            },
+            Pick {
+                item: GenreItem::Album(album(2)),
+                own: true,
+            },
+            Pick::beyond(track(3, 3, true)),
+            Pick {
+                item: GenreItem::Album(album(4)),
+                own: false,
+            },
+        ];
+        let feed = KeptFeed {
+            recent: vec![GenreItem::Track(track(8, 8, true))],
+            picks: None,
+            sections: vec![shelf(vec![GenreItem::Album(album(5))])],
+            // a mix of the older shape is carried in memory until the feed is kept again
+            mixed: Some(vec![track(6, 6, true)]),
+            mix: Some(mix.clone()),
+        };
+        let text = serde_json::to_string(&feed).unwrap();
 
-        let selected = mixed_tracks(&tracks, 7);
+        let mut read: KeptFeed = serde_json::from_str(&text).unwrap();
+        assert!(read.mixed.is_none(), "the older shape is never written");
+        assert_eq!(read.take_mix(), Some(mix));
 
-        assert_eq!(selected.len(), 25);
-        assert!(selected.iter().all(|track| track.playable));
+        // the build before this one finds no mix it could misread, and keeps the feed
+        let before: Before = serde_json::from_str(&text).unwrap();
+        assert!(before.mixed.is_none());
+        assert_eq!(before.recent, feed.recent);
+        assert_eq!(before.sections, feed.sections);
     }
 
     #[test]
-    fn mixed_selection_adds_artist_variety() {
-        let tracks = (0..64)
-            .map(|index| track(index, index.saturating_sub(23), true))
-            .collect::<Vec<_>>();
+    fn a_mix_marks_what_the_library_holds() {
+        let songs = [track(1, 1, true), track(2, 2, true)];
+        let saved = [album(1)];
+        let mix = vec![
+            GenreItem::Track(track(1, 1, true)),
+            GenreItem::Track(track(50, 50, true)),
+            GenreItem::Album(album(1)),
+            GenreItem::Album(album(60)),
+        ];
 
-        let selected = mixed_tracks(&tracks, 99);
-        let artists = selected
-            .iter()
-            .map(|track| &track.artists)
-            .collect::<HashSet<_>>();
+        let own: Vec<bool> = marked(mix, &songs, &saved)
+            .into_iter()
+            .map(|pick| pick.own)
+            .collect();
+        assert_eq!(own, [true, false, true, false]);
+    }
 
-        assert!(artists.len() > GROUP_SIZE);
+    #[test]
+    fn a_kept_mix_loses_what_the_library_dropped_and_keeps_what_the_radio_brought() {
+        let own = |item| Pick { item, own: true };
+        let kept = vec![
+            own(GenreItem::Track(track(1, 1, true))),
+            own(GenreItem::Track(track(2, 2, true))),
+            own(GenreItem::Album(album(1))),
+            own(GenreItem::Album(album(2))),
+            // a song the radio brought and the album it is on, which the library never held
+            Pick::beyond(track(50, 50, true)),
+            Pick {
+                item: GenreItem::Album(album(60)),
+                own: false,
+            },
+        ];
+        // song 2 was unliked and album 2 unsaved since the mix was made
+        let songs = [track(1, 1, true), track(3, 3, true)];
+        let saved = [album(1)];
+        let names = |picks: &[Pick]| -> Vec<String> {
+            picks
+                .iter()
+                .map(|pick| match &pick.item {
+                    GenreItem::Track(track) => track.name.clone(),
+                    GenreItem::Album(album) => album.name.clone(),
+                    _ => String::new(),
+                })
+                .collect()
+        };
+
+        let checked = standing(&kept, &songs, Some(&saved));
+        assert_eq!(
+            names(&checked),
+            ["Track 1", "Album 1", "Track 50", "Album 60"]
+        );
+
+        // albums that were not listed whole this run cannot tell which were unsaved
+        let unlisted = standing(&kept, &songs, None);
+        assert_eq!(
+            names(&unlisted),
+            ["Track 1", "Album 1", "Album 2", "Track 50", "Album 60"]
+        );
+
+        // an emptied library leaves only what it never held, which then goes with the mix
+        let emptied = standing(&kept, &[], Some(&[]));
+        assert_eq!(names(&emptied), ["Track 50", "Album 60"]);
+    }
+
+    #[test]
+    fn the_provider_picks_only_grow_what_is_on_the_page() {
+        let shown = beyond(vec![track(1, 1, true), track(2, 2, true)]);
+        let longer = [track(1, 1, true), track(2, 2, true), track(3, 3, true)];
+        let other = [track(2, 2, true), track(1, 1, true), track(3, 3, true)];
+
+        assert!(continues(&longer, &shown));
+        assert!(continues(&longer, &[]));
+        assert!(!continues(&other, &shown));
+        assert!(!continues(&longer[..1], &shown));
+        // a mix with an album in it is never what the provider sent
+        let mixed = [
+            Pick::beyond(track(1, 1, true)),
+            Pick {
+                item: GenreItem::Album(album(1)),
+                own: true,
+            },
+        ];
+        assert!(!continues(&longer, &mixed));
+    }
+
+    #[tokio::test]
+    async fn a_mix_nobody_waits_for_is_stopped() {
+        let work = tokio::spawn(std::future::pending::<()>());
+        let halt = Halt(work.abort_handle());
+
+        drop(halt);
+
+        assert!(work.await.unwrap_err().is_cancelled());
     }
 
     #[test]
     fn shelf_tracks_take_each_playable_song_once_in_page_order() {
-        let shelf = |items: Vec<GenreItem>| GenreSection {
-            title: String::new(),
-            items,
-            more: None,
-        };
         let sections = [
             shelf(vec![
                 GenreItem::Album(Album::default()),
