@@ -93,9 +93,10 @@ pub(super) struct Deck {
     promised: bool,
     /// Whether this run made its mix, which it does once.
     mixed: bool,
-    /// Whether a kept mix was checked against the library, so what is left of it, were it
-    /// nothing, is what the next run starts from.
-    checked: bool,
+    /// Whether this page load settled what the next run starts from where it has no mix to
+    /// keep: a kept mix was checked against the library, or the library was listed whole and
+    /// has nothing to mix. Until then whatever mix is kept already stays kept.
+    settled: bool,
     /// How many songs and albums the library held when a mix of it came out empty, so the same
     /// library is not mixed over and over.
     barren: Option<(usize, usize)>,
@@ -179,7 +180,7 @@ impl Deck {
         if !library.has_songs() {
             standing = rooted(&standing);
         }
-        self.checked = true;
+        self.settled = true;
         self.replace(Rc::new(standing), Source::Kept { checked: true });
     }
 
@@ -191,6 +192,10 @@ impl Deck {
     /// of a kept mix that was checked or of picks off the shelves. A library without a song
     /// makes no mix of songs: where there are no picks, the songs off the shelves stand in, and
     /// only where there are none of those either do its saved albums make a mix alone.
+    ///
+    /// A library that was listed whole this run and has nothing to mix, no song and no album,
+    /// or none a mix would hold, settles that the next run starts without a mix, see
+    /// [`Deck::undecided`]. One still on its way, or one that failed to list, settles nothing.
     pub(super) fn plan(
         &mut self,
         library: &Shelved,
@@ -217,10 +222,16 @@ impl Deck {
                 }
             }
             if library.albums.is_empty() {
+                self.settled |= library.songs_listed && library.albums_listed;
                 return false;
             }
         }
-        self.barren != Some((library.songs.len(), library.albums.len()))
+        // a mix of this very library came out empty: its albums are all singles
+        if self.barren == Some((library.songs.len(), library.albums.len())) {
+            self.settled |= library.songs_listed && library.albums_listed;
+            return false;
+        }
+        true
     }
 
     /// Takes the mix this run made, with how many songs and albums it was made `from`. It goes
@@ -258,11 +269,13 @@ impl Deck {
     }
 
     /// Whether this page load has not come to its picks yet: none were put up, none are
-    /// promised and no kept mix was checked. Whatever mix is kept already then stays kept, so a
-    /// page that is reloaded and left before its mix is made loses nothing.
+    /// promised, no kept mix was checked and the library has not been listed whole with nothing
+    /// to mix. Whatever mix is kept already then stays kept, so a page that is reloaded and left
+    /// before its mix is made loses nothing. Once the library is listed whole and empty it is
+    /// decided: no mix, so the songs a listener removed do not come back on the next run.
     pub(super) fn undecided(&self) -> bool {
         let (_, source) = self.heading();
-        source == Source::Nothing && !self.promised && !self.checked
+        source == Source::Nothing && !self.promised && !self.settled
     }
 
     /// The picks the deck is heading for: what waits for the page to go out of sight, or else
@@ -964,6 +977,94 @@ mod tests {
         deck.check(&listed(&[], &[]));
         assert!(deck.shown().is_empty());
         assert!(!deck.undecided() && deck.kept().is_none());
+    }
+
+    #[test]
+    fn a_reload_over_a_library_listed_empty_settles_on_no_mix() {
+        let songs = [track(1)];
+        let mut deck = Deck::default();
+        assert!(deck.plan(&snapshot(&songs, &[]), false, none));
+        deck.mixed(mix(3), (1, 0));
+        assert!(deck.kept().is_some());
+
+        // the listener removes their last songs and albums and refreshes the page, so the mix
+        // kept before is never put up again to be checked
+        deck.clear();
+        assert!(deck.undecided());
+
+        // the last run's library, or one still on its way, says nothing yet
+        assert!(!deck.plan(&snapshot(&[], &[]), false, none));
+        assert!(deck.undecided());
+        // nor does one whose songs or albums failed to list
+        let failed = Shelved {
+            albums_listed: false,
+            ..listed(&[], &[])
+        };
+        assert!(!deck.plan(&failed, false, none));
+        let failed = Shelved {
+            songs_listed: false,
+            ..listed(&[], &[])
+        };
+        assert!(!deck.plan(&failed, false, none));
+        assert!(deck.undecided());
+
+        // both listed whole and both empty, no picks of the provider's and no songs on the
+        // shelves: no mix, and the one kept before is not carried on
+        assert!(!deck.plan(&listed(&[], &[]), false, none));
+        assert!(!deck.undecided());
+        assert!(deck.kept().is_none());
+
+        // songs saved later in the same page load are still mixed and kept
+        assert!(deck.plan(&listed(&songs, &[]), false, none));
+        deck.mixed(mix(2), (1, 0));
+        assert_eq!(deck.kept().map(|kept| kept.len()), Some(2));
+    }
+
+    #[test]
+    fn a_kept_mix_restored_over_a_library_listed_empty_settles_on_no_mix() {
+        let mut deck = Deck::default();
+        deck.restore(None, Some(kept_mix()));
+        deck.set_visible(true);
+
+        let empty = listed(&[], &[]);
+        deck.check(&empty);
+        assert!(!deck.plan(&empty, false, none));
+        assert_eq!(
+            deck.shown().len(),
+            4,
+            "the rows in view stay until it is left"
+        );
+        assert!(!deck.undecided());
+        assert!(deck.kept().is_none());
+
+        deck.set_visible(false);
+        assert!(deck.shown().is_empty());
+        assert!(!deck.undecided());
+        assert!(deck.kept().is_none());
+    }
+
+    #[test]
+    fn a_library_whose_mix_comes_out_empty_settles_on_no_mix_once_it_is_listed() {
+        // saved albums that are all singles: there is something to mix from, and no mix
+        let saved = [album(1)];
+        let stale = snapshot(&[], &saved);
+        let mut deck = Deck::default();
+        assert!(deck.plan(&stale, false, none));
+        deck.mixed(Vec::new(), (0, 1));
+
+        // made from the last run's library, the empty mix decides nothing
+        assert!(!deck.plan(&stale, false, none));
+        assert!(deck.undecided());
+
+        // this run lists the same library whole: no mix, and none is carried on
+        let whole = listed(&[], &saved);
+        assert!(!deck.plan(&whole, false, none));
+        assert!(!deck.undecided());
+        assert!(deck.kept().is_none());
+
+        // another album is saved: it is mixed again
+        let more = [album(1), album(2)];
+        assert!(deck.plan(&listed(&[], &more), false, none));
     }
 
     #[test]

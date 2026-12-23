@@ -133,6 +133,17 @@ enum Keep {
 }
 
 impl Keep {
+    /// What the next run should find kept with `feed` for its Quick picks, as `deck` has it
+    /// now. A feed with picks of the provider's own is kept without a mix.
+    fn of(feed: &KeptFeed, deck: &Deck) -> Self {
+        match (feed.picks.is_some(), deck.kept()) {
+            (true, _) => Self::Nothing,
+            (false, Some(mix)) => Self::Mix(mix.clone()),
+            (false, None) if deck.undecided() => Self::AsItWas,
+            (false, None) => Self::Nothing,
+        }
+    }
+
     /// Whether writing `self` again after `written` would change nothing.
     fn same(&self, written: &Self) -> bool {
         match (self, written) {
@@ -1198,17 +1209,8 @@ impl Home {
             self.merge();
         }
         self.keep();
-    }
-
-    /// What the next run should find kept with `feed` for its Quick picks, as the deck has it
-    /// now. A feed with picks of the provider's own is kept without a mix.
-    fn keeping(&self, feed: &KeptFeed) -> Keep {
-        match (feed.picks.is_some(), self.deck.kept()) {
-            (true, _) => Keep::Nothing,
-            (false, Some(mix)) => Keep::Mix(mix.clone()),
-            (false, None) if self.deck.undecided() => Keep::AsItWas,
-            (false, None) => Keep::Nothing,
-        }
+        // a mix that came out empty leaves the library to settle on none, which is kept too
+        self.mix(cx);
     }
 
     /// Keeps what the deck has for the next run with the feed this run kept whole, as soon as
@@ -1217,7 +1219,7 @@ impl Home {
         let Some((_, feed)) = self.whole.as_ref() else {
             return;
         };
-        let keeping = self.keeping(feed);
+        let keeping = Keep::of(feed, &self.deck);
         if !self
             .written
             .as_ref()
@@ -1233,7 +1235,7 @@ impl Home {
         let Some((kept, feed)) = self.whole.as_ref() else {
             return;
         };
-        let keeping = self.keeping(feed);
+        let keeping = Keep::of(feed, &self.deck);
         let (kept, mut feed) = (kept.clone(), feed.clone());
         self.written = Some(keeping.clone());
         let turn = self.turns.next();
@@ -1379,7 +1381,8 @@ mod tests {
 
     use music::HomeFeed;
 
-    use super::{Gate, Halt, KeptFeed, Pick, Settled, Turns, shelf_tracks};
+    use super::deck::{Deck, Shelved};
+    use super::{Gate, Halt, Keep, KeptFeed, Pick, Settled, Turns, shelf_tracks};
 
     fn track(index: usize, playable: bool) -> Track {
         Track {
@@ -1516,6 +1519,51 @@ mod tests {
         let mut read: KeptFeed = serde_json::from_str(&text).unwrap();
         assert!(read.take_picks().is_none());
         assert_eq!(read.take_mix().map(|mix| mix.len()), Some(1));
+    }
+
+    #[test]
+    fn a_refresh_over_an_emptied_library_writes_no_mix_instead_of_the_one_kept_before() {
+        let feed = KeptFeed::of(HomeFeed {
+            listen_again: Vec::new(),
+            quick_picks: None,
+            sections: vec![shelf(vec![GenreItem::Album(album(5))])],
+        });
+        let library = |listed| Shelved {
+            songs: &[],
+            albums: &[],
+            songs_listed: listed,
+            albums_listed: listed,
+            albums_awaited: !listed,
+            whole: true,
+        };
+        let none = Vec::new;
+
+        // the page was refreshed: the deck starts over with nothing to check
+        let mut deck = Deck::default();
+        deck.clear();
+        assert!(matches!(Keep::of(&feed, &deck), Keep::AsItWas));
+        // while the library is still on its way, the mix kept before stays
+        assert!(!deck.plan(&library(false), false, none));
+        assert!(matches!(Keep::of(&feed, &deck), Keep::AsItWas));
+        // listed whole and empty: no mix is written, and none is carried on by a later reload
+        assert!(!deck.plan(&library(true), false, none));
+        assert!(matches!(Keep::of(&feed, &deck), Keep::Nothing));
+
+        let mut settled = Settled::default();
+        settled.set(
+            "youtube/ada",
+            Some(Rc::new(vec![Pick::beyond(track(1, true))])),
+        );
+        settled.set("youtube/ada", None);
+        assert_eq!(settled.of("youtube/ada"), Some(None));
+
+        // a feed with picks of the provider's own never goes with a mix
+        let mut provided = feed;
+        provided.picks = Some(vec![track(1, true)]);
+        assert!(matches!(
+            Keep::of(&provided, &Deck::default()),
+            Keep::Nothing
+        ));
     }
 
     #[test]
