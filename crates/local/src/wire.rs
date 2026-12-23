@@ -14,7 +14,7 @@ use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
 use music::{
     Album, ArtistRef, Credit, ItemId, LOCAL_ALBUM_PREFIX, LOCAL_ARTIST_PREFIX, LOCAL_TRACK_PREFIX,
-    ReleaseType, Track, TrackId, TrackMeta,
+    MusicBrainzRelease, ReleaseType, Track, TrackId, TrackMeta,
 };
 use serde::{Deserialize, Serialize};
 use symphonia::core::codecs::CodecParameters;
@@ -302,6 +302,10 @@ pub struct Tagged {
     /// read a row stored without this field as `None` instead of rejecting it, so the file would
     /// never be read again for its label.
     pub label: String,
+    /// Whether the tags were read for their MusicBrainz release. A row stored before that keeps its
+    /// track and fingerprint, and its file is read again once it can be reached.
+    #[serde(default)]
+    pub musicbrainz_read: bool,
 }
 
 impl Tagged {
@@ -340,6 +344,7 @@ struct FallbackProbe {
     languages: Vec<String>,
     label: Option<String>,
     compilation: bool,
+    musicbrainz: MusicBrainzRelease,
     cover_data: Option<(Vec<u8>, String)>,
 }
 
@@ -420,6 +425,7 @@ fn probe_symphonia_at(path: &Path, skip: u64) -> Option<FallbackProbe> {
     let mut languages = Vec::new();
     let mut label = None;
     let mut compilation = false;
+    let mut musicbrainz = MusicBrainzRelease::default();
     let mut cover_data = None;
 
     let mut collect_metadata = |container: &MetadataContainer| {
@@ -466,6 +472,12 @@ fn probe_symphonia_at(path: &Path, skip: u64) -> Option<FallbackProbe> {
                 StandardTag::Language(_) => languages.extend(text()),
                 StandardTag::Label(_) if label.is_none() => label = text(),
                 StandardTag::CompilationFlag(on) => compilation |= *on,
+                StandardTag::MusicBrainzAlbumId(_) if musicbrainz.release.is_empty() => {
+                    musicbrainz.release = text().unwrap_or_default();
+                }
+                StandardTag::MusicBrainzReleaseGroupId(_) if musicbrainz.group.is_empty() => {
+                    musicbrainz.group = text().unwrap_or_default();
+                }
                 StandardTag::RecordingDate(_) | StandardTag::ReleaseDate(_)
                     if release_date.is_none() =>
                 {
@@ -506,6 +518,7 @@ fn probe_symphonia_at(path: &Path, skip: u64) -> Option<FallbackProbe> {
         languages,
         label,
         compilation,
+        musicbrainz,
         cover_data,
     })
 }
@@ -644,6 +657,17 @@ pub fn track_from_file(
             .and_then(|fb| release_type(fb.release.iter().map(String::as_str), fb.compilation)),
     };
 
+    let musicbrainz = match (tag, &fallback) {
+        (Some(tag), _) => {
+            let held = |key| tag.get_string(key).unwrap_or_default().trim().to_owned();
+            MusicBrainzRelease {
+                release: held(ItemKey::MusicBrainzReleaseId),
+                group: held(ItemKey::MusicBrainzReleaseGroupId),
+            }
+        }
+        (None, Some(fb)) => fb.musicbrainz.clone(),
+        (None, None) => MusicBrainzRelease::default(),
+    };
     let (genres, moods, bpm, languages, label) = match (tag, fallback) {
         (Some(tag), _) => {
             let listed = |key| clean_multiple(tag.get_strings(key));
@@ -695,6 +719,7 @@ pub fn track_from_file(
                 moods,
                 bpm,
                 languages: languages.iter().map(|code| language_code(code)).collect(),
+                musicbrainz,
                 ..TrackMeta::default()
             }
             .into(),
@@ -706,6 +731,7 @@ pub fn track_from_file(
         year,
         release,
         label,
+        musicbrainz_read: true,
     })
 }
 
@@ -1397,5 +1423,117 @@ mod tests {
 
             assert_eq!(tagged.release, expected, "{name}");
         }
+    }
+
+    /// The release and release group ids come out of the tags as written, through either reader,
+    /// and a file that names none is still marked as read for them.
+    #[test]
+    fn the_musicbrainz_release_comes_from_the_tags() {
+        const RELEASE: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        const GROUP: &str = "F0E1D2C3-B4A5-4968-8776-655443322110";
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let named = MusicBrainzRelease {
+            release: RELEASE.to_owned(),
+            group: GROUP.to_owned(),
+        };
+
+        let path = dir.join("tagged.flac");
+        super::super::tags::tests::flac(
+            &path,
+            &[
+                "TITLE=Made Up",
+                &format!("MUSICBRAINZ_ALBUMID= {RELEASE} "),
+                &format!("MUSICBRAINZ_RELEASEGROUPID={GROUP}"),
+            ],
+        );
+        let tagged = track_from_file(&path, None, None, dir).expect("a track");
+        assert_eq!(tagged.track.meta.musicbrainz, named);
+        assert!(tagged.musicbrainz_read);
+
+        // the reader that stands in when the first cannot open a file knows no flac in this build
+        let path = dir.join("tagged.aac");
+        aac(
+            &path,
+            &[
+                ("MusicBrainz Album Id", RELEASE),
+                ("MusicBrainz Release Group Id", GROUP),
+            ],
+        );
+        assert_eq!(probe_symphonia(&path).expect("a probe").musicbrainz, named);
+        let tagged = track_from_file(&path, None, None, dir).expect("a track");
+        assert_eq!(tagged.track.meta.musicbrainz, named);
+
+        let path = dir.join("plain.flac");
+        super::super::tags::tests::flac(&path, &["TITLE=Made Up"]);
+        let tagged = track_from_file(&path, None, None, dir).expect("a track");
+        assert!(tagged.track.meta.musicbrainz.is_empty());
+        assert!(tagged.musicbrainz_read);
+    }
+
+    /// Writes a few empty AAC frames behind an ID3v2 tag holding each of `texts`, a description
+    /// and its value, as a user text frame.
+    fn aac(path: &Path, texts: &[(&str, &str)]) {
+        let synchsafe = |len: usize| [21, 14, 7, 0].map(|shift| (len >> shift) as u8 & 0x7f);
+        let mut frames = Vec::new();
+        for (description, value) in texts {
+            // utf-8, then the description, a nul and the value
+            let mut text = vec![3];
+            text.extend_from_slice(description.as_bytes());
+            text.push(0);
+            text.extend_from_slice(value.as_bytes());
+            frames.extend_from_slice(b"TXXX");
+            frames.extend_from_slice(&synchsafe(text.len()));
+            frames.extend_from_slice(&[0, 0]);
+            frames.extend_from_slice(&text);
+        }
+        let mut bytes = b"ID3\x04\x00\x00".to_vec();
+        bytes.extend_from_slice(&synchsafe(frames.len()));
+        bytes.extend_from_slice(&frames);
+        // a low-complexity stereo frame at 44.1 kHz, its header and sixteen bytes of nothing
+        const FRAME: usize = 7 + 16;
+        for _ in 0..8 {
+            bytes.extend_from_slice(&[
+                0xff,
+                0xf1,
+                0x50,
+                0x80 | (FRAME >> 11) as u8,
+                (FRAME >> 3) as u8,
+                ((FRAME & 7) << 5) as u8 | 0x1f,
+                0xfc,
+            ]);
+            bytes.extend_from_slice(&[0; 16]);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A row this build stored before it read MusicBrainz ids still parses, keeping its track and
+    /// fingerprint, and says the ids are still to be read.
+    #[test]
+    fn a_row_stored_before_musicbrainz_ids_still_reads() {
+        let row = serde_json::json!({
+            "track": {
+                "id": "local:track:/music/made-up.flac",
+                "name": "Made Up",
+                "playable": true,
+                "artists": "Nobody",
+                "album": "Nothing",
+                "genres": ["Synth-pop"],
+                "moods": [],
+                "languages": [],
+            },
+            "fingerprint": "whole",
+            "readable": true,
+            "album_artist": null,
+            "album_artists": [],
+            "year": 0,
+            "release": null,
+            "label": "",
+        });
+        let tagged: Tagged = serde_json::from_value(row).unwrap();
+        assert!(!tagged.musicbrainz_read);
+        assert_eq!(tagged.track.name, "Made Up");
+        assert_eq!(tagged.fingerprint.as_deref(), Some("whole"));
+        assert!(tagged.track.meta.musicbrainz.is_empty());
     }
 }
