@@ -9,15 +9,17 @@ use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
-use music::linked::{CouldReturn, Link, LinkedLibrary, Stored};
+use music::linked::{CouldReturn, Link, LinkedLibrary, NotConnected, Stored};
 use music::{
-    InputSource, PromptSink, SignIn, SignInFailure, SignInProblem, SignInPrompt, UserProfile,
-    WebSignIn, credentials,
+    Album, InputSource, ItemId, Playlist, PlaylistDetail, PromptSink, SignIn, SignInFailure,
+    SignInProblem, SignInPrompt, Track, UserProfile, WebSignIn, credentials,
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::AbortHandle;
 use ytmusic::YtMusic;
+use ytmusic::library::LIKED_SONGS;
 
+use crate::client::{EPISODES, YouTubeClient, whole_playlist};
 use crate::{accounts, auth, wire};
 
 /// The accounts folder every connected account is kept under, apart from the providers' own
@@ -67,6 +69,8 @@ struct Record {
 /// YouTube holds one of these for as long as the request runs.
 struct Live {
     api: YtMusic,
+    /// The Musicat account the connection is live for, which alone reads through it.
+    owner: String,
     cookies: PathBuf,
     /// Whether the connection has ended. A request still in flight may write the store once
     /// more, so the store is removed again when the last holder lets go.
@@ -129,6 +133,9 @@ pub(crate) struct Linked {
     write: Write,
     remove: Remove,
     state: Mutex<State>,
+    /// A guest over the public catalog, which matches the videos of a playlist to their songs.
+    /// The connected account only ever lists: nothing is searched for under its name.
+    guest: YouTubeClient,
 }
 
 impl Linked {
@@ -148,6 +155,7 @@ impl Linked {
             write,
             remove,
             state: Mutex::default(),
+            guest: YouTubeClient::new(Arc::new(YtMusic::anonymous())),
         };
         linked.tidy();
         linked
@@ -236,6 +244,7 @@ impl Linked {
         };
         let live = Arc::new(Live {
             api: api.persist_cookies(cookies.clone()),
+            owner: record.owner.clone(),
             cookies,
             left: AtomicBool::new(false),
         });
@@ -300,6 +309,26 @@ impl Linked {
     /// sign-out, disconnect or newer sign-in has overtaken it.
     fn current(&self, serial: u64, live: &Live) -> bool {
         self.state().serial == serial && !live.left()
+    }
+
+    /// The connection live for `owner`, or [`NotConnected`] when there is none or it is live
+    /// for another account.
+    fn live(&self, owner: &str) -> Result<Arc<Live>> {
+        self.state()
+            .live
+            .clone()
+            .filter(|live| live.owner == owner)
+            .ok_or_else(|| anyhow::Error::new(NotConnected))
+    }
+
+    /// Tells a read that failed because the sign-in is over from one that only failed: a refusal
+    /// of the cookies carries [`NotConnected`], and a busy, broken or missing answer stays what
+    /// it was, to be tried again.
+    fn judged<T>(read: Result<T>) -> Result<T> {
+        read.map_err(|error| match auth::rejected(&error) {
+            true => error.context(NotConnected),
+            false => error,
+        })
     }
 
     /// Removes the credential files in the folder that nothing reads any more, and answers
@@ -556,6 +585,79 @@ impl LinkedLibrary for Linked {
             name: record.name,
         })
     }
+
+    async fn playlists(&self, owner: &str) -> Result<Vec<Playlist>> {
+        let live = self.live(owner)?;
+        let playlists = Self::judged(live.api.library_playlists().await)?;
+        // The library grid leaves Liked Music out, so its page is read for its name, cover and
+        // count. Without it the list still stands.
+        let liked = match live.api.playlist_page(LIKED_SONGS).await {
+            Ok(page) => Some(read_only(wire::playlist(page.playlist, false, false))),
+            Err(error) => {
+                log::warn!(
+                    "youtube: cannot read the connected account's liked songs: {}",
+                    music::trouble::log_category(error)
+                );
+                None
+            }
+        };
+        Ok(liked
+            .into_iter()
+            .chain(playlists.into_iter().filter_map(listed))
+            .collect())
+    }
+
+    async fn albums(&self, owner: &str) -> Result<Vec<Album>> {
+        let live = self.live(owner)?;
+        let albums = Self::judged(live.api.library_albums().await)?;
+        Ok(albums.into_iter().map(wire::album).collect())
+    }
+
+    async fn playlist(&self, owner: &str, id: &str) -> Result<PlaylistDetail> {
+        let live = self.live(owner)?;
+        let mut page = Self::judged(live.api.playlist_page(id).await)?;
+        page.tracks = self.guest.swap_playable(page.tracks).await;
+        let mut detail = wire::playlist_detail(page);
+        detail.playlist = read_only(detail.playlist);
+        Ok(detail)
+    }
+
+    async fn playlist_continuation(
+        &self,
+        owner: &str,
+        token: &str,
+    ) -> Result<(Vec<Track>, Option<String>)> {
+        let live = self.live(owner)?;
+        let mut page = Self::judged(live.api.playlist_continuation(token).await)?;
+        page.tracks = self.guest.swap_playable(page.tracks).await;
+        Ok(wire::playlist_page(page))
+    }
+
+    async fn playlist_tracks(&self, owner: &str, id: &str) -> Result<Vec<Track>> {
+        let live = self.live(owner)?;
+        let mut whole = Self::judged(whole_playlist(&live.api, id).await)?;
+        whole.tracks = self.guest.swap_playable(whole.tracks).await;
+        Ok(wire::playlist_detail(whole).tracks)
+    }
+}
+
+/// A playlist of the connected account as the library lists it: under a linked id, owned by
+/// nobody the app can edit as and read-only, whoever made it, so no screen offers to change it.
+/// The saved-episodes list YouTube keeps for podcasts is left out.
+fn listed(source: ytmusic::Playlist) -> Option<Playlist> {
+    if source.id == EPISODES {
+        return None;
+    }
+    Some(read_only(wire::playlist(source, false, false)))
+}
+
+/// Marks a playlist read through the connection as something to look at and play only.
+fn read_only(mut playlist: Playlist) -> Playlist {
+    playlist.id = ItemId::linked(playlist.id.as_str());
+    playlist.owned = false;
+    playlist.collaborative = false;
+    playlist.read_only = true;
+    playlist
 }
 
 /// A sign-in that ended for the reason `problem` names.
@@ -1232,6 +1334,74 @@ mod tests {
             assert!(!auth::rejected(&error), "{answer}");
             assert_eq!(problem(&out_of_reach(error)), Some(SignInProblem::Network));
         }
+    }
+
+    #[test]
+    fn a_connected_playlist_lists_read_only_under_a_linked_id() {
+        let source = |id: &str| ytmusic::Playlist {
+            id: id.to_owned(),
+            title: "Late nights".to_owned(),
+            author: None,
+            owned: true,
+            public: Some(false),
+            track_count: Some(12),
+            thumbnails: Vec::new(),
+        };
+        // even one the account made itself is only looked at and played from here
+        let playlist = listed(source("PLprivate")).unwrap();
+        assert_eq!(playlist.id, ItemId::linked("PLprivate"));
+        assert_eq!(playlist.id.linked_id(), Some("PLprivate"));
+        assert!(!playlist.owned && playlist.read_only && !playlist.takes_tracks());
+        assert_eq!(playlist.name, "Late nights");
+        assert_eq!(playlist.track_count, 12);
+
+        assert!(listed(source(EPISODES)).is_none());
+        assert_eq!(
+            listed(source(LIKED_SONGS)).unwrap().id,
+            ItemId::linked(LIKED_SONGS)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_answers_only_the_account_the_connection_is_live_for() {
+        let root = tempfile::tempdir().unwrap();
+        let linked = linked(&root);
+        for error in [
+            linked.playlists("owner").await.err(),
+            linked.albums("owner").await.map(|_| ()).err(),
+            linked
+                .playlist("owner", "PLprivate")
+                .await
+                .map(|_| ())
+                .err(),
+            linked
+                .playlist_continuation("owner", "token")
+                .await
+                .map(|_| ())
+                .err(),
+            linked
+                .playlist_tracks("owner", "PLprivate")
+                .await
+                .map(|_| ())
+                .err(),
+        ] {
+            assert!(NotConnected::of(&error.unwrap()));
+        }
+
+        connect(&linked, record("owner")).unwrap();
+        assert!(linked.live("owner").is_ok());
+        let stranger = linked.playlists("another").await.unwrap_err();
+        assert!(NotConnected::of(&stranger));
+    }
+
+    #[test]
+    fn a_read_the_cookies_were_refused_for_says_the_sign_in_is_over() {
+        let refused: Result<()> = Err(anyhow!(
+            "browse failed (401 Unauthorized): Request is missing required authentication credential."
+        ));
+        assert!(NotConnected::of(&Linked::judged(refused).unwrap_err()));
+        let busy: Result<()> = Err(anyhow!("browse failed with status 503 Service Unavailable"));
+        assert!(!NotConnected::of(&Linked::judged(busy).unwrap_err()));
     }
 
     #[test]

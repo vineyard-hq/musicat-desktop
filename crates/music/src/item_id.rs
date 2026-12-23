@@ -16,6 +16,11 @@ const PROVIDER: char = 'p';
 const LOCAL: char = 'l';
 /// Reserved namespace in the Musicat catalogue, disjoint from account UUIDs and video ids.
 const SOUNDCLOUD: &str = "soundcloud:";
+/// Reserved namespace for what is read through the account connected beside the Musicat account,
+/// such as a private YouTube playlist. No account UUID or YouTube id holds a colon, and the same
+/// playlist read as a guest keeps its bare id, so the two never share a page, a cache entry or a
+/// pin.
+const LINKED: &str = "linked:";
 
 /// The empty provider id, shared so a default id allocates nothing.
 static EMPTY: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(PROVIDER.to_string()));
@@ -46,6 +51,24 @@ impl ItemId {
     /// Reads the guest service's opaque id at a MusicApi or storage boundary.
     pub fn soundcloud_id(&self) -> Option<&str> {
         self.as_str().strip_prefix(SOUNDCLOUD)
+    }
+
+    /// A playlist read through the account connected beside the one the app runs on, by the id
+    /// that account's service knows it by.
+    pub fn linked(id: &str) -> Self {
+        Self::provider(format!("{LINKED}{id}"))
+    }
+
+    /// The connected account's own id of the playlist, at a MusicApi or storage boundary. `None`
+    /// for anything that is not read through the connected account.
+    pub fn linked_id(&self) -> Option<&str> {
+        self.as_str().strip_prefix(LINKED)
+    }
+
+    /// Whether this is read through the account connected beside the one the app runs on, which
+    /// makes it something to look at and play, and never to change, pin or share.
+    pub fn is_linked(&self) -> bool {
+        self.linked_id().is_some()
     }
 
     /// Wraps an id the signed-in provider handed out.
@@ -152,4 +175,33 @@ fn minted_locally(id: &str) -> bool {
     ]
     .iter()
     .any(|prefix| id.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_linked_id_keeps_its_meaning_through_its_text() {
+        let private = ItemId::linked("PLprivate123");
+        assert!(private.is_linked());
+        assert_eq!(private.linked_id(), Some("PLprivate123"));
+
+        // routes, kept pages and the command line carry the text and read it back
+        let read = ItemId::read(&private.to_string());
+        assert_eq!(read, private);
+        assert_eq!(read.linked_id(), Some("PLprivate123"));
+        let stored: ItemId =
+            serde_json::from_str(&serde_json::to_string(&private).unwrap()).unwrap();
+        assert_eq!(stored, private);
+
+        // the same playlist read as a guest is another item
+        let public = ItemId::provider("PLprivate123");
+        assert_ne!(public, private);
+        assert!(!public.is_linked());
+        assert!(!ItemId::soundcloud("sets:1").is_linked());
+        assert!(!ItemId::local(format!("{LOCAL_PLAYLIST_PREFIX}mix")).is_linked());
+        assert_eq!(private.soundcloud_id(), None);
+        assert!(!private.is_local());
+    }
 }

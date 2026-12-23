@@ -667,6 +667,30 @@ mod tests {
         fn stored(&self) -> Option<Stored> {
             self.stored.lock().unwrap().clone()
         }
+
+        async fn playlists(&self, _owner: &str) -> Result<Vec<music::Playlist>> {
+            std::future::pending().await
+        }
+
+        async fn albums(&self, _owner: &str) -> Result<Vec<music::Album>> {
+            std::future::pending().await
+        }
+
+        async fn playlist(&self, _owner: &str, _id: &str) -> Result<music::PlaylistDetail> {
+            std::future::pending().await
+        }
+
+        async fn playlist_continuation(
+            &self,
+            _owner: &str,
+            _token: &str,
+        ) -> Result<(Vec<music::Track>, Option<String>)> {
+            std::future::pending().await
+        }
+
+        async fn playlist_tracks(&self, _owner: &str, _id: &str) -> Result<Vec<music::Track>> {
+            std::future::pending().await
+        }
     }
 
     fn linked(fake: &Arc<Fake>, cx: &mut TestAppContext) -> Entity<Linked> {

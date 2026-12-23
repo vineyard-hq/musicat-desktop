@@ -154,6 +154,7 @@ fn main() -> ExitCode {
         let youtube = Arc::new(youtube::YouTubeProvider::new());
         let catalog = youtube.clone();
         let playback = youtube.clone();
+        let linked = music::MusicProvider::linked(youtube.as_ref());
         let soundcloud_search = Arc::new(AtomicBool::new(true));
         let musicat = Arc::new(
             musicat::BrowserProvider::new(
@@ -173,7 +174,8 @@ fn main() -> ExitCode {
                     )
                 }),
             )
-            .with_soundcloud_search(soundcloud_search.clone()),
+            .with_soundcloud_search(soundcloud_search.clone())
+            .with_linked(linked),
         );
         let online_lyrics = musicat.online_lyrics();
         let providers: Vec<Arc<dyn music::MusicProvider>> = vec![youtube, musicat];

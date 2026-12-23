@@ -24,6 +24,7 @@ use music::features::{
     SongDetails, SongFavorites, TrackClassification,
 };
 use music::import::Stopped;
+use music::linked::{LinkedLibrary, NotConnected};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Conflict, CoverOrigin, CoverSize, Credit, Features, Feed, Found, Genre, GenreDetail,
@@ -115,7 +116,7 @@ pub(crate) fn session(
     catalog: ProviderSession,
     playback: Arc<dyn PlaybackFactory>,
     covers: Arc<CoverStore>,
-    soundcloud_search: Arc<AtomicBool>,
+    beside: Beside,
 ) -> ProviderSession {
     let profile = UserProfile {
         id: account.id.clone(),
@@ -130,7 +131,8 @@ pub(crate) fn session(
     let api = Arc::new(AccountApi(Arc::new(Inner {
         client: client.clone(),
         guest: catalog.features.get::<dyn GuestCatalog>(),
-        soundcloud_search,
+        soundcloud_search: beside.soundcloud_search,
+        linked: beside.linked,
         radio: catalog.features.get::<dyn Radio>(),
         collection_radio: catalog.features.get::<dyn CollectionRadio>(),
         song_details: catalog.features.get::<dyn SongDetails>(),
@@ -294,6 +296,9 @@ struct Inner {
     client: ApiClient,
     guest: Option<Arc<dyn GuestCatalog>>,
     soundcloud_search: Arc<AtomicBool>,
+    /// The account connected beside this one, which reads the playlists listed under linked
+    /// ids. It is asked as this account alone and never handed the account's token.
+    linked: Option<Arc<dyn LinkedLibrary>>,
     radio: Option<Arc<dyn Radio>>,
     /// The catalogue's own collection radio, which knows only the catalogue's collections.
     collection_radio: Option<Arc<dyn CollectionRadio>>,
@@ -423,13 +428,27 @@ pub(super) enum ForbiddenPolicy {
 }
 
 /// Where a playlist id read at the boundary lives. A Musicat id, which is a UUID, is one of the
-/// account's own playlists and goes to the API alone. Any other id is a public playlist of the
-/// catalogue.
+/// account's own playlists and goes to the API alone. A linked id is a playlist of the account
+/// connected beside this one, under that account's own id, and goes to that connection alone.
+/// Any other id is a public playlist of the catalogue.
 #[derive(Debug, PartialEq)]
 enum Held<'a> {
     Account(Uuid),
+    Linked(&'a str),
     Catalog(&'a str),
 }
+
+/// What a session reads beside the account's own playlists and the public catalogue.
+pub(crate) struct Beside {
+    /// Whether ordinary searches ask SoundCloud too, shared with the desktop's setting.
+    pub(crate) soundcloud_search: Arc<AtomicBool>,
+    /// The account connected beside this one, when a provider offers one.
+    pub(crate) linked: Option<Arc<dyn LinkedLibrary>>,
+}
+
+/// What marks a continuation token as one of a linked playlist's, so the next page is asked of
+/// the connection that handed it out. No token of the catalogue holds a colon.
+const LINKED_PAGE: &str = "linked:";
 
 impl ForbiddenPolicy {
     /// Whether `status` invalidates the shared session's credentials on receipt of response
@@ -740,6 +759,20 @@ impl ArtistReleases for AccountApi {
 }
 
 impl AccountApi {
+    /// The account connected beside this one. With none offered, a linked id answers
+    /// [`NotConnected`] like any read with no connection behind it.
+    fn linked(&self) -> Result<&dyn LinkedLibrary> {
+        self.0
+            .linked
+            .as_deref()
+            .ok_or_else(|| anyhow::Error::new(NotConnected))
+    }
+
+    /// The Musicat account every read through the connection is made for.
+    fn owner(&self) -> &str {
+        self.0.client.account_id()
+    }
+
     fn guest(&self) -> Result<&dyn GuestCatalog> {
         self.0
             .guest
@@ -1108,7 +1141,8 @@ impl MusicApi for AccountApi {
             return guest.share_url(kind, &number.to_string());
         }
         match (kind, Held::read(id)) {
-            (MediaKind::Playlist, Held::Account(_)) => None,
+            // neither a Musicat playlist nor one of the connected account has a public address
+            (MediaKind::Playlist, Held::Account(_) | Held::Linked(_)) => None,
             _ => self.0.catalog.share_url(kind, id),
         }
     }
@@ -1369,6 +1403,11 @@ impl MusicApi for AccountApi {
         }
         match Held::read(playlist_id) {
             Held::Account(id) => Ok(self.detail(self.sheet(id).await?).await),
+            Held::Linked(id) => {
+                let mut detail = self.linked()?.playlist(self.owner(), id).await?;
+                detail.continuation = linked_page(detail.continuation);
+                Ok(detail)
+            }
             Held::Catalog(id) => self.0.catalog.playlist(id).await,
         }
     }
@@ -1382,17 +1421,25 @@ impl MusicApi for AccountApi {
             return self.playlist(playlist_id).await;
         }
         match Held::read(playlist_id) {
-            Held::Account(_) => self.playlist(playlist_id).await,
+            Held::Account(_) | Held::Linked(_) => self.playlist(playlist_id).await,
             Held::Catalog(id) => self.0.catalog.playlist_with_preview(id, preview).await,
         }
     }
 
-    /// Only a catalogue playlist pages, since the API answers with a whole playlist at once.
+    /// A catalogue playlist pages, and so does one of the connected account, whose tokens carry
+    /// this session's mark. The API answers with a whole playlist at once.
     async fn playlist_continuation(
         &self,
         continuation: &str,
     ) -> Result<(Vec<Track>, Option<String>)> {
-        self.0.catalog.playlist_continuation(continuation).await
+        let Some(token) = continuation.strip_prefix(LINKED_PAGE) else {
+            return self.0.catalog.playlist_continuation(continuation).await;
+        };
+        let (tracks, next) = self
+            .linked()?
+            .playlist_continuation(self.owner(), token)
+            .await?;
+        Ok((tracks, linked_page(next)))
     }
 
     async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
@@ -1407,6 +1454,7 @@ impl MusicApi for AccountApi {
                 .iter()
                 .map(Row::track)
                 .collect()),
+            Held::Linked(id) => self.linked()?.playlist_tracks(self.owner(), id).await,
             Held::Catalog(id) => self.0.catalog.playlist_tracks(id).await,
         }
     }
@@ -1421,6 +1469,11 @@ impl MusicApi for AccountApi {
         match Held::read(playlist_id) {
             Held::Account(_) => {
                 let tracks = self.playlist_tracks(playlist_id).await?;
+                Ok(music::distinct_covers(&tracks, wanted))
+            }
+            // a mosaic needs a few covers, which the first page has
+            Held::Linked(_) => {
+                let tracks = self.playlist(playlist_id).await?.tracks;
                 Ok(music::distinct_covers(&tracks, wanted))
             }
             Held::Catalog(id) => self.0.catalog.playlist_covers(id, wanted).await,
@@ -1899,11 +1952,25 @@ impl<'a> Held<'a> {
     /// Reads a playlist id the app handed back. It is read the way every write reads it, so an
     /// id the API would take never goes to the catalogue, even when the API cannot find it.
     fn read(id: &'a str) -> Self {
-        match Uuid::parse_str(id) {
-            Ok(id) => Self::Account(id),
-            Err(_) => Self::Catalog(id),
+        if let Ok(id) = Uuid::parse_str(id) {
+            return Self::Account(id);
+        }
+        match linked_id(id) {
+            Some(id) => Self::Linked(id),
+            None => Self::Catalog(id),
         }
     }
+}
+
+/// The connected account's own id inside a linked id's text, read by the id's own reader.
+fn linked_id(id: &str) -> Option<&str> {
+    let linked = ItemId::read(id).linked_id()?.len();
+    Some(&id[id.len() - linked..])
+}
+
+/// Marks the token of a linked playlist's next page as the connection's.
+fn linked_page(token: Option<String>) -> Option<String> {
+    token.map(|token| format!("{LINKED_PAGE}{token}"))
 }
 
 impl Row {
@@ -3426,6 +3493,27 @@ mod tests {
             assert_eq!(Held::read(id), Held::Catalog(id));
             assert!(playlist_uuid(id).is_err());
         }
+    }
+
+    /// A playlist listed through the connected account goes to that connection under the
+    /// account's own id, never to the API or to the guest catalogue, and has no public address,
+    /// radio or cover of the account's to offer. The same playlist read as a guest keeps going
+    /// to the catalogue.
+    #[test]
+    fn a_linked_playlist_goes_to_the_connection_alone() {
+        for raw in ["PLprivate123", "LM"] {
+            let linked = ItemId::linked(raw).to_string();
+            assert_eq!(Held::read(&linked), Held::Linked(raw));
+            assert!(playlist_uuid(&linked).is_err());
+            assert!(!catalog_collection(RadioSeed::Playlist, &linked));
+            assert_eq!(Held::read(raw), Held::Catalog(raw));
+        }
+
+        // the next page of a linked playlist is asked of the connection that handed it out
+        let token = linked_page(Some("4qmFsgI".to_owned())).unwrap();
+        assert_eq!(token.strip_prefix(LINKED_PAGE), Some("4qmFsgI"));
+        assert_eq!("4qmFsgI".strip_prefix(LINKED_PAGE), None);
+        assert_eq!(linked_page(None), None);
     }
 
     /// Playlist management is offered only when the API advertises it and only for a Musicat
