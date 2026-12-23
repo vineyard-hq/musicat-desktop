@@ -8,3 +8,7 @@ Every icon pack keeps its own licence beside its files:
   solar/    Solar Icon Set, Linear style (CC BY 4.0, attribution required)
 
 scripts/fetch-icons.py rebuilds every pack except lucide and common.
+
+The smart shuffle icon (shuffle-smart) of each pack is that pack's shuffle icon with a star
+drawn over its corner. It is a changed copy of the pack's icon and stays under the pack's
+licence. The rebuild leaves it where it is.

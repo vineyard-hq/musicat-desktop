@@ -21,6 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Open a compact player with synchronized lyrics from the tray or with Alt+Shift+O.
 - `musicat current` shows the codec, sample rate and output device.
 - Use Listen together with a Musicat account to share playback and a queue, then return to your own queue when you leave.
+- Smart shuffle mixes recommended songs into playlists and your liked songs.
 - Undo and redo typing in text fields with Ctrl+Z and Ctrl+Y or Ctrl+Shift+Z, or Cmd+Z and Cmd+Shift+Z on macOS.
 - Import a playlist in New playlist from a YouTube Music, YouTube, SoundCloud, Spotify, Apple Music or Deezer link, or from a CSV or M3U file, while you keep listening.
 - Review the songs an import wasn't sure about under the playlist, preview the playable suggestions outside Listen Together, and accept, swap or skip them.
