@@ -125,6 +125,21 @@ impl Queue {
         self.edit(cx, |order| order.take_back(held));
     }
 
+    /// Forgets the collection of every song queued from one `gone` names: in the queue, in the
+    /// queue saved for the next launch and in the ones shelved for other accounts. Nothing
+    /// stops playing. The Undo of a removal posted before goes dead, since it would put a row
+    /// back with the origin it had.
+    pub(crate) fn forget_origins(&mut self, gone: fn(&Origin) -> bool, cx: &mut Context<Self>) {
+        if self.edit(cx, |order| order.forget_origins(gone)) {
+            self.era += 1;
+            self.removed = None;
+        }
+        // while a listen together session holds the queue the saved one is not written again,
+        // and a shelved one is never looked at until its account is back
+        self.settings
+            .update(cx, |settings, cx| settings.forget_resume_origins(gone, cx));
+    }
+
     /// Empties the queue: history, the current song and everything after it.
     pub(crate) fn empty(&mut self, cx: &mut Context<Self>) {
         self.edit(cx, Order::empty);
@@ -565,6 +580,61 @@ mod tests {
             content_kind,
             ..Default::default()
         }
+    }
+
+    /// Every channel's Liked Music carries one id. A queue started from the first channel's
+    /// keeps playing through a disconnect or a switch to another channel, but it is no longer
+    /// "that playlist": a play button for the second channel's Liked Music compares equal to
+    /// nothing in the queue, so a press on it loads the playlist rather than resuming this one.
+    #[test]
+    fn a_queue_from_a_connected_playlist_stops_being_that_playlist_when_the_account_changes() {
+        let liked = Origin::playlist(ItemId::linked("LM"));
+        let album = Origin::album(ItemId::provider("MPREb_album"));
+        let mut order: Order<Origin> = Order::new(false);
+        order.start(
+            vec![named_track("a", "First"), named_track("b", "Second")],
+            0,
+            Some(liked),
+        );
+        order.insert(
+            [named_track("c", "Third")],
+            Some(album.clone()),
+            QueuePlacement::End,
+        );
+        // the button of the second channel's Liked Music is the same origin, as ids go
+        let button = Origin::playlist(ItemId::linked("LM"));
+        assert_eq!(order.origin(), Some(&button));
+        let saved = order.record("musicat-account").unwrap();
+
+        let playing: Vec<_> = order.tracks().cloned().collect();
+        assert!(order.forget_origins(Origin::is_linked));
+        assert_eq!(order.origin(), None);
+        assert_eq!(order.context_origin(), None);
+        // not a song is dropped, moved or stopped
+        assert_eq!(order.tracks().cloned().collect::<Vec<_>>(), playing);
+        assert_eq!(
+            order.current().map(|track| track.name.as_str()),
+            Some("First")
+        );
+        // what came from the public catalogue is still its album's
+        assert_eq!(
+            order.record("musicat-account").unwrap().origins,
+            std::slice::from_ref(&album)
+        );
+
+        // the queue as it was saved, or put aside for a listen together session, the same
+        let mut resumed = saved;
+        assert!(resumed.forget_origins(Origin::is_linked));
+        assert_eq!(resumed.origins, std::slice::from_ref(&album));
+        let mut held: Order<Origin> = Order::new(false);
+        held.revive(resumed);
+        assert_eq!(held.origin(), None);
+
+        // a queue from the public catalogue alone is left as it is
+        let mut public: Order<Origin> = Order::new(false);
+        public.start(vec![named_track("c", "Third")], 0, Some(album.clone()));
+        assert!(!public.forget_origins(Origin::is_linked));
+        assert_eq!(public.origin(), Some(&album));
     }
 
     fn named_track(id: &str, name: &str) -> Track {

@@ -4,9 +4,11 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
+use tokio::sync::mpsc::Sender;
 
 use crate::{
-    Album, InputSource, Playlist, PlaylistDetail, PromptSink, SignIn, Track, UserProfile, WebSignIn,
+    Album, InputSource, Playlist, PlaylistDetail, PlaylistPreview, PromptSink, SignIn, UserProfile,
+    WebSignIn,
 };
 
 /// What a connection keeps on disk, read with no network.
@@ -148,19 +150,20 @@ pub trait LinkedLibrary: Send + Sync {
     /// ids that catalog knows them by, and open as any album does.
     async fn albums(&self, owner: &str) -> Result<Vec<Album>>;
 
-    /// The first page of the playlist the connected account knows as `id`, which is the
-    /// [`crate::ItemId::linked_id`] of the id it was listed under. Its songs are songs of the
-    /// public catalog and play as any other.
-    async fn playlist(&self, owner: &str, id: &str) -> Result<PlaylistDetail>;
-
-    /// The rows after a page of [`LinkedLibrary::playlist`], by the token that page handed out,
-    /// with the token of the page after them.
-    async fn playlist_continuation(
+    /// The whole playlist the connected account knows as `id`, which is the
+    /// [`crate::ItemId::linked_id`] of the id it was listed under, read a page at a time and
+    /// answered with no page left to ask for.
+    ///
+    /// It lists only songs of the public catalog: a row that already is one, or a video a guest
+    /// matched to one. They are what a guest's search would answer and play as any other. A row
+    /// nothing public plays, as a file the account uploaded or a video with no such song, never
+    /// becomes a track: nothing of it is listed, and [`Playlist::left_out`] counts how many
+    /// there were. With `preview` the rows go out in order as they are matched, each batch with
+    /// the count so far, before the whole list is answered.
+    async fn playlist(
         &self,
         owner: &str,
-        token: &str,
-    ) -> Result<(Vec<Track>, Option<String>)>;
-
-    /// Every song of the playlist the connected account knows as `id`.
-    async fn playlist_tracks(&self, owner: &str, id: &str) -> Result<Vec<Track>>;
+        id: &str,
+        preview: Option<Sender<PlaylistPreview>>,
+    ) -> Result<PlaylistDetail>;
 }

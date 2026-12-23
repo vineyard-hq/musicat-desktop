@@ -859,6 +859,19 @@ pub fn init(
             cx,
         )
     });
+    // The queue forgets the playlists of a connection that ended or was signed in to anew, and
+    // the one a listen together session put aside does too, where the queue cannot reach it.
+    cx.subscribe(&linked, {
+        let listening = listening.clone();
+        move |_, change: &LinkedChanged, cx| {
+            if *change == LinkedChanged::Account {
+                listening.update(cx, |listening, _| {
+                    listening.forget_held_origins(Origin::is_linked);
+                });
+            }
+        }
+    })
+    .detach();
     let links = cx.new(|cx| Links::new(session.clone(), settings.clone(), cx));
     let ahead = cx.new(|cx| Ahead::new(session.clone(), library.clone(), settings.clone(), cx));
     let control = cx.new(|cx| Control::new(session.clone(), playback.clone(), library.clone(), cx));

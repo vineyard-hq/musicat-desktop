@@ -25,9 +25,11 @@ as that account, and Musicat never uploads them to its own service or syncs them
 the Musicat account that made it: another Musicat account on the same device never sees it, and
 signing in as one removes it. Desktop only reads through it and songs keep streaming as a guest.
 Signing out of Musicat keeps the connection for the next sign-in to the same account unless
-**Sign out of YouTube when I sign out of Musicat** is on. A song only that account has, as a
-file it uploaded or a video the public catalogue has no song for, is never sent to Musicat:
-it stays out of synced playback and history, favorites, Musicat playlists and classification.
+**Sign out of YouTube when I sign out of Musicat** is on. A playlist of that account lists only
+songs of the public catalogue, as a guest's search would find them. To find the song a video
+plays as, Desktop searches YouTube for the video's title and artists as a guest. A row nothing
+public plays, as a file the account uploaded or a video with no such song, is never listed,
+played or kept: the page only says how many there are.
 
 [Search](../crates/state/src/search.rs) sends your query to YouTube Music and, when
 **Include SoundCloud songs** is on in **Settings → General → Library**, to SoundCloud

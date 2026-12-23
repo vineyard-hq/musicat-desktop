@@ -651,38 +651,6 @@ mod tests {
         }
     }
 
-    /// A playlist of the connected account can hold what only that account has: a file it
-    /// uploaded, or a video nothing public was found for. Its id reads like any song's, so the
-    /// kind its provider gave it is what keeps it off the server, in every form a song is sent.
-    #[test]
-    fn an_accounts_own_upload_is_never_sent_after_the_public_song_before_it() {
-        let public = song(vec![credit("Artist", Some(ItemId::provider(CHANNEL)))]);
-        let upload = Track {
-            content_kind: music::ContentKind::Upload,
-            name: "A private recording".to_owned(),
-            ..public.clone()
-        };
-        let api = SyncApi::new(ApiClient::for_test(
-            "http://127.0.0.1:1".to_owned(),
-            "tok",
-            true,
-        ));
-        for (track, sent) in [(&public, true), (&upload, false)] {
-            assert_eq!(HistorySync::syncs_track(&api, track), sent);
-            assert_eq!(PlaybackSync::syncs_track(&api, track), sent);
-            assert_eq!(sync_song(track).is_ok(), sent);
-            let entry = HistoryEntry {
-                id: ENTRY_ID.to_owned(),
-                played_at_ms: PLAYED_AT_MS,
-                track: track.clone(),
-            };
-            assert_eq!(WireHistoryItem::of(&entry).is_ok(), sent);
-            // a favorite and a row of a Musicat playlist
-            assert_eq!(Song::of_track(track).is_ok(), sent);
-            assert_eq!(super::super::Row::of(track).is_ok(), sent);
-        }
-    }
-
     #[test]
     fn desktop_contract_preserves_history_ids_and_milliseconds() {
         let contract = super::super::tests::desktop_contract();

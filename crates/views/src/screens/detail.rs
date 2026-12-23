@@ -1004,11 +1004,18 @@ impl DetailView {
         rails
     }
 
-    /// The album's copyright and label lines under the table, or nothing on a playlist and on
-    /// an album whose provider names neither.
+    /// The quiet lines under the table: an album's copyright and label, and on a playlist of
+    /// the connected YouTube account how many of its rows are not listed because nothing public
+    /// plays them. The number is all the app knows of those rows. Nothing on any other
+    /// playlist and on an album whose provider names neither.
     fn notices(&self, cx: &App) -> Option<AnyElement> {
         let theme = cx.theme();
-        let notices = copyright_notices(self.detail.read(cx).album()?);
+        let detail = self.detail.read(cx);
+        let notices = match (detail.album(), detail.playlist()) {
+            (Some(album), _) => copyright_notices(album),
+            (_, Some(playlist)) => left_out_notice(playlist.left_out).into_iter().collect(),
+            _ => Vec::new(),
+        };
         if notices.is_empty() {
             return None;
         }
@@ -1495,11 +1502,24 @@ fn since(area: Bounds<Pixels>, seen: Pixels, scrolled: Pixels) -> Bounds<Pixels>
     }
 }
 
+/// The line that says how many rows of a connected playlist are not listed, or nothing when
+/// every row is. Those rows never become tracks, so there is no more to say of them.
+fn left_out_notice(left_out: u32) -> Option<SharedString> {
+    (left_out > 0).then(|| t!("detail-linked-left-out", count = left_out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{Bounds, point, px, size};
     use ui::into_view;
+
+    #[test]
+    fn a_playlist_says_how_many_rows_it_leaves_out_only_when_it_leaves_some() {
+        assert_eq!(left_out_notice(0), None);
+        assert!(left_out_notice(1).is_some());
+        assert!(left_out_notice(3).is_some());
+    }
 
     #[test]
     fn a_song_added_above_the_focused_review_moves_the_page_by_its_height() {

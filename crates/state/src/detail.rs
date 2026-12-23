@@ -375,6 +375,7 @@ impl Detail {
             .try_global::<Musicat>()
             .map(|musicat| musicat.linked.clone())
         {
+            // either kind of change: the rows may be another account's, or readable at last
             cx.subscribe(&linked, |this, _, _: &LinkedChanged, cx| {
                 this.linked_changed(cx);
             })
@@ -1986,6 +1987,7 @@ mod tests {
             track_count: 3,
             modified_at: None,
             read_only: false,
+            left_out: 0,
         }
     }
 

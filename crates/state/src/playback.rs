@@ -736,7 +736,7 @@ impl Origin {
 
     /// Whether this origin was read through the account connected beside the Musicat account,
     /// as one of its playlists is.
-    fn is_linked(&self) -> bool {
+    pub(crate) fn is_linked(&self) -> bool {
         self.id.is_linked()
     }
 
@@ -3884,8 +3884,8 @@ impl Playback {
     /// Subscribes to the account connected beside the Musicat account, so nothing fetched
     /// through one connection starts playing once that connection has ended or been replaced.
     fn watch_linked(&mut self, linked: &Entity<Linked>, cx: &mut Context<Self>) {
-        cx.subscribe(linked, |this, _, _: &LinkedChanged, cx| {
-            this.on_linked_changed(cx);
+        cx.subscribe(linked, |this, _, change: &LinkedChanged, cx| {
+            this.on_linked_changed(*change, cx);
         })
         .detach();
     }
@@ -3893,7 +3893,16 @@ impl Playback {
     /// Lets go of whatever was fetched, or is being fetched, through the connection that has
     /// just changed. A press that was waiting on it stops waiting: the playlist it asked for
     /// may be another account's by now, or nobody's.
-    fn on_linked_changed(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// When the connection ended or was signed in to anew, the queue forgets that its songs
+    /// came from one of its playlists. They are public songs and go on playing, but the id
+    /// they were queued under may name another channel's playlist now, as every Liked Music
+    /// shares one, and a play button for that playlist must load it rather than resume this.
+    fn on_linked_changed(&mut self, change: LinkedChanged, cx: &mut Context<Self>) {
+        if change == LinkedChanged::Account {
+            self.queue
+                .update(cx, |queue, cx| queue.forget_origins(Origin::is_linked, cx));
+        }
         if let Some((Some(origin), _)) = &self.enqueue
             && origin.is_linked()
         {

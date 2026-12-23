@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AccountApi, Credited, Held, TITLE_LENGTH, YOUTUBE_MUSIC, artist_refs, artwork, credits, fit,
-    native, shared, video_id,
+    native, video_id,
 };
 
 /// The longest provider id the API keeps.
@@ -335,13 +335,9 @@ impl Entry {
 
 impl Song {
     /// The wire song for a YouTube Music song of the account's own catalog, with its text cut to
-    /// what the API keeps. Refuses local files, radio stations, outside songs, non-video ids,
-    /// untitled tracks and whatever is an account's own, as [`shared`] tells.
+    /// what the API keeps. Refuses local files, radio stations, outside songs, non-video ids and
+    /// untitled tracks.
     pub(super) fn of_track(track: &Track) -> Result<Self> {
-        anyhow::ensure!(
-            shared(track),
-            "the musicat api keeps no song that is an account's own"
-        );
         let Some(id) = track.provider_id().filter(|id| video_id(id)) else {
             anyhow::bail!("the musicat api keeps only youtube music songs by their video id");
         };
@@ -367,9 +363,7 @@ impl Song {
 
     /// Whether `track` can be encoded as a wire song without sending anything.
     pub(super) fn accepts(track: &Track) -> bool {
-        shared(track)
-            && track.provider_id().is_some_and(video_id)
-            && !fit(&track.name, TITLE_LENGTH).is_empty()
+        track.provider_id().is_some_and(video_id) && !fit(&track.name, TITLE_LENGTH).is_empty()
     }
 
     /// The wire song as a playable catalog [`Track`], setting `added_at` when given. `None` for

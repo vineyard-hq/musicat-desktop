@@ -36,47 +36,93 @@ struct Lists {
     albums: Vec<Album>,
 }
 
-/// Said by [`Linked`] whenever the connection is no longer the one things were read through: it
-/// ended, was let go at a sign-out or an account switch, was replaced by another sign-in, or
-/// came up where there was none. A linked id names a playlist and not the connection it was
-/// read through, so whatever holds something read through one, as an open page or a collection
-/// fetched for a play button, lets go of it on this and asks again.
-pub struct LinkedChanged;
+/// Said by [`Linked`] whenever something read through the connection can no longer be taken
+/// as it is. A linked id names a playlist and not the connection it was read through, so
+/// whatever holds something read through one, as an open page or a collection fetched for a
+/// play button, lets go of it on either of these and asks again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkedChanged {
+    /// The connection came up or was let go with its Musicat account, and is still the one
+    /// stored: what could not be read may be readable now, or the other way round.
+    Reach,
+    /// The connection ended or another sign-in took its place. Nothing that names one of its
+    /// playlists names that playlist any more, so a queue started from one stops being the
+    /// playlist's, whatever a later connection lists under the same id.
+    Account,
+}
 
-/// Orders the writes of the saved lists with their removal. A write is asked for on the main
-/// thread and lands later on another, where a removal asked for after it may already have run
-/// and the write would bring the lists back.
+/// Orders the saves of the lists with their removal. Both are asked for on the main thread and
+/// land later on another, in any order. A removal turns away every save asked for before it,
+/// and is owed from then on: whichever lands first, the removal itself or a save asked for
+/// after it, carries it out, so it always comes before that save and never erases it.
 #[derive(Clone, Default)]
-struct Fence(Arc<Mutex<u64>>);
+struct Fence(Arc<Mutex<Saves>>);
+
+/// What [`Fence`] guards, held across every save and removal.
+#[derive(Default)]
+struct Saves {
+    /// Counts the removals asked for, so a save asked for before one can tell.
+    removals: u64,
+    /// The keys whose removal was asked for and has not reached the disk yet.
+    owed: Vec<String>,
+}
 
 impl Fence {
-    fn count(&self) -> MutexGuard<'_, u64> {
+    fn saves(&self) -> MutexGuard<'_, Saves> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What a write asked for now carries to [`Fence::write`].
+    /// What a save asked for now carries to [`Fence::save`].
     fn now(&self) -> u64 {
-        *self.count()
+        self.saves().removals
     }
 
-    /// Turns away every write asked for until now, at once.
-    fn close(&self) {
-        *self.count() += 1;
-    }
-
-    /// Runs the write asked for at `asked`, unless a removal was asked for since. A removal
-    /// asked for while it runs waits for it, and so comes after it.
-    fn write(&self, asked: u64, write: impl FnOnce()) {
-        let now = self.count();
-        if *now == asked {
-            write();
+    /// Asks for the removal of what is saved under `key`, and turns away every save asked for
+    /// until now, at once.
+    fn close(&self, key: &str) {
+        let mut saves = self.saves();
+        saves.removals += 1;
+        if !saves.owed.iter().any(|owed| owed == key) {
+            saves.owed.push(key.to_owned());
         }
     }
 
-    /// Runs a removal once no write is under way.
-    fn remove(&self, remove: impl FnOnce()) {
-        let _held = self.count();
-        remove();
+    /// Saves `value` under `key` for the save asked for at `asked`, unless a removal was asked
+    /// for since. A removal owed for the key is carried out first. This blocks on sqlite.
+    fn save(&self, cache: &storage::Cache, asked: u64, key: &str, value: &str, started: i64) {
+        let mut saves = self.saves();
+        if saves.removals != asked || !saves.settle(cache, key) {
+            return;
+        }
+        if let Err(error) = cache.write_newer(key, value, started) {
+            log::warn!("linked: cannot save the connected account's lists: {error:#}");
+        }
+    }
+
+    /// Carries out the removal asked for `key`, unless a save asked for after it already did.
+    /// This blocks on sqlite.
+    fn forget(&self, cache: &storage::Cache, key: &str) {
+        self.saves().settle(cache, key);
+    }
+}
+
+impl Saves {
+    /// Removes what is saved under `key` when its removal is owed, and answers whether none is
+    /// owed any more.
+    fn settle(&mut self, cache: &storage::Cache, key: &str) -> bool {
+        if !self.owed.iter().any(|owed| owed == key) {
+            return true;
+        }
+        match cache.forget_exactly(key) {
+            Ok(()) => {
+                self.owed.retain(|owed| owed != key);
+                true
+            }
+            Err(error) => {
+                log::warn!("linked: cannot remove the connected account's saved lists: {error:#}");
+                false
+            }
+        }
     }
 }
 
@@ -419,7 +465,7 @@ impl Linked {
             .remove_stored(cx)
             .err()
             .map(|error| Failure::new(&error));
-        cx.emit(LinkedChanged);
+        cx.emit(LinkedChanged::Account);
         cx.notify();
     }
 
@@ -540,7 +586,7 @@ impl Linked {
                 self.restore(name, cx);
             }
         }
-        cx.emit(LinkedChanged);
+        cx.emit(LinkedChanged::Reach);
         cx.notify();
     }
 
@@ -559,7 +605,7 @@ impl Linked {
         self.error = None;
         self.asked = false;
         self.status = LinkedStatus::Off;
-        cx.emit(LinkedChanged);
+        cx.emit(LinkedChanged::Reach);
         cx.notify();
     }
 
@@ -723,7 +769,7 @@ impl Linked {
         let asked = saves.now();
         drop(
             self.io
-                .spawn_blocking(move || save_lists(&cache, &saves, asked, &key, &value, started)),
+                .spawn_blocking(move || saves.save(&cache, asked, &key, &value, started)),
         );
     }
 
@@ -739,10 +785,10 @@ impl Linked {
         let key = lists_key(source.kind, owner);
         // a save asked for before this is turned away from here on, wherever it is by now
         let saves = self.saves.clone();
-        saves.close();
+        saves.close(&key);
         drop(self.io.spawn_blocking(move || {
             pages();
-            forget_lists(&cache, &saves, &key);
+            saves.forget(&cache, &key);
         }));
     }
 
@@ -807,7 +853,7 @@ impl Linked {
                     LinkedStatus::Connected(_) => {
                         this.load_lists(cx);
                         // a page opened while the connection was on its way can be read now
-                        cx.emit(LinkedChanged);
+                        cx.emit(LinkedChanged::Reach);
                     }
                     LinkedStatus::Stale(_) => this.tell_stale(cx),
                     _ => {}
@@ -908,7 +954,8 @@ impl Linked {
                     self.forget_copies(&source, &owner);
                 }
                 self.load_lists(cx);
-                cx.emit(LinkedChanged);
+                // the same channel or another: nothing here can tell, so it counts as another
+                cx.emit(LinkedChanged::Account);
             }
             Err(error) => {
                 log::warn!(
@@ -991,33 +1038,6 @@ fn saved_lists(cache: &storage::Cache, key: &str) -> Option<Lists> {
             None
         }
     }
-}
-
-/// Saves the lists asked for at `asked` under `key`, unless they were removed since. This
-/// blocks on sqlite.
-fn save_lists(
-    cache: &storage::Cache,
-    saves: &Fence,
-    asked: u64,
-    key: &str,
-    value: &str,
-    started: i64,
-) {
-    saves.write(asked, || {
-        if let Err(error) = cache.write_newer(key, value, started) {
-            log::warn!("linked: cannot save the connected account's lists: {error:#}");
-        }
-    });
-}
-
-/// Removes the lists saved under `key`, after any save of them under way. This blocks on
-/// sqlite.
-fn forget_lists(cache: &storage::Cache, saves: &Fence, key: &str) {
-    saves.remove(|| {
-        if let Err(error) = cache.forget_exactly(key) {
-            log::warn!("linked: cannot remove the connected account's saved lists: {error:#}");
-        }
-    });
 }
 
 fn now() -> i64 {
@@ -1147,19 +1167,12 @@ mod tests {
             std::future::pending().await
         }
 
-        async fn playlist(&self, _owner: &str, _id: &str) -> Result<music::PlaylistDetail> {
-            std::future::pending().await
-        }
-
-        async fn playlist_continuation(
+        async fn playlist(
             &self,
             _owner: &str,
-            _token: &str,
-        ) -> Result<(Vec<music::Track>, Option<String>)> {
-            std::future::pending().await
-        }
-
-        async fn playlist_tracks(&self, _owner: &str, _id: &str) -> Result<Vec<music::Track>> {
+            _id: &str,
+            _preview: Option<tokio::sync::mpsc::Sender<music::PlaylistPreview>>,
+        ) -> Result<music::PlaylistDetail> {
             std::future::pending().await
         }
     }
@@ -1550,46 +1563,48 @@ mod tests {
     }
 
     /// A linked id does not say which connection it was read through, so a page or a queue
-    /// that holds one is told every time that connection is no longer the one it was, and only
-    /// then: a connection that goes stale keeps what is shown.
+    /// that holds one is told every time that connection is no longer the one it was, and
+    /// whether it is still the same account's: a connection that goes stale keeps what is
+    /// shown, and only one that ended or was signed in to anew stops naming its playlists.
     #[gpui::test]
     fn everything_read_through_a_connection_is_told_when_it_changes(cx: &mut TestAppContext) {
+        use LinkedChanged::{Account, Reach};
+
         let fake = Fake::owned_by("musicat-a");
         let linked = linked(&fake, cx);
-        let told = Arc::new(AtomicUsize::new(0));
+        let told = Arc::new(Mutex::new(Vec::new()));
         let _heard = cx.update(|cx| {
             let told = told.clone();
-            cx.subscribe(&linked, move |_, _: &LinkedChanged, _| {
-                told.fetch_add(1, Ordering::Relaxed);
+            cx.subscribe(&linked, move |_, change: &LinkedChanged, _| {
+                told.lock().unwrap().push(*change);
             })
         });
         let step = |cx: &mut TestAppContext, change: fn(&mut Linked, &mut Context<Linked>)| {
-            let before = told.load(Ordering::Relaxed);
             linked.update(cx, change);
             cx.run_until_parked();
-            told.load(Ordering::Relaxed) - before
+            std::mem::take(&mut *told.lock().unwrap())
         };
 
-        // the account signs in and its connection is taken up
+        // the account signs in and its stored connection is taken up
         assert_eq!(
             step(cx, |linked, cx| linked
                 .attach(Some("musicat-a".to_owned()), cx)),
-            1
+            [Reach]
         );
         // the same account signing in again changes nothing
         assert_eq!(
             step(cx, |linked, cx| linked
                 .attach(Some("musicat-a".to_owned()), cx)),
-            0
+            []
         );
-        // another channel signs in over the first
+        // a sign-in takes its place, as another channel or the same one again
         assert_eq!(
             step(cx, |linked, cx| {
                 linked.settle();
                 linked.status = LinkedStatus::Connecting(None);
                 linked.connected(Ok(profile()), cx);
             }),
-            1
+            [Account]
         );
         // the service refuses a read: what is shown stays, so nothing is told
         assert_eq!(
@@ -1597,7 +1612,7 @@ mod tests {
                 let source = linked.source.clone().unwrap();
                 linked.listed(&source, "musicat-a", Err(Error::new(NotConnected)), 0, cx);
             }),
-            0
+            []
         );
         // a sign-in that fails leaves the connection as it was
         assert_eq!(
@@ -1605,17 +1620,17 @@ mod tests {
                 linked.status = LinkedStatus::Connecting(None);
                 linked.connected(Err(anyhow::anyhow!("no cookies")), cx);
             }),
-            0
+            []
         );
-        // the account signs out or is switched, which lets go
-        assert_eq!(step(cx, |linked, cx| linked.detach(cx)), 1);
-        // and a disconnect
+        // the account signs out or is switched, which lets go of what stays stored
+        assert_eq!(step(cx, |linked, cx| linked.detach(cx)), [Reach]);
+        // and a disconnect ends it
         assert_eq!(
             step(cx, |linked, cx| {
                 linked.attach(Some("musicat-a".to_owned()), cx);
                 linked.disconnect(cx);
             }),
-            2
+            [Reach, Account]
         );
         linked.update(cx, |linked, _| {
             linked.settle();
@@ -1647,19 +1662,52 @@ mod tests {
         let key = lists_key("youtube", "musicat-a");
         let lists = r#"{"playlists":[],"albums":[]}"#;
 
-        save_lists(&cache, &saves, saves.now(), &key, lists, 1);
+        saves.save(&cache, saves.now(), &key, lists, 1);
         assert!(saved_lists(&cache, &key).is_some());
 
         // asked for, then overtaken by the removal, and only then run
         let asked = saves.now();
-        saves.close();
-        forget_lists(&cache, &saves, &key);
-        save_lists(&cache, &saves, asked, &key, lists, 2);
+        saves.close(&key);
+        saves.forget(&cache, &key);
+        saves.save(&cache, asked, &key, lists, 2);
         assert!(saved_lists(&cache, &key).is_none());
 
         // the lists of the next connection are saved as before
-        save_lists(&cache, &saves, saves.now(), &key, lists, 3);
+        saves.save(&cache, saves.now(), &key, lists, 3);
         assert!(saved_lists(&cache, &key).is_some());
+    }
+
+    /// The removal a disconnect asked for can land after the next connection's first save. It
+    /// was asked for before that save, so the save carries it out and the late removal finds
+    /// nothing left to do.
+    #[test]
+    fn a_removal_that_lands_late_leaves_the_lists_saved_since() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = storage::Cache::at(folder.path().join("cache.sqlite"));
+        let saves = Fence::default();
+        let key = lists_key("youtube", "musicat-a");
+        let old = r#"{"playlists":[{"name":"Of the first channel"}],"albums":[]}"#;
+        let new = r#"{"playlists":[{"name":"Of the second channel"}],"albums":[]}"#;
+        let named = |cache: &storage::Cache| {
+            saved_lists(cache, &key).map(|lists| lists.playlists[0].name.clone())
+        };
+
+        // saved at the same second as the next one will be, so only the removal can clear it
+        saves.save(&cache, saves.now(), &key, old, 5);
+        assert_eq!(named(&cache).as_deref(), Some("Of the first channel"));
+
+        // the old connection ends, the new one's lists are saved, and only then does the
+        // removal asked for first get its turn
+        saves.close(&key);
+        saves.save(&cache, saves.now(), &key, new, 5);
+        assert_eq!(named(&cache).as_deref(), Some("Of the second channel"));
+        saves.forget(&cache, &key);
+        assert_eq!(named(&cache).as_deref(), Some("Of the second channel"));
+
+        // a later disconnect still removes them
+        saves.close(&key);
+        saves.forget(&cache, &key);
+        assert_eq!(named(&cache), None);
     }
 
     #[test]

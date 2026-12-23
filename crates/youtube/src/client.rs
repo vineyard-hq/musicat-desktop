@@ -42,9 +42,9 @@ const LISTING_READS: usize = 6;
 const LISTING_RETRY: Duration = Duration::from_secs(1);
 /// How many rows the first early batch of a playlist waits on, one round of song matches. Each
 /// later batch is twice the last, so the match cache is written only a few times a page.
-const FIRST_BATCH: usize = 6;
+pub(crate) const FIRST_BATCH: usize = 6;
 /// The most continuation pages read for a whole playlist, matching what `ytmusic` itself reads.
-const MAX_CONTINUATIONS: usize = 50;
+pub(crate) const MAX_CONTINUATIONS: usize = 50;
 /// How long a song's page waits on the song's watch panel once the player has answered, before
 /// it opens without what the panel adds.
 const PANEL_GRACE: Duration = Duration::from_secs(2);

@@ -11,15 +11,16 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use music::linked::{CouldReturn, Link, LinkedLibrary, NotConnected, Stored};
 use music::{
-    Album, ContentKind, InputSource, ItemId, Playlist, PlaylistDetail, PromptSink, SignIn,
+    Album, InputSource, ItemId, Playlist, PlaylistDetail, PlaylistPreview, PromptSink, SignIn,
     SignInFailure, SignInProblem, SignInPrompt, Track, UserProfile, WebSignIn, credentials,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::Sender;
 use tokio::task::AbortHandle;
 use ytmusic::YtMusic;
 use ytmusic::library::LIKED_SONGS;
 
-use crate::client::{EPISODES, Pages, YouTubeClient, whole_playlist};
+use crate::client::{EPISODES, FIRST_BATCH, MAX_CONTINUATIONS, Pages, YouTubeClient};
 use crate::{accounts, auth, wire};
 
 /// The accounts folder every connected account is kept under, apart from the providers' own
@@ -42,6 +43,10 @@ const STAGING: usize = 6;
 const STAGED: &str = ".tmp";
 /// What the name of a cookie store starts with while the pinned `ytmusic` stages it.
 const STAGED_STORE: &str = ".cookies-";
+/// The most rows of a connected playlist matched to their songs at once. The matching runs
+/// inside the dependency, which cannot be asked to stop part way, so a read whose connection
+/// ended asks the public catalogue about no more rows than these before it stops.
+const MATCH_BATCH: usize = 24;
 /// The file that marks a connection as ended while something of it could not be removed. With
 /// it in the folder nothing there is read, and the next launch tries the removal again.
 const ENDING: &str = "ending";
@@ -622,32 +627,15 @@ impl LinkedLibrary for Linked {
         reading.done(albums.into_iter().map(wire::album).collect())
     }
 
-    async fn playlist(&self, owner: &str, id: &str) -> Result<PlaylistDetail> {
-        let reading = self.reading(owner)?;
-        let mut page = reading.pages().first(id).await?;
-        let tracks = reading.rows(std::mem::take(&mut page.tracks)).await?;
-        let mut detail = wire::playlist_detail(page);
-        detail.playlist = read_only(detail.playlist);
-        detail.tracks = tracks;
-        reading.done(detail)
-    }
-
-    async fn playlist_continuation(
+    async fn playlist(
         &self,
         owner: &str,
-        token: &str,
-    ) -> Result<(Vec<Track>, Option<String>)> {
+        id: &str,
+        preview: Option<Sender<PlaylistPreview>>,
+    ) -> Result<PlaylistDetail> {
         let reading = self.reading(owner)?;
-        let page = reading.pages().more(token).await?;
-        let tracks = reading.rows(page.tracks).await?;
-        reading.done((tracks, page.continuation))
-    }
-
-    async fn playlist_tracks(&self, owner: &str, id: &str) -> Result<Vec<Track>> {
-        let reading = self.reading(owner)?;
-        let whole = whole_playlist(&reading.pages(), id).await?;
-        let tracks = reading.rows(whole.tracks).await?;
-        reading.done(tracks)
+        let detail = public_playlist(&reading.pages(), &reading, id, preview).await?;
+        reading.done(detail)
     }
 }
 
@@ -688,14 +676,23 @@ impl Reading<'_> {
         self.holds()?;
         Ok(answer)
     }
+}
 
-    /// The rows of a playlist as the app lists them. A guest matches each video to the public
-    /// song it plays as, which asks the public catalogue about the row's title, so that is
-    /// left out too once the connection has gone.
-    async fn rows(&self, rows: Vec<ytmusic::Track>) -> Result<Vec<Track>> {
+/// Matches the videos among a playlist's rows to the public songs they play as, and hands the
+/// rows back in order with every video it found no song for left as it was. The guest client
+/// is one, asked only while the read's connection holds.
+#[async_trait]
+trait Matching: Sync {
+    async fn matched(&self, rows: Vec<ytmusic::Track>) -> Result<Vec<ytmusic::Track>>;
+}
+
+/// The guest's matching for one read. It carries no cookies, but it asks the public catalogue
+/// about the titles of the connected account's rows, so it stops with the connection too.
+#[async_trait]
+impl Matching for Reading<'_> {
+    async fn matched(&self, rows: Vec<ytmusic::Track>) -> Result<Vec<ytmusic::Track>> {
         self.holds()?;
-        let rows = self.linked.guest.swap_playable(rows).await;
-        Ok(rows.into_iter().map(row).collect())
+        Ok(self.linked.guest.swap_playable(rows).await)
     }
 }
 
@@ -718,15 +715,87 @@ impl<P: Pages> Pages for Fenced<'_, P> {
     }
 }
 
-/// A row of the connected account's playlist once the guest has matched it. A row that is still
-/// a video is one the public catalogue has no song for: a file the account uploaded, or a video
-/// that may be private. Either is the account's own as far as anyone can tell, so it is marked
-/// as an upload, which nothing shares outside this device.
-fn row(source: ytmusic::Track) -> Track {
-    match source.is_video() {
-        true => wire::track_with_kind(source, ContentKind::Upload),
-        false => wire::track(source),
+/// Reads the whole playlist `id` from `pages` and answers what of it is public: the rows
+/// [`named`] keeps, in order, under a header that counts the rows it left out. The rows are
+/// matched a batch at a time, the first one small so the page has something to show early and
+/// each later one twice the last up to [`MATCH_BATCH`], and every batch goes out through
+/// `preview` as it is done. The
+/// read stops after [`MAX_CONTINUATIONS`] pages past the first, which is logged, since the list
+/// is then cut short.
+async fn public_playlist(
+    pages: &impl Pages,
+    matching: &impl Matching,
+    id: &str,
+    preview: Option<Sender<PlaylistPreview>>,
+) -> Result<PlaylistDetail> {
+    let first = pages.first(id).await?;
+    let mut playlist = read_only(wire::playlist(first.playlist, false, first.public));
+    let mut tracks = Vec::new();
+    let mut waiting = first.tracks;
+    let mut next = first.continuation;
+    let mut batch = FIRST_BATCH;
+    let mut read = 0;
+    loop {
+        while !waiting.is_empty() {
+            let rest = waiting.split_off(batch.min(waiting.len()));
+            let rows = std::mem::replace(&mut waiting, rest);
+            let (rows, left_out) = named(matching, rows).await?;
+            playlist.left_out += left_out;
+            if let Some(preview) = &preview {
+                // a page that stopped listening still gets the whole playlist below
+                let _ = preview
+                    .send(PlaylistPreview {
+                        playlist: playlist.clone(),
+                        tracks: rows.clone(),
+                    })
+                    .await;
+            }
+            tracks.extend(rows);
+            batch = batch.saturating_mul(2).min(MATCH_BATCH);
+        }
+        let Some(token) = next.take() else {
+            break;
+        };
+        if read == MAX_CONTINUATIONS {
+            log::warn!(
+                "youtube: stopped reading a connected playlist after {} songs, it is cut short",
+                tracks.len()
+            );
+            break;
+        }
+        read += 1;
+        let more = pages.more(&token).await?;
+        waiting = more.tracks;
+        next = more.continuation;
     }
+    Ok(PlaylistDetail {
+        playlist,
+        tracks,
+        continuation: None,
+    })
+}
+
+/// The rows among `rows` that are songs of the public catalogue, as the tracks a guest's search
+/// would answer, and how many rows were left out. A row is kept when it already is such a song
+/// or when the matching found the song its video plays as. Everything else never becomes a
+/// track: a file the account uploaded, which is not even asked about, and a video the matching
+/// handed back unmatched, which may be private. Nothing of those rows leaves this function but
+/// their number.
+async fn named(matching: &impl Matching, rows: Vec<ytmusic::Track>) -> Result<(Vec<Track>, u32)> {
+    let listed = rows.len();
+    let asked = rows
+        .into_iter()
+        .filter(|row| !wire::uploaded(row))
+        .collect();
+    let named: Vec<Track> = matching
+        .matched(asked)
+        .await?
+        .into_iter()
+        .filter(|row| !row.is_video())
+        .map(wire::track)
+        .collect();
+    let left_out = listed.saturating_sub(named.len());
+    Ok((named, u32::try_from(left_out).unwrap_or(u32::MAX)))
 }
 
 /// A playlist of the connected account as the library lists it: under a linked id, owned by
@@ -1463,17 +1532,7 @@ mod tests {
             linked.playlists("owner").await.err(),
             linked.albums("owner").await.map(|_| ()).err(),
             linked
-                .playlist("owner", "PLprivate")
-                .await
-                .map(|_| ())
-                .err(),
-            linked
-                .playlist_continuation("owner", "token")
-                .await
-                .map(|_| ())
-                .err(),
-            linked
-                .playlist_tracks("owner", "PLprivate")
+                .playlist("owner", "PLprivate", None)
                 .await
                 .map(|_| ())
                 .err(),
@@ -1487,16 +1546,18 @@ mod tests {
         assert!(NotConnected::of(&stranger));
     }
 
-    /// A playlist of three pages, counting the requests made of it. Something can be run as
+    /// A playlist of several pages, counting the requests made of it. Something can be run as
     /// the first page is asked for, as a disconnect that lands while a read is under way.
     struct Paged<'a> {
+        pages: Vec<Vec<ytmusic::Track>>,
         asked: std::sync::atomic::AtomicUsize,
         meanwhile: &'a (dyn Fn() + Sync),
     }
 
     impl<'a> Paged<'a> {
-        fn new(meanwhile: &'a (dyn Fn() + Sync)) -> Self {
+        fn new(pages: Vec<Vec<ytmusic::Track>>, meanwhile: &'a (dyn Fn() + Sync)) -> Self {
             Self {
+                pages,
                 asked: std::sync::atomic::AtomicUsize::new(0),
                 meanwhile,
             }
@@ -1504,6 +1565,11 @@ mod tests {
 
         fn asked(&self) -> usize {
             self.asked.load(Ordering::Relaxed)
+        }
+
+        /// The token of the page after `page`, which is that page's place.
+        fn after(&self, page: usize) -> Option<String> {
+            (page + 1 < self.pages.len()).then(|| (page + 1).to_string())
         }
     }
 
@@ -1519,22 +1585,162 @@ mod tests {
                     author: None,
                     owned: true,
                     public: Some(false),
-                    track_count: Some(3),
+                    track_count: Some(9),
                     thumbnails: Vec::new(),
                 },
                 public: false,
-                tracks: vec![ytmusic::Track::default()],
-                continuation: Some("second".to_owned()),
+                tracks: self.pages[0].clone(),
+                continuation: self.after(0),
             })
         }
 
         async fn more(&self, token: &str) -> Result<ytmusic::PlaylistPage> {
             self.asked.fetch_add(1, Ordering::Relaxed);
+            let page: usize = token.parse()?;
             Ok(ytmusic::PlaylistPage {
-                tracks: vec![ytmusic::Track::default()],
-                continuation: (token == "second").then(|| "third".to_owned()),
+                tracks: self.pages[page].clone(),
+                continuation: self.after(page),
             })
         }
+    }
+
+    /// A guest that knows the song of every video whose id starts with `match`, and notes
+    /// every row it was asked about.
+    #[derive(Default)]
+    struct Matcher {
+        asked: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Matching for Matcher {
+        async fn matched(&self, rows: Vec<ytmusic::Track>) -> Result<Vec<ytmusic::Track>> {
+            let ids = rows.iter().filter_map(|row| row.video_id.clone());
+            self.asked.lock().unwrap().extend(ids);
+            Ok(rows
+                .into_iter()
+                .map(|mut row| {
+                    let id = row.video_id.clone().unwrap_or_default();
+                    if row.is_video() && id.starts_with("match") {
+                        row.video_id = Some(format!("song-of-{id}"));
+                        row.kind = ytmusic::TrackKind::Song;
+                    }
+                    row
+                })
+                .collect())
+        }
+    }
+
+    fn song(id: &str) -> ytmusic::Track {
+        ytmusic::Track {
+            video_id: Some(id.to_owned()),
+            title: format!("Title of {id}"),
+            ..ytmusic::Track::default()
+        }
+    }
+
+    fn video(id: &str) -> ytmusic::Track {
+        ytmusic::Track {
+            kind: ytmusic::TrackKind::Video,
+            ..song(id)
+        }
+    }
+
+    /// A file the account uploaded, which YouTube lists under an artist of its uploads.
+    fn upload(id: &str) -> ytmusic::Track {
+        ytmusic::Track {
+            artists: vec![ytmusic::ArtistRef {
+                name: "Me".to_owned(),
+                id: Some("FEmusic_library_privately_owned_artist_detailb_abc".to_owned()),
+                channel: false,
+            }],
+            ..video(id)
+        }
+    }
+
+    /// One page holding one row of each kind: a public song, a video with a public song, a
+    /// video with none and an upload.
+    fn mixed(page: usize) -> Vec<ytmusic::Track> {
+        vec![
+            song(&format!("song{page}")),
+            video(&format!("match{page}")),
+            video(&format!("alone{page}")),
+            upload(&format!("upload{page}")),
+        ]
+    }
+
+    fn ids(tracks: &[Track]) -> Vec<&str> {
+        tracks.iter().filter_map(Track::provider_id).collect()
+    }
+
+    /// Whatever the public catalogue cannot name never becomes a track, on the first page, on
+    /// a later one and in what goes out early: only its number is known to the app.
+    #[tokio::test]
+    async fn only_the_public_songs_of_a_connected_playlist_become_tracks() {
+        let pages = Paged::new(vec![mixed(0), mixed(1), mixed(2)], &|| {});
+        let matcher = Matcher::default();
+        let (preview, mut batches) = tokio::sync::mpsc::channel(64);
+        let detail = public_playlist(&pages, &matcher, "PLprivate", Some(preview))
+            .await
+            .unwrap();
+
+        let public = [
+            "song0",
+            "song-of-match0",
+            "song1",
+            "song-of-match1",
+            "song2",
+            "song-of-match2",
+        ];
+        assert_eq!(ids(&detail.tracks), public);
+        assert_eq!(detail.playlist.left_out, 6);
+        assert_eq!(detail.continuation, None);
+        assert_eq!(detail.playlist.id, ItemId::linked("PLprivate"));
+        assert!(detail.playlist.read_only);
+        assert_eq!(pages.asked(), 3);
+
+        // an upload is not even asked about
+        let asked = matcher.asked.lock().unwrap().clone();
+        assert!(
+            asked.iter().all(|id| !id.starts_with("upload")),
+            "{asked:?}"
+        );
+
+        // what went out early is the same rows and nothing else, with the count so far
+        let mut early = Vec::new();
+        let mut counted = 0;
+        while let Ok(batch) = batches.try_recv() {
+            assert!(batch.playlist.left_out >= counted);
+            counted = batch.playlist.left_out;
+            early.extend(batch.tracks);
+        }
+        assert_eq!(ids(&early), public);
+        assert_eq!(counted, 6);
+
+        // nothing of a left-out row is anywhere in what the app holds
+        let held = format!("{detail:?}{early:?}");
+        for gone in ["alone", "upload", "Title of alone", "Title of upload"] {
+            assert!(!held.contains(gone), "{gone}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_playlist_of_nothing_public_lists_nothing_and_counts_it() {
+        let rows = vec![video("alone0"), upload("upload0")];
+        let (kept, left_out) = named(&Matcher::default(), rows).await.unwrap();
+        assert!(kept.is_empty());
+        assert_eq!(left_out, 2);
+
+        // a row the matching lost on the way counts as left out too
+        struct Lossy;
+        #[async_trait]
+        impl Matching for Lossy {
+            async fn matched(&self, _rows: Vec<ytmusic::Track>) -> Result<Vec<ytmusic::Track>> {
+                Ok(Vec::new())
+            }
+        }
+        let (kept, left_out) = named(&Lossy, vec![song("song0")]).await.unwrap();
+        assert!(kept.is_empty());
+        assert_eq!(left_out, 1);
     }
 
     #[tokio::test]
@@ -1543,13 +1749,18 @@ mod tests {
         let linked = linked(&root);
         connect(&linked, record("owner")).unwrap();
         let reading = linked.reading("owner").unwrap();
-        let paged = Paged::new(&|| {});
+        // songs, which the guest hands back without asking anyone
+        let rows = |page: usize| vec![song(&format!("song{page}"))];
+        let paged = Paged::new(vec![rows(0), rows(1), rows(2)], &|| {});
         let fenced = Fenced {
             reading: &reading,
             pages: &paged,
         };
-        let whole = whole_playlist(&fenced, "PLprivate").await.unwrap();
-        assert_eq!(whole.tracks.len(), 3);
+        let detail = public_playlist(&fenced, &reading, "PLprivate", None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&detail.tracks), ["song0", "song1", "song2"]);
+        assert_eq!(detail.playlist.left_out, 0);
         assert_eq!(paged.asked(), 3);
         assert!(reading.done(()).is_ok());
     }
@@ -1558,6 +1769,7 @@ mod tests {
     async fn a_read_overtaken_by_the_end_of_its_connection_asks_nothing_more() {
         let root = tempfile::tempdir().unwrap();
         let linked = linked(&root);
+        let rows = |page: usize| vec![song(&format!("song{page}"))];
         // a disconnect, a sign-out that lets go and another sign-in taking its place
         let ends: [&(dyn Fn() + Sync); 3] = [
             &|| linked.disconnect().unwrap(),
@@ -1567,41 +1779,26 @@ mod tests {
         for end in ends {
             connect(&linked, record("owner")).unwrap();
             let reading = linked.reading("owner").unwrap();
-            let paged = Paged::new(end);
+            let paged = Paged::new(vec![rows(0), rows(1), rows(2)], end);
             let fenced = Fenced {
                 reading: &reading,
                 pages: &paged,
             };
-            let overtaken = whole_playlist(&fenced, "PLprivate").await.unwrap_err();
+            let (preview, mut batches) = tokio::sync::mpsc::channel(8);
+            let overtaken = public_playlist(&fenced, &reading, "PLprivate", Some(preview))
+                .await
+                .unwrap_err();
             assert!(NotConnected::of(&overtaken));
             // the page that was on its way came back, and no other was asked for
             assert_eq!(paged.asked(), 1);
+            // none of its rows was matched or shown
+            assert!(batches.try_recv().is_err());
 
             // nothing more is asked of the client or the guest, and nothing is handed back
             assert!(reading.api().is_err());
-            assert!(reading.rows(vec![ytmusic::Track::default()]).await.is_err());
+            assert!(reading.matched(vec![song("song0")]).await.is_err());
             assert!(NotConnected::of(&reading.done(()).unwrap_err()));
         }
-    }
-
-    #[test]
-    fn a_row_the_public_catalogue_cannot_name_is_the_accounts_own() {
-        let listed = |kind| ytmusic::Track {
-            video_id: Some("dQw4w9WgXcQ".to_owned()),
-            title: "A song".to_owned(),
-            kind,
-            ..ytmusic::Track::default()
-        };
-        // a song of the catalogue, as listed or as the guest matched a video to it
-        assert_eq!(
-            row(listed(ytmusic::TrackKind::Song)).content_kind,
-            ContentKind::Unknown
-        );
-        // an upload or a video nothing public was found for, which may be private
-        assert_eq!(
-            row(listed(ytmusic::TrackKind::Video)).content_kind,
-            ContentKind::Upload
-        );
     }
 
     #[test]
