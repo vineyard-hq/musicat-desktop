@@ -149,8 +149,10 @@ A report never changes the lyrics automatically.
 Desktop uses public cover links when available. For local files and private
 artwork, two independent options are off by default.
 
-- **Find covers online** searches Deezer, iTunes and MusicBrainz by artist and
-  album or song title. Desktop may fetch the image from the Cover Art Archive.
+- **Find covers online** first asks the Cover Art Archive for the MusicBrainz
+  release or release group a local file's tags name. Otherwise it searches
+  Deezer, iTunes and MusicBrainz by artist and album or song title. Desktop may
+  fetch the image from the Cover Art Archive.
 - **Upload covers** sends a resized image to your chosen host. Anyone with the
   link can view it. Enable **Use the official cover server** to send it to Musicat.
   Without that setting or a custom address, Desktop skips the upload.
