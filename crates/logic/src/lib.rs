@@ -10,4 +10,5 @@ pub mod lyrics;
 pub mod matching;
 pub mod profile;
 pub mod queue;
+pub mod smart;
 pub mod station;
