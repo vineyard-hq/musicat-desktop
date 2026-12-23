@@ -545,8 +545,11 @@ fn open_window(cx: &mut App) {
     let frame_cap = settings.frame_cap();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let decorations = settings.window_decorations();
+    let zoom = settings.interface_scale();
+    // AppKit places the buttons in screen points before the window takes its zoom.
     #[cfg(target_os = "macos")]
-    let traffic_lights = views::traffic_lights(settings, cx.theme().metrics.title_bar);
+    let traffic_lights =
+        views::traffic_lights(settings, cx.theme().metrics.title_bar, zoom).map(|side| side * zoom);
     #[cfg(not(target_os = "macos"))]
     let traffic_lights = gpui::point(px(9.), px(9.));
     let look = settings.look();
@@ -577,10 +580,11 @@ fn open_window(cx: &mut App) {
             window_decorations: Some(decorations),
             ..Default::default()
         },
-        |window, cx| {
+        move |window, cx| {
             #[cfg(target_os = "linux")]
             x11_icon::install(window);
             window.set_rem_size(cx.theme().font_size);
+            window.set_zoom(zoom, cx);
             #[cfg(target_os = "windows")]
             set_corner_preference(
                 window,

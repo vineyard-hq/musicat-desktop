@@ -49,6 +49,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Move through any menu with the arrow keys, Home, End and the first letter of a row, open submenus with Right and leave them with Left or Escape.
 - Open the menu of the focused song, tile or playing song with the Menu key or Shift+F10.
 - Show or hide the sidebar with Ctrl+B, or Cmd+B on macOS.
+- Make the whole interface larger or smaller, icons and spacing included, with Interface scale in Appearance settings.
 - Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.
 - Drag selected songs together into a playlist or the queue.

@@ -12,13 +12,15 @@ use state::{Outcome, SYSTEM_FONT, Toasts};
 use ui::InSet as _;
 use ui::WalksChoices as _;
 use ui::{
-    ActiveTheme as _, Button, Label, Look, MAX_FONT, MAX_TRANSPARENCY, MIN_FONT, MenuItem,
-    OptionCard, Pace, Picker, Rounding, RowSize, Scrubber, Stillness, Switch, Theme, ThemeKind,
+    ActiveTheme as _, Button, Label, Look, MAX_FONT, MAX_SCALE, MAX_TRANSPARENCY, MIN_FONT,
+    MIN_SCALE, MenuItem, OptionCard, Pace, Picker, Rounding, RowSize, SCALE_STEP, Scrubber,
+    Stillness, Switch, Theme, ThemeKind,
 };
 
 use super::Row;
 use super::rows::{Announced as _, Stepper, grid};
 use super::{Group, SettingsView, Slot, TYPEFACES};
+use crate::shared::format::percent;
 use crate::shared::popups::matches_query;
 use crate::shared::row_button::RowButton as _;
 
@@ -47,6 +49,7 @@ impl SettingsView {
             Group::new("settings-corners").cards(Slot::Corners),
             Group::untitled().rows([Slot::Subpage(SettingsPage::PlayerBar)]),
             Group::new("settings-group-interface").rows([
+                Slot::Scale,
                 Slot::Font,
                 Slot::RowSize,
                 Slot::Motion,
@@ -303,6 +306,46 @@ impl SettingsView {
         )
         .wide()
         .into_any_element()
+    }
+
+    /// How large every window draws, stepped by a tenth of the display's own scale. The window
+    /// takes the new scale at once, and the page holds this row in view while everything on it
+    /// changes size and a narrower or wider layout takes over.
+    pub(super) fn scale_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scale = self.settings.read(cx).interface_scale();
+        let step = |delta: f32| {
+            let wanted = (scale + delta).clamp(MIN_SCALE, MAX_SCALE);
+            (wanted != scale).then_some(wanted)
+        };
+
+        let stepper = Stepper::new(
+            Label::new(percent(scale))
+                .steady([percent(MIN_SCALE), percent(MAX_SCALE)])
+                .spoken("settings-scale-value"),
+            [
+                (
+                    "scale-smaller",
+                    t!("settings-scale-smaller"),
+                    step(-SCALE_STEP),
+                ),
+                (
+                    "scale-larger",
+                    t!("settings-scale-larger"),
+                    step(SCALE_STEP),
+                ),
+            ],
+        )
+        .group("settings-scale", t!("settings-scale"))
+        .on_step(cx.listener(move |this, wanted: &f32, window, cx| {
+            let scale = *wanted;
+            this.settings
+                .update(cx, |settings, cx| settings.set_interface_scale(scale, cx));
+            window.set_zoom(this.settings.read(cx).interface_scale(), cx);
+            this.reveal = Some(Slot::Scale);
+            cx.notify();
+        }));
+
+        Row::new(t!("settings-scale"), stepper).into_any_element()
     }
 
     /// The text in one row: the size's stepper, then the typeface's picker.

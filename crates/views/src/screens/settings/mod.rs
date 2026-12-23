@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -98,6 +98,8 @@ enum Slot {
     Adaptive,
     Icons,
     Corners,
+    /// How large every window draws, as a stepper of percents.
+    Scale,
     /// The typeface and the text size, chosen in one row.
     Font,
     /// The image laid behind the whole window: its file's name, and the buttons that pick
@@ -267,7 +269,8 @@ pub struct SettingsView {
     cascade: Cascade,
     /// The panel's box, stretching to fit as rows come and go.
     unfold: Unfold,
-    /// The setting a search result opened, which the page scrolls into view once it is laid out.
+    /// The setting the page holds in view once it is laid out: the one a search result opened,
+    /// or the interface scale while its steps resize everything round it.
     reveal: Option<Slot>,
     /// The setting a search result opened and when, lit for a moment after the page moves to it.
     marked: Option<(Slot, Instant)>,
@@ -335,8 +338,6 @@ pub struct SettingsView {
     /// Whether the keyboard walks the page, which then builds every group at once so Tab
     /// reaches the ones below the fold.
     walking: bool,
-    /// The row the keyboard last brought the focus into, scrolled into view once on arrival.
-    keyboard_row: Cell<Option<Slot>>,
     updates: Entity<Updates>,
     /// Turns the icon of the button that checks for updates while the check runs.
     update_spin: RefCell<Spin>,
@@ -497,7 +498,6 @@ impl SettingsView {
             layout_choices: Choices::new(cx),
             keybind_rows: cx.new(|_| Roving::default()),
             walking: false,
-            keyboard_row: Cell::new(None),
         };
         this.poll_storage(cx);
         this
@@ -1112,6 +1112,7 @@ impl SettingsView {
                 )
                 .into(),
             ),
+            Slot::Scale => (t!("settings-scale"), t!("settings-scale-detail")),
             Slot::Motion => (t!("settings-motion"), t!("settings-motion-detail")),
             Slot::Pace => (t!("settings-pace"), t!("settings-pace-detail")),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1338,6 +1339,7 @@ impl SettingsView {
             Slot::FullscreenLyricsSize => self.fullscreen_lyrics_size_row(cx),
             Slot::BlurLyrics => self.blur_lyrics_row(cx),
             Slot::ScrollPlainLyrics => self.scroll_plain_lyrics_row(cx),
+            Slot::Scale => self.scale_row(cx),
             Slot::Font => self.font_row(window, cx),
             Slot::Motion => self.motion_row(cx),
             Slot::Pace => self.pace_row(cx),
@@ -1432,14 +1434,14 @@ impl SettingsView {
         let cards = cards.map(|slot| {
             let cards = self.cards(slot, window, cx);
             let cards = self.marking(slot, cards, window, cx);
-            self.revealing(slot, cards, window, cx)
+            self.revealing(slot, cards, cx)
         });
         let rows = rows
             .into_iter()
             .map(|slot| {
                 let row = self.slot_element(slot, window, cx);
                 let row = self.marking(slot, row, window, cx);
-                self.revealing(slot, row, window, cx)
+                self.revealing(slot, row, cx)
             })
             .collect::<Vec<_>>();
         // the rows stand together on a surface of their own, a hairline between each two, padded
@@ -1518,71 +1520,17 @@ impl SettingsView {
         level
     }
 
-    /// Wraps `element` so that, while it is what the tab waits to reveal, the tab keeps it just
-    /// below the header, clear of the fade. The tab holds it there through content above it arriving late, until
-    /// the user scrolls or leaves.
+    /// Wraps `element` in its row's key context, which tells the page which row holds the
+    /// keyboard, and, while it is what the tab waits to reveal, keeps it just below the header,
+    /// clear of the fade. The tab holds it there through content above it arriving late, until
+    /// the user scrolls, clicks, walks into another row with the keyboard or leaves.
     ///
-    /// Every row also scrolls into view, once, when the keyboard brings the focus into it, as
-    /// Tab or the arrows do; the pointer never moves the page that way.
-    fn revealing(
-        &self,
-        slot: Slot,
-        element: AnyElement,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let name = SharedString::from(format!("{slot:?}"));
-        let mut context = KeyContext::default();
-        context.add(SETTINGS_ROW);
-        context.set(SETTINGS_ROW, name.clone());
-        let inside = window.context_stack().iter().any(|context| {
-            context
-                .get(SETTINGS_ROW)
-                .is_some_and(|row| row.as_ref() == name.as_ref())
-        });
-        let arrived =
-            inside && window.last_input_was_keyboard() && self.keyboard_row.get() != Some(slot);
-        if inside {
-            self.keyboard_row.set(Some(slot));
-        }
-        let element = div().key_context(context).child(element);
+    /// A stop the keyboard reaches brings itself into view through the page's scroller, as
+    /// `ui::reveal` has every stop do, so a row asks for nothing of its own.
+    fn revealing(&self, slot: Slot, element: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let element = div().key_context(row_context(slot)).child(element);
         if self.reveal != Some(slot) {
-            if !arrived {
-                return element.into_any_element();
-            }
-            let bar = self.scrollbar.clone();
-            return element
-                .relative()
-                .child(
-                    canvas(
-                        move |bounds, window, cx| {
-                            let lead = Layout::of(window, cx).clear();
-                            let pad = cx.theme().metrics.inset;
-                            window.on_next_frame(move |window, cx| {
-                                bar.update(cx, |bar, _| {
-                                    let scroll = bar.scroll().clone();
-                                    let view = scroll.bounds();
-                                    let shift = ui::into_view(
-                                        bounds,
-                                        view.top() + lead,
-                                        view.bottom() - pad,
-                                    );
-                                    let scrolled = -scroll.offset().y;
-                                    let goal = (scrolled + shift)
-                                        .min(scroll.max_offset().y)
-                                        .max(Pixels::ZERO);
-                                    if goal != scrolled {
-                                        bar.aim(-goal, window);
-                                    }
-                                });
-                            });
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                )
-                .into_any_element();
+            return element.into_any_element();
         }
         let element = element.into_any_element();
         let bar = self.scrollbar.clone();
@@ -1940,13 +1888,14 @@ impl Render for SettingsView {
         if self.page == SettingsPage::Keybinds {
             self.arrange_keybinds(window, cx);
         }
-        // a row loses its claim on the scroll once the keyboard leaves every row
-        if !window
-            .context_stack()
-            .iter()
-            .any(|context| context.contains(SETTINGS_ROW))
+        if let Some(held) = self.reveal
+            && lets_go(
+                held,
+                keyboard_row(&window.context_stack()).as_ref(),
+                window.last_input_was_keyboard(),
+            )
         {
-            self.keyboard_row.set(None);
+            self.reveal = None;
         }
         let body = match self.searching() {
             true => self.results(window, cx),
@@ -1988,6 +1937,36 @@ impl Render for SettingsView {
                 this.child(div().track_focus(&self.dialog_area).child(modal))
             })
     }
+}
+
+/// The name a row's key context carries, which tells the page which row holds the keyboard.
+fn row_name(slot: Slot) -> SharedString {
+    format!("{slot:?}").into()
+}
+
+/// The key context of `slot`'s row: `SettingsRow` with the row's name as its value. The value
+/// is set alone, since a key context keeps the first entry of a key and one added bare
+/// beforehand would leave the name out.
+fn row_context(slot: Slot) -> KeyContext {
+    let mut context = KeyContext::default();
+    context.set(SETTINGS_ROW, row_name(slot));
+    context
+}
+
+/// The row the focus is in, read from the key contexts round the focused element, none when
+/// the focus is outside every row.
+fn keyboard_row(contexts: &[KeyContext]) -> Option<SharedString> {
+    contexts
+        .iter()
+        .find_map(|context| context.get(SETTINGS_ROW).cloned())
+}
+
+/// Whether the page lets go of `held`, the row it keeps in view. The keyboard walking into
+/// another row takes the page in hand as a scroll or a click does, so that row can scroll itself
+/// into view. `keyboard_row` is the row the focus is in, none when it is outside every row, as it
+/// is right after a search result opens, and `by_keyboard` whether a key moved it there.
+fn lets_go(held: Slot, keyboard_row: Option<&SharedString>, by_keyboard: bool) -> bool {
+    by_keyboard && keyboard_row.is_some_and(|row| *row != row_name(held))
 }
 
 /// What tells one search result from another, as its element id and across the panel's frames.
@@ -2033,5 +2012,99 @@ impl RenderOnce for Beside {
             }))
             .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{KeyBindingContextPredicate, TestAppContext};
+
+    use super::*;
+
+    /// Two rows in their key contexts as the page builds them, each with a stop, and a stop
+    /// outside every row, as the dialog's own focus is.
+    struct Rows {
+        outside: FocusHandle,
+        scale: FocusHandle,
+        font: FocusHandle,
+    }
+
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let row = |slot, stop: &FocusHandle| {
+                div()
+                    .key_context(row_context(slot))
+                    .child(div().size_4().track_focus(stop))
+            };
+            div()
+                .size_full()
+                .key_context("Settings")
+                .child(div().size_4().track_focus(&self.outside))
+                .child(row(Slot::Scale, &self.scale))
+                .child(row(Slot::Font, &self.font))
+        }
+    }
+
+    #[test]
+    fn a_row_context_carries_the_name_of_its_row() {
+        let context = row_context(Slot::Font);
+        assert_eq!(context.get(SETTINGS_ROW), Some(&row_name(Slot::Font)));
+        // a binding that names the bare identifier still matches a row
+        assert!(context.contains(SETTINGS_ROW));
+        let bare = KeyBindingContextPredicate::parse(SETTINGS_ROW).unwrap();
+        assert!(bare.eval(std::slice::from_ref(&context)));
+
+        let settings = KeyContext::parse("Settings").unwrap();
+        assert_eq!(
+            keyboard_row(&[settings.clone(), context]),
+            Some(row_name(Slot::Font))
+        );
+        assert_eq!(keyboard_row(&[settings]), None);
+    }
+
+    #[gpui::test]
+    fn the_window_tells_which_row_holds_the_focus(cx: &mut TestAppContext) {
+        let (rows, cx) = cx.add_window_view(|_, cx| Rows {
+            outside: cx.focus_handle(),
+            scale: cx.focus_handle(),
+            font: cx.focus_handle(),
+        });
+        let mut row_of = |stop: fn(&Rows) -> &FocusHandle| {
+            rows.update_in(cx, |rows, window, cx| window.focus(stop(rows), cx));
+            cx.run_until_parked();
+            cx.update(|window, _| keyboard_row(&window.context_stack()))
+        };
+
+        // The page holds the scale row: the keyboard on its own stepper keeps the hold, a walk
+        // into the font row lets go, and the focus outside every row keeps it.
+        let scale = row_of(|rows| &rows.scale);
+        assert_eq!(scale, Some(row_name(Slot::Scale)));
+        assert!(!lets_go(Slot::Scale, scale.as_ref(), true));
+
+        let font = row_of(|rows| &rows.font);
+        assert_eq!(font, Some(row_name(Slot::Font)));
+        assert!(lets_go(Slot::Scale, font.as_ref(), true));
+
+        let outside = row_of(|rows| &rows.outside);
+        assert_eq!(outside, None);
+        assert!(!lets_go(Slot::Scale, outside.as_ref(), true));
+    }
+
+    #[test]
+    fn the_keyboard_in_another_row_lets_go_of_the_held_row() {
+        let font = row_name(Slot::Font);
+        assert!(lets_go(Slot::Scale, Some(&font), true));
+        assert!(lets_go(Slot::Font, Some(&row_name(Slot::Opacity)), true));
+    }
+
+    #[test]
+    fn the_held_row_stays_while_nothing_walks_away_from_it() {
+        let scale = row_name(Slot::Scale);
+        // Enter on the stepper keeps the focus in the row it resizes.
+        assert!(!lets_go(Slot::Scale, Some(&scale), true));
+        // A search result opened with Enter leaves the focus outside every row.
+        assert!(!lets_go(Slot::Scale, None, true));
+        // A click on the stepper while the focus rests in another row is no walk.
+        assert!(!lets_go(Slot::Scale, Some(&row_name(Slot::Font)), false));
     }
 }

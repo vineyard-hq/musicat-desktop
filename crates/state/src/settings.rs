@@ -402,6 +402,8 @@ const PICKS: usize = 40;
 const DEFAULT_SIDEBAR_WIDTH: f32 = 195.;
 const DEFAULT_SIDEBAR_RIGHT_WIDTH: f32 = 254.;
 const DEFAULT_FONT_SIZE: f32 = 14.;
+/// The interface scale that draws a window at the display's own scale.
+const DEFAULT_INTERFACE_SCALE: f32 = 1.;
 const DEFAULT_LYRICS_SCALE: f32 = 1.;
 const DEFAULT_STARTUP: &str = "home";
 /// "Whatever the platform uses".
@@ -856,6 +858,10 @@ struct Appearance {
     row_size: String,
     /// How wide pages stretch on a wide window, by its id. See `PageWidth`.
     page_width: String,
+    /// How many times larger than the display's own scale every window draws, icons and spacing
+    /// included.
+    #[serde(deserialize_with = "read_interface_scale")]
+    interface_scale: f32,
     /// Whether the app paints its frosted treatments. The key kept its old name, which stood
     /// for a blurred desktop behind the window, so a stored preference carries over.
     blur: bool,
@@ -1478,6 +1484,7 @@ impl Default for Appearance {
             rounding: Rounding::Rounded.id().to_owned(),
             row_size: RowSize::default().id().to_owned(),
             page_width: PageWidth::default().id().to_owned(),
+            interface_scale: DEFAULT_INTERFACE_SCALE,
             blur: true,
             blur_window: true,
             font_size: DEFAULT_FONT_SIZE,
@@ -2309,6 +2316,11 @@ impl AppSettings {
             .appearance
             .font_size
             .clamp(ui::MIN_FONT, ui::MAX_FONT)
+    }
+
+    /// How many times larger than the display's own scale every window draws its content.
+    pub fn interface_scale(&self) -> f32 {
+        interface_scale(self.values.appearance.interface_scale)
     }
 
     /// Whether the window's fills are thinned to show what is behind them: the background
@@ -3487,6 +3499,13 @@ impl AppSettings {
         self.set_font_size(DEFAULT_FONT_SIZE, cx);
     }
 
+    /// Draws every window `scale` times larger than the display's own scale, kept to the range
+    /// the stepper offers.
+    pub fn set_interface_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.values.appearance.interface_scale = interface_scale(scale);
+        self.schedule_save(cx);
+    }
+
     /// Makes the window see-through to the desktop or opaque. A window with a background
     /// image shows that instead, at its own transparency, so this waits until the image goes.
     pub fn set_transparent(&mut self, transparent: bool, cx: &mut Context<Self>) {
@@ -4565,6 +4584,25 @@ fn rearrange(pinned: &mut [Held], order: &[Pin], scopes: &[PinScope]) -> bool {
         pinned[slot] = held;
     }
     true
+}
+
+/// The interface scale a saved or stepped value stands for: within the range the stepper offers
+/// and to two decimals, so the file holds `1.1` rather than a float's tail. A value that is no
+/// number stands for no scaling.
+fn interface_scale(scale: f32) -> f32 {
+    match scale.is_finite() {
+        true => (scale.clamp(ui::MIN_SCALE, ui::MAX_SCALE) * 100.).round() / 100.,
+        false => DEFAULT_INTERFACE_SCALE,
+    }
+}
+
+/// Reads an interface scale. `nan` and `inf` are numbers to TOML that reach here as nothing,
+/// and they read as no scaling, so a hand-written one never rejects the whole settings file. A
+/// value of another kind is still refused with its line, like any other setting.
+fn read_interface_scale<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or(DEFAULT_INTERFACE_SCALE))
 }
 
 /// The interval of a frame rate cap, none for 0.
@@ -6596,6 +6634,60 @@ server_side_decorations = true
         assert_eq!(read("0"), 0);
         assert_eq!(frame_interval(0), None);
         assert_eq!(frame_interval(5), Some(Duration::from_secs(1) / 15));
+    }
+
+    #[test]
+    fn interface_scale_keeps_to_its_range_and_two_decimals() {
+        assert_eq!(interface_scale(1.), 1.);
+        assert_eq!(interface_scale(1. + ui::SCALE_STEP), 1.1);
+        assert_eq!(interface_scale(0.7 + ui::SCALE_STEP), 0.8);
+        assert_eq!(interface_scale(1.234), 1.23);
+        assert_eq!(interface_scale(0.), ui::MIN_SCALE);
+        assert_eq!(interface_scale(9.), ui::MAX_SCALE);
+        assert_eq!(interface_scale(f32::NAN), 1.);
+        assert_eq!(interface_scale(f32::INFINITY), 1.);
+
+        let read = |scale: &str| {
+            let saved = format!(r#"{{"appearance":{{"interface_scale":{scale}}}}}"#);
+            let values: Values = serde_json::from_str(&saved).unwrap();
+            interface_scale(values.appearance.interface_scale)
+        };
+        assert_eq!(read("1.5"), 1.5);
+        assert_eq!(read("2"), 2.);
+        assert_eq!(read("0.1"), ui::MIN_SCALE);
+        assert_eq!(Values::default().appearance.interface_scale, 1.);
+    }
+
+    #[test]
+    fn a_scale_that_is_no_number_keeps_the_rest_of_the_settings_file() {
+        for scale in ["nan", "+nan", "-nan", "inf", "+inf", "-inf"] {
+            let text = format!(
+                "[appearance]\ninterface_scale = {scale}\nfont_size = 16\n\n[general]\nstartup = \"songs\"\n"
+            );
+            assert_eq!(check_settings(text.as_bytes()), Ok(()), "{scale}");
+            let values = file::read(&text).unwrap();
+            assert_eq!(interface_scale(values.appearance.interface_scale), 1.);
+            assert_eq!(values.appearance.font_size, 16.);
+            assert_eq!(values.startup, "songs");
+
+            // the file still reads after the next save, with the other settings as they were
+            let saved = file::write(&values, &text).unwrap();
+            let again = file::read(&saved).unwrap();
+            assert_eq!(again.appearance.interface_scale, 1.);
+            assert_eq!(again.appearance.font_size, 16.);
+            assert_eq!(again.startup, "songs");
+        }
+
+        // a scale the file does hold survives the same round trip
+        let text = "[appearance]\ninterface_scale = 1.5\n";
+        let values = file::read(text).unwrap();
+        assert_eq!(values.appearance.interface_scale, 1.5);
+        let saved = file::write(&values, text).unwrap();
+        assert!(saved.contains("interface_scale = 1.5"), "{saved}");
+
+        // a value of the wrong kind is refused with its line, like any other setting
+        let wrong = "[appearance]\ninterface_scale = \"big\"\n";
+        assert_eq!(check_settings(wrong.as_bytes()), Err(2));
     }
 
     #[test]

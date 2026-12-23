@@ -183,6 +183,7 @@ const PLACES: &[(&str, &str)] = &[
     ("appearance.rounding", "appearance.rounding"),
     ("appearance.row_size", "appearance.row_size"),
     ("appearance.page_width", "appearance.page_width"),
+    ("appearance.interface_scale", "appearance.interface_scale"),
     ("appearance.font_size", "appearance.font_size"),
     ("appearance.blur", "appearance.blur"),
     ("appearance.backdrops", "appearance.backdrops"),
