@@ -201,10 +201,13 @@ queued from, `null` when it was queued on its own; its `kind` is `album`, `playl
   arrives. A lossless one has a `bit_depth`, a lossy one a `bitrate` in kilobits a second.
 - `sample_rate` is the rate the track decodes to in hertz, before Musicat resamples it to the
   device's.
-- `output_device` is the device's name in the app's output picker.
+- `output_device` is the device's name in the app's output picker, `null` while no output would
+  open, as after the only one was unplugged.
 
-The whole of `audio` is `null` while another device plays. The codec arrives a moment after a track
-starts loading, as another line of `watch`:
+The whole of `audio` is `null` while another device plays and while no player is up for the track.
+Its figures are `null` until the track's decoder opens, which `watch` then prints as another line.
+A track that follows another without a gap may have them from its first line, and a track whose
+source says nothing of its encoding never gets a `codec`.
 
 ```sh
 musicat current --json | jq -r '.audio.output_device'
