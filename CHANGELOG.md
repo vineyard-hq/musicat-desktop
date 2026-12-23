@@ -392,7 +392,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Editing the tags of the playing song no longer makes it skip or blip, except for a file with several hard links or one another account owns.
 - Leaving Customize panels no longer flashes a remove badge under the pointer.
 - In the fullscreen player, a closing queue or lyrics panel stays blurred under the visualizer instead of flashing sharp over it.
-- In the fullscreen player, visualizer bars no longer flicker sharp or dark through the blur under the controls, which stays whole as the player opens and closes.
+- In the fullscreen player, visualizer bars no longer flicker sharp or dark through the blur under the controls, which on Windows and macOS stays whole as the player opens and closes.
 - Plain lyrics scroll smoothly instead of a pixel at a time.
 - The header on album, playlist, artist, library and history pages no longer stops half folded: a scroll that ends partway carries on until the header is fully open or fully compact.
 - On a wide window the compact page header keeps to the width of the song list instead of stretching across the whole window.

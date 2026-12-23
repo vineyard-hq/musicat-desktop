@@ -127,6 +127,12 @@ impl Wallpaper {
         true
     }
 
+    /// Whether an image is drawn behind the window now. The settings can name one that has not
+    /// decoded yet or never will, and then nothing but the page colour lies there.
+    pub(crate) fn shows(&self) -> bool {
+        self.image.is_some()
+    }
+
     /// The layer under everything else the window draws. The page colour goes down at full
     /// strength, since nothing of the desktop shows through, then the image once it is decoded,
     /// then `veil`, the see-through page colour the root would otherwise have painted itself.

@@ -59,6 +59,10 @@ const SHELL_ZOOM_REST: f32 = 1e-3;
 /// The most a fading layer shows of itself. It still lands every pixel whole yet keeps the layer
 /// a backdrop root, which a layer at full opacity is not.
 const NEARLY_WHOLE: f32 = 0.9999;
+/// Whether the renderer is sure to composite a layer. GPUI's OpenGL fallback on Linux draws a
+/// layer's contents straight into the frame and ignores the layer's opacity, and GPUI does not
+/// say which renderer a window got, so there nothing may depend on a layer to be seen right.
+const LAYERED: bool = cfg!(not(any(target_os = "linux", target_os = "freebsd")));
 /// The paint layer toasts take. Dialogs paint at 0 and menus at 1, so a toast shows over an
 /// open dialog and a menu opened after it still shows over the toast.
 const TOAST_LAYER: usize = 1;
@@ -1681,13 +1685,17 @@ fn stacked(over: f32, ground: f32) -> f32 {
 
 /// Fades the fullscreen `player` to `opacity` as it opens or closes. It fades as one layer, which
 /// makes it a backdrop root: the visualizer's band blurs only the player and keeps its full
-/// strength for the whole fade. A background image lies under that layer, out of the band's
-/// reach, so `backed` by one it would stay sharp under the band until the layer let go and then
-/// blur at once. There the player fades each primitive on its own instead, the band with them.
-fn fading(player: Div, opacity: f32, backed: bool) -> Div {
-    match backed {
-        true => player.opacity(opacity),
-        false => player.layer_opacity(opacity.min(NEARLY_WHOLE)),
+/// strength for the whole fade.
+///
+/// The player fades each primitive on its own instead, the band with them, wherever the layer
+/// would do harm or nothing. A background image showing through lies under the layer, out of
+/// the band's reach, so `pictured` it would stay sharp under the band until the layer let go
+/// and then blur at once. A renderer that may not composite layers would not fade the player at
+/// all. And with effects off there is no band to keep whole.
+fn fading(player: Div, opacity: f32, pictured: bool) -> Div {
+    match LAYERED && ui::effects() && !pictured {
+        true => player.layer_opacity(opacity.min(NEARLY_WHOLE)),
+        false => player.opacity(opacity),
     }
 }
 
@@ -2013,11 +2021,14 @@ impl Render for Root {
         // A see-through workspace paints its chrome and its sheet itself, each once, and the
         // page colour under them would stack a second alpha beneath both.
         let grounded = dissolving && !show_sign_in && matches!(self.view, RootView::Workspace);
+        // A background image shows through only once it has decoded and the window's fills are
+        // thin enough to let it. Behind opaque fills it is as good as absent.
+        let pictured = backed && dissolving && self.wallpaper.shows();
         // Opening fullscreen fades the player in while it zooms up from a little smaller. The zoom
         // lets go as soon as what is left of it is under half a pixel. The player fades as one
         // layer, so the visualizer's band blurs only the player and arrives with it at full
-        // strength rather than frosting the workspace under the fade. See `fading` for the fade
-        // over a background image.
+        // strength rather than frosting the workspace under the fade. See `fading` for where it
+        // fades each primitive on its own instead.
         let zooming = self.fullscreen_hidden(window, cx);
         let left = self.fullscreen_left(window, cx);
         let away = (zooming > 0. || left.is_some_and(|left| left > 0.))
@@ -2149,7 +2160,7 @@ impl Render for Root {
                         this.opacity(stacked(hidden, parted.background.a))
                     })
                     .when(zooming > 0., |this| {
-                        fading(this, 1. - zooming, backed).occlude()
+                        fading(this, 1. - zooming, pictured).occlude()
                     })
                     .when_some(zoom, |this, zoom| this.layer_scale(zoom))
                     .child(shell),
@@ -2171,7 +2182,8 @@ impl Render for Root {
             // The fullscreen player fades out over the workspace it gives way to, as one layer
             // that keeps the visualizer's band blurring at full strength until it is gone. The
             // layer stays just short of whole from its first frame, so the band never blurs the
-            // workspace under it. See `fading` for the fade over a background image.
+            // workspace under it. See `fading` for where it fades each primitive on its own
+            // instead.
             // Its cover draws above the fade and flies down onto the player bar's. Over a
             // see-through workspace it fades out with that workspace's entrance instead.
             .when_some(left, |this, left| {
@@ -2182,7 +2194,7 @@ impl Render for Root {
                             true => hidden,
                             false => left * left,
                         },
-                        backed,
+                        pictured,
                     )
                     .child(parting(
                         &parted,
