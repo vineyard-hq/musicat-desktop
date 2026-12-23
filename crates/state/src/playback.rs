@@ -111,6 +111,12 @@ impl Arrival<'_> {
     /// only the track it was asked to line up behind the last one, as the queue moves on to it
     /// by itself. The queue moving on says nothing alone: after a track that failed, or onto a
     /// track nothing lined up, the engine starts afresh, when it is asked at all.
+    ///
+    /// `lined` is what the app last asked for, not what the engine did, and the two part ways
+    /// when a change of quality takes the line back just after the engine crossed the join.
+    /// That is harmless either way: an engine that adopts a decoder it holds reports its sound
+    /// again, which puts back a report dropped here in error, and one that does not says it
+    /// loads the track, which drops a report kept here in error.
     fn carries_on(self, id: &TrackId) -> bool {
         matches!(
             self,
@@ -143,17 +149,20 @@ impl Signals {
 
     /// Takes in what an engine says, and returns whether that changed what is held. A `Signal`
     /// is kept for whichever track it names in place of any older one, since a queued track
-    /// reports before it plays. A `Loading` says the engine starts its track afresh, whichever
-    /// load asked for it, so what an earlier decoder said of that track is dropped.
+    /// reports before it plays. One that says what is already held changes nothing, as when an
+    /// engine reports a decoder again on carrying it on. A `Loading` says the engine starts its
+    /// track afresh, whichever load asked for it, so what an earlier decoder said of that track
+    /// is dropped.
     fn hear(&mut self, event: &BackendEvent) -> bool {
         match event {
             BackendEvent::Signal { id, track } => {
+                let news = self.of(id) != Some(track);
                 self.forget(|known| known == id);
                 if self.0.len() == SIGNALS {
                     self.0.pop_front();
                 }
                 self.0.push_back((id.clone(), track.clone()));
-                true
+                news
             }
             BackendEvent::Loading { id: Some(id), .. } => self.forget(|known| known == id),
             _ => false,
@@ -11512,6 +11521,50 @@ mod tests {
         assert_eq!(signals.of(&a), None);
         // a held track says nothing of what another engine holds
         assert_eq!(signals.of(&file), Some(&sound_of(flac)));
+    }
+
+    /// File A plays with file B lined up, and B's decoder opens. The engine crosses the join,
+    /// and before the app hears of A's end the quality is changed, which takes back what the
+    /// app lined up. The queue then moves on to B with nothing lined up, so B's report is
+    /// dropped, though the engine carries B's decoder on. The engine reports B's sound again
+    /// as it adopts that decoder, which is what puts the report back.
+    #[test]
+    fn a_report_dropped_across_a_handoff_comes_back_as_the_engine_adopts_the_decoder() {
+        let a = TrackId::Local("a.flac".into());
+        let b = TrackId::Local("b.flac".into());
+        let flac = music::Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        };
+        let mut signals = super::Signals::default();
+        signals.hear(&loading(&a));
+        signals.hear(&opened(&a, flac));
+        signals.hear(&opened(&b, flac));
+
+        // the retune cleared `lined` before the end of A was handled
+        assert!(signals.arrive(&b, moved_on(None)));
+        assert_eq!(signals.of(&b), None);
+        // no `Loading` comes, since the engine opens nothing: only the report again
+        assert!(signals.hear(&opened(&b, flac)));
+        assert_eq!(signals.of(&b), Some(&sound_of(flac)));
+    }
+
+    /// On an ordinary gapless advance the report is kept, and the engine's report of the same
+    /// decoder as it adopts it changes nothing, so nothing that follows playback is told twice.
+    #[test]
+    fn a_report_the_engine_repeats_on_carrying_a_decoder_on_is_no_news() {
+        let a = TrackId::Provider("a".to_owned());
+        let b = TrackId::Provider("b".to_owned());
+        let opus = music::Encoding::Opus { kbps: 160 };
+        let mut signals = super::Signals::default();
+        signals.hear(&opened(&a, opus));
+        assert!(signals.hear(&opened(&b, opus)));
+
+        signals.arrive(&b, moved_on(Some(&b)));
+        assert!(!signals.hear(&opened(&b, opus)));
+        assert_eq!(signals.of(&b), Some(&sound_of(opus)));
+        // the same track reporting something else, as after normalisation is turned on, is news
+        assert!(signals.hear(&opened(&b, music::Encoding::Opus { kbps: 128 })));
     }
 
     /// A track that broke off, or would not load, plays through no decoder. Playback drops its
