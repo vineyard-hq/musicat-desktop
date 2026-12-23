@@ -303,6 +303,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Simplified Chinese names Musicat where English does and no longer mentions services it does not support.
 - The Windows installer puts the font and icon licences in Musicat's folder next to its own licence and the third-party notices.
 - A YouTube Music upload credited only by its album plays your own file instead of a public song with the same name, and its album opens.
+- Better lyrics that arrive while a song plays fade in only the lines they change, and the rest of the sheet stays where it is.
 - The other translations name Musicat where English does and no longer mention services it does not support, and the Korean prompt to delete song files says how many files go.
 - When saving an album date stops at a hard-linked file, the library reads that file again instead of showing tags it may no longer have.
 - A seek or skip at an unlucky instant no longer plays the left channel on the right and the right on the left until the next one.

@@ -131,6 +131,9 @@ pub struct Lyrics {
     offer: Option<(TrackId, Offer)>,
     revision: u64,
     play: Play,
+    /// How many plays have been taken up, which tells a new play of the followed song from a
+    /// change to its lyrics inside one.
+    plays: u64,
     following: Option<TrackId>,
     timing: timing::Timing,
     report: Option<report::Submission>,
@@ -333,6 +336,7 @@ impl Lyrics {
             offer: None,
             revision: 0,
             play: Play::Local(0),
+            plays: 0,
             following: None,
             timing: timing::Timing::default(),
             report: None,
@@ -601,6 +605,18 @@ impl Lyrics {
         self.revision
     }
 
+    /// Counts the plays taken up so far. The revision also moves when the lyrics of the play
+    /// going on are replaced, and only this tells that a song started again.
+    pub fn play(&self) -> u64 {
+        self.plays
+    }
+
+    /// Follows `play` from here on, counting it when it is not the one already followed.
+    fn take_up(&mut self, play: Play) {
+        self.plays = plays_after(self.plays, &self.play, &play);
+        self.play = play;
+    }
+
     pub fn active_line(&self, cx: &Context<Self>) -> Option<usize> {
         let music::Lyrics::Synced { lines } = &self.current()?.lyrics else {
             return None;
@@ -656,7 +672,7 @@ impl Lyrics {
                     && reuses(self.searched.as_ref(), &query, self.reads_file(id))
                 {
                     self.close_report(cx);
-                    self.play = play;
+                    self.take_up(play);
                     self.check_approval(cx);
                     if self.locked
                         && self
@@ -680,7 +696,7 @@ impl Lyrics {
             }
         }
         self.close_report(cx);
-        self.play = play;
+        self.take_up(play);
         self.task = None;
         self.following_query = Some(query);
         let (track, id) = (track.clone(), id.to_owned());
@@ -1952,6 +1968,15 @@ impl Lyrics {
     }
 }
 
+/// How many plays have been taken up once `next` follows `held`: one more, unless it is the play
+/// already followed, as when only its length was learned.
+fn plays_after(plays: u64, held: &Play, next: &Play) -> u64 {
+    match held == next {
+        true => plays,
+        false => plays.wrapping_add(1),
+    }
+}
+
 /// Whether two hits are the same sheet from the same source.
 fn same(left: &LyricsHit, right: &LyricsHit) -> bool {
     left.candidate == right.candidate
@@ -2947,12 +2972,27 @@ mod tests {
     use music::lyrics_wire::{Event, Request, Revision};
 
     use super::{
-        Adoption, Ahead, Found, Offer, PATIENCE, Plan, Verdict, absorb, adopted, choose, merge,
-        prevails, reuses, same_song, usable_online, weigh,
+        Adoption, Ahead, Found, Offer, PATIENCE, Plan, Play, Verdict, absorb, adopted, choose,
+        merge, plays_after, prevails, reuses, same_song, usable_online, weigh,
     };
 
     const NOW: u64 = 2_000_000_000;
     const HOUR: u64 = 60 * 60;
+
+    #[test]
+    fn only_another_play_is_counted() {
+        let remote = |uid: &str| Play::Remote {
+            device: "kitchen".to_owned(),
+            uid: Some(uid.to_owned()),
+        };
+        // the same play, taken up again when only its length was learned
+        assert_eq!(plays_after(4, &Play::Local(7), &Play::Local(7)), 4);
+        // the same song begun again, by repeat or by picking it again
+        assert_eq!(plays_after(4, &Play::Local(7), &Play::Local(8)), 5);
+        assert_eq!(plays_after(4, &remote("a"), &remote("a")), 4);
+        assert_eq!(plays_after(4, &remote("a"), &remote("b")), 5);
+        assert_eq!(plays_after(4, &Play::Local(7), &remote("a")), 5);
+    }
 
     fn hit(source: &'static str, lyrics: Sheet) -> LyricsHit {
         LyricsHit {

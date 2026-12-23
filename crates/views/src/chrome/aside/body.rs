@@ -42,18 +42,20 @@ pub(super) struct ScrollerLook {
     pub(super) under: Pixels,
     /// The row the scroller holds in place as the rows reflow, if any.
     pub(super) kept: Option<usize>,
+    /// The row followed in the sheet before, on the frame another sheet takes its place, so the
+    /// row kept now is held where that one stood.
+    pub(super) kept_as: Option<usize>,
     /// Whether the scroller holds its place at all as the rows reflow.
     pub(super) hold: bool,
-    /// Whether the rows were wrapped again this frame.
-    pub(super) rewrapped: bool,
+    /// Whether the scroller holds its place this frame though its width stayed: the rows were
+    /// wrapped again, or a followed sheet was put up in place of another and holds its sung line.
+    pub(super) reflowed: bool,
     pub(super) bottom_inset: Pixels,
     pub(super) bar_clearance: Pixels,
     pub(super) gap: Pixels,
     pub(super) padding: Pixels,
-    /// The verse size, which the faded edges and the resolve are measured by.
+    /// The verse size, which the faded edges are measured by.
     pub(super) verse: Pixels,
-    /// The take of the answer the sheet is coming in on, while it does.
-    pub(super) resolving: Option<u64>,
 }
 
 /// One row of a synced sheet.
@@ -84,6 +86,8 @@ pub(super) struct BreakItem {
     /// Whether the break is the one playing.
     pub(super) breaking: bool,
     pub(super) softness: f32,
+    /// How far a break the sheet before did not have has come in, 1 once it stands.
+    pub(super) shown: f32,
     pub(super) translation: Pixels,
 }
 

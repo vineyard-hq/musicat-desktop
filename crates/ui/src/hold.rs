@@ -24,6 +24,8 @@ pub struct Hold {
     reflowed: bool,
     /// The anchor held in place of the spot at the edge.
     keep: Option<ElementId>,
+    /// The key the kept anchor went by the frame before, when it has another now.
+    kept_as: Option<ElementId>,
     child: AnyElement,
     frame: Option<Rc<RefCell<Frame>>>,
 }
@@ -107,6 +109,7 @@ impl Hold {
             active: true,
             reflowed: false,
             keep: None,
+            kept_as: None,
             child: child.into_any_element(),
             frame: None,
         }
@@ -132,6 +135,13 @@ impl Hold {
     /// frame before, the edge is held.
     pub fn keep(mut self, key: Option<ElementId>) -> Self {
         self.keep = key;
+        self
+    }
+
+    /// Names the key the kept item went by the frame before, for content keyed anew since, such
+    /// as lyrics another sheet took the place of. The item is held where that one stood.
+    pub fn kept_as(mut self, key: Option<ElementId>) -> Self {
+        self.kept_as = key;
         self
     }
 }
@@ -259,6 +269,7 @@ impl gpui::Element for Hold {
                     &frame.borrow(),
                     &memory,
                     self.keep.as_ref(),
+                    self.kept_as.as_ref(),
                     bounds,
                     &self.scroll,
                     window,
@@ -405,22 +416,30 @@ fn place(
 
 /// How far into the content the edge has to be scrolled to hold what the last frame noted, the
 /// kept anchor when it is still the one to keep and is laid out again, and the spot at the edge
-/// otherwise.
+/// otherwise. `kept_as` is the key that anchor went by last frame when it is not `keep`.
 fn depth(
     frame: &Frame,
     memory: &Memory,
     keep: Option<&ElementId>,
+    kept_as: Option<&ElementId>,
     bounds: Bounds<Pixels>,
     scroll: &ScrollHandle,
     window: &mut Window,
 ) -> Option<Pixels> {
-    let kept = memory.kept.as_ref().filter(|kept| Some(&kept.id) == keep);
+    let kept = (memory.kept.as_ref()).filter(|kept| still_kept(&kept.id, keep, kept_as));
     let kept = kept.and_then(|kept| {
-        let start = laid_start(frame, &kept.id, bounds, window)?;
+        let start = laid_start(frame, keep?, bounds, window)?;
         let depth = -along(scroll.offset(), frame.axis);
         Some((depth + start - kept.start).max(Pixels::ZERO))
     });
     kept.or_else(|| place(frame, &memory.marks, bounds, window))
+}
+
+/// Whether the anchor noted as kept last frame under the key `noted` is the one to keep now: it
+/// went by `keep` itself, or by the key `kept_as` says `keep` went by then. Nothing is kept
+/// without a `keep`.
+fn still_kept(noted: &ElementId, keep: Option<&ElementId>, kept_as: Option<&ElementId>) -> bool {
+    keep.is_some() && Some(noted) == kept_as.or(keep)
 }
 
 /// How far into the content the anchor `id` is laid out this frame, leaving the scroll out, or
@@ -471,5 +490,28 @@ fn share(into: Pixels, length: Pixels) -> f32 {
     match length > Pixels::ZERO {
         true => (into / length).clamp(0., 1.),
         false => 0.,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(place: u64) -> ElementId {
+        ElementId::NamedInteger("row".into(), place)
+    }
+
+    #[test]
+    fn the_kept_anchor_is_known_by_its_key_or_by_the_one_it_went_by() {
+        // the same key as last frame
+        assert!(still_kept(&key(20), Some(&key(20)), None));
+        // keyed anew: row 26 went by 20 when it was noted
+        assert!(still_kept(&key(20), Some(&key(26)), Some(&key(20))));
+        // another anchor is kept now, so the edge is held instead
+        assert!(!still_kept(&key(20), Some(&key(26)), None));
+        // the key it went by wins over its own, which another row had then
+        assert!(!still_kept(&key(26), Some(&key(26)), Some(&key(20))));
+        // nothing to keep
+        assert!(!still_kept(&key(20), None, Some(&key(20))));
     }
 }
