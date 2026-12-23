@@ -1703,6 +1703,9 @@ impl Session {
                         })
                         .ok();
                 })
+                // A cleanup of this device, so the welcome screen the sign-out leads to shows
+                // it. The count above keeps its button from touching a later sign-in.
+                .device_retry()
                 .lasting();
             let id = Toasts::post(toast, cx);
             session

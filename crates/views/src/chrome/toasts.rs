@@ -404,6 +404,12 @@ impl ToastStack {
     /// dismissed ones start leaving and are dropped once they have faded out.
     fn sync(&mut self, cx: &mut Context<Self>) {
         let shown = drawn(self.toasts.read(cx).shown(), self.signed_out);
+        // Over the welcome screen nothing of the account that left is drawn or read out, not
+        // even for the moment a toast takes to fade, so its slots go at once, the ones already
+        // on their way out included.
+        if self.signed_out {
+            self.slots.retain(|slot| slot.toast.is_device_retry());
+        }
         let expanded = self.expanded();
         // a leaving toast fades quicker than it slides, so it is gone partway through the slide
         let slide = Springs::FLIGHT;
@@ -1035,6 +1041,50 @@ fn destination(target: Target) -> Destination {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn the_accounts_toasts_leave_the_welcome_screen_at_once(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ui::Theme::dark());
+            router::init(Destination::Home, cx);
+        });
+        let stack = cx.new(ToastStack::new);
+        let fading = cx.update(|cx| {
+            let failed = |key: &'static str, name: &'static str| {
+                state::Toast::new(Outcome::Failed, key).name(name)
+            };
+            Toasts::post(failed("toast-import-failed", "Private mix"), cx);
+            let fading = Toasts::post(failed("toast-restore-failed", "Another mix"), cx);
+            let cleanup = failed("toast-linked-remove-failed", "YouTube Music")
+                .action("trouble-retry", |_| {})
+                .device_retry()
+                .lasting();
+            Toasts::post(cleanup, cx);
+            fading
+        });
+        stack.update(cx, |stack, cx| {
+            stack.sync(cx);
+            assert_eq!(stack.slots.len(), 3);
+            // all three have come fully into view, as a drawn frame leaves them
+            for slot in &mut stack.slots {
+                slot.opacity = Spring::at(1., LEVEL_REST);
+            }
+            // one of the account's toasts is already fading out as the account signs out
+            Toasts::close(fading, cx);
+            stack.sync(cx);
+            assert_eq!(stack.slots.len(), 3);
+            assert!(stack.slots.iter().any(|slot| slot.leaving));
+
+            stack.over_welcome(true, cx);
+            stack.sync(cx);
+            let left: Vec<String> = stack
+                .slots
+                .iter()
+                .map(|slot| slot.toast.key.to_string())
+                .collect();
+            assert_eq!(left, ["toast-linked-remove-failed"]);
+        });
+    }
 
     #[test]
     fn the_welcome_screen_shows_only_cleanups_of_this_device() {
