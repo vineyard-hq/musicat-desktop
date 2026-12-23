@@ -856,6 +856,9 @@ struct Appearance {
     row_size: String,
     /// How wide pages stretch on a wide window, by its id. See `PageWidth`.
     page_width: String,
+    /// How many times larger than the display's own scale every window draws, icons and spacing
+    /// included.
+    interface_scale: f32,
     /// Whether the app paints its frosted treatments. The key kept its old name, which stood
     /// for a blurred desktop behind the window, so a stored preference carries over.
     blur: bool,
@@ -1478,6 +1481,7 @@ impl Default for Appearance {
             rounding: Rounding::Rounded.id().to_owned(),
             row_size: RowSize::default().id().to_owned(),
             page_width: PageWidth::default().id().to_owned(),
+            interface_scale: 1.,
             blur: true,
             blur_window: true,
             font_size: DEFAULT_FONT_SIZE,
@@ -2309,6 +2313,11 @@ impl AppSettings {
             .appearance
             .font_size
             .clamp(ui::MIN_FONT, ui::MAX_FONT)
+    }
+
+    /// How many times larger than the display's own scale every window draws its content.
+    pub fn interface_scale(&self) -> f32 {
+        interface_scale(self.values.appearance.interface_scale)
     }
 
     /// Whether the window's fills are thinned to show what is behind them: the background
@@ -3487,6 +3496,13 @@ impl AppSettings {
         self.set_font_size(DEFAULT_FONT_SIZE, cx);
     }
 
+    /// Draws every window `scale` times larger than the display's own scale, kept to the range
+    /// the stepper offers.
+    pub fn set_interface_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.values.appearance.interface_scale = interface_scale(scale);
+        self.schedule_save(cx);
+    }
+
     /// Makes the window see-through to the desktop or opaque. A window with a background
     /// image shows that instead, at its own transparency, so this waits until the image goes.
     pub fn set_transparent(&mut self, transparent: bool, cx: &mut Context<Self>) {
@@ -4565,6 +4581,16 @@ fn rearrange(pinned: &mut [Held], order: &[Pin], scopes: &[PinScope]) -> bool {
         pinned[slot] = held;
     }
     true
+}
+
+/// The interface scale a saved or stepped value stands for: within the range the stepper offers
+/// and to two decimals, so the file holds `1.1` rather than a float's tail. A value that is no
+/// number, as a hand-written `nan`, stands for no scaling.
+fn interface_scale(scale: f32) -> f32 {
+    match scale.is_finite() {
+        true => (scale.clamp(ui::MIN_SCALE, ui::MAX_SCALE) * 100.).round() / 100.,
+        false => 1.,
+    }
 }
 
 /// The interval of a frame rate cap, none for 0.
@@ -6596,6 +6622,28 @@ server_side_decorations = true
         assert_eq!(read("0"), 0);
         assert_eq!(frame_interval(0), None);
         assert_eq!(frame_interval(5), Some(Duration::from_secs(1) / 15));
+    }
+
+    #[test]
+    fn interface_scale_keeps_to_its_range_and_two_decimals() {
+        assert_eq!(interface_scale(1.), 1.);
+        assert_eq!(interface_scale(1. + ui::SCALE_STEP), 1.1);
+        assert_eq!(interface_scale(0.7 + ui::SCALE_STEP), 0.8);
+        assert_eq!(interface_scale(1.234), 1.23);
+        assert_eq!(interface_scale(0.), ui::MIN_SCALE);
+        assert_eq!(interface_scale(9.), ui::MAX_SCALE);
+        assert_eq!(interface_scale(f32::NAN), 1.);
+        assert_eq!(interface_scale(f32::INFINITY), 1.);
+
+        let read = |scale: &str| {
+            let saved = format!(r#"{{"appearance":{{"interface_scale":{scale}}}}}"#);
+            let values: Values = serde_json::from_str(&saved).unwrap();
+            interface_scale(values.appearance.interface_scale)
+        };
+        assert_eq!(read("1.5"), 1.5);
+        assert_eq!(read("2"), 2.);
+        assert_eq!(read("0.1"), ui::MIN_SCALE);
+        assert_eq!(Values::default().appearance.interface_scale, 1.);
     }
 
     #[test]

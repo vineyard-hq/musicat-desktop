@@ -199,7 +199,9 @@ pub struct MiniPlayer {
     playback: Entity<Playback>,
     lyrics: Entity<MiniLyrics>,
     resize: Resize,
-    requested: Option<Size<Pixels>>,
+    /// The size last asked of the platform and the interface scale it was asked at, since the
+    /// platform sizes the window in its own points and a new scale needs another size.
+    requested: Option<(Size<Pixels>, f32)>,
     resizing: Option<Task<()>>,
     hovered: bool,
     focus: gpui::FocusHandle,
@@ -252,11 +254,12 @@ impl MiniPlayer {
         .detach();
         let lyrics = cx.new(MiniLyrics::new);
         let (elapsed, total) = playback.read(cx).shown_time(cx);
+        let zoom = settings.read(cx).interface_scale();
         Self {
             playback,
             lyrics,
             resize,
-            requested: Some(Self::size(cx)),
+            requested: Some((Self::size(cx), zoom)),
             resizing: None,
             hovered: false,
             focus: cx.focus_handle(),
@@ -271,7 +274,8 @@ impl MiniPlayer {
         }
     }
 
-    /// Start collapsed until the lyrics entity has a timed line to show.
+    /// Start collapsed until the lyrics entity has a timed line to show. The size is the
+    /// window's own, which the platform draws larger by the interface scale.
     pub fn size(cx: &App) -> Size<Pixels> {
         Layout::new(cx).window_size(false)
     }
@@ -478,6 +482,8 @@ impl Render for MiniPlayer {
             window.focus(&self.focus, cx);
         }
         window.set_rem_size(theme.font_size);
+        let zoom = Musicat::global(cx).settings.read(cx).interface_scale();
+        window.set_zoom(zoom, cx);
         let layout = Layout::new(cx);
         let player = self.playback.read(cx);
         let track = player.shown_track(cx);
@@ -532,8 +538,10 @@ impl Render for MiniPlayer {
             cx,
         );
         let size = layout.window_size(open || !self.tray.resting());
-        if self.requested != Some(size) {
-            self.requested = Some(size);
+        // A new scale reaches the window on the frame after this one, and the platform is asked
+        // for the size once the window measures in it.
+        if window.zoom() == zoom && self.requested != Some((size, zoom)) {
+            self.requested = Some((size, zoom));
             let applied = (self.resize)(window, size, cx);
             self.resizing = Some(cx.spawn(async move |this, cx| {
                 if !applied.await {

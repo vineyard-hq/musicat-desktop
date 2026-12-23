@@ -131,7 +131,10 @@ pub use menu::{
     MENU_CONTEXT, MENU_HEADER_CONTEXT, Menu, MenuItem, MenuPress, MenuSearch, ShowContextMenu,
     SubmenuState,
 };
-pub use metrics::{LEADING, Metrics, Rounding, RowSize, Text, snapped, text_width, tucked};
+pub use metrics::{
+    LEADING, MAX_SCALE, MIN_SCALE, Metrics, Rounding, RowSize, SCALE_STEP, Text, snapped,
+    text_width, tucked,
+};
 pub use modal::{DIALOG_CONTEXT, Modal, ModalFocus, corners};
 pub use motion::{
     Entrance, Fading, Glow, Glowed, Glowing, HoverFade, Motion, Motioned, PRESS_SCALE,

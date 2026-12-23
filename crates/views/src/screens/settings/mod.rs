@@ -98,6 +98,8 @@ enum Slot {
     Adaptive,
     Icons,
     Corners,
+    /// How large every window draws, as a stepper of percents.
+    Scale,
     /// The typeface and the text size, chosen in one row.
     Font,
     /// The image laid behind the whole window: its file's name, and the buttons that pick
@@ -267,7 +269,8 @@ pub struct SettingsView {
     cascade: Cascade,
     /// The panel's box, stretching to fit as rows come and go.
     unfold: Unfold,
-    /// The setting a search result opened, which the page scrolls into view once it is laid out.
+    /// The setting the page holds in view once it is laid out: the one a search result opened,
+    /// or the interface scale while its steps resize everything round it.
     reveal: Option<Slot>,
     /// The setting a search result opened and when, lit for a moment after the page moves to it.
     marked: Option<(Slot, Instant)>,
@@ -1112,6 +1115,7 @@ impl SettingsView {
                 )
                 .into(),
             ),
+            Slot::Scale => (t!("settings-scale"), t!("settings-scale-detail")),
             Slot::Motion => (t!("settings-motion"), t!("settings-motion-detail")),
             Slot::Pace => (t!("settings-pace"), t!("settings-pace-detail")),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1338,6 +1342,7 @@ impl SettingsView {
             Slot::FullscreenLyricsSize => self.fullscreen_lyrics_size_row(cx),
             Slot::BlurLyrics => self.blur_lyrics_row(cx),
             Slot::ScrollPlainLyrics => self.scroll_plain_lyrics_row(cx),
+            Slot::Scale => self.scale_row(cx),
             Slot::Font => self.font_row(window, cx),
             Slot::Motion => self.motion_row(cx),
             Slot::Pace => self.pace_row(cx),

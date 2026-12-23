@@ -50,15 +50,17 @@ pub(crate) fn toggle(cx: &mut App) {
         .or_else(|| cx.active_display())
         .or_else(|| cx.primary_display());
     let display_id = display.as_ref().map(|display| display.id());
-    let size = MiniPlayer::size(cx);
+    let settings = state::Musicat::global(cx).settings.read(cx);
+    // The platform places the window in its own points, which the interface scale enlarges.
+    let zoom = settings.interface_scale();
+    let size = MiniPlayer::size(cx).map(|side| side * zoom);
     let mut bounds = Bounds::centered(display_id, size, cx);
     if let Some(display) = display {
         let area = display.visible_bounds();
         bounds.origin.x =
             area.origin.x + (area.size.width - size.width).max(gpui::Pixels::ZERO) / 2.;
-        bounds.origin.y = area.origin.y + cx.theme().metrics.pad * 2.;
+        bounds.origin.y = area.origin.y + cx.theme().metrics.pad * 2. * zoom;
     }
-    let settings = state::Musicat::global(cx).settings.read(cx);
     let options = WindowOptions {
         frame_interval: settings.frame_cap(),
         inactive_frame_interval: settings.battery_saver(),
@@ -80,10 +82,11 @@ pub(crate) fn toggle(cx: &mut App) {
         app_id: Some(crate::assets::app_id().into()),
         ..Default::default()
     };
-    let opening = cx.open_window(options, |window, cx| {
+    let opening = cx.open_window(options, move |window, cx| {
         #[cfg(target_os = "macos")]
         keep_panel_visible(window);
         window.set_rem_size(cx.theme().font_size);
+        window.set_zoom(zoom, cx);
         cx.new(|cx| MiniPlayer::new(resize, cx))
     });
     cx.spawn(async move |cx| {
