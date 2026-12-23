@@ -17,6 +17,7 @@ mod lyrics;
 mod playback;
 mod radio;
 mod recordings;
+mod releases;
 mod search;
 mod segments;
 mod sponsorblock;
@@ -218,6 +219,7 @@ impl YouTubeProvider {
                 .with::<dyn Comments>(Arc::new(comments::GuestComments(api.clone())))
                 .with::<dyn RecordingSearch>(Arc::new(recordings::Recordings::new(client.clone())))
                 .with::<dyn ListCards>(Arc::new(cards::Cards::new(client.clone())))
+                .with::<dyn music::features::NewReleases>(releases::Releases::new(api.clone()))
                 .fact(ShelfPicks)
                 .fact(Qualities(playback::QUALITIES)),
             api: client,
