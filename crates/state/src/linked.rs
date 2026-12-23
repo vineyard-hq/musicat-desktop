@@ -62,7 +62,8 @@ pub struct Linked {
     /// `None` while the app runs as a guest, on local files or signed out.
     owner: Option<String>,
     status: LinkedStatus,
-    /// Why the last sign-in did not connect, until the next one starts.
+    /// Why the last sign-in did not connect, or why an ended connection could not be removed,
+    /// until the next sign-in starts.
     error: Option<Failure>,
     /// The status a sign-in started from, which a cancelled or failed one goes back to.
     resume: Option<LinkedStatus>,
@@ -151,7 +152,8 @@ impl Linked {
         &self.status
     }
 
-    /// Why the last sign-in did not connect.
+    /// Why the last sign-in did not connect, or why a connection that was ended could not be
+    /// removed from this device.
     pub fn error(&self) -> Option<&Failure> {
         self.error.as_ref()
     }
@@ -247,6 +249,10 @@ impl Linked {
         );
         if busy && self.owner.as_deref() == Some(owner.as_str()) {
             return;
+        }
+        // a sign-in begun for another account finds nothing kept, whatever it had found
+        if matches!(self.status, LinkedStatus::Connecting(_)) {
+            source.library.abandon();
         }
         self.settle();
         self.resume = None;
