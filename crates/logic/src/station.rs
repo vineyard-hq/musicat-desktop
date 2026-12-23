@@ -189,6 +189,34 @@ pub async fn collection_radio(
     Ok((vec![opener], Some(Next::Blend { seeds, at: 0 })))
 }
 
+/// The radio of `songs`, for a collection no provider knows by an id, from its start or from the
+/// continuation `from`. It is blended from the track radios of a few of them picked at random,
+/// none of which it deals out. Songs no radio can be seeded with, such as files, seed nothing, and
+/// a collection of only those gets an empty radio.
+pub async fn songs_radio(
+    radio: &dyn Radio,
+    songs: &[Track],
+    from: Option<&Next>,
+) -> Result<(Vec<Track>, Option<Next>)> {
+    match from {
+        Some(Next::Blend { seeds, at }) => blend(radio, seeds.clone(), *at).await,
+        Some(Next::Provider(_)) => anyhow::bail!("no provider continues a blended radio"),
+        None => {
+            let mut seen = HashSet::new();
+            let seeds = songs
+                .iter()
+                .filter(|song| song.playable)
+                .filter_map(|song| radio_id(song.id.as_ref()?))
+                .filter(|seed| seen.insert(seed.clone()));
+            // the ones chosen come in the collection's order, which would always open the radio
+            // with its first songs
+            let mut seeds = fastrand::choose_multiple(seeds, BLEND_SEEDS);
+            fastrand::shuffle(&mut seeds);
+            blend(radio, seeds.into(), 0).await
+        }
+    }
+}
+
 /// A station a queue is following: the track it grew from, the continuation its next stretch is
 /// fetched with, and how many stretches in a row brought nothing new.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,6 +392,77 @@ mod tests {
         ]);
         assert_eq!(seeds.len(), 1);
         assert_eq!(seeds[0].id.as_ref(), Some(&seed));
+    }
+
+    /// A radio that answers every seed with the seed and one song like it, and notes the seeds
+    /// it was asked for.
+    #[derive(Default)]
+    struct Echo(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl Radio for Echo {
+        async fn track_radio(
+            &self,
+            track_id: &str,
+            _: Option<&str>,
+        ) -> Result<(Vec<Track>, Option<String>)> {
+            self.0.lock().unwrap().push(track_id.to_owned());
+            let like = TrackId::Provider(format!("like-{track_id}"));
+            let tracks = [TrackId::from(track_id), like].map(|id| Track {
+                id: Some(id),
+                playable: true,
+                ..Default::default()
+            });
+            Ok((tracks.into(), None))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_radio_of_songs_blends_a_few_of_them_and_deals_none_out() {
+        let mut songs: Vec<Track> = (0..40)
+            .map(|index| Track {
+                id: Some(TrackId::Provider(format!("song-{index}"))),
+                playable: index != 0,
+                ..Default::default()
+            })
+            .collect();
+        songs.push(Track {
+            id: Some(TrackId::Local("/music/file.flac".into())),
+            playable: true,
+            ..Default::default()
+        });
+        let own: HashSet<TrackId> = songs.iter().filter_map(|song| song.id.clone()).collect();
+        let radio = Echo::default();
+
+        let (tracks, next) = songs_radio(&radio, &songs, None).await.unwrap();
+        assert_eq!(tracks.len(), BLEND_WIDTH);
+        assert!(
+            tracks
+                .iter()
+                .all(|track| !own.contains(track.id.as_ref().unwrap()))
+        );
+        let Some(Next::Blend { seeds, at }) = &next else {
+            panic!("a blended radio goes on from its seeds");
+        };
+        assert_eq!((seeds.len(), *at), (BLEND_SEEDS, BLEND_WIDTH));
+        // neither the song that cannot play nor the file seeds a radio
+        assert!(seeds.iter().all(|seed| seed != "song-0"));
+        assert!(
+            seeds
+                .iter()
+                .all(|seed| own.contains(&TrackId::Provider(seed.clone())))
+        );
+
+        let (more, _) = songs_radio(&radio, &songs, next.as_ref()).await.unwrap();
+        assert_eq!(more.len(), BLEND_WIDTH);
+        assert_eq!(*radio.0.lock().unwrap(), seeds[..2 * BLEND_WIDTH]);
+
+        let provider = Next::Provider("token".to_owned());
+        assert!(songs_radio(&radio, &songs, Some(&provider)).await.is_err());
+        assert_eq!(
+            songs_radio(&radio, &[], None).await.unwrap(),
+            (vec![], None)
+        );
     }
 
     #[test]
