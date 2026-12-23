@@ -85,8 +85,9 @@ pub struct Cue {
     generation: Arc<AtomicU32>,
     /// Samples that have reached the output since the last clear, taken in batches of
     /// `REPORT_EVERY` and whatever a chunk has left when it ends. The generation they belong to
-    /// sits above them in the same word, so a chunk adds to the count and finds out whether it
-    /// still may in one step. Read it through `played`, add to it through `credit`.
+    /// sits above them in the same word, so whether a chunk may still add to the count is
+    /// settled by the same update that adds. Read it through `played`, add to it through
+    /// `credit`.
     played: Arc<AtomicU64>,
     written: UnboundedSender<u32>,
 }
@@ -328,6 +329,17 @@ impl Chunk {
         end.next_multiple_of(channels) - end
     }
 
+    /// Adds `samples` to the count of what was played, unless a clear has retired the chunk.
+    /// The chunk's whole generation is compared first, since the count has room for sixteen bits
+    /// of it only: a chunk left queued while the generation came all the way round would pass
+    /// for current there. A clear that lands after this look and before the count is updated is
+    /// what the count's own sixteen bits catch.
+    fn hand_in(&self, samples: u64) {
+        if self.generation.load(Ordering::Relaxed) == self.born {
+            credit(&self.played, self.born, samples);
+        }
+    }
+
     /// Hands in what was played and counts the chunk out, once. What a retired chunk played
     /// belongs to the old position, whose count the clear has set back to zero, so it is dropped.
     fn end(&mut self) {
@@ -338,7 +350,7 @@ impl Chunk {
             played += self.samples.len().saturating_sub(self.at) as u64;
         }
         if played > 0 {
-            credit(&self.played, self.born, played);
+            self.hand_in(played);
         }
         if first && self.live.fetch_sub(1, Ordering::Relaxed) == 1 {
             self.format.clear();
@@ -369,7 +381,7 @@ impl Iterator for Chunk {
         self.unreported += 1;
         if self.unreported == REPORT_EVERY {
             self.unreported = 0;
-            credit(&self.played, self.born, u64::from(REPORT_EVERY));
+            self.hand_in(u64::from(REPORT_EVERY));
         }
         Some(sample)
     }
@@ -997,9 +1009,11 @@ fn newer(generation: u32, tally: u64) -> bool {
 }
 
 /// Adds `samples` to the `played` count on behalf of a chunk born in generation `born`, unless
-/// a clear has moved the count on to another generation by now. Asking whether the chunk is
-/// still current and adding are one step, so a clear that lands in between cannot have what the
-/// old position played counted into the new one. It never waits: the audio thread calls it.
+/// a clear has moved the count on to another generation by now. The count is replaced only if
+/// it is still the one that was looked at, so a clear that lands in between cannot have what
+/// the old position played counted into the new one. The update is tried again when the count
+/// changed meanwhile, which a competing clear ends at once by changing the generation. It takes
+/// no lock: the audio thread calls it.
 fn credit(played: &AtomicU64, born: u32, samples: u64) {
     let _ = played.try_update(Ordering::Relaxed, Ordering::Relaxed, |tally| {
         (tally >> COUNT_BITS == u64::from(born as u16)).then(|| tally + samples)
@@ -1447,48 +1461,62 @@ mod tests {
     }
 
     /// A seek clears the cue whenever the listener acts, which can be while the audio thread is
-    /// between the two samples of a frame. The device's mixer deals the queue's samples out to
-    /// the channels in turn, so the audio after the seek has to start on a whole frame, or its
-    /// left channel plays on the right from there on.
+    /// between the two samples of a frame. The audio after the seek still starts on a whole
+    /// frame, every channel of it in its own place on a device with as many.
     #[test]
     fn a_clear_inside_a_frame_keeps_what_follows_in_its_channels() {
-        for (channels, pulled) in [(2, 101), (2, 100), (6, 13), (6, 17)] {
+        for (channels, pulled) in [(2, 101), (2, 100), (6, 13), (6, 17), (6, 18)] {
             let (cue, _) = Cue::new();
-            let (player, chain, format) = open();
-            let rate = SampleRate::new(48_000).unwrap();
-            let (mixer, mut device) =
-                rodio::mixer::mixer(ChannelCount::new(channels).unwrap(), rate);
-            mixer.add(chain);
-            let mut queue = Queue::new(Arc::new(player), format, 48_000, cue.clone());
-            // A tone in the first channel only, so a sample in another channel shows.
-            let first_only: Vec<f32> = (1..=2_000)
+            let (mut queue, mut device) = mixed(&cue, channels);
+            // Every channel plays at a level of its own, so a sample in the wrong one shows.
+            let music: Vec<f32> = (1..=2_000)
                 .flat_map(|i| {
                     let tone = (i as f32 * 0.05).sin();
-                    (0..channels).map(move |channel| if channel == 0 { tone } else { 0. })
+                    (1..=channels).map(move |channel| tone * f32::from(channel) / 8.)
                 })
                 .collect();
 
-            queue.write(packet(first_only.clone(), channels, 48_000).unwrap());
+            queue.write(packet(music.clone(), channels, 48_000).unwrap());
             let mut heard: Vec<f32> = device.by_ref().take(pulled).collect();
             cue.clear();
             cue.arm();
-            queue.write(packet(first_only.clone(), channels, 48_000).unwrap());
-            heard.extend(device.by_ref().take(first_only.len()));
+            queue.write(packet(music.clone(), channels, 48_000).unwrap());
+            heard.extend(device.by_ref().take(music.len()));
 
-            let strayed = heard
-                .chunks(usize::from(channels))
-                .position(|frame| frame[1..].iter().any(|sample| *sample != 0.));
-            assert_eq!(
-                strayed, None,
+            // The frame the clear cut is finished in silence, and the new audio starts on the
+            // next one, sample for sample.
+            let after = pulled.next_multiple_of(usize::from(channels));
+            assert!(heard[..pulled] == music[..pulled]);
+            assert!(heard[pulled..after].iter().all(|sample| *sample == 0.));
+            assert!(
+                heard[after..] == music[..heard.len() - after],
                 "{channels} channels, cleared after {pulled} samples"
             );
-            let after = pulled.next_multiple_of(usize::from(channels));
-            assert!(heard[after..].iter().any(|sample| *sample != 0.));
-            // The silence that finished the frame counts for nothing: the position after the
-            // seek is the samples of the new audio that played, reported in batches.
-            let played = (first_only.len() - (after - pulled)) as u64;
+            // That silence counts for nothing: the position after the seek is the samples of
+            // the new audio that played, reported in batches.
+            let played = (heard.len() - after) as u64;
             assert!(cue.played() <= played && played - cue.played() < u64::from(REPORT_EVERY));
         }
+    }
+
+    /// The count of what was played keeps sixteen bits of the generation, so a chunk that sat
+    /// in the queue while the generation came all the way round would look current to it. The
+    /// chunk compares its whole generation before it hands anything in.
+    #[test]
+    fn a_chunk_from_a_whole_turn_of_generations_ago_adds_nothing() {
+        let (cue, _) = Cue::new();
+        let (live, spares) = (Arc::default(), Spares::new());
+        let format = PublishedFormat::default();
+        let samples = packet(vec![0.25; 256], 2, 48_000).unwrap();
+        let mut chunk = Chunk::new(samples, cue.generation(), &format, &cue, &live, &spares);
+        chunk.by_ref().take(10).for_each(drop);
+
+        for _ in 0..=u32::from(u16::MAX) {
+            cue.clear();
+        }
+        assert_eq!(cue.played.load(Ordering::Relaxed), no_samples(0));
+        drop(chunk);
+        assert_eq!(cue.played(), 0);
     }
 
     /// A stereo track that follows a mono one, with no seek in between, plays in its own
