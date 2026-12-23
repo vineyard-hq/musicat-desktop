@@ -13,7 +13,7 @@ use music::features::Radio;
 use music::{Contributor, Features, ItemId, MusicApi, Track, TrackId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::queue::Reach;
+use crate::queue::{Closed, Reach};
 use crate::{
     AppSettings, Io, Library, Origin, Outcome, Playback, Queue, QueueKind, QueuePosition,
     QueueSections, Session, SessionEvent, Shelf, Toasts, Whence,
@@ -322,6 +322,7 @@ impl Devices {
         cx.observe(&playback, |this, _, cx| {
             this.seek_late(cx);
             this.publish(cx);
+            this.keep_queue(cx);
         })
         .detach();
         // the report to the other devices also follows the position as it moves
@@ -332,8 +333,15 @@ impl Devices {
             }
         })
         .detach();
-        cx.observe(&queue, |this, _, cx| this.publish(cx)).detach();
+        // a report can be what takes playback here, so the queue is looked at after it
+        cx.observe(&queue, |this, _, cx| {
+            this.publish(cx);
+            this.keep_queue(cx);
+        })
+        .detach();
         cx.observe(&settings, |this, _, cx| this.apply(cx)).detach();
+        // wherever playback goes or comes back from, this entity says so
+        cx.observe_self(|this, cx| this.keep_queue(cx)).detach();
 
         let this = cx.weak_entity();
         playback.update(cx, |playback, _| playback.set_devices(this));
@@ -544,6 +552,10 @@ impl Devices {
         let Some(link) = self.link.clone() else {
             return;
         };
+        // the device is handed what is ahead, so smart shuffle's picks leave the queue before
+        // anything is reported for the transfer, and stay out for as long as playback is away
+        self.queue
+            .update(cx, |queue, cx| queue.set_closed(Closed::Device, true, cx));
         // a song that was loaded and never played is not reported, so picking a device
         // counts as taking it, which reports it ahead of the transfer that carries it
         // there. With nothing loaded there is nothing to take, and the device picked is
@@ -571,6 +583,21 @@ impl Devices {
             _limit: limit,
         });
         cx.notify();
+    }
+
+    /// Whether playback is on another device or on its way to one.
+    fn away(&self) -> bool {
+        self.connecting.is_some() || self.steered().is_some()
+    }
+
+    /// Keeps the queue here closed to smart shuffle's recommendations for as long as playback
+    /// is away, and open otherwise. It asks where playback is each time, rather than keeping
+    /// count of what took it away and what brought it back, so no way back, be it a handover,
+    /// the device going, a failed transfer or a sign-out, can leave the queue closed.
+    fn keep_queue(&mut self, cx: &mut Context<Self>) {
+        let away = self.away();
+        self.queue
+            .update(cx, |queue, cx| queue.set_closed(Closed::Device, away, cx));
     }
 
     /// The device a handoff is under way to, until it has taken playback.
@@ -1047,6 +1074,8 @@ impl Devices {
                 library.changed_elsewhere(playlists, library_changed, list_changed, cx)
             });
         }
+        // a roster or a command may have moved playback to another device or back
+        self.keep_queue(cx);
     }
 
     fn set_roster(&mut self, mut roster: Roster, cx: &mut Context<Self>) {
@@ -1502,17 +1531,7 @@ impl Devices {
                     return;
                 }
                 match loaded {
-                    Ok((tracks, index, origin, mut window, gaps)) => {
-                        // a device that hands back bare songs cannot say which of them smart
-                        // shuffle picked, and the restart replaces the only queue that can
-                        if restart && let Some((past, current, next)) = window.as_mut() {
-                            let rows = past
-                                .iter_mut()
-                                .map(|(_, row)| row)
-                                .chain(current.as_mut())
-                                .chain(next.iter_mut().map(|(_, row)| row));
-                            this.queue.read(cx).name_recommended(rows);
-                        }
+                    Ok((tracks, index, origin, window, gaps)) => {
                         let applied = apply_loaded(
                             &mut (&mut *this, &mut *cx),
                             restart,
@@ -1678,7 +1697,8 @@ impl Devices {
         Some(Snapshot {
             track: queue.connect_current(),
             previous,
-            upcoming: queue.connect_upcoming().take(UPCOMING).collect(),
+            // without smart shuffle's picks, which no other device is ever handed
+            upcoming: queue.reported_upcoming().take(UPCOMING).collect(),
             index: context.is_some().then(|| queue.place()).flatten(),
             context,
             playing: playback.wants_playing(),

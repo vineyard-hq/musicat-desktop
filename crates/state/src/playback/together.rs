@@ -12,7 +12,7 @@ use music::TrackId;
 use super::preview::End;
 use super::{Intent, Lane, Playback, PlaybackState};
 use crate::Origin;
-use crate::queue::filter_radio_order;
+use crate::queue::{Closed, filter_radio_order};
 
 /// The listener's own queue and place in it, as they were when a session started.
 pub(crate) struct Hold {
@@ -73,7 +73,7 @@ impl Playback {
             queue.hold_saving(true);
             // the room hears what plays here, so nothing smart shuffle picked for the listener
             // stays ahead in a queue that goes on playing as the room's, or gets there again
-            queue.set_mixable(false, cx);
+            queue.set_closed(Closed::Session, true, cx);
         });
         self.clear_sync(cx);
         if clear {
@@ -106,7 +106,7 @@ impl Playback {
         self.together = false;
         self.queue.update(cx, |queue, cx| {
             // the queue is the listener's alone again, whichever one comes back to it below
-            queue.set_mixable(true, cx);
+            queue.set_closed(Closed::Session, false, cx);
             queue.hold_saving(false);
         });
         let owner = self.owner(cx);

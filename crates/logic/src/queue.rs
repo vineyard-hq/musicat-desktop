@@ -475,10 +475,9 @@ pub struct Removed<O> {
     generation: u64,
     /// Whether the track came out of the queue history rather than what is still to come.
     played: bool,
-    /// For one of smart shuffle's recommendations, the collection row it played behind, which
-    /// is the place it goes back to. `None` for one ahead of every collection row, and for any
-    /// other song.
-    behind: Option<String>,
+    /// How many times recommendations had been mixed in when this removal happened, so one of
+    /// them is not put back once others were mixed in after it and may stand in its place.
+    mixed: u64,
 }
 
 impl<O> Removed<O> {
@@ -830,6 +829,15 @@ fn unknown<O>(upcoming: &mut VecDeque<Entry<O>>, source: &[Entry<O>]) -> Vec<Ent
         .collect()
 }
 
+/// Why an order takes none of smart shuffle's recommendations for now, whatever its shuffle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closed {
+    /// A listen together session plays through it, and the room hears what is ahead.
+    Session,
+    /// Playback is on another device or on its way to one, which is handed what is ahead.
+    Device,
+}
+
 /// One play order around the current song. Entries retain their provenance when moved;
 /// `source` keeps only the original collection order for reset and unshuffle. Every edit that
 /// changes the order moves [`Order::revision`] on, which is how an owner learns to redraw and
@@ -866,10 +874,13 @@ pub struct Order<O> {
     /// The row Reset rebuilt the song playing as, and the occurrence it was playing as before,
     /// so the play under way keeps one identity across the rebuild.
     carried: Option<(String, String)>,
-    /// Whether recommendations may be mixed into this order at all, whatever its shuffle. It is
-    /// closed while the order is not the listener's alone, as when a listen together session
-    /// plays through it, since everything ahead is then shared with the room.
-    mixable: bool,
+    /// Counts the times smart shuffle's recommendations were mixed in.
+    mixed: u64,
+    /// Whether the order is closed to recommendations because a listen together session plays
+    /// through it, whatever its shuffle. See [`Closed`].
+    shared: bool,
+    /// Whether the order is closed to recommendations because playback is on another device.
+    away: bool,
 }
 
 impl<O: Clone + PartialEq> Order<O> {
@@ -891,7 +902,9 @@ impl<O: Clone + PartialEq> Order<O> {
             consumed: HashMap::new(),
             dropped: None,
             carried: None,
-            mixable: true,
+            mixed: 0,
+            shared: false,
+            away: false,
         }
     }
 
@@ -941,7 +954,7 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Whether smart shuffle's recommendations may be ahead in this order: it shuffles smartly
     /// and is open to them.
     fn mixes(&self) -> bool {
-        self.shuffle == Shuffle::Smart && self.mixable
+        self.shuffle == Shuffle::Smart && !self.shared && !self.away
     }
 
     /// Takes smart shuffle's recommendations out of what is ahead unless the order mixes, and
@@ -960,12 +973,20 @@ impl<O: Clone + PartialEq> Order<O> {
         before != self.upcoming.len()
     }
 
-    /// Opens the order to smart shuffle's recommendations or closes it to them, leaving the
-    /// mode as it is. Closing takes the ones ahead out, and none gets ahead again until it is
-    /// opened: none is mixed in, put back by Undo or replayed from the history. A listen
-    /// together session closes the order it plays through, since the room hears what is ahead.
-    pub fn set_mixable(&mut self, mixable: bool) {
-        self.mixable = mixable;
+    /// Closes the order to smart shuffle's recommendations for the reason `why`, or opens it to
+    /// them as far as that reason goes, leaving the mode as it is. Closing takes the ones ahead
+    /// out, and none gets ahead again while any reason stands: none is mixed in, put back by
+    /// Undo or replayed from the history. Either way the listener is not the only one who is
+    /// given what is ahead, and a recommendation was picked for them alone.
+    pub fn set_closed(&mut self, why: Closed, closed: bool) {
+        let flag = match why {
+            Closed::Session => &mut self.shared,
+            Closed::Device => &mut self.away,
+        };
+        if *flag == closed {
+            return;
+        }
+        *flag = closed;
         // only what it takes out is an edit: opening the order changes nothing it holds
         if self.keep_to_mode() {
             self.bump_entries();
@@ -1291,10 +1312,11 @@ impl<O: Clone + PartialEq> Order<O> {
         let generation = self.generation;
         let suggested = self.suggested;
         let replaced = self.replaced;
-        let mixable = self.mixable;
+        let (shared, away) = (self.shared, self.away);
         *self = held;
         self.shuffle = shuffle;
-        self.mixable = mixable;
+        self.shared = shared;
+        self.away = away;
         self.revision = revision;
         self.generation = generation;
         self.suggested = suggested.wrapping_add(1);
@@ -1487,6 +1509,17 @@ impl<O: Clone + PartialEq> Order<O> {
     /// device shows what plays on here once the collection runs out. Local files stay out.
     pub fn connect_upcoming(&self) -> impl Iterator<Item = QueuedTrack> + '_ {
         self.upcoming.iter().filter_map(connect_entry)
+    }
+
+    /// The upcoming play order as other devices are told it: [`Self::connect_upcoming`] without
+    /// smart shuffle's recommendations. A device that takes playback is handed what it was told,
+    /// and a recommendation was picked for playback here, so none ahead is ever named to one,
+    /// whatever let it get there.
+    pub fn reported_upcoming(&self) -> impl Iterator<Item = QueuedTrack> + '_ {
+        self.upcoming
+            .iter()
+            .filter(|entry| reported_ahead(entry))
+            .filter_map(connect_entry)
     }
 
     /// Every track the queue holds, for reading a remote queue without asking the provider
@@ -1775,9 +1808,7 @@ impl<O: Clone + PartialEq> Order<O> {
         let mut kept = 0;
         let batch = self.suggested;
         let generation = self.rebuild;
-        let known: HashSet<&str> = self.source.iter().map(|entry| entry.uid.as_str()).collect();
-        // the collection row each recommendation plays behind, which is where Undo puts it back
-        let mut behind = None;
+        let mixed = self.mixed;
         self.upcoming.retain(|entry| {
             if entry.kind == QueueKind::Suggested {
                 kept += 1;
@@ -1789,11 +1820,8 @@ impl<O: Clone + PartialEq> Order<O> {
                 batch,
                 generation,
                 played: false,
-                behind: behind.clone().filter(|_| entry.pick()),
+                mixed,
             });
-            if spaces(&known, entry) {
-                behind = Some(entry.uid.clone());
-            }
             false
         });
         self.bump_generation();
@@ -1980,7 +2008,7 @@ impl<O: Clone + PartialEq> Order<O> {
                     seen_past.into_iter().partition(|entry| !reported(entry));
                 let (left_upcoming, seen_upcoming): (Vec<_>, Vec<_>) = seen_upcoming
                     .into_iter()
-                    .partition(|entry| !reported(entry));
+                    .partition(|entry| !reported_ahead(entry));
                 let known: Vec<_> = seen_past.into_iter().chain(seen_upcoming).collect();
                 (earlier, left_past, known, left_upcoming, beyond)
             }
@@ -2041,10 +2069,6 @@ impl<O: Clone + PartialEq> Order<O> {
                 };
                 let manual = kind == QueueKind::Queued
                     || before.as_ref().is_some_and(|before| before.manual);
-                // a device that knows no recommendations names one like any other song, and it
-                // stays one here, or it would outlive smart shuffle as a song of the collection
-                let recommended =
-                    listed.recommended || before.as_ref().is_some_and(|before| before.recommended);
                 let (uid, replay_of, source_id, regenerated) = match before {
                     Some(before) => (
                         before.uid,
@@ -2059,7 +2083,7 @@ impl<O: Clone + PartialEq> Order<O> {
                     source_id,
                     regenerated,
                     manual,
-                    recommended,
+                    recommended: listed.recommended,
                     ..Entry::with_uid(uid, track, from, kind)
                 }
             })
@@ -2080,7 +2104,7 @@ impl<O: Clone + PartialEq> Order<O> {
         if let Some(entry) = self.current.as_mut() {
             entry.kind = current.as_ref().map_or(QueueKind::Context, QueueKind::of);
             entry.manual |= entry.kind == QueueKind::Queued;
-            entry.recommended |= current.is_some_and(|listed| listed.recommended);
+            entry.recommended = current.is_some_and(|listed| listed.recommended);
         }
         // only the collection's own songs belong in its order, or a shuffle would deal a queued,
         // a suggested or a recommended one in a second time
@@ -2106,25 +2130,6 @@ impl<O: Clone + PartialEq> Order<O> {
         self.replaced = self.replaced.wrapping_add(1);
         self.bump_generation();
         self.changed();
-    }
-
-    /// Says which of the rows another device hands back are smart shuffle's recommendations
-    /// here, for a device that names bare songs and cannot say so itself. It is asked before the
-    /// handover replaces the order, which is the last that can tell. A device is handed the
-    /// song playing and what follows, so each recommendation among those names one row of its
-    /// song, in play order: a song held once as the listener's or the collection's and once as
-    /// a recommendation keeps each on its own row.
-    pub fn name_recommended<'a>(&self, rows: impl Iterator<Item = &'a mut QueuedTrack>) {
-        let mut picks: HashMap<&str, VecDeque<bool>> = HashMap::new();
-        for entry in self.current.iter().chain(self.upcoming.iter()) {
-            if let Some(id) = entry.id().and_then(TrackId::provider) {
-                picks.entry(id).or_default().push_back(entry.pick());
-            }
-        }
-        for row in rows {
-            let pick = picks.get_mut(row.id.as_str()).and_then(VecDeque::pop_front);
-            row.recommended |= pick.unwrap_or(false);
-        }
     }
 
     /// The upcoming tracks the listener or a collection put there, without the suggestions and
@@ -2331,6 +2336,7 @@ impl<O: Clone + PartialEq> Order<O> {
             mixed += 1;
         }
         if mixed > 0 {
+            self.mixed = self.mixed.wrapping_add(1);
             self.changed();
         }
         mixed
@@ -2513,10 +2519,6 @@ impl<O: Clone + PartialEq> Order<O> {
             QueuePosition::Upcoming(index) => (self.upcoming.remove(index)?, index, false),
             QueuePosition::Past(_) | QueuePosition::Current => return None,
         };
-        let behind = match !played && entry.pick() {
-            true => self.row_behind(index),
-            false => None,
-        };
         self.bump_entries();
         self.changed();
         Some(Removed {
@@ -2525,45 +2527,20 @@ impl<O: Clone + PartialEq> Order<O> {
             batch: self.suggested,
             generation: self.rebuild,
             played,
-            behind,
+            mixed: self.mixed,
         })
     }
 
-    /// The collection row whatever stands at `index` of what is ahead plays behind: the nearest
-    /// one before it that spaces the recommendations, or `None` when there is none.
-    fn row_behind(&self, index: usize) -> Option<String> {
-        let known: HashSet<&str> = self.source.iter().map(|entry| entry.uid.as_str()).collect();
-        self.upcoming
-            .iter()
-            .take(index)
-            .rev()
-            .find(|entry| spaces(&known, entry))
-            .map(|entry| entry.uid.clone())
-    }
-
-    /// Where Undo puts back the recommendation `entry`, taken from behind the collection row
-    /// `behind`: right behind that row, or at the front for one that stood ahead of every
-    /// collection row. `None` when its place is gone: the row was played or taken out, another
-    /// recommendation stands there now, as one mixed in to replace it does, or its song is
-    /// ahead as a recommendation again. So Undo never leaves two recommendations in one place
-    /// or one song ahead twice.
-    fn pick_slot(&self, entry: &Entry<O>, behind: Option<&str>) -> Option<usize> {
-        let at = match behind {
-            Some(row) => self.upcoming.iter().position(|held| held.uid == row)? + 1,
-            None => 0,
-        };
-        let known: HashSet<&str> = self.source.iter().map(|entry| entry.uid.as_str()).collect();
-        let taken = self
-            .upcoming
-            .iter()
-            .skip(at)
-            .take_while(|held| !spaces(&known, held))
-            .any(Entry::pick);
-        let again = self
-            .upcoming
-            .iter()
-            .any(|held| held.recommended && held.id() == entry.id());
-        (!taken && !again).then_some(at)
+    /// Whether Undo puts the recommendation `taken` back, asked of the order as it stands: it
+    /// mixes, it has not been laid out afresh since the removal, nothing was mixed in since,
+    /// which may stand in its place now, and its song is neither playing nor ahead in any way,
+    /// as a recommendation, a suggestion, a song queued by hand or one of the collection.
+    fn takes_back(&self, taken: &Removed<O>) -> bool {
+        let held = |entry: &Entry<O>| entry.id() == taken.entry.id();
+        self.mixes()
+            && taken.generation == self.rebuild
+            && taken.mixed == self.mixed
+            && !self.current.iter().chain(self.upcoming.iter()).any(held)
     }
 
     /// Whether an upcoming removal can still be put back without duplicating an occurrence that
@@ -2574,9 +2551,7 @@ impl<O: Clone + PartialEq> Order<O> {
         {
             return false;
         }
-        // a recommendation goes back only into the mix it was taken from: the order still
-        // mixes and has not been laid out afresh since
-        if taken.entry.pick() && (!self.mixes() || taken.generation != self.rebuild) {
+        if taken.entry.pick() && !self.takes_back(taken) {
             return false;
         }
         let source_uid = taken.entry.source_uid();
@@ -2592,9 +2567,8 @@ impl<O: Clone + PartialEq> Order<O> {
 
     /// Restores removals newest first, clamping positions to today's queue. Occurrences already
     /// played and recommendations from a replaced batch are not restored, and neither is one of
-    /// smart shuffle's once the order stopped mixing or was laid out afresh, or once its place
-    /// behind the collection row it followed is gone or taken. A song taken from the history
-    /// goes back there unless the queue holds that occurrence again by then.
+    /// smart shuffle's that [`Self::takes_back`] turns down. A song taken from the history goes
+    /// back there unless the queue holds that occurrence again by then.
     pub fn put_back(&mut self, removed: Vec<Removed<O>>) {
         self.put_back_excluding(removed, |_| false);
     }
@@ -2651,13 +2625,14 @@ impl<O: Clone + PartialEq> Order<O> {
         });
         self.upcoming.reserve(restoring.len());
         let mut changed = self.upcoming.len() != before_upcoming;
-        let mut picks = Vec::new();
+        // a recommendation that stays out still stood in the queue when the rows taken out
+        // before it were, so it holds its place until they are back and leaves again after
+        let mut left_out = HashSet::new();
         for (
             Removed {
                 mut entry,
                 index,
                 played,
-                behind,
                 ..
             },
             ok,
@@ -2673,23 +2648,17 @@ impl<O: Clone + PartialEq> Order<O> {
                 }
                 continue;
             }
+            if !ok && !entry.pick() {
+                continue;
+            }
             if !ok {
-                continue;
+                left_out.insert(entry.uid.clone());
             }
-            if entry.pick() {
-                picks.push((entry, behind));
-                continue;
-            }
+            changed |= ok;
             self.upcoming.insert(index.min(self.upcoming.len()), entry);
-            changed = true;
         }
-        // a recommendation goes back behind the collection row it played behind, so it waits
-        // for every other row to be back, and stays out when that place is gone or taken
-        for (entry, behind) in picks.into_iter().rev() {
-            if let Some(at) = self.pick_slot(&entry, behind.as_deref()) {
-                self.upcoming.insert(at, entry);
-                changed = true;
-            }
+        if !left_out.is_empty() {
+            self.upcoming.retain(|entry| !left_out.contains(&entry.uid));
         }
         if changed {
             self.changed();
@@ -2833,6 +2802,12 @@ fn reported<O>(entry: &Entry<O>) -> bool {
     entry.id().is_some_and(|id| !id.is_local())
 }
 
+/// Whether a report to other devices carries `entry` as a song still ahead. One of smart
+/// shuffle's recommendations is left out of what is ahead, as a file is.
+fn reported_ahead<O>(entry: &Entry<O>) -> bool {
+    reported(entry) && !entry.pick()
+}
+
 /// Where the last `shown` reported songs of `past` begin, the part of the history a report
 /// carried.
 fn seen_start<O>(past: &[Entry<O>], shown: usize) -> usize {
@@ -2854,7 +2829,7 @@ fn seen_end<O>(upcoming: &[Entry<O>], shown: usize) -> usize {
         if left == 0 {
             return index;
         }
-        left -= usize::from(reported(entry));
+        left -= usize::from(reported_ahead(entry));
     }
     upcoming.len()
 }
@@ -5508,10 +5483,10 @@ mod tests {
         let mixed = upcoming_names(&order);
 
         // a session takes the queue over, and moving to the room's song unshuffles it
-        order.set_mixable(false);
+        order.set_closed(super::Closed::Session, true);
         order.set_shuffle(false);
         // the session is over before the queue comes back
-        order.set_mixable(true);
+        order.set_closed(super::Closed::Session, false);
         order.take_back(held.clone());
 
         assert_eq!(order.shuffle_mode(), Shuffle::Smart);
@@ -5519,7 +5494,7 @@ mod tests {
         assert_eq!(pick_places(&order), [3, 7]);
 
         // an order still closed takes none of them back
-        order.set_mixable(false);
+        order.set_closed(super::Closed::Session, true);
         order.take_back(held);
         assert!(pick_places(&order).is_empty());
     }
@@ -5552,7 +5527,7 @@ mod tests {
         order.move_upcoming_to_gap(4, 1);
         let own = own_ahead(&order);
 
-        order.set_mixable(false);
+        order.set_closed(super::Closed::Session, true);
 
         // the mode is left on for when the session is over, and the hand-queued pick is the
         // listener's own song
@@ -5573,37 +5548,8 @@ mod tests {
 
         // with no pick ahead there is nothing to edit
         let revision = order.revision();
-        order.set_mixable(false);
+        order.set_closed(super::Closed::Session, true);
         assert_eq!(order.revision(), revision);
-    }
-
-    #[test]
-    fn a_window_from_a_device_that_knows_no_recommendations_keeps_the_picks_marked() {
-        let mut order = smart(8);
-        order.recommend(picks(2), ());
-        while !order.recommended(super::QueuePosition::Current) {
-            order.advance();
-        }
-        let own = own_ahead(&order);
-        let places = pick_places(&order);
-        assert_eq!(places.len(), 1);
-        let window = order
-            .upcoming()
-            .map(|song| {
-                let row = music::connect::QueuedTrack::new(song.name.clone(), false);
-                (song.clone(), row)
-            })
-            .collect();
-
-        order.replace_remote(Vec::new(), None, window, super::Reach::Handed);
-
-        assert!(order.recommended(super::QueuePosition::Current));
-        assert_eq!(pick_places(&order), places);
-        assert_eq!(own_ahead(&order), own);
-        // so they still go when smart shuffle does, and none became a song of the collection
-        order.set_shuffle_mode(Shuffle::On);
-        assert!(pick_places(&order).is_empty());
-        assert!(order.collection().all(|song| !song.name.starts_with('p')));
     }
 
     #[test]
@@ -5682,7 +5628,7 @@ mod tests {
             match way {
                 0 => order.set_shuffle(false),
                 1 => order.set_shuffle_mode(Shuffle::On),
-                _ => order.set_mixable(false),
+                _ => order.set_closed(super::Closed::Session, true),
             }
             // a history song from before the pick, which lines up everything after it again
             order.select(super::QueuePosition::Past(1));
@@ -5718,7 +5664,7 @@ mod tests {
         order.recommend(picks(1), ());
         let removed = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
 
-        order.set_mixable(false);
+        order.set_closed(super::Closed::Session, true);
 
         assert_eq!(order.shuffle_mode(), Shuffle::Smart);
         assert!(!order.wants_recommendations());
@@ -5728,7 +5674,7 @@ mod tests {
 
         // opening it is no edit, and it wants picks again
         let revision = order.revision();
-        order.set_mixable(true);
+        order.set_closed(super::Closed::Session, false);
         assert_eq!(order.revision(), revision);
         assert!(order.wants_recommendations());
         assert_eq!(order.recommend(picks(2), ()), 2);
@@ -5750,62 +5696,6 @@ mod tests {
         // the one queued by hand is the listener's own song
         assert!(shared.contains(&"p0"));
         assert_eq!(shared.len(), 8);
-    }
-
-    #[test]
-    fn a_device_that_hands_back_bare_songs_keeps_the_picks_through_its_restart() {
-        let mut order = smart(8);
-        order.recommend(vec![track("x"), track("y")], ());
-        // the listener adds a song that is ahead as a pick too, after everything else
-        order.insert([track("x")], None, super::QueuePlacement::Last);
-        let handed: Vec<Track> = order
-            .current()
-            .into_iter()
-            .chain(order.upcoming())
-            .cloned()
-            .collect();
-        let mut rows: Vec<music::connect::QueuedTrack> = handed
-            .iter()
-            .map(|song| music::connect::QueuedTrack::new(song.name.clone(), false))
-            .collect();
-
-        order.name_recommended(rows.iter_mut());
-
-        // each pick names its own row, and the listener's copy of one stays theirs
-        let named: Vec<usize> = (0..rows.len()).filter(|&at| rows[at].recommended).collect();
-        assert_eq!(named, [4, 8]);
-        assert_eq!(handed[4].name, "x");
-        assert_eq!(handed[10].name, "x");
-
-        // the handover replaces the queue with what the device names, then applies its window
-        order.start(handed.clone(), 0, None);
-        let mut rows = rows.into_iter();
-        let current = rows.next();
-        let window = handed[1..].iter().cloned().zip(rows).collect();
-        order.replace_remote(Vec::new(), current, window, super::Reach::Handed);
-
-        assert_eq!(pick_places(&order), [3, 7]);
-        let ahead: Vec<String> = handed[1..].iter().map(|song| song.name.clone()).collect();
-        assert_eq!(upcoming_names(&order), ahead);
-        // neither pick became a song of the collection, and the listener's copy did
-        let collection: Vec<&str> = order.collection().map(|song| song.name.as_str()).collect();
-        assert_eq!(collection.iter().filter(|name| **name == "x").count(), 1);
-        assert!(!collection.contains(&"y"));
-
-        // so they go with smart shuffle, and on a loop
-        let mut looped = order.clone();
-        looped.rewind();
-        assert!(!holds(&looped, "y"));
-        assert_eq!(
-            held_names(&looped)
-                .iter()
-                .filter(|name| *name == "x")
-                .count(),
-            1
-        );
-        order.set_shuffle(false);
-        assert!(pick_places(&order).is_empty());
-        assert!(!holds(&order, "y"));
     }
 
     #[test]
@@ -5833,59 +5723,6 @@ mod tests {
                 _ => assert_eq!(upcoming_names(&order), ahead),
             }
         }
-    }
-
-    #[test]
-    fn undo_leaves_out_a_pick_whose_place_was_taken_since() {
-        let mut order = with_smart_pick();
-        let removed = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
-        // the queue is short of picks again, and one is mixed in where the removed one stood
-        assert_eq!(order.recommend(vec![track("other")], ()), 1);
-        let ahead = upcoming_names(&order);
-
-        order.put_back(vec![removed]);
-
-        assert_eq!(upcoming_names(&order), ahead);
-        assert_eq!(pick_places(&order), [3]);
-    }
-
-    #[test]
-    fn undo_never_leaves_one_song_ahead_twice_as_a_pick() {
-        // the radio gives the removed song again, into the same place
-        let mut order = with_smart_pick();
-        let removed = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
-        assert_eq!(order.recommend(vec![track("pick")], ()), 1);
-        order.put_back(vec![removed]);
-        assert_eq!(pick_places(&order), [3]);
-
-        // and into another place, while the removed one's own is free
-        let mut order = smart(12);
-        order.recommend(vec![track("first"), track("second")], ());
-        let second = order.remove(super::QueuePosition::Upcoming(7)).unwrap();
-        let first = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
-        assert_eq!(order.recommend(vec![track("second")], ()), 1);
-        assert_eq!(pick_places(&order), [3]);
-
-        order.put_back(vec![second, first]);
-
-        assert_eq!(pick_places(&order), [3]);
-        let twice = order
-            .upcoming()
-            .filter(|song| song.name == "second")
-            .count();
-        assert_eq!(twice, 1);
-        assert!(!holds(&order, "first"));
-    }
-
-    #[test]
-    fn undo_leaves_out_a_pick_whose_place_was_played_past() {
-        let mut order = with_smart_pick();
-        let removed = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
-        while order.advance().is_some() {}
-
-        order.put_back(vec![removed]);
-
-        assert!(!holds(&order, "pick"));
     }
 
     #[test]
@@ -5954,5 +5791,262 @@ mod tests {
             let similar: Vec<&str> = order.similar().map(|song| song.name.as_str()).collect();
             assert_eq!(similar, ["s9"]);
         }
+    }
+
+    /// Twelve songs shuffled smartly with picks `p0` and `p1` behind the third and the sixth of
+    /// the eleven ahead, and room for a third pick after them.
+    fn two_picks() -> super::Order<()> {
+        let mut order = smart(12);
+        order.recommend(picks(2), ());
+        assert_eq!(pick_places(&order), [3, 7]);
+        order
+    }
+
+    #[test]
+    fn undo_puts_a_pick_and_the_song_behind_it_back_where_they_were() {
+        // the song behind the pick first, then the pick
+        let mut order = two_picks();
+        let before = upcoming_names(&order);
+        let song = order.remove(super::QueuePosition::Upcoming(4)).unwrap();
+        let pick = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
+        order.put_back(vec![song, pick]);
+        assert_eq!(upcoming_names(&order), before);
+        assert_eq!(pick_places(&order), [3, 7]);
+
+        // the pick first, then the song that stood behind it
+        let mut order = two_picks();
+        let before = upcoming_names(&order);
+        let pick = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
+        let song = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
+        order.put_back(vec![pick, song]);
+        assert_eq!(upcoming_names(&order), before);
+        assert_eq!(pick_places(&order), [3, 7]);
+    }
+
+    #[test]
+    fn undo_puts_back_picks_at_the_start_the_middle_and_the_end_with_everything_else() {
+        let mixed = || {
+            let mut order = smart(13);
+            order.recommend(picks(4), ());
+            for _ in 0..3 {
+                order.advance();
+            }
+            // p0 is next, p1 and p2 are in the middle and p3 is last
+            assert_eq!(pick_places(&order), [0, 4, 8, 12]);
+            order
+        };
+
+        // everything at once
+        let mut order = mixed();
+        let before = upcoming_names(&order);
+        let cleared = order.clear_upcoming();
+        order.put_back(cleared);
+        assert_eq!(upcoming_names(&order), before);
+        assert_eq!(pick_places(&order), [0, 4, 8, 12]);
+
+        // one by one, from the end, the middle and the start, picks and songs alike
+        let mut order = mixed();
+        let before = upcoming_names(&order);
+        let mut removed = Vec::new();
+        for at in [12, 9, 4, 4, 0, 0] {
+            removed.push(order.remove(super::QueuePosition::Upcoming(at)).unwrap());
+        }
+        order.put_back(removed);
+        assert_eq!(upcoming_names(&order), before);
+        assert_eq!(pick_places(&order), [0, 4, 8, 12]);
+    }
+
+    /// [`two_picks`] with the song behind the first pick taken out and then the pick, the names
+    /// ahead before that without the pick, and the two removals in the order they were made.
+    fn pick_taken() -> (super::Order<()>, Vec<String>, Vec<super::Removed<()>>) {
+        let mut order = two_picks();
+        let mut without = upcoming_names(&order);
+        without.retain(|name| name != "p0");
+        let song = order.remove(super::QueuePosition::Upcoming(4)).unwrap();
+        let pick = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
+        (order, without, vec![song, pick])
+    }
+
+    #[test]
+    fn undo_leaves_a_pick_out_once_the_order_no_longer_mixes() {
+        for way in 0..3 {
+            let (mut order, mut without, removed) = pick_taken();
+            match way {
+                0 => order.set_shuffle_mode(Shuffle::On),
+                1 => order.set_closed(super::Closed::Session, true),
+                _ => order.set_closed(super::Closed::Device, true),
+            }
+            // the other pick went as the order stopped mixing
+            without.retain(|name| name != "p1");
+
+            order.put_back(removed);
+
+            // the song is back where it stood, and no pick is
+            assert_eq!(upcoming_names(&order), without, "{way}");
+        }
+    }
+
+    #[test]
+    fn undo_leaves_a_pick_out_once_another_was_mixed_in() {
+        let (mut order, mut without, removed) = pick_taken();
+        // the radio's next pick goes in behind the third song after the last one
+        assert_eq!(order.recommend(vec![track("later")], ()), 1);
+        let at = order.upcoming().position(|song| song.name == "later");
+        without.insert(at.unwrap() + 1, "later".to_owned());
+
+        order.put_back(removed);
+
+        assert_eq!(upcoming_names(&order), without);
+    }
+
+    #[test]
+    fn undo_leaves_a_pick_out_when_the_radio_gave_its_song_again() {
+        let mut order = with_smart_pick();
+        let ahead = upcoming_names(&order);
+        let removed = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
+        // the queue is short of picks again, and the same song is mixed in where it stood
+        assert_eq!(order.recommend(vec![track("pick")], ()), 1);
+
+        order.put_back(vec![removed]);
+
+        assert_eq!(upcoming_names(&order), ahead);
+        assert_eq!(pick_places(&order), [3]);
+    }
+
+    #[test]
+    fn undo_leaves_a_pick_out_when_its_song_is_ahead_as_a_suggestion() {
+        let (mut order, mut without, removed) = pick_taken();
+        // a batch asked for after the pick was taken out may bring its song
+        order.suggest(vec![track("p0"), track("s1")], ());
+        without.extend(["p0".to_owned(), "s1".to_owned()]);
+
+        order.put_back(removed);
+
+        assert_eq!(upcoming_names(&order), without);
+        assert_eq!(pick_places(&order), [6]);
+    }
+
+    #[test]
+    fn undo_leaves_a_pick_out_when_the_listener_queued_its_song() {
+        let (mut order, mut without, removed) = pick_taken();
+        order.insert([track("p0")], None, super::QueuePlacement::Last);
+        without.push("p0".to_owned());
+
+        order.put_back(removed);
+
+        assert_eq!(upcoming_names(&order), without);
+        assert_eq!(pick_places(&order), [6]);
+    }
+
+    #[test]
+    fn undo_leaves_a_pick_out_of_another_layout() {
+        let (mut order, without, removed) = pick_taken();
+        // off and on again is another shuffle of the collection
+        order.set_shuffle_mode(Shuffle::Off);
+        order.set_shuffle_mode(Shuffle::Smart);
+
+        order.put_back(removed);
+
+        assert!(pick_places(&order).is_empty());
+        let mut ahead = upcoming_names(&order);
+        ahead.sort();
+        let mut own: Vec<String> = without.into_iter().filter(|name| name != "p1").collect();
+        own.sort();
+        assert_eq!(ahead, own);
+    }
+
+    #[test]
+    fn another_device_is_told_no_pick_and_closes_the_order_to_them() {
+        let mut order = two_picks();
+        let own = own_ahead(&order);
+
+        // what the engine here lines up has the picks, and what a device is told has not
+        assert_eq!(order.connect_upcoming().count(), 13);
+        let told: Vec<String> = order.reported_upcoming().map(|row| row.id).collect();
+        assert_eq!(told, own);
+
+        // playback goes to the device
+        order.set_closed(super::Closed::Device, true);
+        assert_eq!(upcoming_names(&order), own);
+        assert_eq!(order.shuffle_mode(), Shuffle::Smart);
+        assert!(!order.wants_recommendations());
+        assert_eq!(order.recommend(vec![track("late")], ()), 0);
+
+        // and comes back
+        order.set_closed(super::Closed::Device, false);
+        assert!(order.wants_recommendations());
+        assert_eq!(order.recommend(vec![track("fresh")], ()), 1);
+    }
+
+    #[test]
+    fn an_order_stays_closed_while_either_reason_stands() {
+        let mut order = two_picks();
+        order.set_closed(super::Closed::Session, true);
+        order.set_closed(super::Closed::Device, true);
+
+        order.set_closed(super::Closed::Session, false);
+        assert!(!order.wants_recommendations());
+        order.set_closed(super::Closed::Device, false);
+        assert!(order.wants_recommendations());
+    }
+
+    #[test]
+    fn a_song_that_was_a_pick_here_is_the_devices_own_when_playback_comes_back() {
+        // smart shuffle mixes x into a playlist, and playback goes to another device
+        let mut order = smart(8);
+        order.recommend(vec![track("x")], ());
+        order.set_closed(super::Closed::Device, true);
+        assert!(!holds(&order, "x"));
+
+        // there the listener starts another playlist, which has x as its own song, and the
+        // device hands it back as bare rows
+        let other: Vec<Track> = ["b0", "x", "b1", "b2"].map(track).to_vec();
+        order.start(other.clone(), 0, None);
+        let rows = |song: &Track| music::connect::QueuedTrack::new(song.name.clone(), false);
+        let window = other[1..]
+            .iter()
+            .map(|song| (song.clone(), rows(song)))
+            .collect();
+        order.replace_remote(
+            Vec::new(),
+            Some(rows(&other[0])),
+            window,
+            super::Reach::Handed,
+        );
+        order.set_closed(super::Closed::Device, false);
+
+        assert!(pick_places(&order).is_empty());
+        assert_eq!(order.collection().count(), 4);
+        // so it stays through a loop and when shuffle goes off
+        let mut looped = order.clone();
+        looped.rewind();
+        assert!(holds(&looped, "x"));
+        order.set_shuffle(false);
+        assert_eq!(upcoming_names(&order), ["x", "b1", "b2"]);
+    }
+
+    #[test]
+    fn a_window_another_device_sends_back_leaves_the_picks_it_was_never_told() {
+        let mut order = two_picks();
+        let own = own_ahead(&order);
+        let window: Vec<_> = order
+            .upcoming()
+            .filter(|song| !song.name.starts_with('p'))
+            .cloned()
+            .zip(order.reported_upcoming())
+            .collect();
+        assert_eq!(window.len(), 11);
+
+        let current = order.connect_current();
+        let reach = super::Reach::Reported {
+            past: 0,
+            upcoming: 200,
+        };
+        order.replace_remote(Vec::new(), current, window, reach);
+
+        // the rows it named are as they were, and the picks are still here and still picks
+        assert_eq!(own_ahead(&order), own);
+        assert_eq!(pick_places(&order).len(), 2);
+        assert!(order.collection().all(|song| !song.name.starts_with('p')));
     }
 }

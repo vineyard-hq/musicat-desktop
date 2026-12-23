@@ -10,8 +10,8 @@ use music::{ItemId, Track, TrackId};
 use crate::{AppSettings, Origin, Outcome, Session, SessionEvent, Toast, Toasts, Whence};
 
 mod view;
+pub(crate) use logic::queue::{Closed, Reach, gap_target};
 pub use logic::queue::{QueueKind, QueuePlacement, QueuePosition, QueueSections, QueueSlot, Stub};
-pub(crate) use logic::queue::{Reach, gap_target};
 pub use view::{QueueView, RemoteQueuePick};
 
 /// A queue as it is saved for the next launch.
@@ -229,11 +229,12 @@ impl Queue {
         self.edit(cx, |order| order.recommend(tracks, origin))
     }
 
-    /// Closes the queue to smart shuffle's recommendations, or opens it to them again, leaving
-    /// the mode as it is. A listen together session closes it for as long as it plays through
-    /// the queue, since the room hears what is ahead here.
-    pub(crate) fn set_mixable(&mut self, mixable: bool, cx: &mut Context<Self>) {
-        self.edit(cx, |order| order.set_mixable(mixable));
+    /// Closes the queue to smart shuffle's recommendations for the reason `why`, or opens it
+    /// to them as far as that reason goes, leaving the mode as it is. A listen together session
+    /// closes it for as long as it plays through the queue, and so does playback being on
+    /// another device, since either is given what is ahead here.
+    pub(crate) fn set_closed(&mut self, why: Closed, closed: bool, cx: &mut Context<Self>) {
+        self.edit(cx, |order| order.set_closed(why, closed));
     }
 
     /// Remove only automatic occurrences, even if the same ID was also queued by hand.
