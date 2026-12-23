@@ -174,12 +174,25 @@ impl Outputs {
     /// What the device picker calls the output the sound plays on, `None` when that is not known.
     /// With `direct` set an engine plays to the system by itself, past Musicat's stream. That is
     /// on the picked device when it can share it and the device is there, and on the system's
-    /// default otherwise, which has no name here.
+    /// default otherwise, which has no name here. Like `current` it keeps naming the device that
+    /// last played while no stream is open, which suits a page that would otherwise blink.
     pub fn label(&self, direct: bool) -> Option<String> {
         match direct {
             true => self.shared().and_then(|id| listed(&self.devices, id)),
             false => self
                 .current()
+                .map(|device| stream_label(&self.devices, device)),
+        }
+    }
+
+    /// What `label` calls the output the sound is heard on right now, for an answer that must
+    /// not name a device that is gone: `None` once no stream is open and the last try to open
+    /// one failed, as after the only output was unplugged. A stream that merely reopens, as on
+    /// a switch of device, keeps the name of the one that last played.
+    pub fn heard_on(&self, direct: bool) -> Option<String> {
+        match direct {
+            true => self.label(true),
+            false => sounding(self.active.as_ref(), self.known.as_ref(), self.failing)
                 .map(|device| stream_label(&self.devices, device)),
         }
     }
@@ -538,6 +551,17 @@ fn stream_name(track: &Track) -> String {
     .to_string()
 }
 
+/// The device the sound comes out of: the one a stream is open on, or while a stream reopens
+/// the one that `last` played. `None` once the try to open a stream failed, which leaves the
+/// sound nowhere to go, whatever played last.
+fn sounding<'a>(
+    active: Option<&'a DeviceInfo>,
+    last: Option<&'a DeviceInfo>,
+    failing: bool,
+) -> Option<&'a DeviceInfo> {
+    active.or_else(|| last.filter(|_| !failing))
+}
+
 /// What the picker calls the device with `id`, when the system lists it.
 fn listed(devices: &[DeviceOption], id: &str) -> Option<String> {
     devices
@@ -665,6 +689,32 @@ mod tests {
         let device = open_on("hw:0,3", "Card, HDMI");
         assert_eq!(stream_label(&devices, &device), "HDMI");
         assert_eq!(listed(&devices, "hw:0,0").as_deref(), Some("Analog"));
+    }
+
+    /// The settings page keeps showing the last device while its stream reopens, but the
+    /// command line must not go on naming one that was unplugged.
+    #[test]
+    fn a_device_that_went_is_no_longer_where_the_sound_is_heard() {
+        let last = open_on("usb", "USB DAC");
+        assert_eq!(sounding(None, Some(&last), true), None);
+        assert_eq!(sounding(None, None, true), None);
+    }
+
+    #[test]
+    fn a_stream_that_reopens_keeps_the_device_that_last_played() {
+        let last = open_on("usb", "USB DAC");
+        assert_eq!(sounding(None, Some(&last), false), Some(&last));
+        assert_eq!(sounding(None, None, false), None);
+    }
+
+    /// A stream that is open is where the sound goes, whatever a try on another device said.
+    #[test]
+    fn an_open_stream_is_where_the_sound_is_heard() {
+        let last = open_on("usb", "USB DAC");
+        let open = open_on("hw:0,0", "Card, Analog");
+        for failing in [false, true] {
+            assert_eq!(sounding(Some(&open), Some(&last), failing), Some(&open));
+        }
     }
 
     #[test]
