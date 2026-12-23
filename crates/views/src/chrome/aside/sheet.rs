@@ -31,14 +31,14 @@ use crate::shared::{effects, quiet};
 
 use super::body::{BodyPlan, BreakItem, CreditItem, Item, ScrollerLook, SheetBody, VerseItem};
 use super::placed::Placed;
-use super::reading::{Rewrites, Script};
+use super::reading::{Arrival, Fades, Rewrites, Row, Script};
 use super::rows::{RowLook, VerseRow, VerseRows};
 use super::verse::{
     Drag, Haze as _, LaidRows, RowSlot, Wrapped, active_instrumental, active_lyrics_row,
     active_verse_size, adrift, anchored_lyrics_offset, background_line_singing, elapsed,
     fixed_lyrics_lane, font_key, has_right_to_left, hugs_end, instrumental_gap_before,
     instrumental_row, karaoke_lane, karaoke_tint, lag_spring, lanes_room, letter_rise,
-    line_has_passed, line_row, lyric_row_count, lyrics_frame_scale, lyrics_parts, lyrics_wrap_rows,
+    line_has_passed, lyric_row_count, lyrics_frame_scale, lyrics_parts, lyrics_wrap_rows,
     own_sung_end, pace_limit, plain_lyrics, primary_karaoke_visible, progress_between, ramp,
     reads_right_to_left, romanized_lyrics_lane, secondary_lyrics_lane, selected_romanization,
     stepped, stepped_size, sung_line, verse_gap, verse_sizes, wordless,
@@ -211,6 +211,9 @@ pub(crate) struct LyricsSheet {
     nudged: Option<Instant>,
     verse_of: Option<TrackId>,
     verse_take: u64,
+    /// The play of the song the sheet last followed, which tells a song begun again from lyrics
+    /// replaced while it plays.
+    verse_play: u64,
     placing: bool,
     /// The verse the sheet was last put on without a glide, and the offset it was put at. While
     /// that verse is still the one followed, the sheet is put again whenever layout moves the
@@ -262,9 +265,9 @@ pub(crate) struct LyricsSheet {
     showed: bool,
     /// How the sheet last put up reads, which the next one for the same song is told apart from.
     script: Script,
-    /// What the sheet last put up rewrote of the one before it, which comes in from `resolved`
-    /// while the rest keeps still.
-    rewrites: Rewrites,
+    /// What the sheets put up in place of others rewrote and are still bringing in, while the
+    /// rest keeps still.
+    fades: Fades,
     /// Set as a sheet is put up that rewrote the line being sung, so the line sung in its place
     /// takes over as it stands rather than growing into the lead again.
     adopting: bool,
@@ -295,8 +298,6 @@ pub(crate) struct LyricsSheet {
     body: Option<BodyPlan>,
     /// The views the sung rows are drawn through, which redraw alone inside the body, by line.
     live_rows: HashMap<usize, Entity<VerseRow>>,
-    /// When a sheet was last put up in place of another, which what it rewrote comes in from.
-    resolved: Instant,
     /// Whether the sheet was pinned when a view outside it last drew its follow button, `None`
     /// until one has. The sheet tells that view
     /// with [`PerchMoved`] when the button comes or goes.
@@ -381,6 +382,7 @@ impl LyricsSheet {
             nudged: None,
             verse_of: None,
             verse_take: 0,
+            verse_play: 0,
             placing: false,
             put: None,
             drawn: Instant::now(),
@@ -418,7 +420,7 @@ impl LyricsSheet {
             sweeping: None,
             showed: false,
             script: Script::default(),
-            rewrites: Rewrites::default(),
+            fades: Fades::default(),
             adopting: false,
             credit: None,
             laid: Rc::new(Cell::new(false)),
@@ -434,7 +436,6 @@ impl LyricsSheet {
             body_view,
             body: None,
             live_rows: HashMap::new(),
-            resolved: Instant::now(),
         }
     }
 
@@ -614,15 +615,13 @@ impl LyricsSheet {
         self.forget_measurements();
     }
 
-    /// Takes a sheet put up in place of one of its kind for the same song. It stands where that
-    /// one stood: the line being sung carries on and a reader's place is left alone, while
+    /// Takes a sheet put up in place of one of its kind while its song plays. It stands where
+    /// that one stood: the line being sung carries on and a reader's place is left alone, while
     /// `rewrites` says which of its lines are new.
-    fn adopt_sheet(&mut self) {
+    fn adopt_sheet(&mut self, rewrites: &Rewrites) {
         let sung = self.previous_active_line;
-        self.previous_active_line = sung.and_then(|line| self.rewrites.carried(line));
-        self.departing_line = self
-            .departing_line
-            .and_then(|line| self.rewrites.carried(line));
+        self.previous_active_line = sung.and_then(|line| rewrites.carried(line));
+        self.departing_line = self.departing_line.and_then(|line| rewrites.carried(line));
         self.adopting = sung.is_some() && self.previous_active_line.is_none();
         // a click holds the sheet on a row of the sheet it was made on
         self.pinning = None;
@@ -630,21 +629,15 @@ impl LyricsSheet {
         self.plain_laid = false;
     }
 
-    /// The row of `lines`, the sheet now on show, that holds what stood at `row` of the sheet it
-    /// took the place of, read off the body drawn for that one. `None` when it holds no such row.
-    fn carried_row(&self, row: usize, lines: &[LyricsLine]) -> Option<usize> {
-        match self.body.as_ref()?.rows.get(row)? {
-            Item::Verse(verse) => {
-                let line = self.rewrites.carried(verse.look.index)?;
-                Some(line_row(lines, line))
-            }
-            Item::Break(notes) => {
-                let line = self.rewrites.carried(notes.index)?;
-                (instrumental_gap_before(lines, line) >= INSTRUMENTAL_BREAK)
-                    .then(|| line_row(lines, line) - 1)
-            }
-            Item::Spare(_) | Item::Credit(_) => None,
-        }
+    /// Follows a play of the same song begun again as a song just started is followed: a reader's
+    /// hold on the play before is let go, and the sheet is put on the sung line at once rather
+    /// than sprung back across the whole song.
+    fn follow_afresh(&mut self) {
+        self.anchor_verse();
+        self.flying = false;
+        self.put = None;
+        self.placing = true;
+        self.drifts.clear();
     }
 
     fn forget_measurements(&mut self) {
@@ -816,6 +809,7 @@ impl LyricsSheet {
         let following =
             (self.verse_of.as_ref() != lyrics.following()).then(|| lyrics.following().cloned());
         let take = lyrics.revision();
+        let play = lyrics.play();
         // How a sheet being put up reads, which is only asked as it is.
         let script = (following.is_some() || self.verse_take != take).then(|| {
             let ready = state == LyricsState::Ready;
@@ -857,15 +851,18 @@ impl LyricsSheet {
             mirrored,
         };
 
-        // Whether a sheet took the place of one of its kind this frame, so its rows reflow where
-        // they stand, and the row the sheet before it followed.
-        let mut adopted = false;
+        // A play of the same song begun again follows afresh, where lyrics replaced while a play
+        // goes on leave the sheet standing.
+        let replayed = std::mem::replace(&mut self.verse_play, play) != play;
+        // What a sheet put up this frame in place of one of its kind rewrote of it, so its rows
+        // reflow where they stand, and the row the sheet before it followed.
+        let mut adopted = None;
         let left = self.followed;
         if let Some(following) = following {
             self.verse_of = following;
             self.verse_take = take;
             self.script = script.unwrap_or_default();
-            self.rewrites = Rewrites::default();
+            self.fades = Fades::default();
             self.forget_verse();
             self.anchor_verse();
             let scroll = self.verse_bar.read(cx).scroll().clone();
@@ -877,20 +874,31 @@ impl LyricsSheet {
             let script = script.unwrap_or_default();
             // Nothing was on screen before, so there is no change to play: the
             // sheet is simply put up.
-            self.rewrites = match self.showed {
+            let rewrites = match self.showed {
                 true => self.script.rewritten_by(&script),
                 false => Rewrites::default(),
             };
-            self.resolved = Instant::now();
-            adopted = self.showed && self.script.carries_on(&script);
+            self.fades = match self.showed {
+                true => self.fades.taken_over(&rewrites, Instant::now()),
+                false => Fades::default(),
+            };
+            let arrival = self.script.arrival(&script, self.showed, replayed);
             self.script = script;
-            match adopted {
-                true => self.adopt_sheet(),
-                false => {
+            match arrival {
+                Arrival::PutUp => {
                     self.forget_verse();
                     self.anchor_verse();
                 }
+                Arrival::Stands | Arrival::Restarts => {
+                    self.adopt_sheet(&rewrites);
+                    if arrival == Arrival::Restarts {
+                        self.follow_afresh();
+                    }
+                    adopted = Some(rewrites);
+                }
             }
+        } else if replayed {
+            self.follow_afresh();
         }
         self.showed = shown;
 
@@ -916,14 +924,21 @@ impl LyricsSheet {
             };
             self.pin_verse(focus, window, cx);
         }
-        // A line still followed under another sheet is held where it stood, whatever row the
-        // lines that sheet added or dropped above it leave it at.
-        let kept_as = match (adopted, &lines) {
-            (true, Some(lines)) => left.filter(|row| {
-                self.followed.is_some() && self.carried_row(*row, lines) == self.followed
-            }),
-            _ => None,
+        // What stood on screen under the sheet before is held where it stood, whatever row the
+        // lines this sheet added or dropped leave it at. A play begun again is placed instead.
+        let left = left.filter(|_| self.pinned && !replayed);
+        let rekeyed = match (&adopted, &lines, &self.body) {
+            (Some(rewrites), Some(lines), Some(body)) if !replayed => {
+                let drawn = body.rows.iter().map(|item| match item {
+                    Item::Break(_) => Row::Break,
+                    Item::Verse(_) | Item::Spare(_) => Row::Line,
+                    Item::Credit(_) => Row::Credit,
+                });
+                rewrites.rekeyed(drawn, lines, left.zip(self.followed))
+            }
+            _ => Vec::new(),
         };
+        let adopted = adopted.is_some();
         let plain = state == LyricsState::Ready
             && matches!(
                 self.lyrics.read(cx).current().map(|hit| &hit.lyrics),
@@ -996,18 +1011,10 @@ impl LyricsSheet {
 
         // What a sheet put up in place of another rewrote comes in on its own while the rest keeps
         // still, and with motion turned down it simply stands.
-        let resolve = match animations && self.rewrites.pending() {
-            true => ramp(self.resolved, window),
-            false => 1.,
-        };
-        if resolve >= 1. {
-            self.rewrites = Rewrites::default();
+        if !animations {
+            self.fades = Fades::default();
         }
-        // How far something has come in: by `resolve` when the sheet rewrote it, in full otherwise.
-        let coming = |rewritten: bool| match rewritten {
-            true => resolve,
-            false => 1.,
-        };
+        self.fades.settle(Instant::now(), Motion::Base.span());
 
         let mut drifting = false;
         // The rows of a synced sheet, which its body builds.
@@ -1098,7 +1105,7 @@ impl LyricsSheet {
                             breaking,
                             softness,
                             // a break the sheet before did not have comes in on its own
-                            shown: coming(self.rewrites.of(index).rest),
+                            shown: coming(self.fades.of(index).rest, window),
                             translation: notes_translation,
                         }));
                     }
@@ -1235,7 +1242,7 @@ impl LyricsSheet {
                         .is_some_and(|previous| lines[previous].voice != line.voice);
                     // A line the sheet rewrote fades in out of a blur, and one it only rewrote a
                     // lane under keeps still over that lane as it fades in.
-                    let rewrite = self.rewrites.of(index);
+                    let rewritten = self.fades.of(index);
                     let look = RowLook {
                         index,
                         row,
@@ -1254,9 +1261,9 @@ impl LyricsSheet {
                         fade,
                         softness,
                         row_blur,
-                        shown: coming(rewrite.line),
-                        romanization_shown: coming(rewrite.romanization),
-                        voices_shown: coming(rewrite.voices),
+                        shown: coming(rewritten.line, window),
+                        romanization_shown: coming(rewritten.romanization, window),
+                        voices_shown: coming(rewritten.voices, window),
                         position: (primary_karaoke || fade.is_some()).then_some(position),
                         verse,
                         lane_size,
@@ -1322,7 +1329,7 @@ impl LyricsSheet {
                         let romanized = selected_romanization(romanized, romanization_scripts);
                         // An unsynced sheet has no lines to tell apart, so one that reads anew
                         // comes in whole.
-                        let shown = coming(self.rewrites.paragraph());
+                        let shown = coming(self.fades.paragraph(), window);
                         let plain = plain_lyrics(text, romanized, wrap_width, &sung, window)
                             .px(verse_pad)
                             .when(shown < 1., |this| {
@@ -1391,13 +1398,21 @@ impl LyricsSheet {
         // A sheet following the sung line holds that line in place when it reflows, in the same
         // frame, and a sheet the listener scrolled holds its top.
         let kept = self.followed.filter(|_| self.pinned && lines.is_some());
+        // On the frame another sheet took its place, the row held is the one the sheet before
+        // followed, by the row it has now.
+        let kept = match (adopted, left) {
+            (true, Some(left)) if lines.is_some() => {
+                Some((rekeyed.iter().find(|(was, _)| *was == left)).map_or(left, |(_, now)| *now))
+            }
+            _ => kept,
+        };
         let look = ScrollerLook {
             synced: lines.is_some(),
             shown,
             over,
             under,
             kept,
-            kept_as: kept_as.filter(|_| kept.is_some()),
+            rekeyed: (!rekeyed.is_empty()).then(|| rekeyed.into()),
             hold: !self.pinned || kept.is_some(),
             reflowed: reflowing,
             bottom_inset: self.panel.bottom(cx),
@@ -1607,7 +1622,7 @@ impl LyricsSheet {
             over,
             under,
             kept,
-            kept_as,
+            rekeyed,
             hold,
             reflowed,
             bottom_inset,
@@ -1619,7 +1634,7 @@ impl LyricsSheet {
         Scroller::new("lyrics", &self.verse_bar)
             .hold_while(hold)
             .keep(kept)
-            .kept_as(kept_as)
+            .rekeyed(rekeyed.iter().flat_map(|keys| keys.iter().copied()))
             .keys(keys)
             .reflowed(reflowed)
             .bottom_inset(bottom_inset)
@@ -2109,4 +2124,9 @@ fn resolve_blur(verse: Pixels, shown: f32) -> Pixels {
         true => stepped(verse * RESOLVE_BLUR * (1. - shown)),
         false => px(0.),
     }
+}
+
+/// How far something a sheet rewrote has come in since `since`, in full for what stands.
+fn coming(since: Option<Instant>, window: &mut Window) -> f32 {
+    since.map_or(1., |since| ramp(since, window))
 }

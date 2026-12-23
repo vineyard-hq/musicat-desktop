@@ -8825,6 +8825,7 @@ dependencies = [
  "tempfile",
  "ui",
  "unicode-bidi",
+ "unicode-normalization",
  "unicode-segmentation",
  "windows 0.62.2",
 ]

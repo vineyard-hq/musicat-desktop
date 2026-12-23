@@ -24,8 +24,8 @@ pub struct Hold {
     reflowed: bool,
     /// The anchor held in place of the spot at the edge.
     keep: Option<ElementId>,
-    /// The key the kept anchor went by the frame before, when it has another now.
-    kept_as: Option<ElementId>,
+    /// The keys anchors went by the frame before, each with the key it goes by now.
+    rekeyed: Vec<(ElementId, ElementId)>,
     child: AnyElement,
     frame: Option<Rc<RefCell<Frame>>>,
 }
@@ -109,7 +109,7 @@ impl Hold {
             active: true,
             reflowed: false,
             keep: None,
-            kept_as: None,
+            rekeyed: Vec::new(),
             child: child.into_any_element(),
             frame: None,
         }
@@ -138,10 +138,11 @@ impl Hold {
         self
     }
 
-    /// Names the key the kept item went by the frame before, for content keyed anew since, such
-    /// as lyrics another sheet took the place of. The item is held where that one stood.
-    pub fn kept_as(mut self, key: Option<ElementId>) -> Self {
-        self.kept_as = key;
+    /// Names the keys anchors went by the frame before, each with the key it goes by now, for
+    /// content keyed anew since, such as lyrics another sheet took the place of. Whatever the
+    /// last frame noted is held by its new key, and a key left out still stands for itself.
+    pub fn rekeyed(mut self, keys: Vec<(ElementId, ElementId)>) -> Self {
+        self.rekeyed = keys;
         self
     }
 }
@@ -269,7 +270,7 @@ impl gpui::Element for Hold {
                     &frame.borrow(),
                     &memory,
                     self.keep.as_ref(),
-                    self.kept_as.as_ref(),
+                    &self.rekeyed,
                     bounds,
                     &self.scroll,
                     window,
@@ -388,16 +389,18 @@ impl gpui::Element for Held {
 
 /// How far into the content the edge has to be scrolled to stand where the last frame's marks
 /// say it stood, using this frame's layout. The innermost mark whose anchor is laid out under
-/// this hold again wins, and `None` means none is.
+/// this hold again wins, by the key `rekeyed` gives it now, and `None` means none is.
 fn place(
     frame: &Frame,
     marks: &[Mark],
+    rekeyed: &[(ElementId, ElementId)],
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) -> Option<Pixels> {
     let axis = frame.axis;
     marks.iter().rev().find_map(|mark| {
-        let anchor = frame.anchors.iter().find(|anchor| anchor.id == mark.id)?;
+        let id = renamed(rekeyed, &mark.id);
+        let anchor = frame.anchors.iter().find(|anchor| &anchor.id == id)?;
         let laid = window.layout_bounds(anchor.layout);
         let start = along(laid.origin, axis) - along(bounds.origin, axis);
         let (top, length) = match &anchor.run {
@@ -416,24 +419,31 @@ fn place(
 
 /// How far into the content the edge has to be scrolled to hold what the last frame noted, the
 /// kept anchor when it is still the one to keep and is laid out again, and the spot at the edge
-/// otherwise. `kept_as` is the key that anchor went by last frame when it is not `keep`.
+/// otherwise. `rekeyed` names the keys of last frame that go by another now.
 fn depth(
     frame: &Frame,
     memory: &Memory,
     keep: Option<&ElementId>,
-    kept_as: Option<&ElementId>,
+    rekeyed: &[(ElementId, ElementId)],
     bounds: Bounds<Pixels>,
     scroll: &ScrollHandle,
     window: &mut Window,
 ) -> Option<Pixels> {
-    let kept =
-        (memory.kept.as_ref()).filter(|kept| keep.is_some() && Some(&kept.id) == kept_as.or(keep));
+    let kept = (memory.kept.as_ref()).filter(|kept| Some(renamed(rekeyed, &kept.id)) == keep);
     let kept = kept.and_then(|kept| {
         let start = laid_start(frame, keep?, bounds, window)?;
         let depth = -along(scroll.offset(), frame.axis);
         Some((depth + start - kept.start).max(Pixels::ZERO))
     });
-    kept.or_else(|| place(frame, &memory.marks, bounds, window))
+    kept.or_else(|| place(frame, &memory.marks, rekeyed, bounds, window))
+}
+
+/// The key an anchor that went by `id` last frame goes by now.
+fn renamed<'a>(rekeyed: &'a [(ElementId, ElementId)], id: &'a ElementId) -> &'a ElementId {
+    rekeyed
+        .iter()
+        .find(|(was, _)| was == id)
+        .map_or(id, |(_, now)| now)
 }
 
 /// How far into the content the anchor `id` is laid out this frame, leaving the scroll out, or
@@ -484,5 +494,24 @@ fn share(into: Pixels, length: Pixels) -> f32 {
     match length > Pixels::ZERO {
         true => (into / length).clamp(0., 1.),
         false => 0.,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(place: u64) -> ElementId {
+        ElementId::NamedInteger("row".into(), place)
+    }
+
+    #[test]
+    fn an_anchor_goes_by_its_new_key_and_any_other_stands_for_itself() {
+        let rekeyed = [(key(20), key(26)), (key(21), key(27))];
+        assert_eq!(renamed(&rekeyed, &key(20)), &key(26));
+        assert_eq!(renamed(&rekeyed, &key(21)), &key(27));
+        // a key the list leaves out is still its own, as is every key without a list
+        assert_eq!(renamed(&rekeyed, &key(26)), &key(26));
+        assert_eq!(renamed(&[], &key(20)), &key(20));
     }
 }

@@ -2,6 +2,7 @@
 //! what each of its rows shows, and the body builds the rows from that only when it changed. While
 //! only the sung rows move, the body replays and those rows redraw alone inside it.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -31,7 +32,7 @@ pub(super) struct BodyPlan {
 }
 
 /// How the scroller of a sheet is set up around its rows.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(super) struct ScrollerLook {
     /// Whether the sheet holds synced lines, which it scrolls itself.
     pub(super) synced: bool,
@@ -42,8 +43,9 @@ pub(super) struct ScrollerLook {
     pub(super) under: Pixels,
     /// The row the scroller holds in place as the rows reflow, if any.
     pub(super) kept: Option<usize>,
-    /// The row that one stood at in the sheet before, on the frame another sheet takes its place.
-    pub(super) kept_as: Option<usize>,
+    /// On the frame another sheet takes the place of the one drawn last, the rows of that one
+    /// that stand at another row now, each with that row, so the scroller holds what stood there.
+    pub(super) rekeyed: Option<Rc<[(usize, usize)]>>,
     /// Whether the scroller holds its place at all as the rows reflow.
     pub(super) hold: bool,
     /// Whether the rows reflow this frame: they were wrapped again, or a sheet was put up in place

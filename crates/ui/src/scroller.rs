@@ -52,8 +52,8 @@ pub struct Scroller {
     reflowed: bool,
     /// The child held where it stands on screen in place of what is at the top.
     keep: Option<usize>,
-    /// The key the kept child went by the frame before, when it has another now.
-    kept_as: Option<usize>,
+    /// The keys children went by the frame before, each with the key it goes by now.
+    rekeyed: Vec<(usize, usize)>,
     /// Whether a mouse wheel's steps glide rather than land at once.
     wheel_glides: bool,
     /// The key each direct child anchors its hold by, when it is not the child's position.
@@ -85,7 +85,7 @@ impl Scroller {
             hold: None,
             reflowed: false,
             keep: None,
-            kept_as: None,
+            rekeyed: Vec::new(),
             wheel_glides: true,
             keys: None,
             overlay: None,
@@ -121,11 +121,11 @@ impl Scroller {
         self
     }
 
-    /// Names the key the kept child went by the frame before, when the children were keyed anew
-    /// since, as lyrics are when another sheet takes their place. The child is held where that
-    /// one stood.
-    pub fn kept_as(mut self, key: Option<usize>) -> Self {
-        self.kept_as = key;
+    /// Names the keys children went by the frame before, each with the key it goes by now, when
+    /// the children were keyed anew since, as lyrics are when another sheet takes their place.
+    /// A held region then holds what stood there, whatever its key has become.
+    pub fn rekeyed(mut self, keys: impl IntoIterator<Item = (usize, usize)>) -> Self {
+        self.rekeyed = keys.into_iter().collect();
         self
     }
 
@@ -280,7 +280,7 @@ impl RenderOnce for Scroller {
             hold,
             reflowed,
             keep,
-            kept_as,
+            rekeyed,
             wheel_glides,
             keys,
             overlay,
@@ -379,7 +379,12 @@ impl RenderOnce for Scroller {
                 .active(active)
                 .reflowed(reflowed)
                 .keep(keep.map(child_key))
-                .kept_as(kept_as.map(child_key))
+                .rekeyed(
+                    rekeyed
+                        .into_iter()
+                        .map(|(was, now)| (child_key(was), child_key(now)))
+                        .collect(),
+                )
                 .into_any_element(),
             None => surface.into_any_element(),
         };
