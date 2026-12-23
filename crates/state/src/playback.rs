@@ -11410,8 +11410,8 @@ mod tests {
     }
 
     /// A track lined up behind the playing one opens, and reports, before it is heard. The
-    /// engine carries that decoder on when the queue moves on to it and says nothing again, so
-    /// the report has to still be there.
+    /// engine carries that decoder on when the queue moves on to it and reports the same sound
+    /// again, so the report stays through the change of track with nothing to tell in between.
     #[test]
     fn a_track_lined_up_ahead_keeps_its_sound_as_the_queue_moves_on_to_it() {
         let first = TrackId::Provider("first".to_owned());
@@ -11563,8 +11563,65 @@ mod tests {
         signals.arrive(&b, moved_on(Some(&b)));
         assert!(!signals.hear(&opened(&b, opus)));
         assert_eq!(signals.of(&b), Some(&sound_of(opus)));
-        // the same track reporting something else, as after normalisation is turned on, is news
-        assert!(signals.hear(&opened(&b, music::Encoding::Opus { kbps: 128 })));
+    }
+
+    /// The same track reporting anything else is news, whichever figure moved: the gain when
+    /// normalisation is turned on, which the engine reports for the decoder it holds, as much
+    /// as the encoding, the rate or the channels of a decoder opened anew.
+    #[test]
+    fn a_report_that_differs_in_any_figure_is_news() {
+        let song = TrackId::Provider("song".to_owned());
+        let opus = music::Encoding::Opus { kbps: 160 };
+        let held = sound_of(opus);
+        let report = |track: &music::TrackSignal| super::BackendEvent::Signal {
+            id: song.clone(),
+            track: track.clone(),
+        };
+        for changed in [
+            music::TrackSignal {
+                normalisation: music::Normalisation::Gain(-3.5),
+                ..held
+            },
+            music::TrackSignal {
+                encoding: Some(music::Encoding::Opus { kbps: 128 }),
+                ..held
+            },
+            music::TrackSignal {
+                encoding: None,
+                ..held
+            },
+            music::TrackSignal {
+                rate: 48_000,
+                ..held
+            },
+            music::TrackSignal {
+                channels: 1,
+                ..held
+            },
+            music::TrackSignal {
+                direct: true,
+                ..held
+            },
+        ] {
+            let mut signals = super::Signals::default();
+            signals.hear(&report(&held));
+            assert!(signals.hear(&report(&changed)), "{changed:?}");
+            assert_eq!(signals.of(&song), Some(&changed));
+            // and the changed report again is no news in its turn
+            assert!(!signals.hear(&report(&changed)));
+        }
+        // one gain is not another
+        let mut signals = super::Signals::default();
+        let quieter = music::TrackSignal {
+            normalisation: music::Normalisation::Gain(-3.5),
+            ..held
+        };
+        let quietest = music::TrackSignal {
+            normalisation: music::Normalisation::Gain(-6.),
+            ..held
+        };
+        signals.hear(&report(&quieter));
+        assert!(signals.hear(&report(&quietest)));
     }
 
     /// A track that broke off, or would not load, plays through no decoder. Playback drops its
