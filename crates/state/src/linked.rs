@@ -2,11 +2,11 @@
 //! connected, the sign-in that connects it, and what lets go of it or ends it. The connection
 //! never replaces the session and never plays anything; songs keep streaming as they did.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Error, Result};
-use gpui::{Context, Entity, Task};
+use gpui::{Context, Entity, EventEmitter, Task};
 use i18n::t;
 use music::linked::{CouldReturn, Link, LinkedLibrary, NotConnected, Stored};
 use music::{Album, Playlist, PromptSink, SignIn, SignInPrompt, UserProfile};
@@ -18,7 +18,8 @@ use crate::session::LinkedLeft;
 use crate::settings::AppSettings;
 use crate::sign_in_window::{self, CookieWindow, SecretInput};
 use crate::{
-    Failure, Io, Library, Network, Outcome, Reconnected, Session, SessionEvent, Toast, Toasts, join,
+    Failure, Io, Library, Network, Outcome, Reconnected, Session, SessionEvent, Target, Toast,
+    Toasts, join,
 };
 
 /// How old the lists may grow before opening the library reads them again.
@@ -33,6 +34,50 @@ const LISTS: &str = "linked-lists-v1/";
 struct Lists {
     playlists: Vec<Playlist>,
     albums: Vec<Album>,
+}
+
+/// Said by [`Linked`] whenever the connection is no longer the one things were read through: it
+/// ended, was let go at a sign-out or an account switch, was replaced by another sign-in, or
+/// came up where there was none. A linked id names a playlist and not the connection it was
+/// read through, so whatever holds something read through one, as an open page or a collection
+/// fetched for a play button, lets go of it on this and asks again.
+pub struct LinkedChanged;
+
+/// Orders the writes of the saved lists with their removal. A write is asked for on the main
+/// thread and lands later on another, where a removal asked for after it may already have run
+/// and the write would bring the lists back.
+#[derive(Clone, Default)]
+struct Fence(Arc<Mutex<u64>>);
+
+impl Fence {
+    fn count(&self) -> MutexGuard<'_, u64> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What a write asked for now carries to [`Fence::write`].
+    fn now(&self) -> u64 {
+        *self.count()
+    }
+
+    /// Turns away every write asked for until now, at once.
+    fn close(&self) {
+        *self.count() += 1;
+    }
+
+    /// Runs the write asked for at `asked`, unless a removal was asked for since. A removal
+    /// asked for while it runs waits for it, and so comes after it.
+    fn write(&self, asked: u64, write: impl FnOnce()) {
+        let now = self.count();
+        if *now == asked {
+            write();
+        }
+    }
+
+    /// Runs a removal once no write is under way.
+    fn remove(&self, remove: impl FnOnce()) {
+        let _held = self.count();
+        remove();
+    }
 }
 
 /// The account a provider offers to connect beside the Musicat account.
@@ -96,6 +141,8 @@ pub struct Linked {
     removal_toast: Option<usize>,
     /// Where the lists are saved between runs. `None` keeps nothing, as in a test.
     cache: Option<storage::Cache>,
+    /// Keeps a save of the lists from landing after their removal.
+    saves: Fence,
     /// The Musicat library, which tells which of the connected account's albums it holds too.
     library: Option<Entity<Library>>,
     /// Whether the listener wants the connected account's library among their own.
@@ -117,6 +164,10 @@ pub struct Linked {
     read_at: Option<Instant>,
     /// Whether this run has already said that the connection needs a new sign-in.
     told_stale: bool,
+    /// Whether the listener asked for the sign-in from outside Settings, as from a playlist's
+    /// page or a toast. Settings alone draws what a sign-in asks for, so it takes the request
+    /// and starts the sign-in itself.
+    asked: bool,
     prompt_task: Option<Task<()>>,
     input: Option<UnboundedSender<String>>,
     /// The browser window a `SignInPrompt::Secret` opened, while it is up.
@@ -132,6 +183,8 @@ impl Drop for Stop {
         self.0.abort();
     }
 }
+
+impl EventEmitter<LinkedChanged> for Linked {}
 
 impl CookieWindow for Linked {
     fn window(&mut self) -> &mut Option<webview::Page> {
@@ -206,6 +259,7 @@ impl Linked {
             generation: 0,
             removal_toast: None,
             cache: None,
+            saves: Fence::default(),
             library: None,
             shown: true,
             playlists: Vec::new(),
@@ -217,6 +271,7 @@ impl Linked {
             peek: None,
             read_at: None,
             told_stale: false,
+            asked: false,
             prompt_task: None,
             input: None,
             window: None,
@@ -296,6 +351,18 @@ impl Linked {
             && webview::supported()
     }
 
+    /// Asks for the sign-in from outside Settings. Whoever calls this opens the account page of
+    /// Settings too, which starts the sign-in there and draws whatever it asks for.
+    pub fn ask_to_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.asked = true;
+        cx.notify();
+    }
+
+    /// Whether the sign-in was asked for from outside Settings, which is asked this once.
+    pub fn take_ask(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
+    }
+
     /// Connects an account through the app's own browser window.
     pub fn connect(&mut self, cx: &mut Context<Self>) {
         self.start(SecretInput::Browser, cx);
@@ -352,6 +419,7 @@ impl Linked {
             .remove_stored(cx)
             .err()
             .map(|error| Failure::new(&error));
+        cx.emit(LinkedChanged);
         cx.notify();
     }
 
@@ -472,6 +540,7 @@ impl Linked {
                 self.restore(name, cx);
             }
         }
+        cx.emit(LinkedChanged);
         cx.notify();
     }
 
@@ -488,7 +557,9 @@ impl Linked {
         self.owner = None;
         self.resume = None;
         self.error = None;
+        self.asked = false;
         self.status = LinkedStatus::Off;
+        cx.emit(LinkedChanged);
         cx.notify();
     }
 
@@ -648,11 +719,12 @@ impl Linked {
         let Ok(value) = serde_json::to_string(lists) else {
             return;
         };
-        drop(self.io.spawn_blocking(move || {
-            if let Err(error) = cache.write_newer(&key, &value, started) {
-                log::warn!("linked: cannot save the connected account's lists: {error:#}");
-            }
-        }));
+        let saves = self.saves.clone();
+        let asked = saves.now();
+        drop(
+            self.io
+                .spawn_blocking(move || save_lists(&cache, &saves, asked, &key, &value, started)),
+        );
     }
 
     /// Removes what was saved of `owner`'s connected library: the lists, and the pages of its
@@ -665,11 +737,12 @@ impl Linked {
         let scope = format!("{}/{owner}", music::MUSICAT_ACCOUNT);
         let pages = crate::kept_pages::forget_linked(&scope);
         let key = lists_key(source.kind, owner);
+        // a save asked for before this is turned away from here on, wherever it is by now
+        let saves = self.saves.clone();
+        saves.close();
         drop(self.io.spawn_blocking(move || {
             pages();
-            if let Err(error) = cache.forget_exactly(&key) {
-                log::warn!("linked: cannot remove the connected account's saved lists: {error:#}");
-            }
+            forget_lists(&cache, &saves, &key);
         }));
     }
 
@@ -687,8 +760,8 @@ impl Linked {
         cx.notify();
     }
 
-    /// Says once per run that the connection needs a new sign-in, with a button that starts it
-    /// where the app has a browser window to sign in with. The card in Settings says it too.
+    /// Says once per run that the connection needs a new sign-in, with a button that opens the
+    /// account page of Settings and starts it there. The card in Settings says it too.
     fn tell_stale(&mut self, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.told_stale, true) {
             return;
@@ -696,16 +769,14 @@ impl Linked {
         let Some(name) = self.source.as_ref().map(|source| source.name) else {
             return;
         };
-        let toast = Toast::new(Outcome::Warning, "toast-linked-stale").name(name);
-        let toast = match self.web_sign_in() {
-            true => {
-                let linked = cx.entity().downgrade();
-                toast.action("toast-linked-reconnect", move |cx| {
-                    linked.update(cx, |linked, cx| linked.connect(cx)).ok();
-                })
-            }
-            false => toast,
-        };
+        let linked = cx.entity().downgrade();
+        let toast = Toast::new(Outcome::Warning, "toast-linked-stale")
+            .name(name)
+            .lead("toast-linked-reconnect", Target::Account, move |cx| {
+                linked
+                    .update(cx, |linked, cx| linked.ask_to_sign_in(cx))
+                    .ok();
+            });
         Toasts::post(toast, cx);
     }
 
@@ -733,7 +804,11 @@ impl Linked {
                 }
                 this.status = settled(name, link);
                 match this.status {
-                    LinkedStatus::Connected(_) => this.load_lists(cx),
+                    LinkedStatus::Connected(_) => {
+                        this.load_lists(cx);
+                        // a page opened while the connection was on its way can be read now
+                        cx.emit(LinkedChanged);
+                    }
                     LinkedStatus::Stale(_) => this.tell_stale(cx),
                     _ => {}
                 }
@@ -833,6 +908,7 @@ impl Linked {
                     self.forget_copies(&source, &owner);
                 }
                 self.load_lists(cx);
+                cx.emit(LinkedChanged);
             }
             Err(error) => {
                 log::warn!(
@@ -915,6 +991,33 @@ fn saved_lists(cache: &storage::Cache, key: &str) -> Option<Lists> {
             None
         }
     }
+}
+
+/// Saves the lists asked for at `asked` under `key`, unless they were removed since. This
+/// blocks on sqlite.
+fn save_lists(
+    cache: &storage::Cache,
+    saves: &Fence,
+    asked: u64,
+    key: &str,
+    value: &str,
+    started: i64,
+) {
+    saves.write(asked, || {
+        if let Err(error) = cache.write_newer(key, value, started) {
+            log::warn!("linked: cannot save the connected account's lists: {error:#}");
+        }
+    });
+}
+
+/// Removes the lists saved under `key`, after any save of them under way. This blocks on
+/// sqlite.
+fn forget_lists(cache: &storage::Cache, saves: &Fence, key: &str) {
+    saves.remove(|| {
+        if let Err(error) = cache.forget_exactly(key) {
+            log::warn!("linked: cannot remove the connected account's saved lists: {error:#}");
+        }
+    });
 }
 
 fn now() -> i64 {
@@ -1444,6 +1547,119 @@ mod tests {
             linked.settle();
             linked.clear_lists();
         });
+    }
+
+    /// A linked id does not say which connection it was read through, so a page or a queue
+    /// that holds one is told every time that connection is no longer the one it was, and only
+    /// then: a connection that goes stale keeps what is shown.
+    #[gpui::test]
+    fn everything_read_through_a_connection_is_told_when_it_changes(cx: &mut TestAppContext) {
+        let fake = Fake::owned_by("musicat-a");
+        let linked = linked(&fake, cx);
+        let told = Arc::new(AtomicUsize::new(0));
+        let _heard = cx.update(|cx| {
+            let told = told.clone();
+            cx.subscribe(&linked, move |_, _: &LinkedChanged, _| {
+                told.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+        let step = |cx: &mut TestAppContext, change: fn(&mut Linked, &mut Context<Linked>)| {
+            let before = told.load(Ordering::Relaxed);
+            linked.update(cx, change);
+            cx.run_until_parked();
+            told.load(Ordering::Relaxed) - before
+        };
+
+        // the account signs in and its connection is taken up
+        assert_eq!(
+            step(cx, |linked, cx| linked
+                .attach(Some("musicat-a".to_owned()), cx)),
+            1
+        );
+        // the same account signing in again changes nothing
+        assert_eq!(
+            step(cx, |linked, cx| linked
+                .attach(Some("musicat-a".to_owned()), cx)),
+            0
+        );
+        // another channel signs in over the first
+        assert_eq!(
+            step(cx, |linked, cx| {
+                linked.settle();
+                linked.status = LinkedStatus::Connecting(None);
+                linked.connected(Ok(profile()), cx);
+            }),
+            1
+        );
+        // the service refuses a read: what is shown stays, so nothing is told
+        assert_eq!(
+            step(cx, |linked, cx| {
+                let source = linked.source.clone().unwrap();
+                linked.listed(&source, "musicat-a", Err(Error::new(NotConnected)), 0, cx);
+            }),
+            0
+        );
+        // a sign-in that fails leaves the connection as it was
+        assert_eq!(
+            step(cx, |linked, cx| {
+                linked.status = LinkedStatus::Connecting(None);
+                linked.connected(Err(anyhow::anyhow!("no cookies")), cx);
+            }),
+            0
+        );
+        // the account signs out or is switched, which lets go
+        assert_eq!(step(cx, |linked, cx| linked.detach(cx)), 1);
+        // and a disconnect
+        assert_eq!(
+            step(cx, |linked, cx| {
+                linked.attach(Some("musicat-a".to_owned()), cx);
+                linked.disconnect(cx);
+            }),
+            2
+        );
+        linked.update(cx, |linked, _| {
+            linked.settle();
+            linked.clear_lists();
+        });
+    }
+
+    #[gpui::test]
+    fn a_sign_in_asked_for_elsewhere_is_handed_to_settings_once(cx: &mut TestAppContext) {
+        let fake = Fake::owned_by("musicat-a");
+        let linked = linked(&fake, cx);
+        linked.update(cx, |linked, cx| {
+            assert!(!linked.take_ask());
+            linked.ask_to_sign_in(cx);
+            // asking starts nothing by itself: no sign-in runs where nothing draws its prompts
+            assert_eq!(linked.status(), &LinkedStatus::Off);
+            assert!(linked.take_ask());
+            assert!(!linked.take_ask());
+        });
+    }
+
+    /// A save is asked for on the main thread and lands on another, where the removal a
+    /// disconnect asked for after it may already have run.
+    #[test]
+    fn a_save_asked_for_before_the_lists_were_removed_never_brings_them_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = storage::Cache::at(folder.path().join("cache.sqlite"));
+        let saves = Fence::default();
+        let key = lists_key("youtube", "musicat-a");
+        let lists = r#"{"playlists":[],"albums":[]}"#;
+
+        save_lists(&cache, &saves, saves.now(), &key, lists, 1);
+        assert!(saved_lists(&cache, &key).is_some());
+
+        // asked for, then overtaken by the removal, and only then run
+        let asked = saves.now();
+        saves.close();
+        forget_lists(&cache, &saves, &key);
+        save_lists(&cache, &saves, asked, &key, lists, 2);
+        assert!(saved_lists(&cache, &key).is_none());
+
+        // the lists of the next connection are saved as before
+        save_lists(&cache, &saves, saves.now(), &key, lists, 3);
+        assert!(saved_lists(&cache, &key).is_some());
     }
 
     #[test]

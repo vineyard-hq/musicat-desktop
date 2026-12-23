@@ -5,6 +5,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, SharedString, div};
 use i18n::t;
 use music::SignInPrompt;
+use router::SettingsPage;
 use state::{Failure, LinkedStatus};
 use ui::InSet as _;
 use ui::{Button, Modal, Switch};
@@ -211,6 +212,23 @@ impl SettingsView {
                 cx.notify();
             }
             false => self.paste_linked(cx),
+        }
+    }
+
+    /// Starts the sign-in the listener asked for from outside Settings, as from a playlist's
+    /// page or a toast, once the account page is the one on show. It starts here because this
+    /// page alone draws what a sign-in asks for, and opening Settings puts away whatever dialog
+    /// was up, which would end a sign-in begun before it.
+    pub(super) fn answer_linked_ask(&mut self, cx: &mut Context<Self>) {
+        if !self.open || self.page != SettingsPage::Account {
+            return;
+        }
+        if !self.linked.update(cx, |linked, _| linked.take_ask()) {
+            return;
+        }
+        // one already under way has its window or its dialog up
+        if !matches!(self.linked.read(cx).status(), LinkedStatus::Connecting(_)) {
+            self.open_linked(cx);
         }
     }
 

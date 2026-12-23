@@ -160,9 +160,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::devices::{collection_of, lined_up};
 use crate::{
-    AppSettings, Devices, Elsewhere, Equalizer, Io, Library, LibraryEvent, Musicat, Network,
-    Outcome, QueueKind, QueuePosition, Reconnected, Session, SessionEvent, SessionState, Shelf,
-    Target, Toast, Toasts,
+    AppSettings, Devices, Elsewhere, Equalizer, Io, Library, LibraryEvent, Linked, LinkedChanged,
+    Musicat, Network, Outcome, QueueKind, QueuePosition, Reconnected, Session, SessionEvent,
+    SessionState, Shelf, Target, Toast, Toasts,
 };
 
 mod classification;
@@ -732,6 +732,12 @@ impl Origin {
     /// Whether this origin is the playlist with `id`.
     fn is_playlist(&self, id: &ItemId) -> bool {
         self.whence == Whence::Playlist && self.id == *id
+    }
+
+    /// Whether this origin was read through the account connected beside the Musicat account,
+    /// as one of its playlists is.
+    fn is_linked(&self) -> bool {
+        self.id.is_linked()
     }
 
     /// Whether this origin is the listener's Liked Songs collection.
@@ -1724,10 +1730,13 @@ impl Playback {
         .detach();
         let playback_entity = cx.weak_entity();
         cx.defer(move |cx| {
-            let Some((network, library)) = cx
-                .try_global::<Musicat>()
-                .map(|musicat| (musicat.network.clone(), musicat.library.clone()))
-            else {
+            let Some((network, library, linked)) = cx.try_global::<Musicat>().map(|musicat| {
+                (
+                    musicat.network.clone(),
+                    musicat.library.clone(),
+                    musicat.linked.clone(),
+                )
+            }) else {
                 return;
             };
             playback_entity
@@ -1744,6 +1753,7 @@ impl Playback {
                     })
                     .detach();
                     this.watch_library(&library, cx);
+                    this.watch_linked(&linked, cx);
                 })
                 .ok();
         });
@@ -3869,6 +3879,34 @@ impl Playback {
             this.on_library_event(event, cx);
         })
         .detach();
+    }
+
+    /// Subscribes to the account connected beside the Musicat account, so nothing fetched
+    /// through one connection starts playing once that connection has ended or been replaced.
+    fn watch_linked(&mut self, linked: &Entity<Linked>, cx: &mut Context<Self>) {
+        cx.subscribe(linked, |this, _, _: &LinkedChanged, cx| {
+            this.on_linked_changed(cx);
+        })
+        .detach();
+    }
+
+    /// Lets go of whatever was fetched, or is being fetched, through the connection that has
+    /// just changed. A press that was waiting on it stops waiting: the playlist it asked for
+    /// may be another account's by now, or nobody's.
+    fn on_linked_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some((Some(origin), _)) = &self.enqueue
+            && origin.is_linked()
+        {
+            self.enqueue = None;
+        }
+        let sought = drop_linked_reads(self.fetch.is_some(), &mut self.warm, &mut self.sought);
+        if sought {
+            self.fetch = None;
+            if self.is_loading() && self.track.is_none() {
+                self.state = PlaybackState::Idle;
+                cx.notify();
+            }
+        }
     }
 
     /// Drops any warmed playlist snapshot or in-flight read invalidated by a confirmed playlist
@@ -9013,6 +9051,28 @@ fn drop_withheld(origin: &Origin, tracks: &mut Vec<Track>, withheld: &HashSet<Tr
     tracks.retain(|track| !is_withheld(origin, track, withheld));
 }
 
+/// Drops the warmed snapshot or unclaimed fetch of a collection read through the connected
+/// account, and the collection a press is waiting on when it is one, answering whether a press
+/// was. The connection they were read through has changed, and their ids do not say which
+/// connection that was.
+fn drop_linked_reads<T>(
+    fetching: bool,
+    warm: &mut Option<Warm<T>>,
+    sought: &mut Option<Sought>,
+) -> bool {
+    if warm.as_ref().is_some_and(|warm| warm.origin.is_linked()) {
+        *warm = None;
+    }
+    let waiting = fetching
+        && sought
+            .as_ref()
+            .is_some_and(|sought| sought.origin.is_linked());
+    if waiting {
+        *sought = None;
+    }
+    waiting
+}
+
 /// Drops any warmed snapshot or in-flight read belonging to a playlist or Liked Songs collection
 /// that `event` confirmed changed, leaving pending Undo holds intact so Undo can still restore the
 /// tracks.
@@ -9130,7 +9190,7 @@ mod tests {
         request_pending_play, resolve_collection_source, seek_target, switched_off,
         unavailable_toast, volume_after,
     };
-    use super::{heard_evidence, local_seek, taken_up};
+    use super::{drop_linked_reads, heard_evidence, local_seek, taken_up};
 
     #[test]
     fn incoming_seek_invalidates_previews_without_echoing_to_listeners() {
@@ -9981,6 +10041,61 @@ mod tests {
             PlaylistInvalidation::None
         );
         assert!(same_id_album.is_some());
+    }
+
+    /// The Liked Music of two channels carries one id. Tracks warmed under one connection must
+    /// not start under the next, loaded or still on their way, and neither must a press that
+    /// was waiting on them. Whatever was read through no connection stays.
+    #[test]
+    fn a_change_of_connection_drops_what_was_fetched_through_the_old_one() {
+        let track = Track {
+            id: Some(TrackId::Provider("a".into())),
+            name: "From the first channel".into(),
+            playable: true,
+            ..Track::default()
+        };
+        let liked = Origin::playlist(ItemId::linked("LM"));
+        let own = Origin::playlist(ItemId::provider("pl-1"));
+        assert!(liked.is_linked() && !own.is_linked());
+
+        let mut loaded = Some(Warm::<()> {
+            origin: liked.clone(),
+            loaded: Some((vec![track], None, Instant::now())),
+            fetch: None,
+            expiry: None,
+        });
+        assert!(loaded.as_ref().unwrap().serves(&liked));
+        let mut sought = None;
+        assert!(!drop_linked_reads(false, &mut loaded, &mut sought));
+        assert!(loaded.is_none());
+
+        let mut running = Some(Warm::<()> {
+            origin: liked.clone(),
+            loaded: None,
+            fetch: Some((1, ())),
+            expiry: None,
+        });
+        let mut sought = Some(Sought {
+            origin: liked,
+            shuffled: false,
+            token: 2,
+        });
+        assert!(drop_linked_reads(true, &mut running, &mut sought));
+        assert!(running.is_none() && sought.is_none());
+
+        let mut kept = Some(Warm::<()> {
+            origin: own.clone(),
+            loaded: None,
+            fetch: Some((3, ())),
+            expiry: None,
+        });
+        let mut sought = Some(Sought {
+            origin: own,
+            shuffled: false,
+            token: 4,
+        });
+        assert!(!drop_linked_reads(true, &mut kept, &mut sought));
+        assert!(kept.is_some() && sought.is_some());
     }
 
     #[test]

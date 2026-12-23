@@ -146,11 +146,11 @@ impl PlaylistSource {
     }
 
     /// The playlists of both shelves, the streaming ones first, with the playlists of the
-    /// YouTube account connected beside the Musicat account after the listener's own streaming
-    /// ones, the one of its liked songs first.
+    /// YouTube account connected beside the Musicat account after all of the listener's own,
+    /// the one of its liked songs first.
     fn playlists<'a>(&self, cx: &'a App) -> Joined<'a, Playlist> {
         blend::joined(self.library.read(cx), LibraryState::playlists)
-            .with_extra(Musicat::global(cx).linked.read(cx).playlists())
+            .with_after(Musicat::global(cx).linked.read(cx).playlists())
     }
 
     /// The badge the playlist at `row` carries for where it comes from, if any.

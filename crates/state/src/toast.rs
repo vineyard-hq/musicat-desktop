@@ -36,6 +36,9 @@ pub enum Target {
     Playlist(SharedString),
     /// The music folders page of settings, where local folders are added and rescanned.
     MusicFolders,
+    /// The account page of settings, where the account connected beside the Musicat account
+    /// signs in.
+    Account,
     /// The search page, asking for this query.
     Search(SharedString),
 }

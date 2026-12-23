@@ -13,8 +13,8 @@ use music::features::PlaylistArrival;
 use music::{Album, AlbumDetail, Arrival, ItemId, MediaKind, Playlist, ReleaseType, Track};
 use router::{Destination, SettingsPage, navigate};
 use state::{
-    AppSettings, Collection, Detail, DownloadsChanged, LibraryEvent, LinkedStatus, Musicat, Origin,
-    Outcome, Playback, Progress, Reorder, Shelf, Toasts,
+    AppSettings, Collection, Detail, DownloadsChanged, LibraryEvent, Musicat, Origin, Outcome,
+    Playback, Progress, Reorder, Shelf, Toasts,
 };
 use ui::{
     ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, Picker,
@@ -185,9 +185,6 @@ pub(crate) struct DetailView {
     /// How far down the page the import review stood when it was last laid out, so a song
     /// added to the list above it while the focus is in it moves the page with it.
     review_top: Rc<Cell<Option<Pixels>>>,
-    /// Whether the account connected beside the Musicat account was live when last looked at,
-    /// so a page that asked for its sign-in loads again the moment it comes back.
-    linked_live: bool,
 }
 
 impl DetailView {
@@ -256,16 +253,6 @@ impl DetailView {
             TableState::new(delegate, cx).follow(&scrollbar, cx)
         });
 
-        let linked = Musicat::global(cx).linked.clone();
-        cx.observe(&linked, |this, linked, cx| {
-            let live = matches!(linked.read(cx).status(), LinkedStatus::Connected(_));
-            let back = live && !std::mem::replace(&mut this.linked_live, live);
-            if back && this.detail.read(cx).unlinked() {
-                this.detail.update(cx, |detail, cx| detail.reload(cx));
-            }
-        })
-        .detach();
-        let linked_live = matches!(linked.read(cx).status(), LinkedStatus::Connected(_));
         cx.observe(&detail, |this, detail, cx| {
             let shown = detail.read(cx).id().cloned();
             if this.shown != shown {
@@ -458,7 +445,6 @@ impl DetailView {
             review_held: false,
             review_open: false,
             review_top: Rc::default(),
-            linked_live,
         };
         view.restore_filters(cx);
         view
@@ -1315,9 +1301,10 @@ impl DetailView {
     /// playlist opens from its kept copy instead, network or not, and so does a playlist shown
     /// from the copy kept when it was last opened.
     /// What a playlist of the connected YouTube account shows in place of its songs once that
-    /// account has to sign in again: why, and the button that starts the sign-in, in the app's
-    /// own browser window where it has one and on the account page of Settings where it does
-    /// not.
+    /// account has to sign in again: why, and the button that opens the account page of
+    /// Settings and starts the sign-in there. Settings alone draws what a sign-in asks for, as
+    /// the choice of a channel, so the sign-in never runs behind this page. The page reads the
+    /// playlist again by itself once the account is connected.
     fn reconnect(&self) -> Vacancy {
         Vacancy::new(t!("detail-linked-signed-out"))
             .spoken("detail-linked-signed-out")
@@ -1329,10 +1316,8 @@ impl DetailView {
                     .primary()
                     .on_click(|_, _, cx| {
                         let linked = Musicat::global(cx).linked.clone();
-                        match linked.read(cx).web_sign_in() {
-                            true => linked.update(cx, |linked, cx| linked.connect(cx)),
-                            false => navigate(Destination::Settings(SettingsPage::Account), cx),
-                        }
+                        linked.update(cx, |linked, cx| linked.ask_to_sign_in(cx));
+                        navigate(Destination::Settings(SettingsPage::Account), cx);
                     }),
             )
     }

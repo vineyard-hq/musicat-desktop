@@ -221,17 +221,17 @@ impl AlbumSource {
     }
 
     /// The albums of both shelves, the streaming ones first, with the albums saved in the
-    /// YouTube account connected beside the Musicat account after the listener's own streaming
-    /// ones. An album saved in both is listed once, as the listener's.
+    /// YouTube account connected beside the Musicat account after all of the listener's own.
+    /// An album saved in both is listed once, as the listener's.
     fn albums<'a>(&self, cx: &'a App) -> Joined<'a, Album> {
         blend::joined(self.library.read(cx), LibraryState::albums)
-            .with_extra(Musicat::global(cx).linked.read(cx).albums())
+            .with_after(Musicat::global(cx).linked.read(cx).albums())
     }
 
     /// The badge the album at `row` carries for where it comes from, if any.
     pub(super) fn mark(&self, row: usize, cx: &App) -> Option<Mark> {
         let albums = self.albums(cx);
-        if albums.in_extra(row) {
+        if albums.in_after(row) {
             return Some(Mark::Linked);
         }
         let local = Shelf::of(&albums.get(row)?.id).local();

@@ -16,8 +16,8 @@ use tokio::task::AbortHandle;
 use crate::catalog::album_release_ended;
 use crate::kept_pages::Kept;
 use crate::{
-    Io, Library, LibraryEvent, LibraryPart, Musicat, Network, Outcome, Session, SessionEvent,
-    SessionState, Shelf, Toasts, join, mosaic,
+    Io, Library, LibraryEvent, LibraryPart, LinkedChanged, Musicat, Network, Outcome, Session,
+    SessionEvent, SessionState, Shelf, Toasts, join, mosaic,
 };
 
 /// How long a released album waits before asking again while its provider still holds tracks
@@ -368,6 +368,18 @@ impl Detail {
             }
         })
         .detach();
+
+        // A linked id names a playlist and not the connection it was read through, so the page
+        // of one is read again from nothing whenever that connection changes.
+        if let Some(linked) = cx
+            .try_global::<Musicat>()
+            .map(|musicat| musicat.linked.clone())
+        {
+            cx.subscribe(&linked, |this, _, _: &LinkedChanged, cx| {
+                this.linked_changed(cx);
+            })
+            .detach();
+        }
 
         // A page that opened while the account was still signing back in waits for it. Once the
         // session settles anywhere but signed in, there is nothing coming to wait for.
@@ -859,6 +871,23 @@ impl Detail {
     /// and that account has to sign in again.
     pub fn unlinked(&self) -> bool {
         self.unlinked
+    }
+
+    /// Lets go of the open page when it is one of the connected account's and opens it again,
+    /// as the connection it was read through ends, is replaced or comes up. What it held was
+    /// read through the connection before: the rows of an account now disconnected, or of
+    /// another channel whose playlist carries the same id, as every Liked Music does. Opened
+    /// again it shows the playlist of the connection there is now, or offers to sign in.
+    fn linked_changed(&mut self, cx: &mut Context<Self>) {
+        let (Some(kind), Some(id)) = (self.kind, self.id.clone().filter(ItemId::is_linked)) else {
+            return;
+        };
+        self.clear();
+        match kind {
+            Collection::Album => self.open_album(&id, cx),
+            Collection::Playlist => self.open_playlist(&id, cx),
+        }
+        cx.notify();
     }
 
     /// Loads what the page already shows again, which is how a screen retries after a failure.
@@ -1520,6 +1549,10 @@ impl Detail {
     }
 
     fn paint_mosaic(&mut self, playlist: &Playlist, tracks: &[Track], cx: &mut Context<Self>) {
+        // a mosaic is kept on disk under the playlist's id, which a connected playlist never is
+        if !mosaic::kept(&playlist.id) {
+            return;
+        }
         let covers = music::distinct_covers(tracks, mosaic::TILES);
         if covers.len() < mosaic::TILES {
             return;
@@ -1530,10 +1563,8 @@ impl Detail {
         let io = self.io.clone();
         let http = cx.http_client();
         self.mosaic = Some(cx.spawn(async move |this, cx| {
-            let built = join(
-                io.spawn(async move { mosaic::build(http, id.as_str(), stamp, covers).await }),
-            )
-            .await;
+            let built =
+                join(io.spawn(async move { mosaic::build(http, &id, stamp, covers).await })).await;
 
             this.update(cx, |this, cx| match built {
                 Ok(cover) => {

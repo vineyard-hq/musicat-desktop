@@ -90,7 +90,7 @@ pub use library::{
     Addition, CoverEdit, Leaving, Library, LibraryEvent, LibraryPart, LibraryState, Problem,
     QueuePlan, Ready, Shelf, cover_problem,
 };
-pub use linked::{Linked, LinkedStatus};
+pub use linked::{Linked, LinkedChanged, LinkedStatus};
 pub use links::{Links, Opened};
 pub use listening::{
     CODE_LENGTH as SESSION_CODE_LENGTH, HeldSong, Listening, Member as RoomMember, Room,

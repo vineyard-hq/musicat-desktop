@@ -12,19 +12,24 @@ pub(crate) const LOCAL_MARK: &str = "icons/file-music.svg";
 /// account, on a library page that lists it after the listener's own.
 pub(crate) const LINKED_MARK: &str = "icons/youtubemusic.svg";
 
-/// Iterator over the three borrowed slices of a [`Joined`].
+/// Iterator over the four borrowed slices of a [`Joined`].
 pub(crate) type JoinedIter<'a, T> = std::iter::Chain<
-    std::iter::Chain<std::slice::Iter<'a, T>, std::slice::Iter<'a, T>>,
+    std::iter::Chain<
+        std::iter::Chain<std::slice::Iter<'a, T>, std::slice::Iter<'a, T>>,
+        std::slice::Iter<'a, T>,
+    >,
     std::slice::Iter<'a, T>,
 >;
 
 /// Two lists read as one, every row of `head` before the rows of `tail`, with an optional
-/// middle `extra` slice belonging to the first list. The library pages list the streaming shelf
-/// and the local one together through it, without copying either.
+/// middle `extra` slice belonging to the first list and an optional `after` slice behind both.
+/// The library pages list the streaming shelf and the local one together through it, and what
+/// the account connected beside the Musicat account lists after them, without copying any.
 pub(crate) struct Joined<'a, T> {
     head: &'a [T],
     extra: &'a [T],
     tail: &'a [T],
+    after: &'a [T],
 }
 
 impl<T> Clone for Joined<'_, T> {
@@ -41,6 +46,7 @@ impl<'a, T> Joined<'a, T> {
             head,
             extra: &[],
             tail,
+            after: &[],
         }
     }
 
@@ -55,6 +61,22 @@ impl<'a, T> Joined<'a, T> {
         row >= self.head.len() && row - self.head.len() < self.extra.len()
     }
 
+    /// Attaches a slice behind both lists, whose rows are the last ones even with no sort on.
+    pub(crate) fn with_after(mut self, after: &'a [T]) -> Self {
+        self.after = after;
+        self
+    }
+
+    /// Whether `row` falls inside the slice attached via [`Self::with_after`].
+    pub(crate) fn in_after(&self, row: usize) -> bool {
+        row >= self.before() && row < self.len()
+    }
+
+    /// How many rows come before the slice attached via [`Self::with_after`].
+    fn before(&self) -> usize {
+        self.head.len() + self.extra.len() + self.tail.len()
+    }
+
     pub(crate) fn extra_first(&self) -> Option<&'a T> {
         self.extra.first()
     }
@@ -64,7 +86,7 @@ impl<'a, T> Joined<'a, T> {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.head.len() + self.extra.len() + self.tail.len()
+        self.before() + self.after.len()
     }
 
     pub(crate) fn get(&self, row: usize) -> Option<&'a T> {
@@ -75,7 +97,11 @@ impl<'a, T> Joined<'a, T> {
         if let Some(item) = self.extra.get(row) {
             return Some(item);
         }
-        self.tail.get(row - self.extra.len())
+        let row = row - self.extra.len();
+        if let Some(item) = self.tail.get(row) {
+            return Some(item);
+        }
+        self.after.get(row - self.tail.len())
     }
 
     pub(crate) fn first(&self) -> Option<&'a T> {
@@ -87,11 +113,14 @@ impl<'a, T> Joined<'a, T> {
             .iter()
             .chain(self.extra.iter())
             .chain(self.tail.iter())
+            .chain(self.after.iter())
     }
 
-    /// Whether both lists hold something, the only time a page mixes the two.
+    /// Whether both lists hold something, the only time a page mixes the two. What is attached
+    /// behind them is streamed too, so it counts with the first.
     pub(crate) fn mixed(&self) -> bool {
-        (!self.head.is_empty() || !self.extra.is_empty()) && !self.tail.is_empty()
+        let streamed = !self.head.is_empty() || !self.extra.is_empty() || !self.after.is_empty();
+        streamed && !self.tail.is_empty()
     }
 
     pub(crate) fn to_vec(self) -> Vec<T>

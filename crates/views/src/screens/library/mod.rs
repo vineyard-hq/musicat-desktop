@@ -2169,13 +2169,13 @@ fn sort_folded<T>(rows: &mut [usize], direction: Sort, items: Joined<'_, T>, pic
     sort_folded_by(rows, direction, |row| items.get(*row).map(pick));
 }
 
-/// Moves the rows of `items`' extra slice to the end of `rows`, in the order the slice lists
-/// them, and answers the rows before them for the page's own sort to order. The extra slice is
-/// what the account connected beside the Musicat account lists, which keeps the service's order
-/// under every sort.
+/// Keeps the rows of the slice behind `items`' two lists at the end of `rows`, in the order the
+/// slice lists them, and answers the rows before them for the page's own sort to order. That
+/// slice is what the account connected beside the Musicat account lists, which comes last and
+/// keeps the service's order under every sort, as it does with none.
 fn trailing<'r, T>(rows: &'r mut [usize], items: Joined<'_, T>) -> &'r mut [usize] {
-    rows.sort_by_key(|&row| (items.in_extra(row), row));
-    let own = rows.partition_point(|&row| !items.in_extra(row));
+    rows.sort_by_key(|&row| (items.in_after(row), row));
+    let own = rows.partition_point(|&row| !items.in_after(row));
     &mut rows[..own]
 }
 
@@ -2207,15 +2207,21 @@ mod tests {
 
     #[test]
     fn the_connected_accounts_rows_come_last_in_the_services_order() {
-        // rows 0 to 2 are the listener's streaming items, 3 and 4 the connected account's,
-        // and 5 a local one
+        // rows 0 to 2 are the listener's streaming items, 3 a local one, and 4 and 5 the
+        // connected account's
         let (own, connected, local) = ([1, 2, 3], [10, 11], [20]);
-        let items = Joined::new(&own, &local).with_extra(&connected);
+        let items = Joined::new(&own, &local).with_after(&connected);
+        // with no sort on, the rows stand as they are listed: the listener's own, streaming
+        // and local, and then the connected account's
+        assert_eq!(items.to_vec(), [1, 2, 3, 20, 10, 11]);
+        assert!(!items.in_after(3) && items.in_after(4) && items.in_after(5));
+        assert!(items.mixed());
+
         let mut rows = vec![5, 4, 0, 3, 2, 1];
         let sorted = trailing(&mut rows, items);
         // whatever the page sorts its own rows by
         sorted.sort_by(|a, b| b.cmp(a));
-        assert_eq!(rows, [5, 2, 1, 0, 3, 4]);
+        assert_eq!(rows, [3, 2, 1, 0, 4, 5]);
 
         // with nothing connected every row is the page's own to sort
         let items = Joined::new(&own, &local);
