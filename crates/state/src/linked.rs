@@ -1655,7 +1655,14 @@ mod tests {
             })
         });
         let step = |cx: &mut TestAppContext, change: fn(&mut Linked, &mut Context<Linked>)| {
-            linked.update(cx, change);
+            linked.update(cx, |linked, cx| {
+                change(linked, cx);
+                // No request outlives the step that started it. The fake never answers, and a
+                // request dropped after the scheduler has polled its waiter wakes that waiter
+                // from the runtime's thread, which the test scheduler does not allow.
+                linked.settle();
+                linked.clear_lists();
+            });
             cx.run_until_parked();
             std::mem::take(&mut *told.lock().unwrap())
         };
