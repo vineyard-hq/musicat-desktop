@@ -295,6 +295,27 @@ pub struct Current {
     /// The collection the track was queued from, `None` when it was queued on its own.
     #[serde(default)]
     pub origin: Option<Origin>,
+    /// How the track sounds here, `None` while another device plays it and while no player
+    /// is up. A Musicat from before it was added leaves it out.
+    #[serde(default)]
+    pub audio: Option<Box<Audio>>,
+}
+
+/// The track's way from its source to the output device, as `musicat current` prints it. Whatever
+/// is not known is `None`. It names a device of this computer, so it only ever goes to the
+/// command line that asked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Audio {
+    /// `flac`, `alac`, `pcm`, `aac`, `vorbis`, `mp3` or `opus`.
+    pub codec: Option<String>,
+    /// The rate the track decodes to, in hertz.
+    pub sample_rate: Option<u32>,
+    /// Only a lossless codec has one.
+    pub bit_depth: Option<u8>,
+    /// The bit rate of a lossy codec, in kilobits a second.
+    pub bitrate: Option<u32>,
+    /// The device the sound plays on, by the name the app shows.
+    pub output_device: Option<String>,
 }
 
 /// A collection a track plays from, as `musicat current` prints it.
@@ -816,5 +837,115 @@ mod tests {
             assert!(matches!(error, Error::TimedOut), "{error:?}");
             assert!(error.to_string().contains("timed out"), "{error}");
         }
+    }
+
+    fn playing(audio: Option<Audio>) -> Current {
+        Current {
+            state: State::Playing,
+            track: Track {
+                id: Some("a".to_owned()),
+                title: "One More Time".to_owned(),
+                artists: vec!["Daft Punk".to_owned()],
+                album: "Discovery".to_owned(),
+                cover: None,
+                duration: 320,
+            },
+            position: 75,
+            volume: 80,
+            shuffle: false,
+            repeat: Repeat::Off,
+            provider: Some("local".to_owned()),
+            liked: true,
+            origin: None,
+            audio: audio.map(Box::new),
+        }
+    }
+
+    /// The line a Musicat from before `audio` was added answers `current` with.
+    const BEFORE_AUDIO: &str = concat!(
+        r#"{"v":4,"body":{"value":{"current":{"state":"playing","track":{"id":"a","#,
+        r#""title":"One More Time","artists":["Daft Punk"],"album":"Discovery","cover":null,"#,
+        r#""duration":320},"position":75,"volume":80,"shuffle":false,"repeat":"off","#,
+        r#""provider":"local","liked":true,"origin":null}}}}"#,
+        "\n"
+    );
+
+    #[test]
+    fn the_answer_of_a_player_from_before_audio_still_reads() {
+        let read: Reply = receive(&mut BufReader::new(BEFORE_AUDIO.as_bytes())).unwrap();
+        assert_eq!(read, Reply::Value(Value::Current(Some(playing(None)))));
+    }
+
+    /// `Current` as it was before `audio` was added, which is how an older command line reads
+    /// the answer of a newer player.
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct CurrentBeforeAudio {
+        state: State,
+        track: Track,
+        position: u64,
+        volume: u8,
+        shuffle: bool,
+        repeat: Repeat,
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        liked: bool,
+        #[serde(default)]
+        origin: Option<Origin>,
+    }
+
+    #[test]
+    fn a_command_line_from_before_audio_reads_an_answer_that_has_it() {
+        let now = playing(Some(Audio {
+            codec: Some("flac".to_owned()),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            bitrate: None,
+            output_device: Some("USB DAC".to_owned()),
+        }));
+        let printed = serde_json::to_string(&now).unwrap();
+        assert!(printed.contains("\"audio\":{"), "{printed}");
+        let read: CurrentBeforeAudio = serde_json::from_str(&printed).unwrap();
+        assert_eq!(
+            read,
+            CurrentBeforeAudio {
+                state: now.state,
+                track: now.track,
+                position: now.position,
+                volume: now.volume,
+                shuffle: now.shuffle,
+                repeat: now.repeat,
+                provider: now.provider,
+                liked: now.liked,
+                origin: now.origin,
+            }
+        );
+    }
+
+    #[test]
+    fn audio_round_trips_with_what_is_not_known_as_null() {
+        let audio = Audio {
+            codec: Some("opus".to_owned()),
+            sample_rate: Some(48_000),
+            bit_depth: None,
+            bitrate: Some(160),
+            output_device: None,
+        };
+        let printed = serde_json::to_string(&audio).unwrap();
+        assert_eq!(
+            printed,
+            r#"{"codec":"opus","sample_rate":48000,"bit_depth":null,"bitrate":160,"output_device":null}"#
+        );
+        let reply = Reply::Value(Value::Current(Some(playing(Some(audio)))));
+        let mut line = Vec::new();
+        send(&mut line, &reply).unwrap();
+        let read: Reply = receive(&mut BufReader::new(line.as_slice())).unwrap();
+        assert_eq!(read, reply);
+    }
+
+    #[test]
+    fn a_track_no_player_is_up_for_prints_a_null_audio() {
+        let printed = serde_json::to_string(&playing(None)).unwrap();
+        assert!(printed.ends_with("\"audio\":null}"), "{printed}");
     }
 }

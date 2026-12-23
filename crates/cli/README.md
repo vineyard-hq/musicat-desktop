@@ -159,7 +159,14 @@ musicat search daft punk --json | jq -er '.[0].link | select(length > 0)'
   "repeat": "off",
   "provider": "musicat-account",
   "liked": true,
-  "origin": { "kind": "album", "id": "…", "name": "Discovery" }
+  "origin": { "kind": "album", "id": "…", "name": "Discovery" },
+  "audio": {
+    "codec": "opus",
+    "sample_rate": 48000,
+    "bit_depth": null,
+    "bitrate": 160,
+    "output_device": "Speakers"
+  }
 }
 ```
 
@@ -188,11 +195,28 @@ An empty queue prints `Queue is empty.` as text, and the same shape with empty l
 queued from, `null` when it was queued on its own; its `kind` is `album`, `playlist`, `artist`,
 `radio`, `liked` or `local`.
 
+`audio` says how the track reaches the output, and whatever Musicat does not know in it is `null`:
+
+- `codec` is `flac`, `alac`, `pcm`, `aac`, `vorbis`, `mp3` or `opus`, as the stream or the file
+  arrives. A lossless one has a `bit_depth`, a lossy one a `bitrate` in kilobits a second.
+- `sample_rate` is the rate the track decodes to in hertz, before Musicat resamples it to the
+  device's.
+- `output_device` is the device's name in the app's output picker.
+
+The whole of `audio` is `null` while another device plays. The codec arrives a moment after a track
+starts loading, as another line of `watch`:
+
+```sh
+musicat current --json | jq -r '.audio.output_device'
+musicat watch | jq --unbuffered -r '.audio.codec // ""'
+```
+
 ### Watching
 
 `watch` prints what plays as `current` does, then again on every change of the track, the state,
-the volume, shuffle or repeat, one line of JSON each, for a status bar to follow without asking
-every second. `--position` also prints a line every second while a track plays, for a clock.
+the volume, shuffle, repeat or the `audio`, one line of JSON each, for a status bar to follow
+without asking every second. `--position` also prints a line every second while a track plays, for a
+clock.
 
 ```sh
 musicat watch | jq --unbuffered -r '.track.title // ""'
