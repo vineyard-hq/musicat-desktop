@@ -5,15 +5,19 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use music::{LyricsLane, LyricsLine, Voice};
+use unicode_normalization::UnicodeNormalization as _;
 use unicode_normalization::char::is_combining_mark;
 
 use super::sheet::INSTRUMENTAL_BREAK;
-use super::verse::{instrumental_gap_before, line_row, lyric_row_count};
+use super::verse::instrumental_gap_before;
 
-/// The most cells the table that pairs the lines two sheets do not share at either end may hold.
-/// Past it the lines between count as new, so a sheet of any length is told apart in a bounded
-/// time and room. Two sheets of 500 lines with nothing in common at their ends still fit.
+/// The most cells the table that pairs the lines of two sheets may hold. Two sheets of 500 lines
+/// fit. Longer ones that do not read alike line for line count as wholly new, so a sheet of any
+/// length is told apart in a bounded time and room.
 const PAIRING_MOST: usize = 250_000;
+/// How many rows away a row a sheet no longer holds may find one it still holds to go by. Further
+/// than that nothing a reader was looking at is left, and their place is not moved at all.
+const NEAR: usize = 3;
 
 /// What a sheet on show reads as, kept so the sheet that replaces it can be told apart from it.
 #[derive(Default)]
@@ -40,6 +44,9 @@ pub(super) struct Reading {
     voices: String,
     /// Whether a melody break stands before it.
     rest: bool,
+    /// When it starts, which only tells apart lines that read alike, such as a repeated chorus
+    /// line: of those, the one sung nearest to when it was before is the same line.
+    start: Duration,
 }
 
 /// What a sheet rewrote of a line. Each part it names fades in while the rest keeps still.
@@ -213,6 +220,7 @@ impl Reading {
                 .collect::<Vec<_>>()
                 .join("\n"),
             rest: instrumental_gap_before(lines, index) >= INSTRUMENTAL_BREAK,
+            start: line.start,
         }
     }
 
@@ -238,62 +246,94 @@ impl Rewrites {
         self.from.iter().position(|from| *from == Some(index))
     }
 
-    /// Where each line of the earlier sheet that this one still holds stands in it, by the
-    /// line's place in the earlier sheet.
-    fn moves(&self) -> HashMap<usize, usize> {
-        (self.from.iter().enumerate())
-            .filter_map(|(now, from)| Some(((*from)?, now)))
-            .collect()
-    }
-
-    /// The rows of the earlier sheet, `drawn` in order, that stand at another row in `lines`,
-    /// this sheet, each with the row it has now, so a scroller holds what stood on screen rather
-    /// than a row number. A row this sheet no longer holds goes by the nearest one after it that
-    /// it does, or else before it. `followed` is the row the earlier sheet followed and the row
-    /// followed now: when this sheet rewrote the line followed, the line followed now takes its
-    /// place, so the sung line stays where it was sung.
+    /// The rows of the earlier sheet, `drawn` in order, that do not stand at the same row of
+    /// `lines`, this sheet: each with the row it stands at now, or `None` when nothing of it is
+    /// left. A scroller then holds what stood on screen rather than a row number.
+    ///
+    /// A row this sheet no longer holds goes by the nearest line it still holds within `NEAR`
+    /// rows, the one after it when two are as near, and is gone otherwise. The credit keeps to
+    /// the credit and no line goes by it. `followed` is the row the earlier sheet followed and
+    /// the row followed now: when this sheet rewrote the line followed, the line followed now
+    /// takes its place, so the sung line stays where it was sung.
     pub(super) fn rekeyed(
         &self,
         drawn: impl IntoIterator<Item = Row>,
         lines: &[LyricsLine],
         followed: Option<(usize, usize)>,
-    ) -> Vec<(usize, usize)> {
-        let moves = self.moves();
-        let rest = |line: usize| instrumental_gap_before(lines, line) >= INSTRUMENTAL_BREAK;
+    ) -> Vec<(usize, Option<usize>)> {
+        // the row each line of this sheet stands at and whether a break stands before it,
+        // counted once however long the sheet is
+        let mut rows = 0;
+        let places = (0..lines.len())
+            .map(|line| {
+                let rest = instrumental_gap_before(lines, line) >= INSTRUMENTAL_BREAK;
+                rows += usize::from(rest) + 1;
+                (rows - 1, rest)
+            })
+            .collect::<Vec<_>>();
+        let drawn = drawn.into_iter().collect::<Vec<_>>();
+        // where each line of the earlier sheet stands in this one, by its place in the earlier
+        let mut moved = vec![None; drawn.iter().filter(|row| **row == Row::Line).count()];
+        for (now, from) in self.from.iter().enumerate() {
+            if let Some(slot) = from.and_then(|from| moved.get_mut(from)) {
+                *slot = Some(now);
+            }
+        }
         let mut line = 0;
-        let mut rows = drawn
-            .into_iter()
-            .map(|row| match row {
-                // a break this sheet dropped goes by the line it stood before
-                Row::Break => {
-                    (moves.get(&line)).map(|now| line_row(lines, *now) - usize::from(rest(*now)))
+        let mut held = (drawn.iter())
+            .map(|row| {
+                let now = moved.get(line).copied().flatten();
+                let now = now.and_then(|now| places.get(now).copied());
+                match row {
+                    // a break this sheet dropped goes by the line it stood before
+                    Row::Break => now.map(|(row, rest)| row - usize::from(rest)),
+                    Row::Line => {
+                        line += 1;
+                        now.map(|(row, _)| row)
+                    }
+                    Row::Credit => None,
                 }
-                Row::Line => {
-                    let now = moves.get(&line).map(|now| line_row(lines, *now));
-                    line += 1;
-                    now
-                }
-                Row::Credit => Some(lyric_row_count(lines)),
             })
             .collect::<Vec<_>>();
         if let Some((left, now)) = followed
-            && let Some(row @ None) = rows.get_mut(left)
+            && let Some(row @ None) = held.get_mut(left)
+            && drawn[left] != Row::Credit
         {
             *row = Some(now);
         }
-        let mut near = None;
-        for row in rows.iter_mut().rev() {
-            near = row.or(near);
-            *row = near;
+        // the nearest row still held before each row that is not, then the nearest after it
+        let mut near = vec![None::<(usize, usize)>; held.len()];
+        let mut last = None;
+        for (at, (held, near)) in held.iter().zip(&mut near).enumerate() {
+            match held {
+                Some(now) => last = Some((at, *now)),
+                None => *near = last.map(|(from, now)| (at - from, now)),
+            }
         }
-        let mut near = None;
-        for row in &mut rows {
-            near = row.or(near);
-            *row = near;
+        let mut last = None;
+        for (at, (held, near)) in held.iter().zip(&mut near).enumerate().rev() {
+            match held {
+                Some(now) => last = Some((at, *now)),
+                None => {
+                    let after = last.map(|(from, now)| (from - at, now));
+                    *near = match (*near, after) {
+                        (Some(before), Some(after)) if before.0 < after.0 => Some(before),
+                        (before, after) => after.or(before),
+                    };
+                }
+            }
         }
-        (rows.into_iter().enumerate())
-            .filter_map(|(was, now)| Some((was, now?)))
-            .filter(|(was, now)| was != now)
+        (drawn.iter().zip(held).zip(near).enumerate())
+            .map(|(at, ((row, held), near))| {
+                let now = match row {
+                    Row::Credit => Some(rows),
+                    Row::Break | Row::Line => {
+                        held.or_else(|| near.filter(|(away, _)| *away <= NEAR).map(|(_, now)| now))
+                    }
+                };
+                (at, now)
+            })
+            .filter(|(at, now)| *now != Some(*at))
             .collect()
     }
 
@@ -323,7 +363,7 @@ impl Fades {
                     // a line that comes in whole brings all under it along
                     true => Fade {
                         line: Some(now),
-                        rest: part(rewrite.rest, None),
+                        rest: part(rewrite.rest, was.rest),
                         ..Fade::default()
                     },
                     false => Fade {
@@ -379,8 +419,10 @@ fn romanized(text: &Option<music::RomanizedText>) -> &str {
 /// A line as it reads, lowercased, its words kept apart by single spaces and only their letters,
 /// digits and the marks that combine with them kept, so two sources that write a line with other
 /// capitals or punctuation count as reading it the same, while "a part" and "apart" do not. The
-/// marks stay because in many scripts they tell words apart, as tone marks do in Thai.
+/// marks stay because in many scripts they tell words apart, as tone marks do in Thai, and the
+/// text is composed first, so a letter written with its accent or as the two apart reads alike.
 fn reading(text: &str) -> String {
+    let text = text.nfc().collect::<String>();
     text.split(|letter: char| !(letter.is_alphanumeric() || is_combining_mark(letter)))
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
@@ -390,40 +432,34 @@ fn reading(text: &str) -> String {
 
 /// For each line of `new`, the line of `old` it reads as, found by the longest run of lines the
 /// two share in order. A line rewritten to read as another line of the song, as a repeated
-/// chorus line does, still has no line it came from. The lines the sheets share at either end,
-/// which is all of them when a sheet only gains timings or a romanization, are paired outright.
+/// chorus line does, still has no line it came from. Among the longest runs it takes the one
+/// whose lines are sung nearest to when they were before, so of two lines that read alike the
+/// one that stayed where it was is the one kept.
+///
+/// Sheets that read alike line for line, as when one only gains timings or a romanization, are
+/// paired without a table. Others past `PAIRING_MOST` are not paired at all, and every line
+/// counts as new.
 fn pairs(old: &[Reading], new: &[Reading]) -> Vec<Option<usize>> {
-    let same = |was: usize, now: usize| old[was].words == new[now].words;
-    let most = old.len().min(new.len());
-    let head = (0..most).take_while(|&at| same(at, at)).count();
-    let tail = (1..=most - head)
-        .take_while(|&back| same(old.len() - back, new.len() - back))
-        .count();
-    let between = pair_between(&old[head..old.len() - tail], &new[head..new.len() - tail]);
-    (0..head)
-        .map(Some)
-        .chain(between.into_iter().map(|from| Some(from? + head)))
-        .chain((old.len() - tail..old.len()).map(Some))
-        .collect()
-}
-
-/// [`pairs`] for the lines two sheets do not share at either end. Among the longest runs it takes
-/// the one whose lines moved least, so of two lines that read alike the one that stayed where it
-/// was is the one kept. Past `PAIRING_MOST` every line counts as new.
-fn pair_between(old: &[Reading], new: &[Reading]) -> Vec<Option<usize>> {
+    let alike =
+        old.len() == new.len() && old.iter().zip(new).all(|(was, now)| was.words == now.words);
+    if alike {
+        return (0..new.len()).map(Some).collect();
+    }
     let width = new.len() + 1;
-    if old.is_empty() || old.len().saturating_mul(new.len()) > PAIRING_MOST {
+    if old.len().saturating_mul(new.len()) > PAIRING_MOST {
         return vec![None; new.len()];
     }
     // best[i * width + j] is how many lines `old[i..]` and `new[j..]` share in order, and how far
-    // those lines moved in all for the run that moves them least
+    // in time those lines moved in all for the run that moves them least
     let mut best = vec![(0u32, 0u32); (old.len() + 1) * width];
     let better = |one: (u32, u32), other: (u32, u32)| {
         one.0 > other.0 || (one.0 == other.0 && one.1 < other.1)
     };
     let paired = |best: &[(u32, u32)], i: usize, j: usize| {
         let (shared, moved) = best[(i + 1) * width + j + 1];
-        (shared + 1, moved + i.abs_diff(j) as u32)
+        let apart = old[i].start.abs_diff(new[j].start).as_millis();
+        let apart = u32::try_from(apart).unwrap_or(u32::MAX);
+        (shared + 1, moved.saturating_add(apart))
     };
     for i in (0..old.len()).rev() {
         for j in (0..new.len()).rev() {
@@ -667,7 +703,6 @@ mod tests {
         let rewrites = old.rewritten_by(&new);
         assert_eq!(rewritten(&old, &new, 3), [LINE, KEPT, LINE]);
         assert_eq!(rewrites.carried(1), Some(1));
-        assert_eq!(rewrites.moves(), HashMap::from([(1, 1)]));
         // the last line is new, so a sung middle line hands nothing over to it
         assert_eq!(rewrites.carried(2), None);
     }
@@ -706,11 +741,12 @@ mod tests {
         let old = long_sheet(0, None);
         let new = long_sheet(6, Some(20));
         let rewrites = synced(old).rewritten_by(&synced(new.clone()));
-        let drawn = std::iter::repeat_n(Row::Line, 30).chain([Row::Credit]);
         // row 20 was sung, and its corrected line is sung at row 26 now
-        let rekeyed = rewrites.rekeyed(drawn, &new, Some((20, 26)));
-        let expected = (0..=30).map(|row| (row, row + 6)).collect::<Vec<_>>();
+        let rekeyed = rewrites.rekeyed(drawn(30), &new, Some((20, 26)));
+        let expected = (0..=30).map(|row| (row, Some(row + 6))).collect::<Vec<_>>();
         assert_eq!(rekeyed, expected);
+        // which is the row the scroller holds where row 20 stood
+        assert_eq!(ui::renamed(&rekeyed, &20), Some(&26));
     }
 
     #[test]
@@ -718,13 +754,28 @@ mod tests {
         let old = long_sheet(0, None);
         let new = long_sheet(6, Some(20));
         let rewrites = synced(old).rewritten_by(&synced(new.clone()));
-        let drawn = std::iter::repeat_n(Row::Line, 30).chain([Row::Credit]);
-        let rekeyed = rewrites.rekeyed(drawn, &new, None);
+        let rekeyed = rewrites.rekeyed(drawn(30), &new, None);
         // every row moved down six, and the rewritten one goes by the line after it
-        assert_eq!(rekeyed[19], (19, 25));
-        assert_eq!(rekeyed[20], (20, 27));
-        assert_eq!(rekeyed[21], (21, 27));
-        assert_eq!(rekeyed[30], (30, 36));
+        assert_eq!(ui::renamed(&rekeyed, &3), Some(&9));
+        assert_eq!(ui::renamed(&rekeyed, &19), Some(&25));
+        assert_eq!(ui::renamed(&rekeyed, &20), Some(&27));
+        assert_eq!(ui::renamed(&rekeyed, &21), Some(&27));
+        assert_eq!(ui::renamed(&rekeyed, &30), Some(&36));
+    }
+
+    #[test]
+    fn rows_move_up_when_the_new_sheet_drops_lines_above_them() {
+        // the first six lines are gone, so the earlier sheet is the longer one
+        let old = long_sheet(6, None);
+        let new = long_sheet(0, None);
+        let rewrites = synced(old).rewritten_by(&synced(new.clone()));
+        let rekeyed = rewrites.rekeyed(drawn(36), &new, None);
+        // a dropped row goes by the first kept line when that is near enough, and is gone before
+        assert_eq!(ui::renamed(&rekeyed, &2), None);
+        assert_eq!(ui::renamed(&rekeyed, &3), Some(&0));
+        assert_eq!(ui::renamed(&rekeyed, &6), Some(&0));
+        assert_eq!(ui::renamed(&rekeyed, &35), Some(&29));
+        assert_eq!(ui::renamed(&rekeyed, &36), Some(&30));
     }
 
     #[test]
@@ -749,20 +800,62 @@ mod tests {
         ];
         // The dropped break goes by the line it stood before. The added line takes the row the
         // break gave up, so every other row is where it was.
-        assert_eq!(rewrites.rekeyed(drawn, &new, None), [(0, 1)]);
+        assert_eq!(rewrites.rekeyed(drawn, &new, None), [(0, Some(1))]);
     }
 
     #[test]
-    fn a_sheet_with_nothing_kept_rekeys_only_what_it_follows() {
+    fn a_reader_of_a_sheet_with_nothing_kept_is_left_where_they_are() {
+        // another transcription: no line survives, and the credit under it moves down a row
         let new = vec![line("uno", 0), line("dos", 3), line("tres", 6)];
         let rewrites = sheet(&["one", "two"]).rewritten_by(&synced(new.clone()));
-        let drawn = || [Row::Line, Row::Line];
-        assert_eq!(rewrites.rekeyed(drawn(), &new, None), []);
-        // the line sung now takes the place of the one sung before, and its neighbour follows
-        assert_eq!(
-            rewrites.rekeyed(drawn(), &new, Some((0, 2))),
-            [(0, 2), (1, 2)]
-        );
+        let rekeyed = rewrites.rekeyed(drawn(2), &new, None);
+        assert_eq!(rekeyed, [(0, None), (1, None), (2, Some(3))]);
+        // the scroller finds nothing to hold for either verse, least of all the credit
+        assert_eq!(ui::renamed(&rekeyed, &0), None);
+        assert_eq!(ui::renamed(&rekeyed, &1), None);
+        // while a reader at the credit stays at the credit
+        assert_eq!(ui::renamed(&rekeyed, &2), Some(&3));
+    }
+
+    #[test]
+    fn the_line_sung_now_takes_the_sung_place_when_nothing_else_is_kept() {
+        let new = vec![line("uno", 0), line("dos", 3), line("tres", 6)];
+        let rewrites = sheet(&["one", "two"]).rewritten_by(&synced(new.clone()));
+        let rekeyed = rewrites.rekeyed(drawn(2), &new, Some((0, 2)));
+        // its neighbour goes by it, being a row away, and the credit by the credit
+        assert_eq!(rekeyed, [(0, Some(2)), (1, Some(2)), (2, Some(3))]);
+    }
+
+    #[test]
+    fn a_rewritten_ending_never_sends_its_reader_to_the_credit() {
+        // six lines kept and the eight after them written anew
+        let texts = |ending: &str| {
+            (0..14)
+                .map(|index| match index < 6 {
+                    true => line(&format!("line {index}"), index * 3),
+                    false => line(&format!("{ending} {index}"), index * 3),
+                })
+                .collect::<Vec<_>>()
+        };
+        let (old, new) = (texts("heard"), texts("corrected"));
+        let rewrites = synced(old).rewritten_by(&synced(new.clone()));
+        let rekeyed = rewrites.rekeyed(drawn(14), &new, None);
+        // the rows next to the last kept line go by it, up to three rows away
+        assert_eq!(ui::renamed(&rekeyed, &6), Some(&5));
+        assert_eq!(ui::renamed(&rekeyed, &8), Some(&5));
+        // further down nothing is held, and no row goes by the credit at row 14
+        assert!((9..14).all(|row| ui::renamed(&rekeyed, &row).is_none()));
+        assert!((0..14).all(|row| ui::renamed(&rekeyed, &row) != Some(&14)));
+        assert_eq!(ui::renamed(&rekeyed, &14), Some(&14));
+    }
+
+    #[test]
+    fn a_followed_credit_is_never_taken_for_a_line() {
+        let new = vec![line("uno", 0), line("dos", 3), line("tres", 6)];
+        let rewrites = sheet(&["one", "two"]).rewritten_by(&synced(new.clone()));
+        // a row number past the lines names the credit, which keeps to the credit
+        let rekeyed = rewrites.rekeyed(drawn(2), &new, Some((2, 1)));
+        assert_eq!(rekeyed, [(0, None), (1, None), (2, Some(3))]);
     }
 
     #[test]
@@ -777,20 +870,85 @@ mod tests {
             reading("re\u{0301}sume\u{0301}"),
             reading("re\u{0300}sume\u{0300}")
         );
-        assert_eq!(reading("Re\u{0301}sume\u{0301}!"), "re\u{0301}sume\u{0301}");
+        // a mark with no letter of its own to compose into stays a mark of the word
+        assert_eq!(reading("Q\u{0301}at!"), "q\u{0301}at");
     }
 
     #[test]
-    fn a_long_sheet_that_reads_the_same_is_paired_without_a_table() {
-        // a table for these lines would hold 3,600 million cells
-        let lines = (0..60_000)
-            .map(|index| line(&format!("line {index}"), index * 3))
-            .collect::<Vec<_>>();
+    fn a_letter_with_its_accent_reads_alike_however_it_is_written() {
+        // one letter, and the same letter as an e under a combining acute
+        assert_eq!(reading("caf\u{e9}"), reading("cafe\u{301}"));
+        let old = sheet(&["un caf\u{e9}", "deux"]);
+        let new = sheet(&["un cafe\u{301}", "deux"]);
+        assert!(!old.rewritten_by(&new).pending());
+    }
+
+    #[test]
+    fn a_copy_added_after_a_line_leaves_the_line_that_kept_its_time() {
+        // the refrain stays where it was sung, and the sheet adds another after it
+        let old = synced(vec![line("first", 0), line("refrain", 3)]);
+        let new = synced(vec![
+            line("rewritten", 0),
+            line("refrain", 3),
+            line("refrain", 6),
+        ]);
+        let rewrites = old.rewritten_by(&new);
+        assert_eq!(rewritten(&old, &new, 3), [LINE, KEPT, LINE]);
+        assert_eq!(rewrites.carried(1), Some(1));
+    }
+
+    #[test]
+    fn a_copy_added_before_a_line_leaves_the_line_that_kept_its_time() {
+        // the mirror: the refrain stays at three seconds, and another is added before it
+        let old = synced(vec![line("refrain", 3), line("last", 6)]);
+        let new = synced(vec![
+            line("refrain", 0),
+            line("refrain", 3),
+            line("rewritten", 6),
+        ]);
+        let rewrites = old.rewritten_by(&new);
+        assert_eq!(rewritten(&old, &new, 3), [LINE, KEPT, LINE]);
+        assert_eq!(rewrites.carried(0), Some(1));
+    }
+
+    #[test]
+    fn a_copy_far_from_the_ends_is_told_by_its_time_too() {
+        let old = synced(vec![line("verse", 0), line("refrain", 9), line("end", 12)]);
+        let new = synced(vec![
+            line("verse", 0),
+            line("refrain", 3),
+            line("bridge", 6),
+            line("refrain", 9),
+            line("end", 12),
+        ]);
+        assert_eq!(rewritten(&old, &new, 5), [KEPT, LINE, LINE, KEPT, KEPT]);
+    }
+
+    /// `count` lines that all read apart, the line `changed` reading as nothing else does.
+    fn many(count: u64, changed: Option<u64>) -> Vec<LyricsLine> {
+        (0..count)
+            .map(|index| match Some(index) == changed {
+                true => line("corrected", index * 3),
+                false => line(&format!("line {index}"), index * 3),
+            })
+            .collect()
+    }
+
+    /// The rows of a sheet of `lines` lines with no break, and the credit under them.
+    fn drawn(lines: usize) -> impl Iterator<Item = Row> {
+        std::iter::repeat_n(Row::Line, lines).chain([Row::Credit])
+    }
+
+    #[test]
+    fn a_long_sheet_that_reads_the_same_is_paired_and_rekeyed_in_one_pass() {
+        // a table for these lines would hold 3,600 million cells, and finding each line's row
+        // by counting the breaks before it would take 1,800 million steps
+        let lines = many(60_000, None);
         let mut romanized = lines.clone();
         for line in &mut romanized {
             line.romanized = latin("rain");
         }
-        let (old, new) = (synced(lines), synced(romanized));
+        let (old, new) = (synced(lines), synced(romanized.clone()));
         let rewrites = old.rewritten_by(&new);
         assert_eq!(rewrites.carried(59_999), Some(59_999));
         let lane = Rewrite {
@@ -798,40 +956,39 @@ mod tests {
             ..KEPT
         };
         assert!((0..60_000).all(|index| rewrites.of(index) == lane));
+        // every row stands where it stood, so the scroller is told nothing
+        assert_eq!(rewrites.rekeyed(drawn(60_000), &romanized, None), []);
     }
 
     #[test]
-    fn a_long_sheet_changed_in_the_middle_keeps_its_ends_paired() {
-        let texts = |middle: &str| {
-            (0..60_000)
-                .map(|index| match index {
-                    30_000 => line(middle, index * 3),
-                    _ => line(&format!("line {index}"), index * 3),
-                })
-                .collect::<Vec<_>>()
-        };
-        let (old, new) = (synced(texts("misheard")), synced(texts("corrected")));
-        let rewrites = old.rewritten_by(&new);
-        assert_eq!(rewrites.of(30_000), LINE);
-        assert_eq!(rewrites.of(29_999), KEPT);
-        assert_eq!(rewrites.carried(59_999), Some(59_999));
+    fn a_long_sheet_that_reads_apart_counts_as_new_and_moves_no_reader() {
+        // one line of 60,000 corrected: too long to pair, so the sheet comes in whole
+        let (old, new) = (many(60_000, None), many(60_000, Some(30_000)));
+        let rewrites = synced(old).rewritten_by(&synced(new.clone()));
+        assert!((0..60_000).all(|index| rewrites.of(index) == LINE));
+        let rekeyed = rewrites.rekeyed(drawn(60_000), &new, None);
+        // nothing a reader saw is left to hold, wherever they were, and the credit is the credit
+        assert_eq!(rekeyed.len(), 60_000);
+        assert!(rekeyed.iter().all(|(_, now)| now.is_none()));
+        assert_eq!(ui::renamed(&rekeyed, &30_000), None);
+        assert_eq!(ui::renamed(&rekeyed, &60_000), Some(&60_000));
     }
 
     #[test]
-    fn sheets_too_long_to_pair_between_their_ends_count_as_new_there() {
-        let texts = |name: &str| {
-            (0..2_000)
-                .map(|index| match index {
-                    0 | 1_999 => line("shared", index * 3),
-                    _ => line(&format!("{name} {index}"), index * 3),
-                })
-                .collect::<Vec<_>>()
-        };
-        let (old, new) = (synced(texts("old")), synced(texts("new")));
-        let rewrites = old.rewritten_by(&new);
-        assert_eq!(rewrites.of(0), KEPT);
-        assert_eq!(rewrites.of(1_999), KEPT);
-        assert!((1..1_999).all(|index| rewrites.of(index) == LINE));
+    fn a_sheet_just_within_reach_is_still_paired_line_by_line() {
+        // 499 lines against 500 fit the table: one added at the top moves every row down one
+        let old = many(499, None);
+        let mut new = vec![line("added", 0)];
+        new.extend(many(499, None).into_iter().map(|mut line| {
+            line.start += Duration::from_secs(3);
+            line
+        }));
+        let rewrites = synced(old).rewritten_by(&synced(new.clone()));
+        assert_eq!(rewrites.of(0), LINE);
+        assert!((1..500).all(|index| rewrites.of(index) == KEPT));
+        let rekeyed = rewrites.rekeyed(drawn(499), &new, None);
+        assert_eq!(rekeyed.len(), 500);
+        assert!((rekeyed.iter()).all(|(was, now)| *now == Some(was + 1)));
     }
 
     #[test]
@@ -854,6 +1011,30 @@ mod tests {
             Fade {
                 line: Some(first),
                 romanization: Some(second),
+                ..Fade::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_break_still_coming_in_carries_on_when_its_line_changes_sides() {
+        let (first, second) = (Instant::now(), Instant::now() + Duration::from_millis(100));
+        let old = synced(vec![line("one", 0), line("two", 3)]);
+        // a break opens before the second line
+        let better = synced(vec![line("one", 0), line("two", 12)]);
+        let fades = Fades::default().taken_over(&old.rewritten_by(&better), first);
+        assert_eq!(fades.of(1).rest, Some(first));
+
+        // then that line turns out to be the other voice's, and comes in whole on its side
+        let mut two = line("two", 12);
+        two.voice = Voice::Counter;
+        let best = synced(vec![line("one", 0), two]);
+        let fades = fades.taken_over(&better.rewritten_by(&best), second);
+        assert_eq!(
+            fades.of(1),
+            Fade {
+                line: Some(second),
+                rest: Some(first),
                 ..Fade::default()
             }
         );

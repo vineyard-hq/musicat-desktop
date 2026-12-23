@@ -24,8 +24,9 @@ pub struct Hold {
     reflowed: bool,
     /// The anchor held in place of the spot at the edge.
     keep: Option<ElementId>,
-    /// The keys anchors went by the frame before, each with the key it goes by now.
-    rekeyed: Vec<(ElementId, ElementId)>,
+    /// The keys anchors went by the frame before, each with the key it goes by now or `None`
+    /// when it is gone.
+    rekeyed: Vec<(ElementId, Option<ElementId>)>,
     child: AnyElement,
     frame: Option<Rc<RefCell<Frame>>>,
 }
@@ -140,8 +141,10 @@ impl Hold {
 
     /// Names the keys anchors went by the frame before, each with the key it goes by now, for
     /// content keyed anew since, such as lyrics another sheet took the place of. Whatever the
-    /// last frame noted is held by its new key, and a key left out still stands for itself.
-    pub fn rekeyed(mut self, keys: Vec<(ElementId, ElementId)>) -> Self {
+    /// last frame noted is held by its new key, and a key left out still stands for itself. A
+    /// key given `None` is gone: nothing is held for it, and the scroll stays where it is when
+    /// it was all the last frame noted.
+    pub fn rekeyed(mut self, keys: Vec<(ElementId, Option<ElementId>)>) -> Self {
         self.rekeyed = keys;
         self
     }
@@ -393,13 +396,13 @@ impl gpui::Element for Held {
 fn place(
     frame: &Frame,
     marks: &[Mark],
-    rekeyed: &[(ElementId, ElementId)],
+    rekeyed: &[(ElementId, Option<ElementId>)],
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) -> Option<Pixels> {
     let axis = frame.axis;
     marks.iter().rev().find_map(|mark| {
-        let id = renamed(rekeyed, &mark.id);
+        let id = renamed(rekeyed, &mark.id)?;
         let anchor = frame.anchors.iter().find(|anchor| &anchor.id == id)?;
         let laid = window.layout_bounds(anchor.layout);
         let start = along(laid.origin, axis) - along(bounds.origin, axis);
@@ -424,12 +427,13 @@ fn depth(
     frame: &Frame,
     memory: &Memory,
     keep: Option<&ElementId>,
-    rekeyed: &[(ElementId, ElementId)],
+    rekeyed: &[(ElementId, Option<ElementId>)],
     bounds: Bounds<Pixels>,
     scroll: &ScrollHandle,
     window: &mut Window,
 ) -> Option<Pixels> {
-    let kept = (memory.kept.as_ref()).filter(|kept| Some(renamed(rekeyed, &kept.id)) == keep);
+    let kept =
+        (memory.kept.as_ref()).filter(|kept| keep.is_some() && renamed(rekeyed, &kept.id) == keep);
     let kept = kept.and_then(|kept| {
         let start = laid_start(frame, keep?, bounds, window)?;
         let depth = -along(scroll.offset(), frame.axis);
@@ -438,12 +442,14 @@ fn depth(
     kept.or_else(|| place(frame, &memory.marks, rekeyed, bounds, window))
 }
 
-/// The key an anchor that went by `id` last frame goes by now.
-fn renamed<'a>(rekeyed: &'a [(ElementId, ElementId)], id: &'a ElementId) -> &'a ElementId {
-    rekeyed
-        .iter()
-        .find(|(was, _)| was == id)
-        .map_or(id, |(_, now)| now)
+/// The key that what went by `key` the frame before goes by now, as [`Hold::rekeyed`] and
+/// [`crate::Scroller::rekeyed`] read their lists: the key the list gives it, `None` when the list
+/// says it is gone, and `key` itself when the list leaves it out.
+pub fn renamed<'a, K: PartialEq>(rekeyed: &'a [(K, Option<K>)], key: &'a K) -> Option<&'a K> {
+    match rekeyed.iter().find(|(was, _)| was == key) {
+        Some((_, now)) => now.as_ref(),
+        None => Some(key),
+    }
 }
 
 /// How far into the content the anchor `id` is laid out this frame, leaving the scroll out, or
@@ -507,11 +513,19 @@ mod tests {
 
     #[test]
     fn an_anchor_goes_by_its_new_key_and_any_other_stands_for_itself() {
-        let rekeyed = [(key(20), key(26)), (key(21), key(27))];
-        assert_eq!(renamed(&rekeyed, &key(20)), &key(26));
-        assert_eq!(renamed(&rekeyed, &key(21)), &key(27));
+        let rekeyed = [(key(20), Some(key(26))), (key(21), Some(key(27)))];
+        assert_eq!(renamed(&rekeyed, &key(20)), Some(&key(26)));
+        assert_eq!(renamed(&rekeyed, &key(21)), Some(&key(27)));
         // a key the list leaves out is still its own, as is every key without a list
-        assert_eq!(renamed(&rekeyed, &key(26)), &key(26));
-        assert_eq!(renamed(&[], &key(20)), &key(20));
+        assert_eq!(renamed(&rekeyed, &key(26)), Some(&key(26)));
+        assert_eq!(renamed(&[], &key(20)), Some(&key(20)));
+    }
+
+    #[test]
+    fn an_anchor_that_is_gone_goes_by_no_key() {
+        let rekeyed = [(key(3), None), (key(4), Some(key(9)))];
+        // not by its old number either, which another row has now
+        assert_eq!(renamed(&rekeyed, &key(3)), None);
+        assert_eq!(renamed(&rekeyed, &key(4)), Some(&key(9)));
     }
 }

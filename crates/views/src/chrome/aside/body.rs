@@ -12,6 +12,10 @@ use gpui::{Context, Pixels, Point, SharedString, WeakEntity, Window};
 use super::rows::RowLook;
 use super::sheet::{LyricsSheet, Touch};
 
+/// Rows of the sheet drawn last, each with the row it stands at now, or `None` when nothing of
+/// it is left, as `ui::Scroller::rekeyed` takes them.
+pub(super) type Rekeyed = Rc<[(usize, Option<usize>)]>;
+
 /// Draws the scroller of a synced sheet from what the sheet last worked out for it.
 pub(super) struct SheetBody {
     pub(super) sheet: WeakEntity<LyricsSheet>,
@@ -44,8 +48,9 @@ pub(super) struct ScrollerLook {
     /// The row the scroller holds in place as the rows reflow, if any.
     pub(super) kept: Option<usize>,
     /// On the frame another sheet takes the place of the one drawn last, the rows of that one
-    /// that stand at another row now, each with that row, so the scroller holds what stood there.
-    pub(super) rekeyed: Option<Rc<[(usize, usize)]>>,
+    /// that stand at another row now, each with that row or `None` when nothing of it is left,
+    /// so the scroller holds what stood there.
+    pub(super) rekeyed: Option<Rekeyed>,
     /// Whether the scroller holds its place at all as the rows reflow.
     pub(super) hold: bool,
     /// Whether the rows reflow this frame: they were wrapped again, or a sheet was put up in place

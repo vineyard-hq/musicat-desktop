@@ -1742,8 +1742,7 @@ pub(super) fn lyric_row_count(lines: &[LyricsLine]) -> usize {
             .count()
 }
 
-/// The row of the sheet the line `index` stands at, counting the melody breaks before it.
-pub(super) fn line_row(lines: &[LyricsLine], index: usize) -> usize {
+fn line_row(lines: &[LyricsLine], index: usize) -> usize {
     index
         + (0..=index)
             .filter(|line| instrumental_gap_before(lines, *line) >= INSTRUMENTAL_BREAK)

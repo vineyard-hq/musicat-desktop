@@ -923,6 +923,11 @@ impl LyricsSheet {
                 }
             };
             self.pin_verse(focus, window, cx);
+            // A song begun again before its first line shows its top, not the end the play before
+            // left on screen.
+            if replayed && focus.is_none() {
+                self.verse_bar.update(cx, |bar, _| bar.place(px(0.)));
+            }
         }
         // What stood on screen under the sheet before is held where it stood, whatever row the
         // lines this sheet added or dropped leave it at. A play begun again is placed instead.
@@ -1401,9 +1406,7 @@ impl LyricsSheet {
         // On the frame another sheet took its place, the row held is the one the sheet before
         // followed, by the row it has now.
         let kept = match (adopted, left) {
-            (true, Some(left)) if lines.is_some() => {
-                Some((rekeyed.iter().find(|(was, _)| *was == left)).map_or(left, |(_, now)| *now))
-            }
+            (true, Some(left)) if lines.is_some() => ui::renamed(&rekeyed, &left).copied().or(kept),
             _ => kept,
         };
         let look = ScrollerLook {

@@ -52,8 +52,9 @@ pub struct Scroller {
     reflowed: bool,
     /// The child held where it stands on screen in place of what is at the top.
     keep: Option<usize>,
-    /// The keys children went by the frame before, each with the key it goes by now.
-    rekeyed: Vec<(usize, usize)>,
+    /// The keys children went by the frame before, each with the key it goes by now or `None`
+    /// when it is gone.
+    rekeyed: Vec<(usize, Option<usize>)>,
     /// Whether a mouse wheel's steps glide rather than land at once.
     wheel_glides: bool,
     /// The key each direct child anchors its hold by, when it is not the child's position.
@@ -123,8 +124,10 @@ impl Scroller {
 
     /// Names the keys children went by the frame before, each with the key it goes by now, when
     /// the children were keyed anew since, as lyrics are when another sheet takes their place.
-    /// A held region then holds what stood there, whatever its key has become.
-    pub fn rekeyed(mut self, keys: impl IntoIterator<Item = (usize, usize)>) -> Self {
+    /// A held region then holds what stood there, whatever its key has become, and leaves the
+    /// scroll alone for a child given `None`, of which nothing is left. [`crate::renamed`] reads
+    /// such a list.
+    pub fn rekeyed(mut self, keys: impl IntoIterator<Item = (usize, Option<usize>)>) -> Self {
         self.rekeyed = keys.into_iter().collect();
         self
     }
@@ -382,7 +385,7 @@ impl RenderOnce for Scroller {
                 .rekeyed(
                     rekeyed
                         .into_iter()
-                        .map(|(was, now)| (child_key(was), child_key(now)))
+                        .map(|(was, now)| (child_key(was), now.map(child_key)))
                         .collect(),
                 )
                 .into_any_element(),
