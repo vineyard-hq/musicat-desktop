@@ -171,6 +171,32 @@ impl Outputs {
         self.active.as_ref().or(self.known.as_ref())
     }
 
+    /// What the device picker calls the output the sound plays on, `None` when that is not known.
+    /// With `direct` set an engine plays to the system by itself, past Musicat's stream. That is
+    /// on the picked device when it can share it and the device is there, and on the system's
+    /// default otherwise, which has no name here. Like `current` it keeps naming the device that
+    /// last played while no stream is open, which suits a page that would otherwise blink.
+    pub fn label(&self, direct: bool) -> Option<String> {
+        match direct {
+            true => self.shared().and_then(|id| listed(&self.devices, id)),
+            false => self
+                .current()
+                .map(|device| stream_label(&self.devices, device)),
+        }
+    }
+
+    /// What `label` calls the output the sound is heard on right now, for an answer that must
+    /// not name a device that is gone: the device of the stream that is open, and `None` while
+    /// none is, however short that is. The device that last played is left out on purpose, as
+    /// nothing here can tell a stream about to reopen from one that never will: a failed try is
+    /// forgotten again when the device is chosen anew.
+    pub fn heard_on(&self, direct: bool) -> Option<String> {
+        match direct {
+            true => self.label(true),
+            false => open_label(&self.devices, self.active.as_ref()),
+        }
+    }
+
     /// The key device rules know the output the sound plays on by, from `output::output_key`,
     /// with the device's name. That is the device Musicat's stream is open on, or last was, and
     /// before any stream opens the device one would open on, so a rule applies from the start.
@@ -525,6 +551,26 @@ fn stream_name(track: &Track) -> String {
     .to_string()
 }
 
+/// What the picker calls the device the `open` stream plays on, `None` while no stream is open.
+/// It takes nothing else, so no device that played earlier can be named by it.
+fn open_label(devices: &[DeviceOption], open: Option<&DeviceInfo>) -> Option<String> {
+    open.map(|device| stream_label(devices, device))
+}
+
+/// What the picker calls the device with `id`, when the system lists it.
+fn listed(devices: &[DeviceOption], id: &str) -> Option<String> {
+    devices
+        .iter()
+        .find(|option| option.id == id)
+        .map(|option| option.label.clone())
+}
+
+/// What the picker calls the device a stream is open on, or the device's own name once the
+/// system no longer lists it.
+fn stream_label(devices: &[DeviceOption], device: &DeviceInfo) -> String {
+    listed(devices, &device.id).unwrap_or_else(|| device.name.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,5 +641,77 @@ mod tests {
     #[test]
     fn a_stream_never_named_is_left_alone_while_nothing_plays() {
         assert_eq!(StreamName::default().follow(None), None);
+    }
+
+    fn option(id: &str, name: &str, label: &str) -> DeviceOption {
+        DeviceOption {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            card: None,
+            label: label.to_owned(),
+            detail: None,
+            system: false,
+            direct: false,
+            sink: None,
+        }
+    }
+
+    fn open_on(id: &str, name: &str) -> DeviceInfo {
+        DeviceInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            format: output::Format {
+                rate: 48_000,
+                channels: 2,
+                sample: output::Sample::Float(32),
+            },
+            buffer: 480,
+            rates: vec![48_000],
+            direct: false,
+            buffers: vec![480],
+            sink: None,
+        }
+    }
+
+    /// The signal path and `musicat current` both name the device as the picker does, which
+    /// leaves the card out of a "card, device" name.
+    #[test]
+    fn a_listed_device_is_called_what_the_picker_calls_it() {
+        let devices = [
+            option("hw:0,0", "Card, Analog", "Analog"),
+            option("hw:0,3", "Card, HDMI", "HDMI"),
+        ];
+        let device = open_on("hw:0,3", "Card, HDMI");
+        assert_eq!(stream_label(&devices, &device), "HDMI");
+        assert_eq!(listed(&devices, "hw:0,0").as_deref(), Some("Analog"));
+    }
+
+    /// A saved USB output fails to reopen as it is unplugged, the failed device is forgotten,
+    /// which also forgets that the try failed, and nothing is left to open. Through all of it
+    /// no stream is open, which is all the command line's answer goes by: the settings page
+    /// keeps the last device on show, the command line names none.
+    #[test]
+    fn a_device_that_went_is_not_named_while_no_stream_is_open() {
+        let devices = [option("usb", "USB DAC", "USB DAC")];
+        assert_eq!(open_label(&devices, None), None);
+        assert_eq!(open_label(&[], None), None);
+    }
+
+    #[test]
+    fn an_open_stream_is_named_as_the_picker_names_its_device() {
+        let devices = [option("hw:0,3", "Card, HDMI", "HDMI")];
+        let open = open_on("hw:0,3", "Card, HDMI");
+        assert_eq!(open_label(&devices, Some(&open)).as_deref(), Some("HDMI"));
+        // a device the system stopped listing while its stream is still open keeps its name
+        assert_eq!(open_label(&[], Some(&open)).as_deref(), Some("Card, HDMI"));
+    }
+
+    #[test]
+    fn a_device_the_system_no_longer_lists_keeps_its_own_name() {
+        let devices = [option("hw:0,0", "Card, Analog", "Analog")];
+        let device = open_on("usb", "USB DAC");
+        assert_eq!(stream_label(&devices, &device), "USB DAC");
+        assert_eq!(stream_label(&[], &device), "USB DAC");
+        assert_eq!(listed(&devices, "usb"), None);
     }
 }

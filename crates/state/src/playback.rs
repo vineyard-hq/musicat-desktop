@@ -91,6 +91,101 @@ impl Start {
     }
 }
 
+/// How a track came to be the current one, as far as it tells what becomes of the report its
+/// engine last made of its sound.
+#[derive(Clone, Copy)]
+enum Arrival {
+    /// A load was decided for it as the `Start` says.
+    Loaded(Start),
+    /// It is held paused without the engine being asked for it, so play loads it afresh: after
+    /// a track that failed, a pause that came before its load went out, a restored queue.
+    Held,
+}
+
+impl Arrival {
+    /// Whether the report held for the track stays as it arrives. Only the queue moving on to
+    /// it by itself keeps one, since that is the one arrival an engine may answer with a decoder
+    /// it already opened, of which it says nothing more. The report held is then that
+    /// decoder's: every load drops what was said of the other tracks of its engine, so one
+    /// still there came since, from the decoder opened behind the track before.
+    ///
+    /// It may also be one the engine no longer has a decoder for: a track taken back out of
+    /// line, or the same track coming round again. Then the engine says it loads the track,
+    /// which drops the report an event later, and a track held instead of loaded loses it
+    /// there. What the app asked the engine to line up is not consulted: it is not what the
+    /// engine did, as when a change of quality takes the line back just after the engine
+    /// crossed the join, and a report dropped on its word is never put back.
+    fn keeps_report(self) -> bool {
+        matches!(self, Self::Loaded(Start::Segue))
+    }
+}
+
+/// What the engines reported about the sound of the last few tracks they opened, newest last,
+/// for the signal path and `musicat current`. A report describes the one decoder that made it,
+/// so it goes with that decoder: as its track becomes the current one any other way than by
+/// the queue moving on to it, when the engine starts the track afresh or fails it, and when
+/// the engine is replaced. A track lined up behind the playing one reports before it is heard
+/// and keeps that report as the queue moves on to it.
+#[derive(Default)]
+struct Signals(VecDeque<(TrackId, TrackSignal)>);
+
+impl Signals {
+    /// What the engine said of the decoder `id` plays through, `None` until it opened one.
+    fn of(&self, id: &TrackId) -> Option<&TrackSignal> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(known, _)| known == id)
+            .map(|(_, track)| track)
+    }
+
+    /// Takes in what an engine says, and returns whether that changed what is held. A `Signal`
+    /// is kept for whichever track it names in place of any older one, since a queued track
+    /// reports before it plays. One that says what is already held changes nothing, as when an
+    /// engine reports a decoder again on carrying it on. A `Loading` says the engine starts its
+    /// track afresh, whichever load asked for it, so what an earlier decoder said of that track
+    /// is dropped.
+    fn hear(&mut self, event: &BackendEvent) -> bool {
+        match event {
+            BackendEvent::Signal { id, track } => {
+                let news = self.of(id) != Some(track);
+                self.forget(|known| known == id);
+                if self.0.len() == SIGNALS {
+                    self.0.pop_front();
+                }
+                self.0.push_back((id.clone(), track.clone()));
+                news
+            }
+            BackendEvent::Loading { id: Some(id), .. } => self.forget(|known| known == id),
+            _ => false,
+        }
+    }
+
+    /// Takes in that `id` became the current track as `arrival` says, and returns whether that
+    /// changed what is held. Its own report stays or goes as [`Arrival::keeps_report`] says. A
+    /// load leaves the engine with no other decoder than the one it plays, so everything else
+    /// said of the tracks of its engine goes too. Without this the figures of an old decoder
+    /// would stand until the engine answers, and for good when it is never asked or the load
+    /// fails.
+    fn arrive(&mut self, id: &TrackId, arrival: Arrival) -> bool {
+        let kept = arrival.keeps_report();
+        match arrival {
+            Arrival::Loaded(_) => {
+                let lane = Lane::of(id);
+                self.forget(|known| Lane::of(known) == lane && !(kept && known == id))
+            }
+            Arrival::Held => self.forget(|known| known == id),
+        }
+    }
+
+    /// Drops what was said of every track `gone` names, and returns whether there was any.
+    fn forget(&mut self, gone: impl Fn(&TrackId) -> bool) -> bool {
+        let held = self.0.len();
+        self.0.retain(|(id, _)| !gone(id));
+        self.0.len() != held
+    }
+}
+
 /// An explicit scrub, even back to zero, overrides a queued gapless start.
 fn load_position(at: Duration, scrub: Option<Duration>, start: Start) -> (Duration, bool) {
     match scrub {
@@ -1344,9 +1439,8 @@ pub struct Playback {
     /// Shared with every engine like the meter, so the equalizer screen can hear the music ahead
     /// of the equalizer.
     analyzer: Analyzer,
-    /// What the engines reported about the sound of the last few tracks they opened, newest
-    /// last, for the signal path.
-    signals: VecDeque<(TrackId, TrackSignal)>,
+    /// What the engines reported about the sound of the tracks they hold a decoder for.
+    signals: Signals,
     repeat: Repeat,
     radio: bool,
     include_music_videos: bool,
@@ -1809,7 +1903,7 @@ impl Playback {
             equalizer,
             meter,
             analyzer: Analyzer::default(),
-            signals: VecDeque::new(),
+            signals: Signals::default(),
             repeat,
             radio,
             include_music_videos,
@@ -2587,24 +2681,7 @@ impl Playback {
     pub fn track_signal(&self) -> Option<Option<&TrackSignal>> {
         let id = self.track.as_ref()?.id.as_ref()?;
         self.engine_for(id)?;
-        Some(
-            self.signals
-                .iter()
-                .rev()
-                .find(|(known, _)| known == id)
-                .map(|(_, track)| track),
-        )
-    }
-
-    /// Keeps what an engine reported about the sound of track `id`, in place of any older
-    /// report for it.
-    fn learn_signal(&mut self, id: TrackId, track: TrackSignal, cx: &mut Context<Self>) {
-        self.signals.retain(|(known, _)| *known != id);
-        if self.signals.len() == SIGNALS {
-            self.signals.pop_front();
-        }
-        self.signals.push_back((id, track));
-        cx.notify();
+        Some(self.signals.of(id))
     }
 
     /// Cancels a load still waiting and stops the engine of the current track, for a track that
@@ -2906,6 +2983,7 @@ impl Playback {
             self.take_up_occurrence(track, cx);
         }
         self.track = Some(track.clone());
+        self.signals.arrive(&id, Arrival::Loaded(start));
         self.state = PlaybackState::Loading;
         self.position = at;
         self.clock.reset(at, false);
@@ -2970,6 +3048,9 @@ impl Playback {
                         // counted as given up on, as a failure the engine reports later is, so a
                         // listen together session holds for the song rather than follow it
                         this.give_up(Some(id.clone()));
+                        // nothing will say it loads the track, so a report it arrived with
+                        // would stand for a decoder no engine plays it through
+                        this.signals.forget(|known| *known == id);
                         let reason = crate::blamed(&error, cx);
                         this.failed(reason, cx);
                     }
@@ -6072,6 +6153,13 @@ impl Playback {
         let Some(track) = self.track.clone() else {
             return;
         };
+        // the engine is asked for the track afresh below, or not at all, so what it said of an
+        // earlier decoder for it is over either way
+        if let Some(id) = track.id.as_ref()
+            && self.signals.arrive(id, Arrival::Held)
+        {
+            cx.notify();
+        }
         if self.is_track_pending(&track) {
             return;
         }
@@ -6593,6 +6681,9 @@ impl Playback {
     /// Keeps the current track paused at `at` without asking the engine for it, so play loads
     /// it from there.
     fn hold(&mut self, at: Duration, cx: &mut Context<Self>) {
+        if let Some(id) = self.track.as_ref().and_then(|track| track.id.as_ref()) {
+            self.signals.arrive(id, Arrival::Held);
+        }
         self.intent = Intent::Pause;
         self.state = PlaybackState::Paused;
         self.position = at;
@@ -7681,8 +7772,13 @@ impl Playback {
         cx.notify();
     }
 
-    /// Pumps an engine's events into `on_backend_event` until the engine is dropped.
+    /// Pumps an engine's events into `on_backend_event` until the engine is dropped. It is the
+    /// engine `lane` plays through from here on, so what the one before it said of the sound of
+    /// its tracks is dropped: the new one holds none of those decoders.
     fn listen(&mut self, mut events: Box<dyn PlaybackEvents>, lane: Lane, cx: &mut Context<Self>) {
+        if self.signals.forget(|id| Lane::of(id) == lane) {
+            cx.notify();
+        }
         let task = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 if this
@@ -7710,9 +7806,12 @@ impl Playback {
             self.restart_output(lane, heard, cx);
             return;
         }
-        // kept for whichever track it names, since a queued track reports before it plays
-        if let BackendEvent::Signal { id, track } = event {
-            self.learn_signal(id, track, cx);
+        // what an engine says of a track's sound is kept or dropped for whichever track it
+        // names, before the filters below, since a queued track reports before it plays
+        if self.signals.hear(&event) {
+            cx.notify();
+        }
+        if matches!(event, BackendEvent::Signal { .. }) {
             return;
         }
         // another app asked the engine for something, which Devices carries out as it does a
@@ -7729,6 +7828,12 @@ impl Playback {
         let current_id = self.track.as_ref().and_then(|track| track.id.as_ref());
         if !accepts_event(&event, current_id, self.play_request) {
             return;
+        }
+        // a track that would not load, or broke off, plays through no decoder
+        if let BackendEvent::Unavailable { id: Some(id), .. } = &event
+            && self.signals.forget(|known| known == id)
+        {
+            cx.notify();
         }
         if self.preview_event(&event, cx) {
             return;
@@ -8017,7 +8122,7 @@ impl Playback {
         self.outside_task = None;
         retire(self.outside_engine.take().map(|engine| engine.player));
         self.engine = None;
-        self.signals.retain(|(id, _)| id.is_local());
+        self.signals.forget(|id| !id.is_local());
         if self.usage.take().is_some() || self.measuring.take().is_some() {
             self.measure(cx);
         }
@@ -11221,5 +11326,428 @@ mod tests {
 
         assert!(heard_evidence(Some(&engine), &song, Some(taken)).is_none());
         assert_eq!(*engine.0.lock().unwrap(), vec![(song, taken)]);
+    }
+
+    fn sound_of(encoding: music::Encoding) -> music::TrackSignal {
+        music::TrackSignal {
+            encoding: Some(encoding),
+            rate: 44_100,
+            channels: 2,
+            normalisation: music::Normalisation::Off,
+            direct: false,
+        }
+    }
+
+    /// The engine opening a decoder for `id`, which reports what it decodes to.
+    fn opened(id: &TrackId, encoding: music::Encoding) -> super::BackendEvent {
+        super::BackendEvent::Signal {
+            id: id.clone(),
+            track: sound_of(encoding),
+        }
+    }
+
+    /// The engine starting `id` afresh, as it says before it fetches and opens it.
+    fn loading(id: &TrackId) -> super::BackendEvent {
+        super::BackendEvent::Loading {
+            id: Some(id.clone()),
+            request: music::PlayRequest::fresh(),
+            at: Duration::ZERO,
+        }
+    }
+
+    /// The queue moving on to a track by itself.
+    const MOVED_ON: super::Arrival = super::Arrival::Loaded(super::Start::Segue);
+    /// Every load that asks the engine for a track afresh.
+    const AFRESH: [super::Start; 4] = [
+        super::Start::Pick,
+        super::Start::Skip,
+        super::Start::Burst,
+        super::Start::Retry,
+    ];
+
+    fn failed(id: &TrackId) -> super::BackendEvent {
+        super::BackendEvent::Unavailable {
+            id: Some(id.clone()),
+            request: music::PlayRequest::fresh(),
+            timed_out: false,
+        }
+    }
+
+    /// Only the queue moving on by itself keeps the report a track arrives with. What was
+    /// lined up is no part of it.
+    #[test]
+    fn only_the_queue_moving_on_keeps_the_report_a_track_arrives_with() {
+        assert!(MOVED_ON.keeps_report());
+        assert!(!super::Arrival::Held.keeps_report());
+        for start in AFRESH {
+            assert!(!super::Arrival::Loaded(start).keeps_report());
+        }
+    }
+
+    /// A change of quality loads the same track again. What its old decoder said must not stand
+    /// while the new one loads, nor after a load that fails, and the new figures take its place.
+    #[test]
+    fn a_track_loaded_afresh_loses_what_its_old_decoder_said() {
+        let song = TrackId::Provider("song".to_owned());
+        let normal = music::Encoding::Aac { kbps: 128 };
+        let low = music::Encoding::Aac { kbps: 48 };
+        for start in AFRESH {
+            let mut signals = super::Signals::default();
+            assert!(signals.hear(&opened(&song, normal)));
+            assert_eq!(signals.of(&song), Some(&sound_of(normal)));
+
+            // the reload is decided: nothing is known of the track until its decoder opens
+            assert!(signals.arrive(&song, super::Arrival::Loaded(start)));
+            assert_eq!(signals.of(&song), None);
+            // the engine starts it, and a load that then fails says nothing more
+            assert!(!signals.hear(&loading(&song)));
+            assert!(!signals.hear(&failed(&song)));
+            assert_eq!(signals.of(&song), None);
+
+            assert!(signals.hear(&opened(&song, low)));
+            assert_eq!(signals.of(&song), Some(&sound_of(low)));
+        }
+    }
+
+    /// Song A played and comes again after B. The quality is turned down while B plays, B is
+    /// loaded again and that fetch fails. The queue moves on to A by itself, and nothing of A
+    /// is decoding. B's own loads cleared everything said of their engine's tracks, A's earlier
+    /// play and a decoder opened for A behind B alike, so A arrives with nothing to show,
+    /// through the wait before its load and after a pause that keeps the load from going out.
+    #[test]
+    fn an_advance_after_a_failed_reload_finds_nothing_of_an_older_play() {
+        let a = TrackId::Provider("a".to_owned());
+        let b = TrackId::Provider("b".to_owned());
+        let high = music::Encoding::Aac { kbps: 256 };
+        let mut signals = super::Signals::default();
+        signals.hear(&loading(&a));
+        signals.hear(&opened(&a, high));
+        signals.arrive(&b, super::Arrival::Loaded(super::Start::Skip));
+        assert_eq!(signals.of(&a), None);
+        signals.hear(&loading(&b));
+        signals.hear(&opened(&b, high));
+        // A is lined up behind B, and its decoder opens and reports
+        signals.hear(&opened(&a, high));
+        assert_eq!(signals.of(&a), Some(&sound_of(high)));
+
+        // the quality is turned down: B is loaded again, which clears the lot
+        signals.arrive(&b, super::Arrival::Loaded(super::Start::Pick));
+        assert_eq!(signals.of(&a), None);
+        signals.hear(&loading(&b));
+        signals.hear(&failed(&b));
+
+        assert!(!signals.arrive(&a, MOVED_ON));
+        assert_eq!(signals.of(&a), None);
+        // paused before the load went out: A is held, and the engine is never asked
+        assert!(!signals.arrive(&a, super::Arrival::Held));
+        assert_eq!(signals.of(&a), None);
+    }
+
+    /// The same, with the one thing that can still leave a report of A behind: its decoder
+    /// behind B finished opening just as B was loaded again, and its report came in after that
+    /// load cleared the rest. A arrives with it, and it goes as soon as the engine says it loads
+    /// A, or as A is held when the listener paused first.
+    #[test]
+    fn a_report_that_came_in_late_goes_as_the_track_loads_or_is_held() {
+        let a = TrackId::Provider("a".to_owned());
+        let b = TrackId::Provider("b".to_owned());
+        let high = music::Encoding::Aac { kbps: 256 };
+        let late = || {
+            let mut signals = super::Signals::default();
+            signals.hear(&opened(&b, high));
+            signals.arrive(&b, super::Arrival::Loaded(super::Start::Pick));
+            signals.hear(&opened(&a, high));
+            signals.hear(&loading(&b));
+            signals.hear(&failed(&b));
+            signals.arrive(&a, MOVED_ON);
+            assert_eq!(signals.of(&a), Some(&sound_of(high)));
+            signals
+        };
+
+        let mut loaded = late();
+        assert!(loaded.hear(&loading(&a)));
+        assert_eq!(loaded.of(&a), None);
+
+        let mut held = late();
+        assert!(held.arrive(&a, super::Arrival::Held));
+        assert_eq!(held.of(&a), None);
+    }
+
+    /// Paused while B's fetch is out, B fails and the next track is held without being fetched.
+    /// Whatever was said of it before is not what play will load.
+    #[test]
+    fn a_track_held_unfetched_after_a_failure_shows_nothing_said_of_it_before() {
+        let a = TrackId::Provider("a".to_owned());
+        let file = TrackId::Local("song.flac".into());
+        let flac = music::Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        };
+        let mut signals = super::Signals::default();
+        signals.hear(&opened(&a, music::Encoding::Aac { kbps: 256 }));
+        signals.hear(&opened(&file, flac));
+
+        assert!(signals.arrive(&a, super::Arrival::Held));
+        assert_eq!(signals.of(&a), None);
+        // a held track says nothing of what another engine holds
+        assert_eq!(signals.of(&file), Some(&sound_of(flac)));
+    }
+
+    /// File B opens behind file A and reports, and the engine crosses the join. Whatever
+    /// happens next on the app's side before it hears of A's end, the queue moves on to B and
+    /// B's report is still there: a change of quality that took back what the app had lined
+    /// up, or B being so short that its decoder has already run out and only its queued sound
+    /// is left. The engine says nothing more of a decoder it carries on, so the report B
+    /// arrives with is the only one there will be.
+    #[test]
+    fn a_track_that_joined_keeps_its_report_whatever_became_of_the_line() {
+        let a = TrackId::Local("a.flac".into());
+        let b = TrackId::Local("b.flac".into());
+        let flac = music::Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        };
+        let mut signals = super::Signals::default();
+        signals.hear(&loading(&a));
+        signals.hear(&opened(&a, flac));
+        signals.hear(&opened(&b, flac));
+
+        // the first ends and the queue moves on: the second's stays, the first's is over
+        assert!(signals.arrive(&b, MOVED_ON));
+        assert_eq!(signals.of(&b), Some(&sound_of(flac)));
+        assert_eq!(signals.of(&a), None);
+    }
+
+    /// Streaming track B joins A and arrives with the report of its decoder. The quality is
+    /// changed right then, and B is loaded again while the engine still has the play for the
+    /// old decoder to take. Nothing reports that decoder a second time, so the old figures go
+    /// with the reload and only the new decoder's come back.
+    #[test]
+    fn a_track_reloaded_right_after_it_joined_shows_only_its_new_decoder() {
+        let a = TrackId::Provider("a".to_owned());
+        let b = TrackId::Provider("b".to_owned());
+        let high = music::Encoding::Aac { kbps: 256 };
+        let low = music::Encoding::Aac { kbps: 48 };
+        let mut signals = super::Signals::default();
+        signals.hear(&opened(&a, high));
+        signals.hear(&opened(&b, high));
+        signals.arrive(&b, MOVED_ON);
+        assert_eq!(signals.of(&b), Some(&sound_of(high)));
+
+        assert!(signals.arrive(&b, super::Arrival::Loaded(super::Start::Pick)));
+        assert_eq!(signals.of(&b), None);
+        assert!(!signals.hear(&loading(&b)));
+        assert_eq!(signals.of(&b), None);
+        assert!(signals.hear(&opened(&b, low)));
+        assert_eq!(signals.of(&b), Some(&sound_of(low)));
+    }
+
+    /// A track opened behind the playing one and then taken back out of line, by a queue edit
+    /// or a shuffle, still has its report when the queue reaches it by itself later on. The
+    /// engine has no decoder for it and says it loads it, which is where the report goes; held
+    /// before that, it goes there.
+    #[test]
+    fn a_track_taken_out_of_line_loses_its_report_as_the_engine_loads_it() {
+        let a = TrackId::Provider("a".to_owned());
+        let b = TrackId::Provider("b".to_owned());
+        let opus = music::Encoding::Opus { kbps: 160 };
+        let unlined = || {
+            let mut signals = super::Signals::default();
+            signals.hear(&opened(&a, opus));
+            signals.hear(&opened(&b, opus));
+            signals.arrive(&b, MOVED_ON);
+            assert_eq!(signals.of(&b), Some(&sound_of(opus)));
+            signals
+        };
+
+        let mut loaded = unlined();
+        assert!(loaded.hear(&loading(&b)));
+        assert_eq!(loaded.of(&b), None);
+
+        let mut held = unlined();
+        assert!(held.arrive(&b, super::Arrival::Held));
+        assert_eq!(held.of(&b), None);
+    }
+
+    /// The same track coming round again, on repeat or as the one song of a queue that
+    /// repeats, arrives with the report of the play that just ended. The engine opens it anew
+    /// and says so, and the new decoder's report takes its place.
+    #[test]
+    fn a_track_that_comes_round_again_reports_anew_as_it_loads() {
+        let song = TrackId::Provider("song".to_owned());
+        let opus = music::Encoding::Opus { kbps: 160 };
+        let mut signals = super::Signals::default();
+        signals.hear(&opened(&song, opus));
+
+        assert!(!signals.arrive(&song, MOVED_ON));
+        assert!(signals.hear(&loading(&song)));
+        assert_eq!(signals.of(&song), None);
+        assert!(signals.hear(&opened(&song, opus)));
+    }
+
+    /// Each engine's reports are its own. A file that follows a stream, a stream that follows
+    /// a file and a song of an outside service each clear only what was said of the tracks of
+    /// the engine they play through, and a file the queue comes back to, which its engine held
+    /// paused meanwhile, shows its report until that engine says it loads it again.
+    #[test]
+    fn a_load_clears_only_what_was_said_of_its_own_engine() {
+        let stream = TrackId::Provider("stream".to_owned());
+        let other = TrackId::Provider("other".to_owned());
+        let file = TrackId::Local("song.flac".into());
+        let outside = TrackId::outside(music::SOUNDCLOUD, "42");
+        let aac = music::Encoding::Aac { kbps: 256 };
+        let mp3 = music::Encoding::Mp3 { kbps: 128 };
+        let flac = music::Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        };
+        let mut signals = super::Signals::default();
+        signals.hear(&opened(&file, flac));
+        signals.hear(&opened(&stream, aac));
+        signals.hear(&opened(&outside, mp3));
+
+        // another stream is picked: the file's and the outside song's are not its engine's
+        assert!(signals.arrive(&other, super::Arrival::Loaded(super::Start::Pick)));
+        assert_eq!(signals.of(&stream), None);
+        assert_eq!(signals.of(&file), Some(&sound_of(flac)));
+        assert_eq!(signals.of(&outside), Some(&sound_of(mp3)));
+        signals.hear(&opened(&other, aac));
+
+        // the queue moves on from the stream to the file it played before
+        assert!(!signals.arrive(&file, MOVED_ON));
+        assert_eq!(signals.of(&file), Some(&sound_of(flac)));
+        assert_eq!(signals.of(&other), Some(&sound_of(aac)));
+        assert!(signals.hear(&loading(&file)));
+        assert_eq!(signals.of(&file), None);
+        signals.hear(&opened(&file, flac));
+
+        // and on to the outside song, which loads afresh too
+        assert!(!signals.arrive(&outside, MOVED_ON));
+        assert!(signals.hear(&loading(&outside)));
+        assert_eq!(signals.of(&outside), None);
+        assert_eq!(signals.of(&file), Some(&sound_of(flac)));
+        assert_eq!(signals.of(&other), Some(&sound_of(aac)));
+    }
+
+    /// A track that broke off, or would not load, plays through no decoder. Playback drops its
+    /// report by this same call when the engine says so, and when a load cannot be sent at all.
+    /// The track lined up behind it may have joined already, and keeps its own.
+    #[test]
+    fn a_track_that_failed_loses_what_was_said_of_it() {
+        let song = TrackId::Provider("song".to_owned());
+        let next = TrackId::Provider("next".to_owned());
+        let opus = music::Encoding::Opus { kbps: 160 };
+        let mut signals = super::Signals::default();
+        signals.hear(&opened(&song, music::Encoding::Aac { kbps: 256 }));
+        signals.hear(&opened(&next, opus));
+
+        assert!(signals.forget(|known| *known == song));
+        assert_eq!(signals.of(&song), None);
+        assert!(!signals.arrive(&next, MOVED_ON));
+        assert_eq!(signals.of(&next), Some(&sound_of(opus)));
+    }
+
+    /// A decoder opened again for the same track, as a seek does, reports the same sound, which
+    /// changes nothing, so nothing that follows playback is told twice.
+    #[test]
+    fn a_report_of_the_same_sound_again_is_no_news() {
+        let song = TrackId::Provider("song".to_owned());
+        let opus = music::Encoding::Opus { kbps: 160 };
+        let mut signals = super::Signals::default();
+        assert!(signals.hear(&opened(&song, opus)));
+        assert!(!signals.hear(&opened(&song, opus)));
+        assert_eq!(signals.of(&song), Some(&sound_of(opus)));
+    }
+
+    /// The same track reporting anything else is news, whichever figure moved: the gain when
+    /// normalisation is turned on, which the engine reports for the decoder it holds, as much
+    /// as the encoding, the rate or the channels of a decoder opened anew.
+    #[test]
+    fn a_report_that_differs_in_any_figure_is_news() {
+        let song = TrackId::Provider("song".to_owned());
+        let opus = music::Encoding::Opus { kbps: 160 };
+        let held = sound_of(opus);
+        let report = |track: &music::TrackSignal| super::BackendEvent::Signal {
+            id: song.clone(),
+            track: track.clone(),
+        };
+        for changed in [
+            music::TrackSignal {
+                normalisation: music::Normalisation::Gain(-3.5),
+                ..held
+            },
+            music::TrackSignal {
+                encoding: Some(music::Encoding::Opus { kbps: 128 }),
+                ..held
+            },
+            music::TrackSignal {
+                encoding: None,
+                ..held
+            },
+            music::TrackSignal {
+                rate: 48_000,
+                ..held
+            },
+            music::TrackSignal {
+                channels: 1,
+                ..held
+            },
+            music::TrackSignal {
+                direct: true,
+                ..held
+            },
+        ] {
+            let mut signals = super::Signals::default();
+            signals.hear(&report(&held));
+            assert!(signals.hear(&report(&changed)), "{changed:?}");
+            assert_eq!(signals.of(&song), Some(&changed));
+            // and the changed report again is no news in its turn
+            assert!(!signals.hear(&report(&changed)));
+        }
+        // one gain is not another
+        let mut signals = super::Signals::default();
+        let quieter = music::TrackSignal {
+            normalisation: music::Normalisation::Gain(-3.5),
+            ..held
+        };
+        let quietest = music::TrackSignal {
+            normalisation: music::Normalisation::Gain(-6.),
+            ..held
+        };
+        signals.hear(&report(&quieter));
+        assert!(signals.hear(&report(&quietest)));
+    }
+
+    /// A new engine holds none of the decoders the one before it opened, and the engines of the
+    /// other tracks are not touched by its start.
+    #[test]
+    fn a_replaced_engine_takes_what_it_said_with_it() {
+        let song = TrackId::Provider("song".to_owned());
+        let file = TrackId::Local("song.flac".into());
+        let flac = music::Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        };
+        let mut signals = super::Signals::default();
+        signals.hear(&opened(&song, music::Encoding::Aac { kbps: 128 }));
+        signals.hear(&opened(&file, flac));
+
+        assert!(signals.forget(|id| Lane::of(id) == Lane::Account));
+        assert_eq!(signals.of(&song), None);
+        assert_eq!(signals.of(&file), Some(&sound_of(flac)));
+        assert!(!signals.forget(|id| Lane::of(id) == Lane::Account));
+    }
+
+    #[test]
+    fn only_the_last_few_tracks_keep_what_was_said_of_their_sound() {
+        let ids: Vec<_> = (0..=super::SIGNALS)
+            .map(|at| TrackId::Provider(at.to_string()))
+            .collect();
+        let mut signals = super::Signals::default();
+        for id in &ids {
+            signals.hear(&opened(id, music::Encoding::Aac { kbps: 128 }));
+        }
+        assert_eq!(signals.of(&ids[0]), None);
+        assert!(ids[1..].iter().all(|id| signals.of(id).is_some()));
     }
 }

@@ -19,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keep lyrics with downloaded songs for offline playback, even after clearing the cache.
 - Get updated lyrics on a later play after Musicat checks for changes in the background.
 - Open a compact player with synchronized lyrics from the tray or with Alt+Shift+O.
+- `musicat current` shows the codec, sample rate and output device.
 - Use Listen together with a Musicat account to share playback and a queue, then return to your own queue when you leave.
 - Undo and redo typing in text fields with Ctrl+Z and Ctrl+Y or Ctrl+Shift+Z, or Cmd+Z and Cmd+Shift+Z on macOS.
 - Import a playlist in New playlist from a YouTube Music, YouTube, SoundCloud, Spotify, Apple Music or Deezer link, or from a CSV or M3U file, while you keep listening.
@@ -212,6 +213,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows, Musicat keeps taking clicks and keys after a sign-in window closes.
 - On Linux, Musicat names its audio stream, so volume mixers list it as Musicat and remember its volume, and Discord screen share can find it.
 - Touchpad volume swipes turn gently and follow natural scrolling.
+- The signal path in Settings no longer shows a track's old bit rate while it loads again, as after a change of quality.
 - Refreshing the library several times in a row no longer starts its whole read over each time, and a refresh no longer waits on a read that has stalled.
 - Search stays centered in the title bar as you switch pages or resize the window.
 - A menu opened with the mouse now takes the keyboard, so the arrows no longer move the song table behind it.

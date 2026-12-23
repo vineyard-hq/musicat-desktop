@@ -16,8 +16,8 @@ use gpui::{App, Context, Entity, Subscription, Task};
 use lyrics::romanize::{Romanizer, Scripts};
 use music::link::Linked;
 use music::{
-    Found, ItemId, Lyrics as Sheet, LyricsHit, MediaKind, MusicApi, MusicProvider, RadioSeed,
-    Track, TrackId,
+    Encoding, Found, ItemId, Lyrics as Sheet, LyricsHit, MediaKind, MusicApi, MusicProvider,
+    RadioSeed, Track, TrackId, TrackSignal,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -122,6 +122,26 @@ struct StreamingSession {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Deadline(Instant);
 
+impl Watcher {
+    /// Whether `now` is news to this watch, and so worth a line: anything in it changed since
+    /// its last line, the sound of the track included, though the position only for a watch
+    /// that asked for it. What it was last told becomes `now`.
+    fn hears(&mut self, now: &Option<Current>) -> bool {
+        let seen = match self.position {
+            true => now.clone(),
+            false => now.clone().map(|current| Current {
+                position: 0,
+                ..current
+            }),
+        };
+        if self.told.as_ref() == Some(&seen) {
+            return false;
+        }
+        self.told = Some(seen);
+        true
+    }
+}
+
 impl Deadline {
     /// Starts a command deadline from `now` using [`wire::SERVER_TIMEOUT`].
     fn start(now: Instant) -> Self {
@@ -191,17 +211,9 @@ impl Control {
     fn tell(&mut self, cx: &mut Context<Self>) {
         let now = current(self.playback.read(cx), cx);
         self.watchers.retain_mut(|watcher| {
-            let seen = match watcher.position {
-                true => now.clone(),
-                false => now.clone().map(|current| Current {
-                    position: 0,
-                    ..current
-                }),
-            };
-            if watcher.told.as_ref() == Some(&seen) {
+            if !watcher.hears(&now) {
                 return !watcher.sink.is_closed();
             }
-            watcher.told = Some(seen);
             watcher
                 .sink
                 .send(Reply::Value(Value::Current(now.clone())))
@@ -1331,7 +1343,34 @@ fn current(playback: &Playback, cx: &App) -> Option<Current> {
         provider,
         liked: id.is_some_and(|id| musicat.library.read(cx).saved(id)),
         origin: playback.origin(cx).map(wire_origin),
+        audio: audio(playback, cx).map(Box::new),
     })
+}
+
+/// What Musicat knows of the sound it plays itself: how the track is encoded and where it goes.
+/// `None` while another device plays it and while no engine is up for it. The device is the one
+/// a stream is open on now, so one that was unplugged is not named.
+fn audio(playback: &Playback, cx: &App) -> Option<wire::Audio> {
+    if playback.steered(cx).is_some() {
+        return None;
+    }
+    let track = playback.track_signal()?;
+    let direct = track.is_some_and(|track| track.direct);
+    let device = Musicat::global(cx).outputs.read(cx).heard_on(direct);
+    Some(sound(track, device))
+}
+
+/// How a track sounds as `musicat current` prints it, from what its engine reported once it
+/// opened it and the name of the device it plays on. Before that report only the device is known.
+fn sound(track: Option<&TrackSignal>, output_device: Option<String>) -> wire::Audio {
+    let encoding = track.and_then(|track| track.encoding);
+    wire::Audio {
+        codec: encoding.and_then(Encoding::codec).map(str::to_owned),
+        sample_rate: track.map(|track| track.rate),
+        bit_depth: encoding.and_then(Encoding::depth),
+        bitrate: encoding.and_then(Encoding::kbps),
+        output_device,
+    }
 }
 
 /// A read-only snapshot of the queue as `musicat queue` prints it, in play order. It reads
@@ -1988,5 +2027,130 @@ mod tests {
             ),
             Err(Failure::AccountChanged)
         );
+    }
+
+    fn signal(encoding: Option<Encoding>, rate: u32) -> TrackSignal {
+        TrackSignal {
+            encoding,
+            rate,
+            channels: 2,
+            normalisation: music::Normalisation::Off,
+            direct: false,
+        }
+    }
+
+    #[test]
+    fn a_lossless_track_sounds_with_its_bit_depth_and_no_bit_rate() {
+        let track = signal(
+            Some(Encoding::Flac {
+                depth: 24,
+                rate: 96_000,
+            }),
+            96_000,
+        );
+        assert_eq!(
+            sound(Some(&track), Some("USB DAC".to_owned())),
+            wire::Audio {
+                codec: Some("flac".to_owned()),
+                sample_rate: Some(96_000),
+                bit_depth: Some(24),
+                bitrate: None,
+                output_device: Some("USB DAC".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_lossy_track_sounds_with_its_bit_rate_and_no_bit_depth() {
+        let track = signal(Some(Encoding::Opus { kbps: 160 }), 48_000);
+        assert_eq!(
+            sound(Some(&track), None),
+            wire::Audio {
+                codec: Some("opus".to_owned()),
+                sample_rate: Some(48_000),
+                bit_depth: None,
+                bitrate: Some(160),
+                output_device: None,
+            }
+        );
+    }
+
+    /// A track whose provider said nothing of its encoding, or named a codec Musicat has no
+    /// name for, still says the rate it decodes to.
+    #[test]
+    fn a_track_of_unknown_encoding_sounds_with_its_rate_alone() {
+        for encoding in [None, Some(Encoding::Other)] {
+            let track = signal(encoding, 44_100);
+            assert_eq!(
+                sound(Some(&track), None),
+                wire::Audio {
+                    sample_rate: Some(44_100),
+                    ..wire::Audio::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_track_its_engine_has_not_opened_yet_names_only_the_device() {
+        assert_eq!(
+            sound(None, Some("Speakers".to_owned())),
+            wire::Audio {
+                output_device: Some("Speakers".to_owned()),
+                ..wire::Audio::default()
+            }
+        );
+    }
+
+    fn now_playing(position: u64, audio: Option<wire::Audio>) -> Option<Current> {
+        Some(Current {
+            state: State::Playing,
+            track: wire_track(&Track::default()),
+            position,
+            volume: 80,
+            shuffle: false,
+            repeat: cli::commands::Repeat::Off,
+            provider: None,
+            liked: false,
+            origin: None,
+            audio: audio.map(Box::new),
+        })
+    }
+
+    fn watcher(position: bool) -> Watcher {
+        Watcher {
+            sink: mpsc::unbounded_channel().0,
+            position,
+            told: None,
+        }
+    }
+
+    /// The codec arrives a moment after a track starts loading, which is one more line, and the
+    /// seconds that pass after it are none.
+    #[test]
+    fn a_watch_hears_the_sound_arrive_once_and_not_the_position() {
+        let mut watch = watcher(false);
+        let loading = sound(None, Some("Speakers".to_owned()));
+        let opened = sound(
+            Some(&signal(Some(Encoding::Aac { kbps: 256 }), 44_100)),
+            Some("Speakers".to_owned()),
+        );
+        assert!(watch.hears(&now_playing(0, Some(loading.clone()))));
+        assert!(!watch.hears(&now_playing(1, Some(loading))));
+        assert!(watch.hears(&now_playing(1, Some(opened.clone()))));
+        for second in 2..5 {
+            assert!(!watch.hears(&now_playing(second, Some(opened.clone()))));
+        }
+        // another device takes playback, and the sound is no longer this app's to tell
+        assert!(watch.hears(&now_playing(5, None)));
+        assert!(!watch.hears(&now_playing(6, None)));
+    }
+
+    #[test]
+    fn a_watch_of_the_position_hears_every_second() {
+        let mut watch = watcher(true);
+        assert!(watch.hears(&now_playing(0, None)));
+        assert!(watch.hears(&now_playing(1, None)));
+        assert!(!watch.hears(&now_playing(1, None)));
     }
 }
