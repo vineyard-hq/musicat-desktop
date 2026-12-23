@@ -700,6 +700,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
+    use gpui::AppContext as _;
     use music::{ContentKind, ItemId, RadioSeed, Track, TrackId};
 
     use super::{
@@ -761,6 +762,25 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         assert!(!on_offer(&expired, cx));
+
+        // held by the stack of a window that then closes: the offer stands for as long as it
+        // is held, and runs out on its own once the stack is gone
+        let held = offer(cx);
+        let stack = cx.new(|_| ());
+        let holder = gpui::AnyWeakEntity::from(stack.downgrade());
+        let toasts = cx.update(Toasts::entity);
+        toasts.update(cx, |toasts, cx| toasts.hold(&holder, &[held.toast], cx));
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert!(on_offer(&held, cx));
+        drop(stack);
+        toasts.update(cx, |toasts, cx| toasts.hold(&holder, &[], cx));
+        cx.executor().advance_clock(Duration::from_secs(9));
+        cx.run_until_parked();
+        assert!(on_offer(&held, cx));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(!on_offer(&held, cx));
     }
 
     fn track(id: &str, content_kind: ContentKind) -> Track {

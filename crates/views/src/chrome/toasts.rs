@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, DispatchPhase, Entity, EntityId, Global, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, SpringConfig, Window, canvas, div, point,
-    px,
+    AnyWeakEntity, App, Context, DispatchPhase, Entity, EntityId, Global, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, SpringConfig, Window,
+    canvas, div, point, px,
 };
 use input::TOASTS_CONTEXT;
 use router::{Destination, SettingsPage, navigate};
@@ -82,6 +82,8 @@ impl Global for Raised {}
 /// enough is dismissed.
 pub struct ToastStack {
     toasts: Entity<Toasts>,
+    /// This stack as the toasts know it, which is whom its holds belong to.
+    holder: AnyWeakEntity,
     /// The footing the shell on show declares, which root hands over every frame.
     footing: Footing,
     /// Whether the shell on show is the workspace, the only one an overlay raises the toasts
@@ -234,6 +236,18 @@ impl ToastStack {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let toasts = Toasts::entity(cx);
         cx.observe(&toasts, |_, _, cx| cx.notify()).detach();
+        let holder: AnyWeakEntity = cx.weak_entity().into();
+        // A stack holds nothing as it begins, and says so, which also lets go of whatever a
+        // stack before it was still holding when its window went.
+        toasts.update(cx, |toasts, cx| toasts.hold(&holder, &[], cx));
+        // Nor does a hold outlive the stack: when it goes, as when the window closes into the
+        // tray with the pointer resting on a toast, the clocks it stopped run again.
+        cx.on_release(|this, cx| {
+            let holder = this.holder.clone();
+            this.toasts
+                .update(cx, |toasts, cx| toasts.hold(&holder, &[], cx));
+        })
+        .detach();
         // a button that opens a page comes and goes as that page is left or reached
         cx.observe(&router::trail(cx), |_, _, cx| cx.notify())
             .detach();
@@ -243,6 +257,7 @@ impl ToastStack {
         cx.observe_global::<Raised>(|_, cx| cx.notify()).detach();
         Self {
             toasts,
+            holder,
             footing: Footing::bar(Pixels::ZERO),
             raisable: true,
             signed_out: false,
@@ -322,7 +337,9 @@ impl ToastStack {
     /// tells the toasts so when that changes what is held.
     fn release_to(&mut self, held: Vec<usize>, cx: &mut Context<Self>) {
         if self.held != held {
-            self.toasts.update(cx, |toasts, cx| toasts.hold(&held, cx));
+            let holder = &self.holder;
+            self.toasts
+                .update(cx, |toasts, cx| toasts.hold(holder, &held, cx));
             self.held = held;
         }
     }
@@ -1100,6 +1117,67 @@ mod tests {
                 .collect();
             assert_eq!(left, ["toast-linked-remove-failed"]);
         });
+    }
+
+    #[gpui::test]
+    fn a_toast_held_when_its_stack_goes_runs_out_on_its_own(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ui::Theme::dark());
+            router::init(Destination::Home, cx);
+        });
+        let stack = cx.new(ToastStack::new);
+        let undo = cx.update(|cx| {
+            let removed = state::Toast::new(Outcome::Plain, "toast-queue-cleared");
+            Toasts::post(removed.undo(|_| {}), cx)
+        });
+        let held = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                let toasts = Toasts::entity(cx);
+                let shown = toasts.read(cx).shown();
+                shown
+                    .iter()
+                    .find(|toast| toast.id == undo)
+                    .map(state::Toast::is_held)
+            })
+        };
+        stack.update(cx, |stack, cx| {
+            stack.sync(cx);
+            // the keyboard is on Undo, which stops the toast's clock
+            stack.release_to(vec![undo], cx);
+        });
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(held(cx), Some(true));
+
+        // the window closes into the tray and its stack goes with it, still holding
+        drop(stack);
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert_eq!(held(cx), Some(false));
+
+        // with nobody touching anything, the toast is gone once its ten seconds are up
+        cx.executor().advance_clock(Duration::from_secs(9));
+        cx.run_until_parked();
+        assert_eq!(held(cx), Some(false));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(held(cx), None);
+
+        // and the stack of the window opened again holds nothing it did not take itself
+        let again = cx.update(|cx| Toasts::post(state::Toast::new(Outcome::Plain, "plain"), cx));
+        let stack = cx.new(ToastStack::new);
+        stack.update(cx, |stack, cx| {
+            stack.sync(cx);
+            assert!(stack.held.is_empty());
+        });
+        let running = cx.update(|cx| {
+            let toasts = Toasts::entity(cx);
+            let shown = toasts.read(cx).shown();
+            shown
+                .iter()
+                .any(|toast| toast.id == again && !toast.is_held())
+        });
+        assert!(running);
     }
 
     #[gpui::test]

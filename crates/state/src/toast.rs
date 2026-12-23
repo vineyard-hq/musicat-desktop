@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
+use gpui::{AnyWeakEntity, App, AppContext as _, Context, Entity, Global, SharedString, Task};
 
 /// How long a finished toast stays that has no button and says something went as asked, or only
 /// tells something: long enough to glance at.
@@ -382,6 +382,9 @@ pub struct Toasts {
     shown: Vec<Toast>,
     next: usize,
     clocks: HashMap<usize, Task<()>>,
+    /// What each holder holds: a stack that draws the toasts, with the ones under its pointer or
+    /// keyboard focus. A toast is held while any holder that still exists holds it.
+    holds: Vec<(AnyWeakEntity, Vec<usize>)>,
 }
 
 struct Installed(Entity<Toasts>);
@@ -395,6 +398,7 @@ impl Toasts {
                 shown: Vec::new(),
                 next: 0,
                 clocks: HashMap::new(),
+                holds: Vec::new(),
             });
             cx.set_global(Installed(toasts));
         }
@@ -561,13 +565,26 @@ impl Toasts {
         cx.notify();
     }
 
-    /// Stops the clocks of the toasts in `held`, the ones the listener points at or has keyboard
-    /// focus in, and runs every other one. A clock run again has only the time it had left.
-    pub fn hold(&mut self, held: &[usize], cx: &mut Context<Self>) {
+    /// Makes `held` what `holder` holds, the toasts the listener points at or has keyboard focus
+    /// in there, stopping their clocks and running that of every toast nobody holds any more. A
+    /// clock run again has only the time it had left.
+    ///
+    /// A hold never outlives its holder. One that is gone holds nothing, whether it let go
+    /// first or was dropped still holding, as a window closed into the tray drops its stack: it
+    /// says so with an empty `held` as it goes, and whatever a holder that is gone still has
+    /// here is let go the next time anyone holds or lets go. So no clock stays stopped with
+    /// nobody left to start it.
+    pub fn hold(&mut self, holder: &AnyWeakEntity, held: &[usize], cx: &mut Context<Self>) {
+        self.holds
+            .retain(|(by, _)| by.is_upgradable() && by.entity_id() != holder.entity_id());
+        if !held.is_empty() && holder.is_upgradable() {
+            self.holds.push((holder.clone(), held.to_vec()));
+        }
+        let holds = &self.holds;
         let now = cx.background_executor().now();
         let mut changed = Vec::new();
         for toast in &mut self.shown {
-            let holds = held.contains(&toast.id);
+            let holds = holds.iter().any(|(_, held)| held.contains(&toast.id));
             if toast.held == holds {
                 continue;
             }
@@ -724,8 +741,107 @@ mod tests {
 
     /// Holds exactly the toasts in `held`.
     fn hold(held: &[usize], cx: &mut gpui::TestAppContext) {
+        let hand = cx.update(|cx| {
+            if !cx.has_global::<Hand>() {
+                let hand = cx.new(|_| ());
+                cx.set_global(Hand(hand));
+            }
+            AnyWeakEntity::from(cx.global::<Hand>().0.downgrade())
+        });
+        hold_as(&hand, held, cx);
+    }
+
+    /// The one holder most of these tests hold toasts with, standing in for the stack.
+    struct Hand(Entity<()>);
+
+    impl Global for Hand {}
+
+    /// Makes `held` what `holder` holds.
+    fn hold_as(holder: &AnyWeakEntity, held: &[usize], cx: &mut gpui::TestAppContext) {
         let toasts = cx.update(Toasts::entity);
-        toasts.update(cx, |toasts, cx| toasts.hold(held, cx));
+        toasts.update(cx, |toasts, cx| toasts.hold(holder, held, cx));
+    }
+
+    /// A holder of its own, as a stack is, with the handle the toasts know it by.
+    fn holder(cx: &mut gpui::TestAppContext) -> (Entity<()>, AnyWeakEntity) {
+        let stack = cx.new(|_| ());
+        let weak = AnyWeakEntity::from(stack.downgrade());
+        (stack, weak)
+    }
+
+    /// Whether toast `id` is held.
+    fn held(id: usize, cx: &mut gpui::TestAppContext) -> bool {
+        cx.update(|cx| {
+            let toasts = Toasts::entity(cx);
+            let shown = toasts.read(cx).shown();
+            shown.iter().any(|toast| toast.id == id && toast.is_held())
+        })
+    }
+
+    #[gpui::test]
+    fn a_hold_ends_when_its_holder_goes_and_the_toast_runs_out(cx: &mut gpui::TestAppContext) {
+        let undo = Toast::new(Outcome::Plain, "toast-queue-cleared").undo(|_| {});
+        let id = cx.update(|cx| Toasts::post(undo, cx));
+        let (stack, weak) = holder(cx);
+        hold_as(&weak, &[id], cx);
+        wait(Duration::from_secs(60), cx);
+        assert!(up(id, cx) && held(id, cx));
+
+        // the stack goes still holding, and lets go as it does
+        drop(stack);
+        hold_as(&weak, &[], cx);
+        assert!(!held(id, cx));
+
+        // nothing more is done to the toast, and it is gone once its time is up
+        wait(LONG_LINGER - TICK, cx);
+        assert!(up(id, cx));
+        wait(TICK, cx);
+        assert!(!up(id, cx));
+    }
+
+    #[gpui::test]
+    fn a_holder_that_went_without_a_word_holds_nothing_once_another_begins(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let id = cx.update(|cx| Toasts::post(Toast::new(Outcome::Done, "plain"), cx));
+        let (stack, weak) = holder(cx);
+        hold_as(&weak, &[id], cx);
+        drop(stack);
+        wait(Duration::from_secs(60), cx);
+        assert!(up(id, cx));
+
+        // the stack of the window opened again says it holds nothing, which is all it takes
+        let (_again, again) = holder(cx);
+        hold_as(&again, &[], cx);
+        assert!(!held(id, cx));
+        wait(BRIEF_LINGER, cx);
+        assert!(!up(id, cx));
+    }
+
+    #[gpui::test]
+    fn one_holder_letting_go_leaves_what_another_holds(cx: &mut gpui::TestAppContext) {
+        let post = |cx: &mut gpui::TestAppContext, key: &'static str| {
+            cx.update(|cx| Toasts::post(Toast::new(Outcome::Done, key), cx))
+        };
+        let (mine, yours, both) = (post(cx, "mine"), post(cx, "yours"), post(cx, "both"));
+        let (first, first_weak) = holder(cx);
+        let (_second, second_weak) = holder(cx);
+        hold_as(&first_weak, &[mine, both], cx);
+        hold_as(&second_weak, &[yours, both], cx);
+        assert!(held(mine, cx) && held(yours, cx) && held(both, cx));
+
+        // the first goes: only what it alone held runs again
+        drop(first);
+        hold_as(&first_weak, &[], cx);
+        assert!(!held(mine, cx));
+        assert!(held(yours, cx) && held(both, cx));
+        wait(BRIEF_LINGER, cx);
+        assert!(!up(mine, cx));
+        assert!(up(yours, cx) && up(both, cx));
+
+        hold_as(&second_weak, &[], cx);
+        wait(BRIEF_LINGER, cx);
+        assert!(!up(yours, cx) && !up(both, cx));
     }
 
     const TICK: Duration = Duration::from_millis(1);
