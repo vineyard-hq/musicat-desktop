@@ -532,6 +532,9 @@ struct Values {
     /// until they go online again.
     offline_mode: bool,
     equalizer: bool,
+    /// Whether the output is limited under full scale while the equalizer is on, so a boost can
+    /// play without a preamp turning everything down.
+    equalizer_limiter: bool,
     /// The ten band gains an older Musicat saved. Read once to seed the profiles when there are
     /// none, never written back, and read leniently like the keys that replaced it.
     #[serde(skip_serializing, deserialize_with = "equalizer::read_gains")]
@@ -1069,6 +1072,7 @@ impl Default for Values {
             offline_mode: false,
             cache_gb: crate::vault::CACHE_GB,
             equalizer: false,
+            equalizer_limiter: false,
             equalizer_bands: Vec::new(),
             equalizer_profiles: Vec::new(),
             equalizer_profile: 0,

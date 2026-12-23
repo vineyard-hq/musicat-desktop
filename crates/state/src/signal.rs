@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use futures::channel::oneshot;
 use gpui::prelude::*;
 use gpui::{Context, Entity, Subscription, Task};
+use music::equalizer::MAX_CHANNELS;
 use music::output::{DeviceInfo, Sample};
 use music::{Level, Normalisation, TrackSignal};
 
@@ -71,6 +72,9 @@ pub struct Equalizing {
     pub preamp_db: f64,
     /// Whether its filters leave every sample untouched at the rate that plays.
     pub passes_through: bool,
+    /// Whether its limiter runs, which holds every sample under full scale and so changes the
+    /// loudest ones even under a flat curve.
+    pub limiter: bool,
 }
 
 /// Something Musicat does that changes the samples it decoded.
@@ -93,6 +97,8 @@ pub enum Change {
     Equalized,
     /// The volume's gain as a factor.
     Volume(f32),
+    /// The equalizer's limiter, which turns down whatever would leave over its ceiling.
+    Limited,
     Remixed {
         from: u16,
         to: u16,
@@ -136,6 +142,9 @@ impl SignalPath {
         }
         if self.volume != 1. {
             changes.push(Change::Volume(self.volume));
+        }
+        if self.equalizer.is_some_and(|eq| eq.limiter) {
+            changes.push(Change::Limited);
         }
         if let (Some(track), Some(stream)) = (&self.track, &self.stream) {
             if track.channels != stream.format.channels {
@@ -311,6 +320,7 @@ impl Signal {
                 passes_through: stream
                     .as_ref()
                     .is_some_and(|stream| eq.played().passes_through(stream.format.rate)),
+                limiter: limits(eq.limiter(), track),
             });
             SignalPath {
                 track: track.cloned(),
@@ -337,5 +347,76 @@ impl Signal {
             self.levels = levels;
             cx.notify();
         }
+    }
+}
+
+/// Whether the limiter runs on `track` when its switch is `on`. A track with more channels than
+/// the equalizer has room for passes through both untouched.
+fn limits(on: bool, track: Option<&TrackSignal>) -> bool {
+    on && track.is_none_or(|track| usize::from(track.channels) <= MAX_CHANNELS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A track at full volume through an equalizer that is on and flat, with the limiter as
+    /// given: the path on which only the limiter can change a sample.
+    fn flat(limiter: bool) -> SignalPath {
+        SignalPath {
+            track: Some(TrackSignal {
+                encoding: None,
+                rate: 48_000,
+                channels: 2,
+                normalisation: Normalisation::Off,
+                direct: false,
+            }),
+            equalizer: Some(Equalizing {
+                preamp_db: 0.,
+                passes_through: true,
+                limiter,
+            }),
+            level: 1.,
+            volume: 1.,
+            stream: None,
+        }
+    }
+
+    #[test]
+    fn a_flat_equalizer_without_the_limiter_changes_nothing() {
+        assert_eq!(flat(false).changes(), []);
+    }
+
+    #[test]
+    fn the_limiter_is_a_change_even_under_a_flat_equalizer() {
+        assert_eq!(flat(true).changes(), [Change::Limited]);
+    }
+
+    #[test]
+    fn the_limiter_is_listed_after_the_volume_it_follows() {
+        let path = SignalPath {
+            volume: 0.5,
+            ..flat(true)
+        };
+        assert_eq!(path.changes(), [Change::Volume(0.5), Change::Limited]);
+    }
+
+    #[test]
+    fn a_track_with_more_channels_than_the_limiter_takes_is_not_limited() {
+        let mut path = flat(false);
+        let track = path.track.as_mut().unwrap();
+        assert!(limits(true, Some(track)));
+        assert!(!limits(false, Some(track)));
+        track.channels = 10;
+        assert!(!limits(true, Some(track)));
+        assert!(limits(true, None));
+    }
+
+    #[test]
+    fn a_track_played_past_musicat_is_not_limited() {
+        let mut path = flat(true);
+        path.equalizer = None;
+        path.track.as_mut().unwrap().direct = true;
+        assert_eq!(path.changes(), [Change::Direct]);
     }
 }

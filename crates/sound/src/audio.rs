@@ -1,12 +1,12 @@
 use std::num::NonZero;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rodio::source::SeekError;
 use rodio::{ChannelCount, SampleRate, Source};
 
-use crate::equalizer::{Equalizer, FilterStage};
+use crate::equalizer::{Equalizer, FilterStage, Limiter};
 use crate::spectrum::{Analyzer, Probe, Spectrum, Tap};
 
 pub const RAMP: Duration = Duration::from_millis(25);
@@ -33,8 +33,8 @@ impl Volume {
     }
 }
 
-/// The shared peak level after volume and before clamping. Each read enables recording for
-/// `METER_HOLD` of audio.
+/// The shared peak level after volume and the limiter and before clamping. Each read enables
+/// recording for `METER_HOLD` of audio.
 #[derive(Clone, Debug, Default)]
 pub struct Meter(Arc<MeterState>);
 
@@ -71,22 +71,41 @@ impl Meter {
     }
 }
 
-/// The rate, channel count and cue generation each chunk publishes as it yields its first sample.
-/// Zero tells the chain to pass through queue silence without processing it.
+/// What the queue's chunks and the chain that plays them tell each other. Each chunk publishes
+/// its rate, channel count and cue generation as it yields its first sample, and zero tells the
+/// chain to pass through queue silence without processing it. The chain says back whether its
+/// limiter holds music it has yet to let out, which a chunk of release silence asks as it starts.
 #[derive(Clone, Default)]
-pub(crate) struct PublishedFormat(Arc<AtomicU64>);
+pub(crate) struct PublishedFormat(Arc<Published>);
+
+#[derive(Default)]
+struct Published {
+    word: AtomicU64,
+    held: AtomicBool,
+}
 
 impl PublishedFormat {
     pub(crate) fn publish(&self, rate: SampleRate, channels: ChannelCount, born: u32) {
         let word =
             u64::from(born as u16) << 48 | u64::from(rate.get()) << 16 | u64::from(channels.get());
-        self.0.store(word, Ordering::Relaxed);
+        self.0.word.store(word, Ordering::Relaxed);
     }
 
     /// Marks the queue empty on the audio thread. The chain passes silence through until
     /// another chunk publishes its format.
     pub(crate) fn clear(&self) {
-        self.0.store(0, Ordering::Relaxed);
+        self.0.word.store(0, Ordering::Relaxed);
+    }
+
+    /// Says whether the chain's limiter holds music it has yet to let out.
+    fn hold(&self, held: bool) {
+        self.0.held.store(held, Ordering::Relaxed);
+    }
+
+    /// Whether the chain's limiter holds music it has yet to let out, as of the last frame the
+    /// chain played.
+    pub(crate) fn held(&self) -> bool {
+        self.0.held.load(Ordering::Relaxed)
     }
 }
 
@@ -113,6 +132,8 @@ pub(crate) struct Place {
 
 impl Frames {
     pub(crate) fn new(format: PublishedFormat) -> Self {
+        // a chain that played this queue before may have left its own answer behind
+        format.hold(false);
         Self {
             format,
             seen: 0,
@@ -129,7 +150,7 @@ impl Frames {
     ) -> Option<(f32, Option<Place>)> {
         let sample = input.next()?;
         // The chunk publishes during the pull, so the word is read after it.
-        let word = self.format.0.load(Ordering::Relaxed);
+        let word = self.format.0.word.load(Ordering::Relaxed);
         if word != self.seen {
             self.seen = word;
             self.channel = 0;
@@ -149,6 +170,11 @@ impl Frames {
         Some((sample, Some(Place { channel, changed })))
     }
 
+    /// Tells the queue's chunks whether the limiter holds music it has yet to let out.
+    pub(crate) fn hold(&self, held: bool) {
+        self.format.hold(held);
+    }
+
     pub(crate) fn rate(&self) -> u32 {
         (self.seen >> 16) as u32
     }
@@ -159,8 +185,8 @@ impl Frames {
 }
 
 /// What sits between the queue and the device: the analyzer listening ahead of the equalizer,
-/// then the equalizer and the volume ramp, with the spectrum tap and the meter listening at the
-/// end. Every engine builds one and hands it to the output.
+/// then the equalizer, the volume ramp and the limiter, with the spectrum tap and the meter
+/// listening at the end. Every engine builds one and hands it to the output.
 pub struct Chain {
     pub volume: Volume,
     /// Hears the music ahead of the equalizer for the equalizer screen, shared like `meter`.
@@ -186,14 +212,18 @@ impl Chain {
     }
 }
 
-/// A player's queue run through its `Chain`: the probe hears it, the equalizer filters it and
-/// the volume ramps it, then the tap and the meter hear it, and an integer device gets it held
-/// within full scale. One frame count places every sample for all of them.
+/// A player's queue run through its `Chain`: the probe hears it, the equalizer filters it, the
+/// volume ramps it and the limiter holds it under full scale, then the tap and the meter hear
+/// it, and an integer device gets it held within full scale. One frame count places every sample
+/// for all of them.
 pub(crate) struct Chained<I> {
     input: I,
     frames: Frames,
     probe: Probe,
     equalizer: FilterStage,
+    limiter: Limiter,
+    /// What the queue was last told of the limiter holding music back.
+    held: bool,
     volume: Volume,
     tap: Tap,
     /// Whether the tap hears the samples from before the gain. It is read once per frame so
@@ -236,6 +266,8 @@ impl<I: Source> Chained<I> {
             frames: Frames::new(format),
             probe: chain.analyzer.probe(),
             equalizer: FilterStage::new(chain.equalizer.clone()),
+            limiter: Limiter::new(),
+            held: false,
             volume: chain.volume.clone(),
             tap: chain.spectrum.attach(),
             unscaled: false,
@@ -259,6 +291,7 @@ impl<I: Source> Chained<I> {
         let rate = self.frames.rate();
         let channels = self.frames.channels();
         self.equalizer.set_format(rate, channels);
+        self.limiter.set_format(rate, channels);
         self.probe.format(rate, channels);
         self.tap.format(rate, channels);
         self.ramp_frames = (RAMP.as_secs_f64() * rate as f64).round().max(1.0) as u32;
@@ -286,6 +319,7 @@ impl<I: Source> Iterator for Chained<I> {
     fn next(&mut self) -> Option<Self::Item> {
         let (sample, place) = self.frames.pull(&mut self.input)?;
         let Some(place) = place else {
+            self.limiter.interrupt();
             return Some(sample);
         };
 
@@ -295,6 +329,12 @@ impl<I: Source> Iterator for Chained<I> {
         self.probe.hear(place.channel, sample);
         if place.channel == 0 {
             self.equalizer.begin();
+            self.limiter.set(self.equalizer.limiting());
+            let held = self.limiter.holding();
+            if held != self.held {
+                self.held = held;
+                self.frames.hold(held);
+            }
             self.unscaled = self.tap.begin();
             self.metering = self.metered();
             let requested = self.volume.get().max(0.0);
@@ -316,7 +356,9 @@ impl<I: Source> Iterator for Chained<I> {
         }
 
         let equalized = self.equalizer.process(usize::from(place.channel), sample);
-        let output = equalized * self.current;
+        let output = self
+            .limiter
+            .process(usize::from(place.channel), equalized * self.current);
         let heard = match self.unscaled {
             true => equalized,
             false => output,
@@ -356,6 +398,7 @@ impl<I: Source> Source for Chained<I> {
     fn try_seek(&mut self, position: Duration) -> Result<(), SeekError> {
         self.input.try_seek(position)?;
         self.equalizer.reset();
+        self.limiter.reset();
         Ok(())
     }
 }
@@ -472,4 +515,124 @@ impl<I: Source> Source for Trimmed<I> {
 /// lands between the channels of one frame and swaps them for the rest of the track.
 fn whole_frames(span: Duration, rate: u64, channels: u64) -> u64 {
     (span.as_secs_f64() * rate as f64).round() as u64 * channels
+}
+
+#[cfg(test)]
+mod tests {
+    use rodio::buffer::SamplesBuffer;
+
+    use super::*;
+    use crate::equalizer::{Curve, EqualizerWriter, Preamp};
+
+    const RATE: u32 = 48_000;
+    const CHANNELS: u16 = 2;
+
+    /// Every band raised by 9 dB with the preamp left at 0 dB, which sends loud music over full
+    /// scale.
+    fn boost() -> Curve {
+        let filters = Curve::bands(&[9.; 10]).filters().to_vec();
+        Curve::new(Preamp::Manual(0.), filters).unwrap()
+    }
+
+    /// Half a second of a loud 60 Hz and 3 kHz mix in stereo, the right channel quieter.
+    fn loud() -> Vec<f32> {
+        (0..RATE / 2)
+            .flat_map(|n| {
+                let at = std::f64::consts::TAU * f64::from(n) / f64::from(RATE);
+                let sample = (0.6 * (60. * at).sin() + 0.35 * (3_000. * at).sin()) as f32;
+                [sample, sample * 0.8]
+            })
+            .collect()
+    }
+
+    /// What a device hears of `input` through a chain playing `writer`'s equalizer at `volume`.
+    fn chained(writer: &EqualizerWriter, volume: f32, input: &[f32]) -> Vec<f32> {
+        over(writer, volume, input).collect()
+    }
+
+    /// `input` behind a chain playing `writer`'s equalizer at `volume`.
+    fn over(writer: &EqualizerWriter, volume: f32, input: &[f32]) -> Chained<SamplesBuffer> {
+        let chain = Chain {
+            volume: Volume::new(volume),
+            analyzer: Analyzer::default(),
+            equalizer: writer.reader(),
+            spectrum: Spectrum::new(),
+            meter: Meter::default(),
+        };
+        let format = PublishedFormat::default();
+        let (rate, channels) = (SampleRate::new(RATE), ChannelCount::new(CHANNELS));
+        format.publish(rate.unwrap(), channels.unwrap(), 0);
+        let source = SamplesBuffer::new(channels.unwrap(), rate.unwrap(), input);
+        chain.apply(source, format, RATE, false)
+    }
+
+    /// What the chain made of `input` before it had a limiter: the equalizer, then the volume.
+    fn unlimited(writer: &EqualizerWriter, volume: f32, input: &[f32]) -> Vec<f32> {
+        let mut stage = FilterStage::new(writer.reader());
+        stage.set_format(RATE, CHANNELS);
+        input
+            .chunks(usize::from(CHANNELS))
+            .flat_map(|frame| {
+                stage.begin();
+                let frame: Vec<f32> = frame
+                    .iter()
+                    .enumerate()
+                    .map(|(channel, &sample)| stage.process(channel, sample) * volume)
+                    .collect();
+                frame
+            })
+            .collect()
+    }
+
+    fn peak(samples: &[f32]) -> f32 {
+        samples.iter().fold(0f32, |peak, s| peak.max(s.abs()))
+    }
+
+    #[test]
+    fn a_chain_without_the_limiter_plays_what_it_always_did() {
+        let input = loud();
+        for volume in [1., 0.37] {
+            let writer = EqualizerWriter::new(true, false, boost());
+            let heard = chained(&writer, volume, &input);
+            assert_eq!(heard, unlimited(&writer, volume, &input));
+        }
+    }
+
+    #[test]
+    fn the_limiter_holds_a_boost_under_full_scale() {
+        let input = loud();
+        let writer = EqualizerWriter::new(true, true, boost());
+        let heard = chained(&writer, 1., &input);
+        assert_eq!(heard.len(), input.len());
+        assert!(peak(&unlimited(&writer, 1., &input)) > 1.);
+        // A chain that opens with the limiter on is limited from its first sample.
+        assert!(peak(&heard) < 1., "{}", peak(&heard));
+        // It turned the peaks down rather than the music: the level stays near the ceiling.
+        assert!(peak(&heard) > 0.95);
+    }
+
+    #[test]
+    fn a_seek_drops_what_the_limiter_held() {
+        // A ramp, so every sample says which frame it came from.
+        let input: Vec<f32> = (0..RATE / 2)
+            .flat_map(|n| [n as f32 / RATE as f32; 2])
+            .collect();
+        let writer = EqualizerWriter::new(true, true, Curve::bands(&[]));
+        let mut chain = over(&writer, 1., &input);
+        chain.by_ref().take(2 * 2_000).for_each(drop);
+        chain.try_seek(Duration::from_millis(100)).unwrap();
+
+        // Five milliseconds of lookahead, in stereo.
+        let held = 2 * 240;
+        let heard: Vec<f32> = chain.take(held + 64).collect();
+        assert!(heard[..held].iter().all(|sample| *sample == 0.));
+        assert_eq!(heard[held..], input[2 * 4_800..2 * 4_800 + 64]);
+    }
+
+    #[test]
+    fn the_limiter_rests_while_the_equalizer_is_off() {
+        let input: Vec<f32> = loud().iter().map(|sample| sample * 2.).collect();
+        let writer = EqualizerWriter::new(false, true, boost());
+        assert_eq!(chained(&writer, 1., &input), input);
+    }
 }
