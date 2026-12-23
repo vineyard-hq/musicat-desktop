@@ -96,6 +96,9 @@ impl Pinned for Hit {
 pub(crate) fn origin_tag(origin: &Origin) -> Option<DragOrigin> {
     let leaving = match origin.whence {
         Whence::Saved => Leaving::Liked,
+        // a song picked up from a playlist of the connected account is copied wherever it is
+        // dropped, since nothing can be taken out of that playlist
+        Whence::Playlist if origin.id.is_linked() => return None,
         Whence::Playlist => Leaving::Playlist(origin.id.clone()),
         _ => return None,
     };
@@ -119,6 +122,14 @@ mod tests {
     use music::{Contributor, ItemId, Playlist, Track, TrackId};
 
     use super::{Pinned as _, carried_track};
+
+    #[test]
+    fn a_song_dragged_out_of_a_connected_playlist_leaves_it_where_it_is() {
+        let linked = state::Origin::playlist(ItemId::linked("PLprivate"));
+        assert!(super::origin_tag(&linked).is_none());
+        let own = state::Origin::playlist(ItemId::provider("2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11"));
+        assert!(super::origin_tag(&own).is_some());
+    }
 
     #[test]
     fn a_playlist_of_the_connected_account_has_no_pin() {
