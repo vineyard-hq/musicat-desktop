@@ -478,6 +478,9 @@ pub struct Removed<O> {
     /// How many times recommendations had been mixed in when this removal happened, so one of
     /// them is not put back once others were mixed in after it and may stand in its place.
     mixed: u64,
+    /// The row that was playing when this removal happened, so a recommendation is not put back
+    /// once the queue has moved on.
+    playing: Option<String>,
 }
 
 impl<O> Removed<O> {
@@ -1809,6 +1812,7 @@ impl<O: Clone + PartialEq> Order<O> {
         let batch = self.suggested;
         let generation = self.rebuild;
         let mixed = self.mixed;
+        let playing = self.current_uid().map(str::to_owned);
         self.upcoming.retain(|entry| {
             if entry.kind == QueueKind::Suggested {
                 kept += 1;
@@ -1821,6 +1825,7 @@ impl<O: Clone + PartialEq> Order<O> {
                 generation,
                 played: false,
                 mixed,
+                playing: playing.clone(),
             });
             false
         });
@@ -2528,18 +2533,25 @@ impl<O: Clone + PartialEq> Order<O> {
             generation: self.rebuild,
             played,
             mixed: self.mixed,
+            playing: self.current_uid().map(str::to_owned),
         })
     }
 
     /// Whether Undo puts the recommendation `taken` back, asked of the order as it stands: it
     /// mixes, it has not been laid out afresh since the removal, nothing was mixed in since,
-    /// which may stand in its place now, and its song is neither playing nor ahead in any way,
-    /// as a recommendation, a suggestion, a song queued by hand or one of the collection.
+    /// which may stand in its place now, the row that played then still plays, and its song is
+    /// neither playing nor ahead in any way, as a recommendation, a suggestion, a song queued by
+    /// hand or one of the collection.
+    ///
+    /// Once the queue has moved on, an old index no longer says where the recommendation stood
+    /// among the collection's songs, so it could land beside another one. An Undo that late
+    /// loses only a recommendation, and smart shuffle mixes another in.
     fn takes_back(&self, taken: &Removed<O>) -> bool {
         let held = |entry: &Entry<O>| entry.id() == taken.entry.id();
         self.mixes()
             && taken.generation == self.rebuild
             && taken.mixed == self.mixed
+            && taken.playing.as_deref() == self.current_uid()
             && !self.current.iter().chain(self.upcoming.iter()).any(held)
     }
 
@@ -6048,5 +6060,51 @@ mod tests {
         assert_eq!(own_ahead(&order), own);
         assert_eq!(pick_places(&order).len(), 2);
         assert!(order.collection().all(|song| !song.name.starts_with('p')));
+    }
+
+    #[test]
+    fn undo_leaves_a_pick_out_once_the_queue_has_moved_on() {
+        let mut order = two_picks();
+        let pick = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
+        order.advance();
+        let ahead = upcoming_names(&order);
+
+        order.put_back(vec![pick]);
+
+        // the pick stays out and nothing else moves
+        assert_eq!(upcoming_names(&order), ahead);
+        assert_eq!(pick_places(&order), [5]);
+    }
+
+    #[test]
+    fn undo_after_the_queue_moved_on_brings_back_the_song_and_not_the_pick() {
+        let (mut order, _, removed) = pick_taken();
+        order.advance();
+        let mut expected = upcoming_names(&order);
+        let song = removed[0].name().to_owned();
+        // the song goes back by its old index, as any row does after an advance, counted with
+        // the pick that stood before it and is held there until the song is back
+        expected.insert(3, song);
+
+        order.put_back(removed);
+
+        assert_eq!(upcoming_names(&order), expected);
+        assert_eq!(pick_places(&order), [5]);
+    }
+
+    #[test]
+    fn undo_puts_a_pick_back_while_the_same_row_plays() {
+        let mut order = two_picks();
+        let before = upcoming_names(&order);
+        let pick = order.remove(super::QueuePosition::Upcoming(3)).unwrap();
+        // pausing, seeking and repeat are not the queue's and leave the row playing as it is,
+        // and so does an edit elsewhere in the queue
+        order.move_upcoming_to_gap(10, 12);
+        order.move_upcoming_to_gap(11, 10);
+
+        order.put_back(vec![pick]);
+
+        assert_eq!(upcoming_names(&order), before);
+        assert_eq!(pick_places(&order), [3, 7]);
     }
 }
