@@ -66,6 +66,8 @@
             || builtins.elem relative [
               "docs"
               "docs/THIRD-PARTY.md"
+              "scripts"
+              "scripts/install-licenses.sh"
             ];
         };
 
@@ -297,17 +299,7 @@
                 # `--check-settings`, so it never runs one that would start the app instead.
                 mkdir -p "$out/share/musicat"
                 echo 1 > "$out/share/musicat/settings-check"
-                install -Dm444 "$src/COPYING" "$LICENSE_DIR/LICENSE"
-                install -Dm444 "$src/docs/THIRD-PARTY.md" "$LICENSE_DIR/THIRD-PARTY.md"
-                install -Dm444 "$src/assets/fonts/LICENSE.txt" \
-                  "$LICENSE_DIR/LICENSE.Inter"
-                for licence in "$src/assets/icons"/*/LICENSE; do
-                  pack="$(basename "$(dirname "$licence")")"
-                  install -Dm444 "$licence" \
-                    "$LICENSE_DIR/icons/LICENSE.$pack"
-                done
-                install -Dm444 "$src/assets/icons/LICENSE" \
-                  "$LICENSE_DIR/icons/LICENSE"
+                bash "$src/scripts/install-licenses.sh" "$LICENSE_DIR"
 
                 ${lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
                   installShellCompletion --cmd musicat \

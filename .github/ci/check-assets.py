@@ -15,6 +15,7 @@ def required():
     """Fluent syntax and translated keys are checked by the i18n crate."""
     for name in (
         "COPYING", "docs/THIRD-PARTY.md", "packaging/windows/musicat.iss",
+        "scripts/install-licenses.sh",
         "assets/linux/musicat.desktop", "assets/macos/Info.plist",
         "assets/macos/musicat.entitlements", "assets/macos/Assets.car",
         "assets/macos/musicat.icns", "assets/windows/musicat.ico",

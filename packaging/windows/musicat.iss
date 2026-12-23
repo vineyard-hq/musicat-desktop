@@ -7,6 +7,11 @@
 #define SourceExe GetEnv("MUSICAT_EXE")
 #define OutputDir GetEnv("MUSICAT_DIST")
 #define BuildMetadata GetEnv("MUSICAT_BUILD_METADATA")
+; What scripts/install-licenses.sh installed, copied into the install folder as it is
+#define LicenseDir GetEnv("MUSICAT_LICENSES")
+#if LicenseDir == ""
+  #error MUSICAT_LICENSES is not set, run scripts/install-licenses.sh first
+#endif
 ; x64compatible for the x64 build, arm64 for the ARM one
 #define Arch GetEnv("MUSICAT_ARCH")
 ; Musicat-Setup for the x64 build, Musicat-Setup-arm64 for the ARM one
@@ -41,8 +46,7 @@ Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: igno
 #if BuildMetadata != ""
 Source: "{#BuildMetadata}"; DestDir: "{app}"; DestName: "musicat-build.json"; Flags: ignoreversion
 #endif
-Source: "..\..\COPYING"; DestDir: "{app}"; DestName: "LICENSE"; Flags: ignoreversion
-Source: "..\..\docs\THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#LicenseDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [InstallDelete]
 Type: files; Name: "{app}\musicat-build.json"
