@@ -32,14 +32,7 @@ const MIN_POSITION_DELTA: Duration = Duration::from_secs(1);
 const CHECKPOINT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Aborts the underlying tokio task when the owning GPUI task is dropped or replaced.
-pub(super) struct AbortOnDrop(AbortHandle);
-
-impl AbortOnDrop {
-    /// The guard of the tokio task `handle` waits on.
-    pub(super) fn of<T>(handle: &tokio::task::JoinHandle<T>) -> Self {
-        Self(handle.abort_handle())
-    }
-}
+struct AbortOnDrop(AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

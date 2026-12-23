@@ -144,12 +144,13 @@ impl Queue {
         self.edit(cx, Order::empty);
     }
 
-    /// The name of the connection stored for the account whose queue this is, which a saved
-    /// queue carries for every song it holds from one of that connection's playlists.
-    fn connection(&self, cx: &App) -> Option<String> {
-        let owner = self.session.read(cx).saved_account()?;
+    /// The name of the connection stored for `owner`, the account a saved queue belongs to,
+    /// which the queue carries for every song it holds from one of that connection's playlists.
+    /// The owner is the one the queue itself names, already established by whoever saves or
+    /// restores it, so nothing here asks the session who is signed in.
+    fn connection(&self, owner: Option<&str>, cx: &App) -> Option<String> {
         let linked = cx.try_global::<crate::Musicat>()?.linked.read(cx);
-        linked.stored_connection(&owner)
+        linked.stored_connection(owner?)
     }
 
     /// Runs `edit` on the order. When it changed anything, the queue is saved and redrawn.
@@ -186,7 +187,8 @@ impl Queue {
             .and_then(|slug| self.order.record(slug))
             .map(|resume| Resume { account, ..resume });
         if let Some(resume) = resume.as_mut().filter(|resume| holds_linked(resume)) {
-            name_linked(resume, self.connection(cx));
+            let connection = self.connection(resume.account.as_deref(), cx);
+            name_linked(resume, connection);
         }
         self.settings
             .update(cx, |settings, cx| settings.set_resume(resume, cx));
@@ -216,7 +218,9 @@ impl Queue {
     /// channel's playlist by now, as when a run ended between a new sign-in and the next save.
     pub(crate) fn revive(&mut self, mut resume: Resume, cx: &mut Context<Self>) -> Option<Track> {
         if holds_linked(&resume) {
-            forget_foreign(&mut resume, self.connection(cx).as_deref());
+            // the queue names the account it is restored for, so the session is not asked again
+            let stored = self.connection(resume.account.as_deref(), cx);
+            forget_foreign(&mut resume, stored.as_deref());
         }
         let revived = self.edit(cx, |order| order.revive(resume));
         self.refresh_local(cx);

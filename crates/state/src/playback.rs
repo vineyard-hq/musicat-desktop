@@ -4063,7 +4063,7 @@ impl Playback {
                 cx.background_executor().timer(dwell).await;
             }
             let from = origin.clone();
-            let read = io.spawn(async move {
+            let loaded = crate::join(io.spawn(async move {
                 match held {
                     // the library has every favorite already, so no page is read again
                     Some(tracks) => Ok((Arc::unwrap_or_clone(tracks), None)),
@@ -4072,10 +4072,8 @@ impl Playback {
                             .await
                     }
                 }
-            });
-            // a read nobody waits for any more stops, rather than run on to its end unheard
-            let _stop = sync::AbortOnDrop::of(&read);
-            let loaded = crate::join(read).await;
+            }))
+            .await;
             this.update(cx, |this, cx| this.collected(origin, token, loaded, cx))
                 .ok();
         })
