@@ -473,7 +473,11 @@ impl Dealing {
         self.waiting.pop_front()
     }
 
-    /// A sample of the silence an empty queue plays, which goes out as it is.
+    /// A sample of the silence an empty queue plays, which goes out as it is. The queue plays it
+    /// a frame of the last track's channel count at a time, and every sample of that takes one
+    /// of the device's here. So where the track has more channels than the device, music that
+    /// comes back after an underrun waits out the rest of such a frame: a few samples, with
+    /// every frame still in its place.
     fn idle(&mut self, sample: f32) -> f32 {
         self.step();
         sample
