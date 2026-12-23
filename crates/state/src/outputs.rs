@@ -186,14 +186,14 @@ impl Outputs {
     }
 
     /// What `label` calls the output the sound is heard on right now, for an answer that must
-    /// not name a device that is gone: `None` once no stream is open and the last try to open
-    /// one failed, as after the only output was unplugged. A stream that merely reopens, as on
-    /// a switch of device, keeps the name of the one that last played.
+    /// not name a device that is gone: the device of the stream that is open, and `None` while
+    /// none is, however short that is. The device that last played is left out on purpose, as
+    /// nothing here can tell a stream about to reopen from one that never will: a failed try is
+    /// forgotten again when the device is chosen anew.
     pub fn heard_on(&self, direct: bool) -> Option<String> {
         match direct {
             true => self.label(true),
-            false => sounding(self.active.as_ref(), self.known.as_ref(), self.failing)
-                .map(|device| stream_label(&self.devices, device)),
+            false => open_label(&self.devices, self.active.as_ref()),
         }
     }
 
@@ -551,15 +551,10 @@ fn stream_name(track: &Track) -> String {
     .to_string()
 }
 
-/// The device the sound comes out of: the one a stream is open on, or while a stream reopens
-/// the one that `last` played. `None` once the try to open a stream failed, which leaves the
-/// sound nowhere to go, whatever played last.
-fn sounding<'a>(
-    active: Option<&'a DeviceInfo>,
-    last: Option<&'a DeviceInfo>,
-    failing: bool,
-) -> Option<&'a DeviceInfo> {
-    active.or_else(|| last.filter(|_| !failing))
+/// What the picker calls the device the `open` stream plays on, `None` while no stream is open.
+/// It takes nothing else, so no device that played earlier can be named by it.
+fn open_label(devices: &[DeviceOption], open: Option<&DeviceInfo>) -> Option<String> {
+    open.map(|device| stream_label(devices, device))
 }
 
 /// What the picker calls the device with `id`, when the system lists it.
@@ -691,30 +686,24 @@ mod tests {
         assert_eq!(listed(&devices, "hw:0,0").as_deref(), Some("Analog"));
     }
 
-    /// The settings page keeps showing the last device while its stream reopens, but the
-    /// command line must not go on naming one that was unplugged.
+    /// A saved USB output fails to reopen as it is unplugged, the failed device is forgotten,
+    /// which also forgets that the try failed, and nothing is left to open. Through all of it
+    /// no stream is open, which is all the command line's answer goes by: the settings page
+    /// keeps the last device on show, the command line names none.
     #[test]
-    fn a_device_that_went_is_no_longer_where_the_sound_is_heard() {
-        let last = open_on("usb", "USB DAC");
-        assert_eq!(sounding(None, Some(&last), true), None);
-        assert_eq!(sounding(None, None, true), None);
+    fn a_device_that_went_is_not_named_while_no_stream_is_open() {
+        let devices = [option("usb", "USB DAC", "USB DAC")];
+        assert_eq!(open_label(&devices, None), None);
+        assert_eq!(open_label(&[], None), None);
     }
 
     #[test]
-    fn a_stream_that_reopens_keeps_the_device_that_last_played() {
-        let last = open_on("usb", "USB DAC");
-        assert_eq!(sounding(None, Some(&last), false), Some(&last));
-        assert_eq!(sounding(None, None, false), None);
-    }
-
-    /// A stream that is open is where the sound goes, whatever a try on another device said.
-    #[test]
-    fn an_open_stream_is_where_the_sound_is_heard() {
-        let last = open_on("usb", "USB DAC");
-        let open = open_on("hw:0,0", "Card, Analog");
-        for failing in [false, true] {
-            assert_eq!(sounding(Some(&open), Some(&last), failing), Some(&open));
-        }
+    fn an_open_stream_is_named_as_the_picker_names_its_device() {
+        let devices = [option("hw:0,3", "Card, HDMI", "HDMI")];
+        let open = open_on("hw:0,3", "Card, HDMI");
+        assert_eq!(open_label(&devices, Some(&open)).as_deref(), Some("HDMI"));
+        // a device the system stopped listing while its stream is still open keeps its name
+        assert_eq!(open_label(&[], Some(&open)).as_deref(), Some("Card, HDMI"));
     }
 
     #[test]

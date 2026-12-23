@@ -201,8 +201,8 @@ queued from, `null` when it was queued on its own; its `kind` is `album`, `playl
   arrives. A lossless one has a `bit_depth`, a lossy one a `bitrate` in kilobits a second.
 - `sample_rate` is the rate the track decodes to in hertz, before Musicat resamples it to the
   device's.
-- `output_device` is the device's name in the app's output picker, `null` while no output would
-  open, as after the only one was unplugged.
+- `output_device` is the device's name in the app's output picker, `null` while no output is
+  open: after the only one was unplugged, and for a moment while Musicat reopens one.
 
 The whole of `audio` is `null` while another device plays and while no player is up for the track.
 Its figures are `null` until the track's decoder opens, which `watch` then prints as another line.

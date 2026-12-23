@@ -1349,7 +1349,7 @@ fn current(playback: &Playback, cx: &App) -> Option<Current> {
 
 /// What Musicat knows of the sound it plays itself: how the track is encoded and where it goes.
 /// `None` while another device plays it and while no engine is up for it. The device is the one
-/// the sound is heard on now, so one that was unplugged is not named.
+/// a stream is open on now, so one that was unplugged is not named.
 fn audio(playback: &Playback, cx: &App) -> Option<wire::Audio> {
     if playback.steered(cx).is_some() {
         return None;

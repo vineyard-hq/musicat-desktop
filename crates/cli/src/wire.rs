@@ -314,7 +314,7 @@ pub struct Audio {
     pub bit_depth: Option<u8>,
     /// The bit rate of a lossy codec, in kilobits a second.
     pub bitrate: Option<u32>,
-    /// The device the sound plays on, by the name the app shows. `None` while no output would
+    /// The device the sound plays on, by the name the app shows. `None` while no output is
     /// open.
     pub output_device: Option<String>,
 }
