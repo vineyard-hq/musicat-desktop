@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, Context, Entity, Task};
@@ -82,6 +82,10 @@ pub struct Home {
     /// Whether the last read of the editors' picks failed, so the next load reads them again.
     unpicked: bool,
     feeding: bool,
+    /// Whether a fetch of the feed has ended, with a feed or with a failure, since the pages
+    /// were last dropped or the account was let go of offline. A run with a provider to ask
+    /// mixes nothing before that.
+    fed: bool,
     /// Why the last fetch brought nothing, kept until a lot lands.
     error: Option<String>,
     /// How many fetches have ended with no feed at all since the last sign-in.
@@ -115,6 +119,9 @@ pub struct Home {
     whole: Option<(Kept, KeptFeed)>,
     /// The mix last kept with the feed, so the same one is not written twice.
     mix_kept: Rc<Vec<Pick>>,
+    /// Orders the writes of the mix to the kept feed, so the one asked for last is the one that
+    /// stays.
+    turns: Turns,
     /// The picks last taken from the feed's own shelves, which are never kept as a mix since
     /// the kept shelves bring them back.
     from_shelves: Rc<Vec<Pick>>,
@@ -157,6 +164,46 @@ struct Halt(AbortHandle);
 impl Drop for Halt {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Orders the writes of one feed's mix. Each is asked for on the main thread and lands later on
+/// another, in any order, so each takes its turn as it is asked for, and one that finds a later
+/// turn already written leaves the page as that one wrote it.
+#[derive(Default)]
+struct Turns {
+    asked: u64,
+    written: Arc<Mutex<u64>>,
+}
+
+impl Turns {
+    /// The turn of a write asked for now, after every turn taken before.
+    fn next(&mut self) -> Turn {
+        self.asked += 1;
+        Turn {
+            at: self.asked,
+            written: self.written.clone(),
+        }
+    }
+}
+
+/// The place of one write among the writes of a feed's mix.
+struct Turn {
+    at: u64,
+    written: Arc<Mutex<u64>>,
+}
+
+impl Turn {
+    /// Runs `write` unless a later turn has written already, and says whether it ran. It holds
+    /// the other turns back meanwhile, so call it where blocking is allowed.
+    fn take(self, write: impl FnOnce()) -> bool {
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.at < *written {
+            return false;
+        }
+        write();
+        *written = self.at;
+        true
     }
 }
 
@@ -235,7 +282,9 @@ impl Home {
                 }
             }
             // A mix still on its way may be asking the radio, so it is made again without it.
+            // The account signs in again before its next fetch, which a mix then waits for.
             SessionEvent::WentOffline => {
+                this.fed = false;
                 if this.mixing.take().is_some() {
                     this.mix(cx);
                     cx.notify();
@@ -296,6 +345,7 @@ impl Home {
             picking: None,
             unpicked: false,
             feeding: false,
+            fed: false,
             error: None,
             failures: 0,
             visible: false,
@@ -311,6 +361,7 @@ impl Home {
             priming: None,
             whole: None,
             mix_kept: Rc::new(Vec::new()),
+            turns: Turns::default(),
             from_shelves: Rc::new(Vec::new()),
             kept_mix: false,
             remix: false,
@@ -375,6 +426,7 @@ impl Home {
         self.page = Rc::new(Vec::new());
         self.editors = None;
         self.feeding = false;
+        self.fed = false;
         self.error = None;
         self.failures = 0;
         self.pending = None;
@@ -385,6 +437,7 @@ impl Home {
         self.priming = None;
         self.whole = None;
         self.mix_kept = Rc::new(Vec::new());
+        self.turns = Turns::default();
         self.from_shelves = Rc::new(Vec::new());
         self.kept_mix = false;
         self.remix = false;
@@ -835,6 +888,8 @@ impl Home {
                 self.compose();
             }
         }
+        // what a mix held back from rows in view can go ahead now
+        self.mix(cx);
         cx.notify();
     }
 
@@ -843,6 +898,7 @@ impl Home {
     /// One that answered with an empty feed is left alone: asking again brings the same nothing.
     fn fed(&mut self, cx: &mut Context<Self>) {
         self.feeding = false;
+        self.fed = true;
         // The kept feed stands until the provider's has all come, and stays when it failed.
         if self.restored
             && let Some(fresh) = self.fresh.take()
@@ -932,8 +988,9 @@ impl Home {
     }
 
     /// Mixes picks from the library, but only in place of a provider's that never came: not
-    /// while the account is still being restored or the feed is in flight, and never over picks
-    /// the provider sent or a mix this run already made. The mix is made once, off this thread,
+    /// while the account is still being restored, not before the feed of a provider has come or
+    /// failed (see [`settled`]), and never over picks the provider sent or a mix this run
+    /// already made. The mix is made once, off this thread,
     /// since it asks the radio of a few of the library's songs for songs like them, so the songs
     /// and albums of the library have to be in first: the last run's while this run's are read
     /// behind them, never a first sync that is still arriving page by page. A signed-out run has
@@ -941,11 +998,14 @@ impl Home {
     ///
     /// A mix kept from an earlier run stands until the library is ready. Then the songs and saved
     /// albums the library no longer holds leave it, and this run's mix takes its place once it is
-    /// made and the page is out of sight. A provider with [`ShelfPicks`] whose library has no
-    /// song to mix has its picks taken from the playable songs on its own shelves, which stand
-    /// in the same way until saved songs arrive.
+    /// made and the page is out of sight. Once the library has no song left, what the radio
+    /// brought to a kept mix leaves it too, out of sight, and the saved albums it still holds
+    /// stay. A provider with [`ShelfPicks`] whose library has no song to mix has its picks taken
+    /// from the playable songs on its own shelves, which stand in the same way until saved songs
+    /// arrive.
     fn mix(&mut self, cx: &mut Context<Self>) {
-        if self.feeding || self.session.read(cx).is_pending() {
+        let asks = self.client(cx).is_some();
+        if !settled(asks, self.feeding, self.fed) || self.session.read(cx).is_pending() {
             return;
         }
         let shelf = self.shelf(cx);
@@ -996,10 +1056,6 @@ impl Home {
             }
             (ready.tracks.share(), ready.albums.share())
         };
-        if self.barren == Some((songs.len(), albums.len())) {
-            return;
-        }
-
         let features = self.session.read(cx).features_of(shelf);
         let shelf_picks = features.has::<ShelfPicks>();
         let radio = match Network::lost(cx) {
@@ -1014,10 +1070,17 @@ impl Home {
             .flatten();
 
         if !songs.iter().any(|song| song.playable && song.id.is_some()) {
-            // what the radio brought to a kept mix has no library left to be like
-            let mut changed = std::mem::take(&mut self.remix);
-            if changed {
-                self.picks = Rc::new(Vec::new());
+            let mut changed = false;
+            if self.remix {
+                // rows in view stay until the page is out of sight, which asks again
+                let Some(rooted) = rooted(&self.picks, self.visible) else {
+                    return;
+                };
+                if rooted.len() != self.picks.len() {
+                    self.picks = Rc::new(rooted);
+                    changed = true;
+                }
+                self.remix = !self.picks.is_empty();
             }
             if self.picks.is_empty() && shelf_picks {
                 let found = shelf_tracks(&self.sections);
@@ -1031,10 +1094,16 @@ impl Home {
                 self.merge();
                 cx.notify();
             }
-            // saved albums alone make a mix only where there are no songs on the shelves either
-            if !self.picks.is_empty() || albums.is_empty() {
+            // saved albums alone make a mix where no picks are and the shelves have no songs
+            // either, and in place of the albums a kept mix still holds
+            let wanted = self.picks.is_empty() || self.remix;
+            if !wanted || albums.is_empty() {
+                self.keep_mix();
                 return;
             }
+        }
+        if self.barren == Some((songs.len(), albums.len())) {
+            return;
         }
 
         // a kept mix stays kept, without what left it, until this run's mix is made
@@ -1136,7 +1205,11 @@ impl Home {
             mix: Some(mix.as_ref().clone()),
             ..feed.clone()
         };
-        drop(self.io.spawn_blocking(move || kept.keep(&feed)));
+        let turn = self.turns.next();
+        drop(
+            self.io
+                .spawn_blocking(move || turn.take(|| kept.keep(&feed))),
+        );
     }
 }
 
@@ -1151,6 +1224,24 @@ fn blank(item: &GenreItem) -> bool {
 /// replace when they arrive. Picks the provider sent are another list and never are.
 fn provisional(held: &Rc<Vec<Pick>>, from_shelves: &Rc<Vec<Pick>>) -> bool {
     !held.is_empty() && Rc::ptr_eq(held, from_shelves)
+}
+
+/// Whether the feed leaves a mix of the library free to be made. A run with a provider to ask
+/// (`asks`) waits until a fetch of its feed has ended, with a feed or with a failure (`fed`):
+/// the provider's own picks come with the feed, and a session says it is signed in before it
+/// tells Home to fetch, so a mix made in between would ask the radio only to be dropped by the
+/// fetch and asked for again after it. A run with no provider to ask, signed out or offline, has
+/// no feed to wait for.
+fn settled(asks: bool, feeding: bool, fed: bool) -> bool {
+    !feeding && (fed || !asks)
+}
+
+/// What stays of a kept mix once the library has no song left: the rows the library held
+/// itself, its saved albums, while what the radio brought has nothing left to be like and
+/// leaves. `None` while the page is `visible`, since no row leaves under the listener's eyes
+/// for this, and the mix is asked about again once the page is out of sight.
+fn rooted(picks: &[Pick], visible: bool) -> Option<Vec<Pick>> {
+    (!visible).then(|| picks.iter().filter(|pick| pick.own).cloned().collect())
 }
 
 /// Songs as picks the library does not vouch for.
@@ -1319,7 +1410,8 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use super::{
-        Halt, KeptFeed, Pick, beyond, continues, marked, provisional, shelf_tracks, standing,
+        Halt, KeptFeed, Pick, Turns, beyond, continues, marked, provisional, rooted, settled,
+        shelf_tracks, standing,
     };
 
     fn track(index: usize, artist: usize, playable: bool) -> Track {
@@ -1528,6 +1620,81 @@ mod tests {
             },
         ];
         assert!(!continues(&longer, &mixed));
+    }
+
+    #[test]
+    fn a_run_with_a_provider_mixes_only_after_its_feed_came_or_failed() {
+        // signed in, the session has said so, and Home has not been told to fetch yet
+        assert!(!settled(true, false, false));
+        // the fetch is on its way
+        assert!(!settled(true, true, false));
+        // it ended, with a feed or with a failure
+        assert!(settled(true, false, true));
+        // one asked for again after a failure holds the next mix back until it ends too
+        assert!(!settled(true, true, true));
+        // signed out or offline there is no feed to wait for
+        assert!(settled(false, false, false));
+    }
+
+    #[test]
+    fn saved_albums_outlast_an_emptied_song_list() {
+        let own = |item| Pick { item, own: true };
+        let kept = vec![
+            own(GenreItem::Track(track(1, 1, true))),
+            own(GenreItem::Album(album(1))),
+            Pick::beyond(track(50, 50, true)),
+            own(GenreItem::Album(album(2))),
+            Pick {
+                item: GenreItem::Album(album(60)),
+                own: false,
+            },
+        ];
+        let albums = |picks: &[Pick]| -> Vec<Pick> {
+            picks
+                .iter()
+                .filter(|pick| matches!(pick.item, GenreItem::Album(_)))
+                .cloned()
+                .collect()
+        };
+
+        // the songs came whole and there are none, and the albums could not be listed
+        let checked = standing(&kept, &[], None);
+        assert_eq!(checked.len(), 4, "only the library's own song is gone");
+        // in view nothing more leaves, neither the radio's rows nor the albums
+        assert_eq!(rooted(&checked, true), None);
+        // out of sight what the radio brought goes, and the saved albums stay
+        let left = rooted(&checked, false).unwrap();
+        assert_eq!(left, [kept[1].clone(), kept[3].clone()]);
+        assert_eq!(left, albums(&left));
+
+        // with the albums listed, the one unsaved since leaves as well
+        let listed = rooted(&standing(&kept, &[], Some(&[album(1)])), false);
+        assert_eq!(listed, Some(vec![kept[1].clone()]));
+
+        // a mix of nothing but what the radio brought goes whole
+        let brought = [Pick::beyond(track(50, 50, true))];
+        assert_eq!(rooted(&standing(&brought, &[], None), false), Some(vec![]));
+    }
+
+    #[test]
+    fn the_write_asked_for_last_is_the_one_that_stays() {
+        let mut turns = Turns::default();
+        let mut page = Vec::new();
+
+        // in the order they were asked for, each write lands
+        let (first, second) = (turns.next(), turns.next());
+        assert!(first.take(|| page.push("checked")));
+        assert!(second.take(|| page.push("made")));
+        assert_eq!(page, ["checked", "made"]);
+
+        // the other way round, the older one finds the newer already there and stays out
+        let (first, second) = (turns.next(), turns.next());
+        assert!(second.take(|| page.push("made again")));
+        assert!(!first.take(|| page.push("checked again")));
+        assert_eq!(page.last(), Some(&"made again"));
+
+        // a turn taken after that still lands
+        assert!(turns.next().take(|| page.push("later")));
     }
 
     #[tokio::test]
