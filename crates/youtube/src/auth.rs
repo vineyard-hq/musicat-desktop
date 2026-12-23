@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 pub(crate) const PROOF: &[&str] = &["SAPISID", "__Secure-3PAPISID"];
 
 /// Normalizes a `Cookie` header value to `name=value` pairs joined by `; ` and refuses one that
-/// carries no proof of a signed-in account.
+/// carries no proof of a signed-in account. A proof cookie with nothing in it proves nothing.
 pub fn header(input: &str) -> Result<String> {
     let pairs: Vec<&str> = input
         .split(';')
@@ -14,7 +14,7 @@ pub fn header(input: &str) -> Result<String> {
     let signed_in = pairs
         .iter()
         .filter_map(|pair| pair.split_once('='))
-        .any(|(name, _)| PROOF.contains(&name));
+        .any(|(name, value)| PROOF.contains(&name) && !value.is_empty());
     if !signed_in {
         bail!("the cookies carry no SAPISID or __Secure-3PAPISID");
     }
@@ -77,6 +77,13 @@ mod tests {
     #[test]
     fn rejects_a_signed_out_header() {
         assert!(header("VISITOR_INFO1_LIVE=abc; PREF=f1").is_err());
+    }
+
+    #[test]
+    fn rejects_a_proof_cookie_with_no_value() {
+        assert!(header("SAPISID=; PREF=f1").is_err());
+        assert!(header("__Secure-3PAPISID=").is_err());
+        assert!(header("SAPISID=; __Secure-3PAPISID=xyz").is_ok());
     }
 
     #[test]
