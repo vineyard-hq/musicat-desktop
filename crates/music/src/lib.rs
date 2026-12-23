@@ -1007,9 +1007,8 @@ pub enum PlaybackEvent {
     OutputChanged {
         heard: Option<(TrackId, Duration)>,
     },
-    /// What the engine knows about the sound of track `id`, sent as it starts decoding it, and
-    /// again when a load takes over a decoder already open rather than opening one. A track
-    /// queued behind the current one reports before it is heard.
+    /// What the engine knows about the sound of track `id`, sent as it starts decoding it. A
+    /// track queued behind the current one reports before it is heard.
     Signal {
         id: TrackId,
         track: TrackSignal,
