@@ -5,17 +5,19 @@
 //! YouTube Music dates a release by its year alone. The day comes from the description YouTube
 //! writes for the release's first song, one request for each release, so a day read once is
 //! remembered for as long as the session lasts, an artist's read stops after a set number of
-//! them, and every request waits its turn at the pace the app keeps with YouTube Music.
+//! them, and every request waits its turn at the pace the app keeps with YouTube Music. Once
+//! YouTube refuses a request, nothing more is asked for a while, whoever asks.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use futures::{StreamExt as _, stream};
 use jiff::civil::Date;
 use music::features::NewReleases;
-use music::pace::Host;
+use music::pace::{Host, Pace};
 use music::{Album, ArtistCatalogue, ReleaseDate, trouble};
 use serde_json::{Value, json};
 use ytmusic::nav::Nav as _;
@@ -35,17 +37,31 @@ const AT_ONCE: usize = 2;
 /// this one remembered.
 const DAYS_PER_READ: usize = 24;
 /// The most pages of one discography a read follows, matching what `ytmusic` itself reads. A
-/// read ends on the page that holds the first release from before its cutoff, so only one that
-/// was widened again and again gets past the first.
+/// read ends where the releases turn older than its cutoff, so only one that was widened again
+/// and again gets past the first page.
 const PAGES: usize = 50;
+/// How long nothing more is asked after YouTube refused a request. The feed reads its artists
+/// a few at a time, so this is what keeps the ones still waiting from starting it over.
+const REFUSED_FOR: Duration = Duration::from_secs(60);
+/// The most release days remembered at once. A session that reads more starts over.
+const REMEMBERED: usize = 10_000;
 
 /// The releases of followed artists as anyone can read them, for a session that is told who is
 /// followed rather than asking YouTube.
 pub(crate) struct Releases {
     api: Arc<YtMusic>,
+    /// The pace every request waits its turn at, the one the whole app shares for the host.
+    pace: Arc<Pace>,
     /// The day each release came out, under its playlist id. `None` is a release whose first
     /// song was read and names no day, which is not asked about again while the session lasts.
     days: Mutex<HashMap<String, Option<ReleaseDate>>>,
+    refusal: Mutex<Option<Refusal>>,
+}
+
+/// YouTube's latest refusal: what it said, and until when nothing more is asked of it.
+struct Refusal {
+    reason: String,
+    until: Instant,
 }
 
 /// One read of an artist's discography from `since` onwards, fed a page at a time.
@@ -53,40 +69,38 @@ struct Reading {
     since: Date,
     /// How many song pages the read has asked for.
     asked: usize,
+    /// Whether the dated release before this one came out before `since`. A song may come out
+    /// months ahead of the release it opens, so one such date alone does not end the read.
+    stale: bool,
     /// Whether releases were left unread: ones from before `since`, or ones past the last song
     /// page the read may ask for.
     older: bool,
     albums: Vec<Album>,
 }
 
+/// What the watch page of a release's first song shows.
+#[derive(Debug, PartialEq)]
+enum Watched {
+    /// A song, with the day its description names when it names a whole one.
+    Song(Option<ReleaseDate>),
+    /// Nothing to watch, which is what YouTube answers for a playlist it cannot play.
+    Nothing,
+}
+
 impl Releases {
     /// A reader over `api` with no day remembered yet, shared the way a session offers it.
     pub(crate) fn new(api: Arc<YtMusic>) -> Arc<Self> {
-        Arc::new(Self {
-            api,
-            days: Mutex::default(),
-        })
+        Arc::new(Self::at(api, Host::YouTubeMusic.pace()))
     }
 
-    /// One artist's releases from `since` onwards, unless YouTube already refused another artist
-    /// of the same call, which this one then fails with unasked.
-    async fn read(
-        &self,
-        artist_id: &str,
-        since: Date,
-        refused: &OnceLock<String>,
-    ) -> Result<(ArtistCatalogue, bool)> {
-        if let Some(reason) = refused.get() {
-            return Err(anyhow!(reason.clone()));
+    /// A reader whose requests wait their turn at `pace`.
+    fn at(api: Arc<YtMusic>, pace: Arc<Pace>) -> Self {
+        Self {
+            api,
+            pace,
+            days: Mutex::default(),
+            refusal: Mutex::default(),
         }
-        let answer = self.since(artist_id, since).await;
-        if let Err(error) = &answer {
-            let reason = format!("{error:#}");
-            if trouble::busy(&reason) || trouble::blocked(&reason) {
-                refused.get_or_init(|| reason);
-            }
-        }
-        answer
     }
 
     /// Reads the artist's discography a page at a time, newest first, for as long as its
@@ -95,13 +109,16 @@ impl Releases {
         let mut reading = Reading::new(since);
         let mut request = json!({ "browseId": format!("MPAD{artist_id}") });
         for _ in 0..PAGES {
-            let page = paced(
-                self.api
-                    .execute_with("browse", Client::Music, request, false),
-            )
-            .await
-            .with_context(|| format!("cannot load the discography of artist {artist_id}"))?;
-            let (releases, next) = listed(&page);
+            let page = self
+                .ask(
+                    self.api
+                        .execute_with("browse", Client::Music, request, false),
+                )
+                .await
+                .with_context(|| format!("cannot load the discography of artist {artist_id}"))?;
+            let (releases, next) = listed(&page).with_context(|| {
+                format!("youtube answered for the discography of artist {artist_id} with a page that lists nothing")
+            })?;
             let goes_on = reading
                 .take(releases, |playlist| self.day(playlist))
                 .await?;
@@ -113,21 +130,86 @@ impl Releases {
         Ok(reading.finish(true))
     }
 
-    /// The day the release behind `playlist_id` came out and whether finding it took a request.
-    /// An answer that shows no song is not remembered, so a later read asks again.
+    /// The day the release behind `playlist_id` came out and whether finding it took a request,
+    /// from its first song's watch page, asked for signed out. Only a song's answer is
+    /// remembered. A playlist YouTube cannot play has no day and is asked about again by the
+    /// next read, and an answer that shows neither fails the read, so an artist is never taken
+    /// to have released nothing because a page came back unreadable.
     async fn day(&self, playlist_id: String) -> Result<(Option<ReleaseDate>, bool)> {
         if let Some(day) = self.days().get(&playlist_id) {
             return Ok((*day, false));
         }
-        let Some(day) = released_on(&self.api, &playlist_id).await? else {
-            return Ok((None, true));
-        };
-        self.days().insert(playlist_id, day);
-        Ok((day, true))
+        let watch = self
+            .ask(self.api.execute_with(
+                "next",
+                Client::Web,
+                json!({ "playlistId": playlist_id }),
+                false,
+            ))
+            .await
+            .with_context(|| format!("cannot read the first song of release {playlist_id}"))?;
+        match watched(&watch) {
+            Some(Watched::Song(day)) => {
+                let mut days = self.days();
+                if days.len() >= REMEMBERED {
+                    days.clear();
+                }
+                days.insert(playlist_id, day);
+                Ok((day, true))
+            }
+            Some(Watched::Nothing) => Ok((None, true)),
+            None => Err(anyhow!(
+                "youtube answered for release {playlist_id} with a page that shows no song"
+            )),
+        }
+    }
+
+    /// Sends one request once the pace gives it a turn and tells the pace how it went, so a
+    /// refusal slows every bulk read of the host down. A request asked for while a refusal
+    /// stands, or still waiting for its turn when one comes, fails with it unsent.
+    async fn ask<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
+        self.unrefused(Instant::now())?;
+        let turn = self.pace.turn().await;
+        self.unrefused(Instant::now())?;
+        let answer = request.await;
+        match &answer {
+            Ok(_) => turn.succeeded(),
+            Err(error) => {
+                let reason = format!("{error:#}");
+                if trouble::busy(&reason) || trouble::blocked(&reason) {
+                    turn.throttled(None);
+                    self.refused(reason, Instant::now());
+                }
+            }
+        }
+        answer
+    }
+
+    /// Fails with YouTube's latest refusal while it still stands at `now`.
+    fn unrefused(&self, now: Instant) -> Result<()> {
+        match &*self.refusal() {
+            Some(refusal) if now < refusal.until => Err(anyhow!(
+                "not asked, youtube refused a request a moment ago: {}",
+                refusal.reason
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Notes that YouTube refused a request at `now`, saying `reason`.
+    fn refused(&self, reason: String, now: Instant) {
+        *self.refusal() = Some(Refusal {
+            reason,
+            until: now + REFUSED_FOR,
+        });
     }
 
     fn days(&self) -> MutexGuard<'_, HashMap<String, Option<ReleaseDate>>> {
         self.days.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn refusal(&self) -> MutexGuard<'_, Option<Refusal>> {
+        self.refusal.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -141,11 +223,7 @@ impl NewReleases for Releases {
         since: Date,
         _appearances: bool,
     ) -> Result<Vec<Result<(ArtistCatalogue, bool)>>> {
-        let refused = OnceLock::new();
-        let reads: Vec<_> = artist_ids
-            .iter()
-            .map(|id| self.read(id, since, &refused))
-            .collect();
+        let reads: Vec<_> = artist_ids.iter().map(|id| self.since(id, since)).collect();
         Ok(stream::iter(reads).buffered(AT_ONCE).collect().await)
     }
 }
@@ -155,6 +233,7 @@ impl Reading {
         Self {
             since,
             asked: 0,
+            stale: false,
             older: false,
             albums: Vec::new(),
         }
@@ -163,9 +242,10 @@ impl Reading {
     /// Takes in the next page of the discography and answers whether the read goes on to the
     /// page after it. YouTube lists a discography newest first, so each release from the year
     /// of the cutoff on is dated by `day`, which answers with the release's day and whether it
-    /// had to ask for it, until one turns out older than the cutoff or `DAYS_PER_READ` song
-    /// pages were asked for. A release whose song names no day, or a day in another year than
-    /// the release's own, keeps its year, which the feed leaves out.
+    /// had to ask for it, until two in a row turn out older than the cutoff or `DAYS_PER_READ`
+    /// song pages were asked for. One older date alone is left out and read past, since it may
+    /// be a song that came out ahead of its release. A release whose song names no day, or a
+    /// day in another year than the release's own, keeps its year, which the feed leaves out.
     async fn take<F, Fut>(&mut self, page: Vec<ytmusic::Album>, mut day: F) -> Result<bool>
     where
         F: FnMut(String) -> Fut,
@@ -194,14 +274,15 @@ impl Reading {
                     album.release_date = Some(found);
                 }
             }
-            if album
-                .release_date
-                .and_then(ReleaseDate::full_day)
-                .is_some_and(|day| day < self.since)
-            {
+            let released = album.release_date.and_then(ReleaseDate::full_day);
+            if released.is_some_and(|day| day < self.since) {
                 self.older = true;
-                return Ok(false);
+                if std::mem::replace(&mut self.stale, true) {
+                    return Ok(false);
+                }
+                continue;
             }
+            self.stale &= released.is_none();
             self.albums.push(album);
         }
         Ok(true)
@@ -221,47 +302,43 @@ impl Reading {
 }
 
 /// The releases one page of a discography lists, in its order, and the token of the page after
-/// it when there is one.
-fn listed(page: &Value) -> (Vec<ytmusic::Album>, Option<String>) {
+/// it when there is one. A page without a grid lists none when it is the page YouTube gives
+/// for a channel with no discography. `None` is an answer that cannot be read as either: no
+/// such page at all, or a grid whose rows are not releases, which must not pass for an artist
+/// who released nothing.
+fn listed(page: &Value) -> Option<(Vec<ytmusic::Album>, Option<String>)> {
     let grids = parse::find_renderers(page, "gridRenderer")
         .into_iter()
         .chain(parse::find_renderers(page, "gridContinuation"));
+    let mut rows = 0;
     let mut releases = Vec::new();
     let mut next = None;
     for grid in grids {
-        releases.extend(
-            grid.items(&["items"])
-                .iter()
-                .filter_map(parse::two_row_album),
-        );
+        let items = grid.items(&["items"]);
+        rows += items.len();
+        releases.extend(items.iter().filter_map(parse::two_row_album));
         next = next.or_else(|| parse::shelf_continuation(grid));
     }
-    (releases, next)
+    let readable = match rows {
+        0 => parse::find_renderer(page, "sectionListRenderer").is_some(),
+        _ => !releases.is_empty(),
+    };
+    readable.then_some((releases, next))
 }
 
-/// The day the release behind `playlist_id` came out, from its first song's watch page: `None`
-/// when the answer shows no song, and `Some(None)` for a song that names no day. The request
-/// goes out signed out.
-async fn released_on(api: &YtMusic, playlist_id: &str) -> Result<Option<Option<ReleaseDate>>> {
-    let watch = paced(api.execute_with(
-        "next",
-        Client::Web,
-        json!({ "playlistId": playlist_id }),
-        false,
-    ))
-    .await
-    .with_context(|| format!("cannot read the first song of release {playlist_id}"))?;
-    Ok(description(&watch).map(release_day))
-}
-
-/// The description of the song a watch page shows, empty for a song without one, or `None`
-/// for an answer that shows no song at all.
-fn description(watch: &Value) -> Option<&str> {
-    let info = parse::find_renderer(watch, "videoSecondaryInfoRenderer")?;
-    Some(
-        info.str_at(&["attributedDescription", "content"])
-            .unwrap_or_default(),
-    )
+/// What a watch page shows of a release's first song, or `None` for an answer that is neither
+/// a song's page nor the page YouTube gives for a playlist with nothing to play: one where a
+/// video is on but its description block is missing, or one that is no watch page at all.
+fn watched(watch: &Value) -> Option<Watched> {
+    if let Some(info) = parse::find_renderer(watch, "videoSecondaryInfoRenderer") {
+        let description = info
+            .str_at(&["attributedDescription", "content"])
+            .unwrap_or_default();
+        return Some(Watched::Song(release_day(description)));
+    }
+    let page = watch.at(&["contents", "twoColumnWatchNextResults"])?;
+    let playing = watch.at(&["currentVideoEndpoint"]).is_some() || page.at(&["playlist"]).is_some();
+    (!playing).then_some(Watched::Nothing)
 }
 
 /// The release day an auto-generated song description names, if it names a whole one.
@@ -273,33 +350,32 @@ fn release_day(description: &str) -> Option<ReleaseDate> {
         .filter(|day| day.full_day().is_some())
 }
 
-/// Sends one request to YouTube once the pace the whole app shares for it gives it a turn, and
-/// tells the pace how it went, so a refusal slows every bulk read of the host down.
-async fn paced<T>(request: impl Future<Output = Result<T>>) -> Result<T> {
-    let pace = Host::YouTubeMusic.pace();
-    let turn = pace.turn().await;
-    let answer = request.await;
-    match &answer {
-        Ok(_) => turn.succeeded(),
-        Err(error) => {
-            let reason = format!("{error:#}");
-            if trouble::busy(&reason) || trouble::blocked(&reason) {
-                turn.throttled(None);
-            }
-        }
-    }
-    answer
-}
-
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
 
     use jiff::civil::date;
+    use music::pace::Limits;
+    use tokio::sync::oneshot;
     use ytmusic::AlbumKind;
 
     use super::*;
+
+    /// A reader that asks nothing of YouTube by itself, at a pace of its own with one request
+    /// in flight at a time.
+    fn reader() -> Releases {
+        let pace = Pace::new(Limits {
+            in_flight: 1,
+            per_second: 1000.0,
+        });
+        Releases::at(Arc::new(YtMusic::anonymous()), Arc::new(pace))
+    }
+
+    /// What YouTube's refusal to go faster reads like once `ytmusic` has worded it.
+    fn too_many() -> anyhow::Error {
+        anyhow!("browse failed with status 429 Too Many Requests")
+    }
 
     /// A discography row as YouTube lists it: a name, a year and the playlist its songs are in.
     fn release(id: &str, kind: AlbumKind, year: i32) -> ytmusic::Album {
@@ -411,26 +487,29 @@ mod tests {
         assert_eq!(release_day(""), None);
     }
 
-    /// The description sits a few levels into the watch page, among the page's other panels. A
-    /// song without one still reads as a song, and an answer with no song on it does not.
+    /// The description sits a few levels into the watch page, among the page's other panels,
+    /// and a song without one is still a song.
     #[test]
-    fn finds_the_description_on_a_watch_page() {
-        let watch = json!({ "contents": { "twoColumnWatchNextResults": {
-            "results": { "results": { "contents": [
-                { "videoPrimaryInfoRenderer": { "title": { "runs": [{ "text": "Night Bus" }] } } },
-                { "videoSecondaryInfoRenderer": {
-                    "owner": { "videoOwnerRenderer": {
-                        "title": { "runs": [{ "text": "The Lanterns - Topic" }] }
-                    } },
-                    "attributedDescription": { "content": "Provided to YouTube by Example \
-                        Records\n\nReleased on: 2026-10-16\n\nAuto-generated by YouTube." }
-                } }
-            ] } },
-            "playlist": { "playlist": { "title": "Night Bus", "contents": [] } }
-        } } });
+    fn reads_the_song_a_watch_page_shows() {
+        let watch = json!({
+            "contents": { "twoColumnWatchNextResults": {
+                "results": { "results": { "contents": [
+                    { "videoPrimaryInfoRenderer": { "title": { "runs": [{ "text": "Night Bus" }] } } },
+                    { "videoSecondaryInfoRenderer": {
+                        "owner": { "videoOwnerRenderer": {
+                            "title": { "runs": [{ "text": "The Lanterns - Topic" }] }
+                        } },
+                        "attributedDescription": { "content": "Provided to YouTube by Example \
+                            Records\n\nReleased on: 2026-10-16\n\nAuto-generated by YouTube." }
+                    } }
+                ] } },
+                "playlist": { "playlist": { "title": "Night Bus", "contents": [] } }
+            } },
+            "currentVideoEndpoint": { "watchEndpoint": { "videoId": "aaaaaaaaaaa" } }
+        });
         assert_eq!(
-            description(&watch).and_then(release_day),
-            ReleaseDate::from_parts(2026, 10, 16)
+            watched(&watch),
+            Some(Watched::Song(ReleaseDate::from_parts(2026, 10, 16)))
         );
 
         let undescribed = json!({ "contents": { "twoColumnWatchNextResults": {
@@ -438,8 +517,37 @@ mod tests {
                 { "videoSecondaryInfoRenderer": { "owner": {} } }
             ] } }
         } } });
-        assert_eq!(description(&undescribed), Some(""));
-        assert_eq!(description(&json!({ "responseContext": {} })), None);
+        assert_eq!(watched(&undescribed), Some(Watched::Song(None)));
+    }
+
+    /// A playlist YouTube cannot play answers a watch page with a notice and nothing on, which
+    /// is an answer about the release. A page with a video on and no description, or one that
+    /// is no watch page, says nothing about it and must not pass for a release without a day.
+    #[test]
+    fn tells_nothing_to_watch_from_an_answer_it_cannot_read() {
+        let unplayable = json!({
+            "contents": { "twoColumnWatchNextResults": { "results": { "results": { "contents": [
+                { "itemSectionRenderer": { "contents": [{ "messageRenderer": {} }] } }
+            ] } } } },
+            "responseContext": {}
+        });
+        assert_eq!(watched(&unplayable), Some(Watched::Nothing));
+
+        let cut_short = json!({
+            "contents": { "twoColumnWatchNextResults": { "results": { "results": { "contents": [
+                { "videoPrimaryInfoRenderer": { "title": { "runs": [{ "text": "Night Bus" }] } } }
+            ] } } } },
+            "currentVideoEndpoint": { "watchEndpoint": { "videoId": "aaaaaaaaaaa" } }
+        });
+        assert_eq!(watched(&cut_short), None);
+
+        let queued = json!({ "contents": { "twoColumnWatchNextResults": {
+            "results": { "results": { "contents": [] } },
+            "playlist": { "playlist": { "title": "Night Bus", "contents": [] } }
+        } } });
+        assert_eq!(watched(&queued), None);
+        assert_eq!(watched(&json!({ "responseContext": {} })), None);
+        assert_eq!(watched(&json!({ "contents": {} })), None);
     }
 
     /// The first page of a discography holds its grid under the page's tabs and a later page
@@ -462,7 +570,7 @@ mod tests {
                 }
             }] } } }
         }] } } });
-        let (releases, next) = listed(&first);
+        let (releases, next) = listed(&first).unwrap();
         let shape: Vec<_> = releases
             .iter()
             .map(|release| {
@@ -499,19 +607,38 @@ mod tests {
         let last = json!({ "continuationContents": { "gridContinuation": {
             "items": [row("z", "Early Days", "EP", "2019")]
         } } });
-        let (releases, next) = listed(&last);
+        let (releases, next) = listed(&last).unwrap();
         assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].kind, AlbumKind::Ep);
         assert_eq!(next, None);
+    }
 
-        let (releases, next) = listed(&json!({ "contents": {} }));
+    /// A channel with no discography answers a page with a notice in place of the grid, which
+    /// lists no release. An answer with no such page, or with rows that are not releases,
+    /// cannot be read and must not pass for it.
+    #[test]
+    fn tells_no_discography_from_an_answer_it_cannot_read() {
+        let none = json!({ "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [{
+            "tabRenderer": { "content": { "sectionListRenderer": { "contents": [{
+                "itemSectionRenderer": { "contents": [{ "messageRenderer": {} }] }
+            }] } } }
+        }] } } });
+        let (releases, next) = listed(&none).unwrap();
         assert!(releases.is_empty() && next.is_none());
+
+        assert!(listed(&json!({ "contents": {} })).is_none());
+        assert!(listed(&json!({ "responseContext": {} })).is_none());
+        let reshaped = json!({ "continuationContents": { "gridContinuation": {
+            "items": [{ "someNewRenderer": { "title": { "runs": [{ "text": "Early Days" }] } } }]
+        } } });
+        assert!(listed(&reshaped).is_none());
     }
 
     /// Releases keep the order YouTube lists them in, newest first, each with the day its song
-    /// names, and the read ends at the first one from before the cutoff without asking further.
+    /// names, and the read ends at the second one in a row from before the cutoff without
+    /// asking further.
     #[tokio::test]
-    async fn dates_releases_until_one_is_older_than_the_cutoff() {
+    async fn dates_releases_until_two_in_a_row_are_older_than_the_cutoff() {
         let discography = vec![
             release("album", AlbumKind::Album, 2026),
             release("single", AlbumKind::Single, 2026),
@@ -533,7 +660,53 @@ mod tests {
             pairs(&[("album", "2026-11-20"), ("single", "2026-09-04")])
         );
         assert!(older);
-        assert_eq!(asked, ["OLAK5uy_album", "OLAK5uy_single", "OLAK5uy_spring"]);
+        assert_eq!(
+            asked,
+            [
+                "OLAK5uy_album",
+                "OLAK5uy_single",
+                "OLAK5uy_spring",
+                "OLAK5uy_winter"
+            ]
+        );
+    }
+
+    /// An album whose opening song came out months ahead of it is dated by that song. It is
+    /// left out, and the releases listed after it are still read.
+    #[tokio::test]
+    async fn reads_past_one_release_dated_before_the_cutoff() {
+        let discography = vec![
+            release("album", AlbumKind::Album, 2026),
+            release("august", AlbumKind::Single, 2026),
+            release("undated", AlbumKind::Single, 2026),
+            release("may", AlbumKind::Single, 2026),
+            release("april", AlbumKind::Single, 2026),
+            release("march", AlbumKind::Single, 2026),
+        ];
+        let days = [
+            ("album", "2026-03-01"),
+            ("august", "2026-08-21"),
+            ("may", "2026-05-15"),
+            ("april", "2026-04-17"),
+            ("march", "2026-03-01"),
+        ];
+        let (listed, older, asked, _) =
+            read(vec![discography], date(2026, 6, 22), &days, &[]).await;
+        assert_eq!(
+            listed,
+            pairs(&[("august", "2026-08-21"), ("undated", "2026")])
+        );
+        assert!(older);
+        assert_eq!(
+            asked,
+            [
+                "OLAK5uy_album",
+                "OLAK5uy_august",
+                "OLAK5uy_undated",
+                "OLAK5uy_may",
+                "OLAK5uy_april"
+            ]
+        );
     }
 
     /// A cutoff in the year before reads on into that year, and a year before the cutoff's ends
@@ -597,8 +770,8 @@ mod tests {
         );
     }
 
-    /// The page after is read only while every release so far is recent enough, and the read
-    /// then carries on across it in the same order.
+    /// The page after is read only while the read has not ended, and the read then carries on
+    /// across it in the same order, an older date at the end of a page included.
     #[tokio::test]
     async fn follows_the_next_page_only_while_releases_are_recent() {
         let pages = || {
@@ -620,7 +793,7 @@ mod tests {
             ("new", "2026-08-14"),
             ("old", "2026-03-06"),
         ];
-        let (listed, older, _, taken) = read(pages(), date(2026, 6, 22), &days, &[]).await;
+        let (listed, older, asked, taken) = read(pages(), date(2026, 6, 22), &days, &[]).await;
         assert_eq!(
             listed,
             pairs(&[
@@ -630,12 +803,16 @@ mod tests {
             ])
         );
         assert!(older);
-        assert_eq!(taken, 2);
+        assert_eq!((asked.len(), taken), (4, 3));
 
-        let (listed, older, _, taken) = read(pages(), date(2026, 11, 1), &days, &[]).await;
+        let (listed, older, asked, taken) = read(pages(), date(2026, 11, 1), &days, &[]).await;
         assert_eq!(listed, pairs(&[("newest", "2026-12-04")]));
         assert!(older);
-        assert_eq!(taken, 1);
+        assert_eq!((asked.len(), taken), (3, 2));
+
+        let (listed, older, asked, taken) = read(pages(), date(2026, 12, 10), &days, &[]).await;
+        assert!(listed.is_empty() && older);
+        assert_eq!((asked.len(), taken), (2, 1));
     }
 
     /// One read asks for no more than `DAYS_PER_READ` song pages and says more are left, and a
@@ -663,6 +840,74 @@ mod tests {
         assert_eq!(listed.len(), names.len());
         assert_eq!(asked.len(), 6);
         assert!(!older);
+    }
+
+    /// A refusal stands for a while and then lets requests through again.
+    #[test]
+    fn a_refusal_stands_for_a_while() {
+        let releases = reader();
+        let start = Instant::now();
+        assert!(releases.unrefused(start).is_ok());
+        releases.refused(format!("{:#}", too_many()), start);
+        let held = releases
+            .unrefused(start + REFUSED_FOR - Duration::from_secs(1))
+            .unwrap_err();
+        assert!(trouble::busy(&format!("{held:#}")));
+        assert!(releases.unrefused(start + REFUSED_FOR).is_ok());
+    }
+
+    /// After a refusal nothing more is sent, for the artist it came for or any other, and what
+    /// is left unsent fails saying why. Any other failure leaves the next request alone.
+    #[tokio::test]
+    async fn nothing_is_sent_once_a_request_was_refused() {
+        let releases = reader();
+        let failed = releases
+            .ask(async { Err::<(), _>(anyhow!("browse failed with status 500")) })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(releases.ask(async { Ok(1) }).await.unwrap(), 1);
+
+        let refused = releases.ask(async { Err::<(), _>(too_many()) }).await;
+        assert!(refused.is_err());
+        let sent = Cell::new(false);
+        let unsent = releases
+            .ask(async {
+                sent.set(true);
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(!sent.get());
+        assert!(trouble::busy(&format!("{unsent:#}")));
+        let other_artist = releases.since("UCartist", date(2026, 6, 22)).await;
+        assert!(trouble::busy(&format!("{:#}", other_artist.unwrap_err())));
+    }
+
+    /// A request that was already waiting for its turn when another was refused is not sent
+    /// once the turn comes.
+    #[tokio::test]
+    async fn a_request_waiting_for_its_turn_is_not_sent_after_a_refusal() {
+        let releases = reader();
+        let (answer, answered) = oneshot::channel::<()>();
+        let sent = Cell::new(false);
+        let first = releases.ask(async {
+            answered.await.ok();
+            Err::<(), _>(too_many())
+        });
+        let second = async {
+            // the first request holds the only turn by now, and is refused while this one waits
+            answer.send(()).ok();
+            releases
+                .ask(async {
+                    sent.set(true);
+                    Ok(())
+                })
+                .await
+        };
+        let (first, second) = tokio::join!(first, second);
+        assert!(first.is_err());
+        assert!(trouble::busy(&format!("{:#}", second.unwrap_err())));
+        assert!(!sent.get());
     }
 
     /// A discography with more pages than a read follows says so, as releases left unread.
