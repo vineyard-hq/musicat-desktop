@@ -20,7 +20,10 @@ const LIMIT: usize = PICKS_LIMIT;
 const ALBUM_EVERY: usize = 5;
 /// How many of a mix's rows are albums.
 const ALBUM_COUNT: usize = LIMIT / ALBUM_EVERY;
-/// How many of a mix's rows are songs the library does not have.
+/// How many of a mix's rows are set aside for songs the library does not have, while the library
+/// can fill the rest. It is their share and no cap: a library with fewer songs than its own share
+/// leaves those rows to them too, so a mix of a small library holds more of them. The radio is
+/// read until it has brought this many.
 const SIMILAR_COUNT: usize = 12;
 /// How many stretches of radio a mix reads at most to find songs the library does not have.
 const SIMILAR_STRETCHES: usize = 3;
@@ -30,7 +33,8 @@ const SIMILAR_WAIT: Duration = Duration::from_secs(6);
 /// A mix for a provider that picks nothing itself: songs of the library, songs like them that are
 /// not in it, and albums of both. What is not in the library comes from the radios of a few of its
 /// `songs`. Without a `radio`, or when it fails or brings nothing within [`SIMILAR_WAIT`], the
-/// library fills the mix alone.
+/// library fills the mix alone. The other way round, a library too small to fill its share
+/// leaves the rest of the rows to the songs like it, rather than a short mix.
 ///
 /// What the radio brings is held to what a station plays: no videos unless `include_videos`, no
 /// song whose kind the provider could not tell, nothing unplayable, and only what `sift` hands
@@ -129,7 +133,9 @@ where
 }
 
 /// The mix of the library's `songs` and `albums` with the songs `similar` to them. Every five rows
-/// hold an album as long as there are any. The same `seed` gives the same mix.
+/// hold an album as long as there are any. Of the rows left, [`SIMILAR_COUNT`] go to the songs
+/// like the library's and the rest to its own, and whichever of the two is short of its share
+/// leaves the rows it cannot fill to the other. The same `seed` gives the same mix.
 fn mixed(songs: &[Track], albums: &[Album], similar: &[Track], seed: u64) -> Vec<GenreItem> {
     let mut random = fastrand::Rng::with_seed(seed);
     let mut songs: Vec<&Track> = songs
@@ -428,18 +434,26 @@ mod tests {
     }
 
     #[test]
-    fn what_is_missing_is_made_up_for() {
+    fn the_library_fills_the_rows_no_song_like_it_came_for() {
         let alone = mixed(&tracks("own", 60), &[], &[], 7);
         assert_eq!(alone.len(), LIMIT);
         assert_eq!(album_names(&alone).len(), ALBUM_COUNT);
         assert_eq!(songs(&alone, "own"), LIMIT - ALBUM_COUNT);
 
-        let few = mixed(&tracks("own", 3), &[], &tracks("like", 40), 7);
-        assert_eq!(few.len(), LIMIT);
-        assert_eq!(songs(&few, "own"), 3);
-
         assert!(mixed(&[], &[], &[], 7).is_empty());
         assert_eq!(mixed(&[], &albums(2), &[], 7).len(), 2);
+    }
+
+    #[test]
+    fn songs_like_a_small_library_fill_the_rows_it_cannot() {
+        // three songs where the library's share is twelve: the nine rows it leaves go to songs
+        // like it, beyond the twelve set aside for them
+        let few = mixed(&tracks("own", 3), &albums(6), &tracks("like", 40), 7);
+        assert_eq!(few.len(), LIMIT);
+        assert_eq!(album_names(&few).len(), ALBUM_COUNT);
+        assert_eq!(songs(&few, "own"), 3);
+        assert_eq!(songs(&few, "like"), LIMIT - ALBUM_COUNT - 3);
+        assert!(songs(&few, "like") > SIMILAR_COUNT);
     }
 
     #[test]
@@ -561,6 +575,17 @@ mod tests {
         assert_eq!(songs(&mix, "like"), 2);
         assert_eq!(songs(&mix, "own"), LIMIT - ALBUM_COUNT - 2);
         assert_eq!(mix.len(), LIMIT);
+        // the twin is named like the library's song, so only its id tells that it stayed out
+        let ids: Vec<&TrackId> = mix
+            .iter()
+            .filter_map(|item| match item {
+                GenreItem::Track(track) => track.id.as_ref(),
+                _ => None,
+            })
+            .collect();
+        assert!(!ids.contains(&&TrackId::from("like-twin")));
+        let once: HashSet<&TrackId> = ids.iter().copied().collect();
+        assert_eq!(once.len(), ids.len(), "no song of the library comes twice");
     }
 
     #[tokio::test(start_paused = true)]
