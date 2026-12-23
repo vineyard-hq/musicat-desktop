@@ -315,6 +315,12 @@ impl ToastStack {
             .filter(|slot| (expanded && slot.index < VISIBLE) || slot.focus.holds(window))
             .map(|slot| slot.toast.id)
             .collect();
+        self.release_to(held, cx);
+    }
+
+    /// Holds only the toasts in `held` from here on, running the clock of every other one, and
+    /// tells the toasts so when that changes what is held.
+    fn release_to(&mut self, held: Vec<usize>, cx: &mut Context<Self>) {
         if self.held != held {
             self.toasts.update(cx, |toasts, cx| toasts.hold(&held, cx));
             self.held = held;
@@ -409,6 +415,15 @@ impl ToastStack {
         // on their way out included.
         if self.signed_out {
             self.slots.retain(|slot| slot.toast.is_device_retry());
+            // A toast whose slot went this way is still up for the account to come, and its
+            // clock must run again: nothing holds a toast that is not drawn.
+            let held: Vec<usize> = self
+                .held
+                .iter()
+                .copied()
+                .filter(|id| self.slots.iter().any(|slot| slot.toast.id == *id))
+                .collect();
+            self.release_to(held, cx);
         }
         let expanded = self.expanded();
         // a leaving toast fades quicker than it slides, so it is gone partway through the slide
@@ -767,7 +782,7 @@ impl Render for ToastStack {
         if self.slots.is_empty() {
             self.hovered = false;
             self.swipe = None;
-            self.held.clear();
+            self.release_to(Vec::new(), cx);
             self.stand = None;
             return div();
         }
@@ -1084,6 +1099,52 @@ mod tests {
                 .collect();
             assert_eq!(left, ["toast-linked-remove-failed"]);
         });
+    }
+
+    #[gpui::test]
+    fn a_toast_dropped_from_the_welcome_screen_is_not_left_held(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ui::Theme::dark());
+            router::init(Destination::Home, cx);
+        });
+        let stack = cx.new(ToastStack::new);
+        let import = cx.update(|cx| {
+            let import = state::Toast::new(Outcome::Failed, "toast-import-failed");
+            Toasts::post(import.name("Private mix"), cx)
+        });
+        let held = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                let toasts = Toasts::entity(cx);
+                let shown = toasts.read(cx).shown();
+                shown
+                    .iter()
+                    .find(|toast| toast.id == import)
+                    .map(state::Toast::is_held)
+            })
+        };
+        stack.update(cx, |stack, cx| {
+            stack.sync(cx);
+            // the pointer rests on the toast, which stops its clock
+            stack.release_to(vec![import], cx);
+        });
+        assert_eq!(held(cx), Some(true));
+
+        // the account signs out with no cleanup toast up: the stack over the welcome is empty
+        stack.update(cx, |stack, cx| {
+            stack.over_welcome(true, cx);
+            stack.sync(cx);
+            assert!(stack.slots.is_empty());
+            assert!(stack.held.is_empty());
+        });
+        // the plain message is still up for the next account, with its clock running again
+        assert_eq!(held(cx), Some(false));
+
+        stack.update(cx, |stack, cx| {
+            stack.over_welcome(false, cx);
+            stack.sync(cx);
+            assert_eq!(stack.slots.len(), 1);
+        });
+        assert_eq!(held(cx), Some(false));
     }
 
     #[test]

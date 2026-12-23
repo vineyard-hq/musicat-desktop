@@ -315,6 +315,11 @@ impl Toast {
         self.device_retry
     }
 
+    /// Whether the listener holds the toast, which stops its clock.
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
     /// Whether the toast stays until the user or the code dismisses it.
     pub fn is_lasting(&self) -> bool {
         self.linger().is_none()

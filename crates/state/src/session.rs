@@ -1569,7 +1569,25 @@ impl Session {
                         } else {
                             "toast-sign-out-storage-failed"
                         };
-                        Toasts::post(Toast::new(Outcome::Failed, message), cx);
+                        // A cleanup of this device with its own way to try again, so the welcome
+                        // screen shows it when the try that failed was made from there. The
+                        // count keeps the button from touching a sign-in begun later.
+                        let slug = this.providers[index].slug();
+                        let count = this.sign_ins;
+                        let session = cx.entity().downgrade();
+                        let toast = Toast::new(Outcome::Failed, message)
+                            .action("trouble-retry", move |cx| {
+                                session
+                                    .update(cx, |session, cx| {
+                                        if session.sign_ins == count {
+                                            session.forget(slug, cx);
+                                        }
+                                    })
+                                    .ok();
+                            })
+                            .device_retry()
+                            .lasting();
+                        Toasts::post(toast, cx);
                         if restore && !Network::lost(cx) && !this.settings.read(cx).offline_mode() {
                             this.restore_if_offline(cx);
                         }
