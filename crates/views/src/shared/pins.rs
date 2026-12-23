@@ -116,9 +116,25 @@ pub(crate) fn carried_track(pin: &Pin) -> Option<&Track> {
 mod tests {
     use std::sync::Arc;
 
-    use music::{Contributor, Track, TrackId};
+    use music::{Contributor, ItemId, Playlist, Track, TrackId};
 
     use super::{Pinned as _, carried_track};
+
+    #[test]
+    fn a_playlist_of_the_connected_account_has_no_pin() {
+        let playlist = |id: ItemId| Playlist {
+            id,
+            name: "Late nights".into(),
+            ..Playlist::default()
+        };
+        // neither pinned from its menu nor dragged to the sidebar from a row, a card or its page
+        assert!(playlist(ItemId::linked("PLprivate")).pin().is_none());
+        assert!(playlist(ItemId::linked("LM")).pin().is_none());
+        // the same playlist opened as a guest, and a Musicat playlist, pin as before
+        assert!(playlist(ItemId::provider("PLprivate")).pin().is_some());
+        let own = ItemId::provider("2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11");
+        assert!(playlist(own).pin().is_some());
+    }
 
     #[test]
     fn dragged_song_pin_clears_contributor_but_keeps_other_metadata() {

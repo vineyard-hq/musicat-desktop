@@ -2206,6 +2206,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_connected_accounts_rows_come_last_in_the_services_order() {
+        // rows 0 to 2 are the listener's streaming items, 3 and 4 the connected account's,
+        // and 5 a local one
+        let (own, connected, local) = ([1, 2, 3], [10, 11], [20]);
+        let items = Joined::new(&own, &local).with_extra(&connected);
+        let mut rows = vec![5, 4, 0, 3, 2, 1];
+        let sorted = trailing(&mut rows, items);
+        // whatever the page sorts its own rows by
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(rows, [5, 2, 1, 0, 3, 4]);
+
+        // with nothing connected every row is the page's own to sort
+        let items = Joined::new(&own, &local);
+        let mut rows = vec![3, 1, 0, 2];
+        assert_eq!(trailing(&mut rows, items).len(), 4);
+    }
+
+    #[test]
     fn an_awaited_playlist_opens_only_on_the_visit_to_the_playlists_page_that_pressed_it() {
         let playlists = Destination::Library(LibraryTab::Playlists);
         assert!(opens_awaited(3, Some(3), &playlists, false));

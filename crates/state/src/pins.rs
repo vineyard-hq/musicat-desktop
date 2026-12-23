@@ -813,9 +813,21 @@ mod tests {
     };
     use ui::{Pin, PinKind};
 
-    use super::{active_scopes, pin_of, pin_scope, refresh, streaming_scope, uses_cached_account};
+    use super::{
+        active_scopes, item_scope, pin_of, pin_scope, refresh, streaming_scope, uses_cached_account,
+    };
     use crate::session::{Failure, SessionState};
     use crate::settings::PinScope;
+
+    #[test]
+    fn nothing_the_connected_account_lists_belongs_to_a_pin_scope() {
+        let streaming = || Some(PinScope::provider("musicat-account"));
+        let linked = ItemId::linked("PLprivate");
+        assert!(item_scope(&linked, streaming(), "local").is_none());
+        // the same playlist read as a guest is the streaming account's to pin
+        let public = ItemId::provider("PLprivate");
+        assert!(item_scope(&public, streaming(), "local").is_some());
+    }
 
     fn item(id: &str, kind: PinTargetKind) -> PinTarget {
         PinTarget {

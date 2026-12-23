@@ -616,6 +616,41 @@ mod tests {
     const PLAYED_AT_MS: i64 = 1_797_119_101_045;
     const PLAYED_AT_ISO: &str = "2026-12-12T23:45:01.045Z";
 
+    /// A song played from a playlist of the connected account is an ordinary catalogue song.
+    /// What is sent of a play and of the queue is the song and nothing about where it was
+    /// played from, so neither a linked id nor a private playlist's name reaches the server.
+    #[test]
+    fn a_play_from_a_connected_playlist_sends_the_song_alone() {
+        let linked = ItemId::linked("PLprivate");
+        let track = song(vec![credit("Artist", Some(ItemId::provider(CHANNEL)))]);
+        let entry = HistoryEntry {
+            id: ENTRY_ID.to_owned(),
+            played_at_ms: PLAYED_AT_MS,
+            track: track.clone(),
+        };
+        let history = PushHistoryRequest {
+            generation: 1,
+            items: vec![WireHistoryItem::of(&entry).unwrap()],
+        };
+        let playback = PutPlaybackRequest {
+            device_id: DEVICE_ID.to_owned(),
+            base_revision: 1,
+            current: sync_song(&track).unwrap(),
+            past: vec![sync_song(&track).unwrap()],
+            upcoming: vec![sync_song(&track).unwrap()],
+            position_ms: 0,
+        };
+        for sent in [
+            serde_json::to_string(&history).unwrap(),
+            serde_json::to_string(&playback).unwrap(),
+        ] {
+            assert!(!sent.contains(linked.linked_id().unwrap()), "{sent}");
+            // the reserved text of a linked id, asked of the id itself
+            assert!(!sent.contains(ItemId::linked("").as_str()), "{sent}");
+            assert!(!sent.contains("playlist"), "{sent}");
+        }
+    }
+
     #[test]
     fn desktop_contract_preserves_history_ids_and_milliseconds() {
         let contract = super::super::tests::desktop_contract();
