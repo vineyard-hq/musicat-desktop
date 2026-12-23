@@ -4,7 +4,7 @@ use std::rc::{Rc, Weak};
 
 use gpui::{App, Context, Entity};
 use logic::queue::{Order, QueueEntry, Removed};
-use music::connect::QueuedTrack;
+use music::connect::{QueuedTrack, Shuffle};
 use music::{ItemId, Track, TrackId};
 
 use crate::{AppSettings, Origin, Outcome, Session, SessionEvent, Toast, Toasts, Whence};
@@ -120,9 +120,15 @@ impl Queue {
         self.order.clone()
     }
 
-    /// Puts back an order [`Self::hold`] copied, whole.
+    /// Puts back an order [`Self::hold`] copied, whole. One that shuffled smartly comes back
+    /// doing so, which is remembered for the next launch like any other change of shuffle.
     pub(crate) fn take_back(&mut self, held: Order<Origin>, cx: &mut Context<Self>) {
         self.edit(cx, |order| order.take_back(held));
+        let mode = self.order.shuffle_mode();
+        if self.settings.read(cx).shuffle() != mode {
+            self.settings
+                .update(cx, |settings, cx| settings.set_shuffle(mode, cx));
+        }
     }
 
     /// Forgets the collection of every song queued from one `gone` names: in the queue, in the
@@ -194,13 +200,40 @@ impl Queue {
             .update(cx, |settings, cx| settings.set_resume(resume, cx));
     }
 
+    /// Turns shuffle on or off. A queue that already shuffles keeps the way it does, so a
+    /// control that knows no smart shuffle never ends it by asking for shuffle.
     pub fn set_shuffle(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.order.shuffle() == on {
+        if self.order.shuffle() != on {
+            self.set_shuffle_mode(on.into(), cx);
+        }
+    }
+
+    /// Switches how the queue shuffles and remembers it for the next launch.
+    pub fn set_shuffle_mode(&mut self, mode: Shuffle, cx: &mut Context<Self>) {
+        if self.order.shuffle_mode() == mode {
             return;
         }
         self.settings
-            .update(cx, |settings, cx| settings.set_shuffle(on, cx));
-        self.edit(cx, |order| order.set_shuffle(on));
+            .update(cx, |settings, cx| settings.set_shuffle(mode, cx));
+        self.edit(cx, |order| order.set_shuffle_mode(mode));
+    }
+
+    /// Mixes `tracks` into what is ahead as smart shuffle's recommendations from `origin` and
+    /// says how many went in.
+    pub(crate) fn recommend(
+        &mut self,
+        tracks: Vec<Track>,
+        origin: Origin,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        self.edit(cx, |order| order.recommend(tracks, origin))
+    }
+
+    /// Takes smart shuffle's recommendations out of what is ahead while leaving the mode as it
+    /// is, as a listen together session taking the queue over does, since the room hears what
+    /// plays here.
+    pub(crate) fn unmix(&mut self, cx: &mut Context<Self>) {
+        self.edit(cx, Order::unmix);
     }
 
     /// Remove only automatic occurrences, even if the same ID was also queued by hand.
@@ -514,7 +547,8 @@ fn put_back_order(order: &mut Order<Origin>, removed: Vec<Taken>, include_videos
 }
 
 /// Whether a queue entry is an automatic radio video or unclassified recommendation candidate
-/// that `filter_radio` excludes from future playback.
+/// that `filter_radio` excludes from future playback. Smart shuffle's recommendations come from
+/// the radio too, whatever collection they are mixed into.
 fn is_filtered_radio_entry(entry: QueueEntry<'_, Origin>) -> bool {
     if entry.manual {
         return false;
@@ -522,9 +556,12 @@ fn is_filtered_radio_entry(entry: QueueEntry<'_, Origin>) -> bool {
     let automatic = match entry.kind {
         QueueKind::Queued => false,
         QueueKind::Suggested => true,
-        QueueKind::Context => entry
-            .origin
-            .is_some_and(|origin| origin.is_radio() && !is_radio_seed(entry.track, origin)),
+        QueueKind::Context => {
+            entry.recommended
+                || entry
+                    .origin
+                    .is_some_and(|origin| origin.is_radio() && !is_radio_seed(entry.track, origin))
+        }
     };
     automatic && !logic::station::automatic(entry.track, false)
 }
@@ -900,6 +937,39 @@ mod tests {
         filter_radio_order(&mut collection_radio);
         let names: Vec<_> = collection_radio.tracks().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["audio"]);
+    }
+
+    #[test]
+    fn filter_radio_takes_out_smart_shuffle_video_picks_and_keeps_the_playlists_own_videos() {
+        let playlist = Origin::playlist(ItemId::provider("pl1"));
+        let mut order = Order::new(crate::Shuffle::Smart);
+        let mut songs = vec![
+            track("own-0", ContentKind::Song),
+            track("own-video", ContentKind::Video),
+        ];
+        songs.extend((1..=8).map(|index| track(&format!("own-{index}"), ContentKind::Song)));
+        order.start(songs, 0, Some(playlist.clone()));
+        let picks = vec![
+            track("pick-video", ContentKind::Video),
+            track("pick-song", ContentKind::Song),
+            track("pick-undone", ContentKind::Video),
+        ];
+        assert_eq!(order.recommend(picks, playlist), 3);
+        let at = |order: &Order<Origin>, name: &str| {
+            order.upcoming().position(|track| track.name == name)
+        };
+        let undone = at(&order, "pick-undone").unwrap();
+        let removed = order.remove(QueuePosition::Upcoming(undone)).unwrap();
+
+        // videos are switched off: the picks that are videos go, the playlist's own stay
+        filter_radio_order(&mut order);
+        assert_eq!(at(&order, "pick-video"), None);
+        assert!(at(&order, "pick-song").is_some());
+        assert!(at(&order, "own-video").is_some());
+
+        // and an Undo does not bring back the one removed before
+        put_back_order(&mut order, vec![removed], false);
+        assert_eq!(at(&order, "pick-undone"), None);
     }
 
     #[test]

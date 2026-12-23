@@ -69,7 +69,12 @@ impl Playback {
         // checking is checked again once it comes back
         let vetting = self.vetting.is_some();
         let unvetted = self.unvetted || vetting;
-        self.queue.update(cx, |queue, _| queue.hold_saving(true));
+        self.queue.update(cx, |queue, cx| {
+            queue.hold_saving(true);
+            // the room hears what plays here, so nothing smart shuffle picked for the listener
+            // stays ahead in a queue that goes on playing as the room's
+            queue.unmix(cx);
+        });
         self.clear_sync(cx);
         if clear {
             self.idle(cx);

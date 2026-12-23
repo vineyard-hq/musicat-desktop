@@ -51,6 +51,7 @@ mod settings;
 mod sheets;
 mod sign_in_window;
 mod signal;
+mod smart;
 mod snapshot;
 mod song;
 mod sponsorblock;
@@ -98,7 +99,7 @@ pub use listening::{
 pub use logging::log_file;
 pub use logic::live::ListenMode;
 pub use lyrics::{Lyrics, LyricsState, ReportState};
-pub use music::connect::{Elsewhere, Repeat};
+pub use music::connect::{Elsewhere, Repeat, Shuffle};
 pub use network::{Network, Reconnected};
 pub use outline::{Filed, Folder, Outline};
 pub use outputs::Outputs;
@@ -132,6 +133,7 @@ pub use settings::{
     check_settings, equalizer_profile_label, remember_window, window_placement,
 };
 pub use signal::{Change, Equalizing, FLOAT_BITS, Following, Signal, SignalPath};
+pub use smart::SmartShuffle;
 pub use song::{SongDetail, SongPageChanged};
 pub use sponsorblock::SponsorBlock;
 pub use tags::{TagState, Tags};
@@ -592,6 +594,9 @@ pub struct Musicat {
     /// Takes songs marked as made by AI out of the queue. Nothing reads it; it is held so that
     /// it keeps watching the queue.
     pub ai_filter: Entity<AiFilter>,
+    /// Mixes recommendations into the queue while smart shuffle is on. Nothing reads it; it is
+    /// held so that it keeps watching the queue.
+    pub smart_shuffle: Entity<SmartShuffle>,
     /// The window that mints YouTube's proof-of-origin token. Nothing reads it; it is held so
     /// that it keeps ticking.
     pub potoken: Entity<potoken::PoToken>,
@@ -850,6 +855,17 @@ pub fn init(
             cx,
         )
     });
+    let smart_shuffle = cx.new(|cx| {
+        SmartShuffle::new(
+            playback.clone(),
+            queue.clone(),
+            session.clone(),
+            settings.clone(),
+            devices.clone(),
+            &network,
+            cx,
+        )
+    });
     let listening = cx.new(|cx| {
         Listening::new(
             playback.clone(),
@@ -889,6 +905,7 @@ pub fn init(
         comments,
         sponsorblock,
         ai_filter,
+        smart_shuffle,
         session,
         control,
         cover,

@@ -10,6 +10,7 @@ use futures::stream::{self, StreamExt as _};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task, WeakEntity};
 use logic::live::ListenMode;
 use logic::queue::Order;
+use logic::smart::Standing;
 use logic::station::{self, unheard};
 use music::connect::{self, Command, Repeat, Shuffle};
 use music::features::{AiMarks, CollectionRadio, Radio};
@@ -852,6 +853,12 @@ impl Origin {
     /// Whether this origin is the listener's Liked Songs collection.
     fn is_saved(&self) -> bool {
         self.whence == Whence::Saved
+    }
+
+    /// Whether smart shuffle mixes recommendations into this collection: a playlist or the
+    /// liked songs, which are the listener's own choice of songs to find more like.
+    fn takes_recommendations(&self) -> bool {
+        matches!(self.whence, Whence::Playlist | Whence::Saved)
     }
 
     /// Whether this origin can have tracks withheld while a removal waits on an Undo toast.
@@ -5612,6 +5619,50 @@ impl Playback {
     /// Flips shuffle from what the player shows, which is the other device's when it has playback.
     pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
         self.set_shuffle(!self.shown_shuffle(cx), cx);
+    }
+
+    /// Moves the shuffle button on, from off to shuffle, smart shuffle and off again. Smart
+    /// shuffle is left out where it cannot mix: for a queue that plays anything but a playlist
+    /// or the liked songs, with no radio to draw from, in a listen together session and for
+    /// another device.
+    pub fn cycle_shuffle(&mut self, cx: &mut Context<Self>) {
+        let standing = self.smart_standing(cx);
+        match standing.after(self.shown_shuffle_mode(cx)) {
+            Shuffle::Smart if self.listen_mode().reorders() => {
+                self.queue
+                    .update(cx, |queue, cx| queue.set_shuffle_mode(Shuffle::Smart, cx));
+            }
+            Shuffle::Smart => {}
+            mode => self.set_shuffle(mode.shuffles(), cx),
+        }
+    }
+
+    /// How the device that has playback shuffles. Smart shuffle left on shows as plain shuffle
+    /// while this app plays something it cannot mix recommendations into.
+    pub fn shown_shuffle_mode(&self, cx: &App) -> Shuffle {
+        match self.steered(cx) {
+            Some(remote) => remote.state.shuffle.unwrap_or_default(),
+            None => self
+                .smart_standing(cx)
+                .shown(self.queue.read(cx).shuffle_mode()),
+        }
+    }
+
+    /// What smart shuffle asks about the queue here before it mixes into it, as it stands now.
+    pub(crate) fn smart_standing(&self, cx: &App) -> Standing {
+        let collection = self
+            .queue
+            .read(cx)
+            .context_origin()
+            .filter(|origin| origin.takes_recommendations());
+        Standing {
+            collection: collection.is_some(),
+            radio: collection.is_some_and(|origin| {
+                logic::smart::offered(self.session.read(cx).features_of(origin.shelf()))
+            }),
+            together: self.together,
+            elsewhere: self.steered(cx).is_some(),
+        }
     }
 
     /// Whether the device that has playback shuffles, which is this app's queue unless another

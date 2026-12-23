@@ -60,7 +60,12 @@ type Loaded = (
 );
 /// A queue's past and current occurrences, its upcoming ones with their kinds, and its shuffle,
 /// compared to learn whether the listener or playback changed it.
-type Chosen = (Vec<String>, Option<String>, Vec<(String, QueueKind)>, bool);
+type Chosen = (
+    Vec<String>,
+    Option<String>,
+    Vec<(String, QueueKind)>,
+    Shuffle,
+);
 /// The actual history and upcoming order supplied by another device.
 type RemoteWindow = (
     Vec<(Track, QueuedTrack)>,
@@ -1567,6 +1572,9 @@ impl Devices {
             load(client, features, start, known),
             move |this, loaded, cx| {
                 this.filling = None;
+                // whoever waited for the handover's songs hears that the wait is over, whether
+                // or not they went in
+                cx.notify();
                 if chosen(this.queue.read(cx)) != held {
                     return log::debug!(
                         "connect: the queue changed while its missing songs loaded"
@@ -1579,10 +1587,15 @@ impl Devices {
                         log::warn!("connect: cannot read the handed-over queue: {error:#}")
                     }
                 }
-                cx.notify();
             },
             cx,
         ));
+    }
+
+    /// Whether songs a handover named are still being read into the queue. Nothing else adds to
+    /// the queue meanwhile, or they would be taken for a change of the listener's and left out.
+    pub(crate) fn filling(&self) -> bool {
+        self.filling.is_some()
     }
 
     /// The songs this app holds already, so a start does not read them from the provider again.
@@ -2140,7 +2153,12 @@ fn chosen(queue: &Queue) -> Chosen {
         .filter_map(|at| Some((uid(at)?, queue.kind(at)?)))
         .filter(|(_, kind)| *kind != QueueKind::Suggested)
         .collect();
-    (past, uid(QueuePosition::Current), upcoming, queue.shuffle())
+    (
+        past,
+        uid(QueuePosition::Current),
+        upcoming,
+        queue.shuffle_mode(),
+    )
 }
 
 /// Shows `state` as playing or paused from where it is now.
