@@ -13,6 +13,7 @@ identity.workspace = true
 image.workspace = true
 import-sources.workspace = true
 local.workspace = true
+log.workspace = true
 logic = { workspace = true, features = ["bench"] }
 lyric-sources.workspace = true
 lyrics.workspace = true

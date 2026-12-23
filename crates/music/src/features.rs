@@ -187,6 +187,13 @@ impl Features {
         }
     }
 
+    /// Takes back what is offered under `T`, for a provider that builds on another's session
+    /// and has no use for something that one offers.
+    pub fn without<T: Feature + ?Sized>(mut self) -> Self {
+        self.0.remove(&TypeId::of::<T>());
+        self
+    }
+
     /// The feature offered under `T`, or `None` when the provider does not have it.
     pub fn get<T: Feature + ?Sized>(&self) -> Option<Arc<T>> {
         self.0
@@ -1103,7 +1110,23 @@ impl Feature for ArtistBios {}
 
 #[cfg(test)]
 mod tests {
-    use super::{LISTENER_NAME, ListenTicket, listener_name, shared_picture};
+    use std::sync::Arc;
+
+    use super::{
+        Downloads, Features, Keeps, LISTENER_NAME, ListenTicket, listener_name, shared_picture,
+    };
+
+    /// A session built on another's takes back one thing that one offers and keeps the rest.
+    #[test]
+    fn a_feature_taken_back_is_no_longer_offered() {
+        let offered = Features::default().fact(Keeps).fact(Downloads);
+        let kept = offered.clone().without::<Keeps>();
+        assert!(!kept.has::<Keeps>() && kept.get::<Keeps>().is_none());
+        assert!(kept.has::<Downloads>());
+        assert!(offered.has::<Keeps>());
+        let again = kept.without::<Keeps>().with(Arc::new(Keeps));
+        assert!(again.has::<Keeps>());
+    }
 
     /// Names lose control characters and surrounding whitespace of any kind, and a picture is
     /// passed on only as a plain public https address, as the API and the server hold them.

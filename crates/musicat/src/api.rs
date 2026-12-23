@@ -19,9 +19,9 @@ use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use music::features::{
     ArtistReleases, CollectionRadio, DownloadGap, Downloads, GuestCatalog, HistorySync, Keeps,
-    ManagedPlaylistCovers, OutsideInPlaylists, Placed, Placement, PlaybackSync, PlaylistManagement,
-    PlaylistOrder, PlaylistPatch, Radio, ReleasePages, ServerShares, SongDetails, SongFavorites,
-    TrackClassification,
+    ManagedPlaylistCovers, NewReleases, OutsideInPlaylists, Placed, Placement, PlaybackSync,
+    PlaylistManagement, PlaylistOrder, PlaylistPatch, Radio, ReleasePages, ServerShares,
+    SongDetails, SongFavorites, TrackClassification,
 };
 use music::import::Stopped;
 use music::{
@@ -141,8 +141,7 @@ pub(crate) fn session(
     let features = register_listen_together(
         register_track_classification(
             register_sync(
-                catalog
-                    .features
+                followed_releases(catalog.features, client.library_sync())
                     .with::<dyn music::features::PlaylistInsert>(api.clone())
                     .with_if::<dyn Radio>(api.0.guest.is_some(), || api.clone())
                     .with_if::<dyn CollectionRadio>(api.0.collection_radio.is_some(), || {
@@ -174,6 +173,16 @@ pub(crate) fn session(
         playback,
         shape: Shape::Saved,
         authenticated: true,
+    }
+}
+
+/// Keeps the catalogue's [`NewReleases`] only for an account whose API keeps a library. The
+/// feed reads the releases of the artists the account follows, which [`MusicApi::saved_artists`]
+/// lists from that library, so an account without one has nobody to read and is offered no feed.
+fn followed_releases(features: Features, library_sync: bool) -> Features {
+    match library_sync {
+        true => features,
+        false => features.without::<dyn NewReleases>(),
     }
 }
 
