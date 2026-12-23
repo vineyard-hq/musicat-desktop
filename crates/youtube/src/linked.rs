@@ -27,6 +27,8 @@ use crate::{accounts, auth, wire};
 const FOLDER: &str = "linked";
 /// The folder of the YouTube connection inside it.
 const SERVICE: &str = "youtube";
+/// What the service is called, a name and not a phrase, so it reads the same in every language.
+const SERVICE_NAME: &str = "YouTube Music";
 /// What the file name of a connection's cookie store starts and ends with. Each connection gets
 /// a store of its own, named in its record, so a late write of an ended connection can only
 /// bring back a file nothing reads.
@@ -654,6 +656,11 @@ fn listed(source: ytmusic::Playlist) -> Option<Playlist> {
 /// Marks a playlist read through the connection as something to look at and play only.
 fn read_only(mut playlist: Playlist) -> Playlist {
     playlist.id = ItemId::linked(playlist.id.as_str());
+    // YouTube names no author on a playlist the account made itself, and the line under the
+    // playlist's name then says where it is from
+    if playlist.owner.is_empty() {
+        playlist.owner = SERVICE_NAME.to_owned();
+    }
     playlist.owned = false;
     playlist.collaborative = false;
     playlist.read_only = true;

@@ -281,6 +281,10 @@ pub struct Detail {
     loaded: bool,
     filling: bool,
     error: Option<String>,
+    /// Whether the page failed to load because it is a playlist of the account connected beside
+    /// the Musicat account and that account's sign-in is gone, so the page offers to sign in
+    /// again rather than saying it could not be loaded.
+    unlinked: bool,
     session: Entity<Session>,
     library: Entity<Library>,
     io: Io,
@@ -561,6 +565,7 @@ impl Detail {
             loaded: false,
             filling: false,
             error: None,
+            unlinked: false,
             session,
             library,
             io,
@@ -848,6 +853,12 @@ impl Detail {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Whether the page could not be read because it is a playlist of the connected account
+    /// and that account has to sign in again.
+    pub fn unlinked(&self) -> bool {
+        self.unlinked
     }
 
     /// Loads what the page already shows again, which is how a screen retries after a failure.
@@ -1205,6 +1216,7 @@ impl Detail {
 
         self.loading = true;
         self.error = None;
+        self.unlinked = false;
         self.loading_kept = match kind {
             Collection::Playlist => Kept::playlist(self.session.read(cx), &id),
             Collection::Album => None,
@@ -1356,6 +1368,10 @@ impl Detail {
                     cx.notify();
                     return;
                 }
+                // A playlist of the connected account whose sign-in is gone. What is kept of it
+                // stays up as for any page that cannot be asked, and a page with nothing kept
+                // offers to sign in again.
+                this.unlinked = loaded.as_ref().is_err_and(music::linked::NotConnected::of);
                 match crate::settled(loaded, cx) {
                     Ok(Some(detail)) => {
                         if matches!(&detail, Loaded::Playlist(page) if page.continuation.is_some())
@@ -1613,6 +1629,7 @@ impl Detail {
         self.loading = false;
         self.loading_more = false;
         self.error = None;
+        self.unlinked = false;
         self.stale = false;
         self.restored = false;
     }
@@ -1650,6 +1667,7 @@ impl Detail {
         self.loaded = false;
         self.filling = false;
         self.error = None;
+        self.unlinked = false;
         self.restoring = None;
         // a page's handle names that page alone, so the next page never writes through it
         self.kept = None;

@@ -311,6 +311,9 @@ pub struct LibraryView {
     /// The playlists arriving from imports as the Playlists rows last counted them, so the rows
     /// are read again only when one comes or goes, not on every song an import adds.
     arriving: Vec<ItemId>,
+    /// The revision of the connected account's lists the Albums and Playlists rows were last
+    /// read at, so they are read again only when those lists change.
+    linked_seen: u64,
     /// The playlist arriving from an import whose tile was pressed before the library listed
     /// it, opened as soon as the library does.
     awaited: Option<Awaiting>,
@@ -503,6 +506,21 @@ impl LibraryView {
         cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         cx.observe(&Scan::global(cx), |_, _, cx| cx.notify())
             .detach();
+        // The connected account's playlists and albums are rows of two pages. The entity also
+        // changes with its sign-in, which moves no row, so the rows follow its revision alone.
+        cx.observe(&Musicat::global(cx).linked.clone(), |this, linked, cx| {
+            let revision = linked.read(cx).revision();
+            if revision != this.linked_seen {
+                this.linked_seen = revision;
+                this.invalidate(
+                    Section::ALL
+                        .map(|section| matches!(section, Section::Albums | Section::Playlists)),
+                    cx,
+                );
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&Musicat::global(cx).imports.clone(), |this, imports, cx| {
             let arriving: Vec<ItemId> = imports
                 .read(cx)
@@ -643,6 +661,7 @@ impl LibraryView {
             sliders: Section::ALL.map(|_| Sliders::default()),
             me: me.downgrade(),
             arriving: Vec::new(),
+            linked_seen: 0,
             awaited: None,
             moves: 0,
         };
@@ -935,6 +954,11 @@ impl LibraryView {
         }
         self.section = section;
         self.freshen(cx);
+        // the connected account's lists are read again when the library opens on an old copy
+        Musicat::global(cx)
+            .linked
+            .clone()
+            .update(cx, |linked, cx| linked.refresh_if_old(cx));
         cx.notify();
     }
 

@@ -11,6 +11,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Connect a YouTube account beside your Musicat account in Settings, in a sign-in window or with pasted cookies, and disconnect it again. Songs keep streaming as a guest.
 - Choose whether signing out of Musicat also signs this device out of the connected YouTube account.
+- See the playlists, Liked Music and saved albums of your connected YouTube account in your library, marked with a YouTube badge, and open and play them without changing anything on YouTube.
+- Hide your YouTube library from your own with Show my YouTube library, without disconnecting.
 - See reviewed lyrics for the exact audio version on a later play.
 - Move lyrics earlier or later for one song and reset the timing whenever you like.
 - Report the wrong song, incorrect words or a timing problem from the lyrics panel.

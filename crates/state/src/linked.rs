@@ -1412,13 +1412,13 @@ mod tests {
         });
         cx.update(|cx| {
             let toasts = Toasts::entity(cx);
-            let said: Vec<_> = toasts
+            let said = toasts
                 .read(cx)
                 .shown()
                 .iter()
                 .filter(|toast| toast.key.as_ref() == "toast-linked-stale")
-                .collect();
-            assert_eq!(said.len(), 1);
+                .count();
+            assert_eq!(said, 1);
         });
         assert!(fake.released.load(Ordering::Relaxed) >= 2);
     }

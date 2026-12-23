@@ -793,6 +793,10 @@ fn pin_scope(pin: &Pin, streaming: Option<PinScope>, local: &'static str) -> Opt
 
 /// The scope of the provider or account that owns `id`.
 fn item_scope(id: &ItemId, streaming: Option<PinScope>, local: &'static str) -> Option<PinScope> {
+    // What the connected account lists belongs to no scope, so nothing pins it, whatever asks.
+    if id.is_linked() {
+        return None;
+    }
     match Shelf::of(id) {
         Shelf::Local => Some(PinScope::provider(local)),
         Shelf::Streaming => streaming,

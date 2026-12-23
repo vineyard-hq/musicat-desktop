@@ -40,7 +40,13 @@ impl Pinned for Album {
 }
 
 impl Pinned for Playlist {
+    /// A playlist of the account connected beside the Musicat account has no pin, so it is
+    /// neither pinned nor dragged to the sidebar: it is listed for as long as that account is
+    /// connected, and never kept on its own.
     fn pin(&self) -> Option<Pin> {
+        if self.id.is_linked() {
+            return None;
+        }
         Some(
             Pin::new(PinKind::Playlist, self.id.to_string(), self.name.clone())
                 .cover(self.cover.clone()),

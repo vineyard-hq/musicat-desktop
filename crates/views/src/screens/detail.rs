@@ -11,10 +11,10 @@ use gpui::{
 use i18n::t;
 use music::features::PlaylistArrival;
 use music::{Album, AlbumDetail, Arrival, ItemId, MediaKind, Playlist, ReleaseType, Track};
-use router::{Destination, navigate};
+use router::{Destination, SettingsPage, navigate};
 use state::{
-    AppSettings, Collection, Detail, DownloadsChanged, LibraryEvent, Musicat, Origin, Outcome,
-    Playback, Progress, Reorder, Shelf, Toasts,
+    AppSettings, Collection, Detail, DownloadsChanged, LibraryEvent, LinkedStatus, Musicat, Origin,
+    Outcome, Playback, Progress, Reorder, Shelf, Toasts,
 };
 use ui::{
     ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Label, Menu, MenuItem, Picker,
@@ -22,7 +22,7 @@ use ui::{
 };
 use ui::{
     ColumnSpec, FilterChange, Listing as _, MIN_CONTENT, Pending, Pin, PinKind, Scrollbar,
-    TableDelegate, TableEvent, TableState, Text, runtime,
+    TableDelegate, TableEvent, TableState, Text, Vacancy, runtime,
 };
 
 use crate::shared::artist_links::ArtistLinks as _;
@@ -185,6 +185,9 @@ pub(crate) struct DetailView {
     /// How far down the page the import review stood when it was last laid out, so a song
     /// added to the list above it while the focus is in it moves the page with it.
     review_top: Rc<Cell<Option<Pixels>>>,
+    /// Whether the account connected beside the Musicat account was live when last looked at,
+    /// so a page that asked for its sign-in loads again the moment it comes back.
+    linked_live: bool,
 }
 
 impl DetailView {
@@ -253,6 +256,16 @@ impl DetailView {
             TableState::new(delegate, cx).follow(&scrollbar, cx)
         });
 
+        let linked = Musicat::global(cx).linked.clone();
+        cx.observe(&linked, |this, linked, cx| {
+            let live = matches!(linked.read(cx).status(), LinkedStatus::Connected(_));
+            let back = live && !std::mem::replace(&mut this.linked_live, live);
+            if back && this.detail.read(cx).unlinked() {
+                this.detail.update(cx, |detail, cx| detail.reload(cx));
+            }
+        })
+        .detach();
+        let linked_live = matches!(linked.read(cx).status(), LinkedStatus::Connected(_));
         cx.observe(&detail, |this, detail, cx| {
             let shown = detail.read(cx).id().cloned();
             if this.shown != shown {
@@ -445,6 +458,7 @@ impl DetailView {
             review_held: false,
             review_open: false,
             review_top: Rc::default(),
+            linked_live,
         };
         view.restore_filters(cx);
         view
@@ -714,6 +728,8 @@ impl DetailView {
             Collection::Album => detail.album().map(|album| &album.id),
             Collection::Playlist => detail.id(),
         }
+        // a playlist of the connected account is not pinned, so its hero is not dragged either
+        .filter(|id| !id.is_linked())
         .map(|id| {
             let kind = match kind {
                 Collection::Album => PinKind::Album,
@@ -881,7 +897,9 @@ impl DetailView {
         let downloads = musicat.downloads.clone();
         let detail = self.detail.read(cx);
         let id = detail.id()?.clone();
-        if id.is_local() || id.soundcloud_id().is_some() {
+        // A playlist of the connected account is not downloaded whole: its songs download one by
+        // one like any other, and a copy saved to Musicat downloads as a playlist.
+        if id.is_local() || id.soundcloud_id().is_some() || id.is_linked() {
             return None;
         }
         let kind = detail.header()?.kind;
@@ -1296,9 +1314,37 @@ impl DetailView {
     /// happens to hold, and the failure of its own load otherwise. A downloaded album or
     /// playlist opens from its kept copy instead, network or not, and so does a playlist shown
     /// from the copy kept when it was last opened.
+    /// What a playlist of the connected YouTube account shows in place of its songs once that
+    /// account has to sign in again: why, and the button that starts the sign-in, in the app's
+    /// own browser window where it has one and on the account page of Settings where it does
+    /// not.
+    fn reconnect(&self) -> Vacancy {
+        Vacancy::new(t!("detail-linked-signed-out"))
+            .spoken("detail-linked-signed-out")
+            .icon(crate::shared::blend::LINKED_MARK)
+            .action(
+                Button::new("detail-linked-reconnect")
+                    .reachable()
+                    .label(t!("detail-linked-reconnect"))
+                    .primary()
+                    .on_click(|_, _, cx| {
+                        let linked = Musicat::global(cx).linked.clone();
+                        match linked.read(cx).web_sign_in() {
+                            true => linked.update(cx, |linked, cx| linked.connect(cx)),
+                            false => navigate(Destination::Settings(SettingsPage::Account), cx),
+                        }
+                    }),
+            )
+    }
+
     fn failure(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let detail = self.detail.read(cx);
         let id = detail.id()?.to_owned();
+        // A playlist of the connected YouTube account with nothing kept of it: the sign-in is
+        // gone, so the page offers a new one rather than another try that would fail the same.
+        if detail.unlinked() && detail.error().is_some() {
+            return Some(self.reconnect().size_full().into_any_element());
+        }
         let kept = detail.kind().is_some_and(|kind| {
             Musicat::global(cx)
                 .downloads
