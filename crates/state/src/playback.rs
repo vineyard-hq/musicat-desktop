@@ -89,13 +89,73 @@ impl Start {
             Self::Pick | Self::Skip | Self::Segue | Self::Retry => Duration::ZERO,
         }
     }
+
+    /// Whether the engine may carry on a decoder it already holds for the track, as it does for
+    /// one lined up behind the last: only when the queue moved on by itself. Every other load
+    /// opens the track afresh.
+    fn carries_on(self) -> bool {
+        self == Self::Segue
+    }
+}
+
+/// What the engines reported about the sound of the last few tracks they opened, newest last,
+/// for the signal path and `musicat current`. A report describes the one decoder that made it,
+/// so it goes with that decoder: when its track loads afresh, and when its engine is replaced.
+/// A track lined up behind the playing one reports before it is heard and keeps that report as
+/// the queue moves on to it, since the engine carries its decoder on.
+#[derive(Default)]
+struct Signals(VecDeque<(TrackId, TrackSignal)>);
+
+impl Signals {
+    /// What the engine said of the decoder `id` plays through, `None` until it opened one.
+    fn of(&self, id: &TrackId) -> Option<&TrackSignal> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(known, _)| known == id)
+            .map(|(_, track)| track)
+    }
+
+    /// Takes in what an engine says, and returns whether that changed what is held. A `Signal`
+    /// is kept for whichever track it names in place of any older one, since a queued track
+    /// reports before it plays. A `Loading` says the engine starts its track afresh, whichever
+    /// load asked for it, so what an earlier decoder said of that track is dropped.
+    fn hear(&mut self, event: &BackendEvent) -> bool {
+        match event {
+            BackendEvent::Signal { id, track } => {
+                self.forget(|known| known == id);
+                if self.0.len() == SIGNALS {
+                    self.0.pop_front();
+                }
+                self.0.push_back((id.clone(), track.clone()));
+                true
+            }
+            BackendEvent::Loading { id: Some(id), .. } => self.forget(|known| known == id),
+            _ => false,
+        }
+    }
+
+    /// Drops what was said of `id` as a load that came about as `start` takes it up, unless the
+    /// engine may carry its decoder on. Without this the figures of the old decoder would stand
+    /// until the engine answers, and for good when the load fails. Returns whether it dropped
+    /// anything.
+    fn take_up(&mut self, id: &TrackId, start: Start) -> bool {
+        !start.carries_on() && self.forget(|known| known == id)
+    }
+
+    /// Drops what was said of every track `gone` names, and returns whether there was any.
+    fn forget(&mut self, gone: impl Fn(&TrackId) -> bool) -> bool {
+        let held = self.0.len();
+        self.0.retain(|(id, _)| !gone(id));
+        self.0.len() != held
+    }
 }
 
 /// An explicit scrub, even back to zero, overrides a queued gapless start.
 fn load_position(at: Duration, scrub: Option<Duration>, start: Start) -> (Duration, bool) {
     match scrub {
         Some(target) => (target, false),
-        None => (at, start == Start::Segue),
+        None => (at, start.carries_on()),
     }
 }
 
@@ -1344,9 +1404,8 @@ pub struct Playback {
     /// Shared with every engine like the meter, so the equalizer screen can hear the music ahead
     /// of the equalizer.
     analyzer: Analyzer,
-    /// What the engines reported about the sound of the last few tracks they opened, newest
-    /// last, for the signal path.
-    signals: VecDeque<(TrackId, TrackSignal)>,
+    /// What the engines reported about the sound of the tracks they hold a decoder for.
+    signals: Signals,
     repeat: Repeat,
     radio: bool,
     include_music_videos: bool,
@@ -1809,7 +1868,7 @@ impl Playback {
             equalizer,
             meter,
             analyzer: Analyzer::default(),
-            signals: VecDeque::new(),
+            signals: Signals::default(),
             repeat,
             radio,
             include_music_videos,
@@ -2587,24 +2646,7 @@ impl Playback {
     pub fn track_signal(&self) -> Option<Option<&TrackSignal>> {
         let id = self.track.as_ref()?.id.as_ref()?;
         self.engine_for(id)?;
-        Some(
-            self.signals
-                .iter()
-                .rev()
-                .find(|(known, _)| known == id)
-                .map(|(_, track)| track),
-        )
-    }
-
-    /// Keeps what an engine reported about the sound of track `id`, in place of any older
-    /// report for it.
-    fn learn_signal(&mut self, id: TrackId, track: TrackSignal, cx: &mut Context<Self>) {
-        self.signals.retain(|(known, _)| *known != id);
-        if self.signals.len() == SIGNALS {
-            self.signals.pop_front();
-        }
-        self.signals.push_back((id, track));
-        cx.notify();
+        Some(self.signals.of(id))
     }
 
     /// Cancels a load still waiting and stops the engine of the current track, for a track that
@@ -2906,6 +2948,7 @@ impl Playback {
             self.take_up_occurrence(track, cx);
         }
         self.track = Some(track.clone());
+        self.signals.take_up(&id, start);
         self.state = PlaybackState::Loading;
         self.position = at;
         self.clock.reset(at, false);
@@ -7681,8 +7724,13 @@ impl Playback {
         cx.notify();
     }
 
-    /// Pumps an engine's events into `on_backend_event` until the engine is dropped.
+    /// Pumps an engine's events into `on_backend_event` until the engine is dropped. It is the
+    /// engine `lane` plays through from here on, so what the one before it said of the sound of
+    /// its tracks is dropped: the new one holds none of those decoders.
     fn listen(&mut self, mut events: Box<dyn PlaybackEvents>, lane: Lane, cx: &mut Context<Self>) {
+        if self.signals.forget(|id| Lane::of(id) == lane) {
+            cx.notify();
+        }
         let task = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 if this
@@ -7710,9 +7758,12 @@ impl Playback {
             self.restart_output(lane, heard, cx);
             return;
         }
-        // kept for whichever track it names, since a queued track reports before it plays
-        if let BackendEvent::Signal { id, track } = event {
-            self.learn_signal(id, track, cx);
+        // what an engine says of a track's sound is kept or dropped for whichever track it
+        // names, before the filters below, since a queued track reports before it plays
+        if self.signals.hear(&event) {
+            cx.notify();
+        }
+        if matches!(event, BackendEvent::Signal { .. }) {
             return;
         }
         // another app asked the engine for something, which Devices carries out as it does a
@@ -8017,7 +8068,7 @@ impl Playback {
         self.outside_task = None;
         retire(self.outside_engine.take().map(|engine| engine.player));
         self.engine = None;
-        self.signals.retain(|(id, _)| id.is_local());
+        self.signals.forget(|id| !id.is_local());
         if self.usage.take().is_some() || self.measuring.take().is_some() {
             self.measure(cx);
         }
@@ -11221,5 +11272,132 @@ mod tests {
 
         assert!(heard_evidence(Some(&engine), &song, Some(taken)).is_none());
         assert_eq!(*engine.0.lock().unwrap(), vec![(song, taken)]);
+    }
+
+    fn sound_of(encoding: music::Encoding) -> music::TrackSignal {
+        music::TrackSignal {
+            encoding: Some(encoding),
+            rate: 44_100,
+            channels: 2,
+            normalisation: music::Normalisation::Off,
+            direct: false,
+        }
+    }
+
+    /// The engine opening a decoder for `id`, which reports what it decodes to.
+    fn opened(id: &TrackId, encoding: music::Encoding) -> super::BackendEvent {
+        super::BackendEvent::Signal {
+            id: id.clone(),
+            track: sound_of(encoding),
+        }
+    }
+
+    /// The engine starting `id` afresh, as it says before it fetches and opens it.
+    fn loading(id: &TrackId) -> super::BackendEvent {
+        super::BackendEvent::Loading {
+            id: Some(id.clone()),
+            request: music::PlayRequest::fresh(),
+            at: Duration::ZERO,
+        }
+    }
+
+    /// A change of quality loads the same track again. What its old decoder said must not stand
+    /// while the new one loads, nor after a load that fails, and the new figures take its place.
+    #[test]
+    fn a_track_loaded_afresh_loses_what_its_old_decoder_said() {
+        let song = TrackId::Provider("song".to_owned());
+        let normal = music::Encoding::Aac { kbps: 128 };
+        let low = music::Encoding::Aac { kbps: 48 };
+        for start in [
+            super::Start::Pick,
+            super::Start::Skip,
+            super::Start::Burst,
+            super::Start::Retry,
+        ] {
+            let mut signals = super::Signals::default();
+            assert!(signals.hear(&opened(&song, normal)));
+            assert_eq!(signals.of(&song), Some(&sound_of(normal)));
+
+            // the reload is decided: nothing is known of the track until its decoder opens
+            assert!(signals.take_up(&song, start));
+            assert_eq!(signals.of(&song), None);
+            // the engine starts it, and a load that then fails says nothing more
+            assert!(!signals.hear(&loading(&song)));
+            assert!(!signals.hear(&super::BackendEvent::Unavailable {
+                id: Some(song.clone()),
+                request: music::PlayRequest::fresh(),
+                timed_out: false,
+            }));
+            assert_eq!(signals.of(&song), None);
+
+            assert!(signals.hear(&opened(&song, low)));
+            assert_eq!(signals.of(&song), Some(&sound_of(low)));
+        }
+    }
+
+    /// A track lined up behind the playing one opens, and reports, before it is heard. The
+    /// engine carries that decoder on when the queue moves on to it and says nothing again, so
+    /// the report has to still be there.
+    #[test]
+    fn a_track_lined_up_ahead_keeps_its_sound_as_the_queue_moves_on_to_it() {
+        let first = TrackId::Provider("first".to_owned());
+        let second = TrackId::Provider("second".to_owned());
+        let aac = music::Encoding::Aac { kbps: 256 };
+        let opus = music::Encoding::Opus { kbps: 160 };
+        let mut signals = super::Signals::default();
+        signals.hear(&loading(&first));
+        signals.hear(&opened(&first, aac));
+        // the second opens while the first still plays
+        signals.hear(&opened(&second, opus));
+        assert_eq!(signals.of(&first), Some(&sound_of(aac)));
+
+        assert!(!signals.take_up(&second, super::Start::Segue));
+        assert_eq!(signals.of(&second), Some(&sound_of(opus)));
+    }
+
+    /// The queue moved on by itself, but the engine held no decoder to carry on and says it
+    /// starts the track afresh. An older play of the same track is what the report was from.
+    #[test]
+    fn a_track_the_engine_could_not_carry_on_loses_its_older_sound() {
+        let song = TrackId::Provider("song".to_owned());
+        let mut signals = super::Signals::default();
+        signals.hear(&opened(&song, music::Encoding::Aac { kbps: 128 }));
+
+        assert!(!signals.take_up(&song, super::Start::Segue));
+        assert!(signals.hear(&loading(&song)));
+        assert_eq!(signals.of(&song), None);
+    }
+
+    /// A new engine holds none of the decoders the one before it opened, and the engines of the
+    /// other tracks are not touched by its start.
+    #[test]
+    fn a_replaced_engine_takes_what_it_said_with_it() {
+        let song = TrackId::Provider("song".to_owned());
+        let file = TrackId::Local("song.flac".into());
+        let flac = music::Encoding::Flac {
+            depth: 16,
+            rate: 44_100,
+        };
+        let mut signals = super::Signals::default();
+        signals.hear(&opened(&song, music::Encoding::Aac { kbps: 128 }));
+        signals.hear(&opened(&file, flac));
+
+        assert!(signals.forget(|id| Lane::of(id) == Lane::Account));
+        assert_eq!(signals.of(&song), None);
+        assert_eq!(signals.of(&file), Some(&sound_of(flac)));
+        assert!(!signals.forget(|id| Lane::of(id) == Lane::Account));
+    }
+
+    #[test]
+    fn only_the_last_few_tracks_keep_what_was_said_of_their_sound() {
+        let ids: Vec<_> = (0..=super::SIGNALS)
+            .map(|at| TrackId::Provider(at.to_string()))
+            .collect();
+        let mut signals = super::Signals::default();
+        for id in &ids {
+            signals.hear(&opened(id, music::Encoding::Aac { kbps: 128 }));
+        }
+        assert_eq!(signals.of(&ids[0]), None);
+        assert!(ids[1..].iter().all(|id| signals.of(id).is_some()));
     }
 }
