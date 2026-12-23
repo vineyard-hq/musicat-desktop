@@ -291,12 +291,33 @@ pub(crate) fn forget(scope: Option<String>) -> impl FnOnce() + Send + 'static {
     forget_in(Cache::standard(), scope)
 }
 
+/// Turns away every write asked for until now and answers the drop of the playlist pages of
+/// `scope` that were read through the account connected beside it, to run off the main thread.
+/// Ending that connection passes the scope of the account that made it: its private playlists
+/// must not stay readable on this device once the sign-in that showed them is gone.
+pub(crate) fn forget_linked(scope: &str) -> impl FnOnce() + Send + 'static {
+    purge(Cache::standard(), linked_prefixes(scope))
+}
+
+/// The keys the pages of `scope`'s connected account are filed under. The linked id's own text
+/// is asked of the id type, which alone knows it.
+fn linked_prefixes(scope: &str) -> Vec<String> {
+    let linked = ItemId::linked("");
+    vec![format!("{PLAYLISTS}{scope}/{}", linked.as_str())]
+}
+
 /// [`forget`] for the pages kept in `cache`.
 fn forget_in(cache: Cache, scope: Option<String>) -> impl FnOnce() + Send + 'static {
     let prefixes = match &scope {
         Some(scope) => vec![format!("{HOME}{scope}"), format!("{PLAYLISTS}{scope}/")],
         None => vec![HOME.to_owned(), PLAYLISTS.to_owned()],
     };
+    purge(cache, prefixes)
+}
+
+/// Fences off every page filed under one of `prefixes` at once and answers their removal from
+/// `cache`.
+fn purge(cache: Cache, prefixes: Vec<String>) -> impl FnOnce() + Send + 'static {
     let id = SERIAL.fetch_add(1, Ordering::SeqCst);
     {
         let mut writing = writes();
@@ -359,4 +380,31 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ending_a_connection_drops_only_the_pages_read_through_it() {
+        let purge = Purge {
+            id: 0,
+            prefixes: linked_prefixes("musicat-account/first"),
+        };
+        let page = |scope: &str, id: ItemId| format!("{PLAYLISTS}{scope}/{}", id.as_str());
+        assert!(purge.covers(&page("musicat-account/first", ItemId::linked("PLprivate"))));
+        assert!(purge.covers(&page("musicat-account/first", ItemId::linked("LM"))));
+        // the same playlist read as a guest, and the account's own playlists, stay
+        assert!(!purge.covers(&page(
+            "musicat-account/first",
+            ItemId::provider("PLprivate")
+        )));
+        assert!(!purge.covers(&page(
+            "musicat-account/first",
+            ItemId::provider("2f1c2a4e-8b0a-4d3e-9a43-0f6f1f0a9b11")
+        )));
+        // and so do another account's pages
+        assert!(!purge.covers(&page("musicat-account/second", ItemId::linked("PLprivate"))));
+    }
 }
