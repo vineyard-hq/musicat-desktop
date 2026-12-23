@@ -783,7 +783,7 @@ pub struct Offer {
 }
 
 /// What a stream or a file is encoded as: a lossless encoding with its bit depth, a lossy one
-/// with its bit rate in kilobits a second.
+/// with its bit rate in kilobits a second, zero when nothing says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Encoding {
     /// FLAC at this bit depth and sample rate in hertz.
@@ -854,6 +854,32 @@ impl Encoding {
             Self::Flac { depth, .. } | Self::Alac { depth } | Self::Pcm { depth } => Some(depth),
             _ => None,
         }
+    }
+
+    /// The bit rate of a lossy encoding in kilobits a second, `None` for one of zero, which
+    /// says that nothing told it.
+    pub fn kbps(self) -> Option<u32> {
+        match self {
+            Self::Aac { kbps }
+            | Self::Vorbis { kbps }
+            | Self::Mp3 { kbps }
+            | Self::Opus { kbps } => (kbps > 0).then_some(kbps),
+            _ => None,
+        }
+    }
+
+    /// The codec's name as the command line prints it. `None` for one Musicat has no name for.
+    pub fn codec(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Flac { .. } => "flac",
+            Self::Alac { .. } => "alac",
+            Self::Pcm { .. } => "pcm",
+            Self::Aac { .. } => "aac",
+            Self::Vorbis { .. } => "vorbis",
+            Self::Mp3 { .. } => "mp3",
+            Self::Opus { .. } => "opus",
+            Self::Other => return None,
+        })
     }
 }
 
@@ -2010,6 +2036,56 @@ mod tests {
                     written.iter().map(TrackId::from).collect::<Vec<_>>()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn only_a_lossy_encoding_has_a_bit_rate_and_only_one_that_is_known() {
+        for (encoding, kbps) in [
+            (Encoding::Aac { kbps: 256 }, Some(256)),
+            (Encoding::Vorbis { kbps: 160 }, Some(160)),
+            (Encoding::Mp3 { kbps: 320 }, Some(320)),
+            (Encoding::Opus { kbps: 128 }, Some(128)),
+            (Encoding::Opus { kbps: 0 }, None),
+            (
+                Encoding::Flac {
+                    depth: 16,
+                    rate: 44_100,
+                },
+                None,
+            ),
+            (Encoding::Alac { depth: 24 }, None),
+            (Encoding::Pcm { depth: 16 }, None),
+            (Encoding::Other, None),
+        ] {
+            assert_eq!(encoding.kbps(), kbps, "{encoding:?}");
+            // a figure belongs to one kind of encoding only
+            assert!(
+                encoding.kbps().is_none() || encoding.depth().is_none(),
+                "{encoding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_named_encoding_has_a_codec_name() {
+        for (encoding, codec) in [
+            (
+                Encoding::Flac {
+                    depth: 24,
+                    rate: 96_000,
+                },
+                Some("flac"),
+            ),
+            (Encoding::Alac { depth: 16 }, Some("alac")),
+            (Encoding::Pcm { depth: 16 }, Some("pcm")),
+            (Encoding::Aac { kbps: 256 }, Some("aac")),
+            (Encoding::Vorbis { kbps: 160 }, Some("vorbis")),
+            (Encoding::Mp3 { kbps: 320 }, Some("mp3")),
+            (Encoding::Opus { kbps: 128 }, Some("opus")),
+            (Encoding::Other, None),
+        ] {
+            assert_eq!(encoding.codec(), codec, "{encoding:?}");
         }
     }
 }
