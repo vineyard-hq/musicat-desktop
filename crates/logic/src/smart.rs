@@ -12,6 +12,12 @@ use crate::station::{self, dry_after, ran_dry};
 /// How many draws in a row may fail before the supply of one run is let go.
 pub const FAILED_LIMIT: u8 = 3;
 
+/// How many draws may start while one row plays. Recommendations reach twelve rows ahead, one
+/// after every three of the collection's songs, so filling that takes three of them, and a draw
+/// that lands mixes in at least one or is counted dry: three draws are what one fill can need.
+/// A queue that does not move on, as one restored and left paused, is asked for no more.
+pub const ROW_DRAWS: u8 = 3;
+
 /// What smart shuffle asks of the app around a queue before it mixes into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Standing {
@@ -77,9 +83,11 @@ pub struct Supply {
     fruitful: bool,
     /// How many draws in a row failed.
     failed: u8,
-    /// The row that played when the last draw failed. The next draw waits for another to play,
-    /// so a radio that is down is asked once a song rather than on every change of the queue.
-    stalled: Option<String>,
+    /// The row that played when the supply last drew, and how many draws started while it
+    /// played. A row gets [`ROW_DRAWS`] of them, and none after one that failed, so a radio that
+    /// is down is asked once a song rather than on every change of the queue.
+    row: Option<String>,
+    drawn: u8,
 }
 
 impl Default for Supply {
@@ -89,19 +97,29 @@ impl Default for Supply {
             dry: 0,
             fruitful: false,
             failed: 0,
-            stalled: None,
+            row: None,
+            drawn: 0,
         }
     }
 }
 
 impl Supply {
     /// What to draw from next while the row `playing` plays. `None` once nothing new is left,
-    /// and while the draw that failed during that row has not been followed by another row.
+    /// and once that row has had its draws, until another row plays.
     pub fn next(&self, playing: Option<&str>) -> Option<&Source> {
-        match self.stalled.as_deref() {
-            Some(row) if Some(row) == playing => None,
-            _ => self.next.as_ref(),
+        match self.row.as_deref() == playing && self.drawn >= ROW_DRAWS {
+            true => None,
+            false => self.next.as_ref(),
         }
+    }
+
+    /// Notes that a draw starts while the row `playing` plays.
+    pub fn started(&mut self, playing: Option<&str>) {
+        if self.row.as_deref() != playing {
+            self.row = playing.map(str::to_owned);
+            self.drawn = 0;
+        }
+        self.drawn = self.drawn.saturating_add(1);
     }
 
     /// Notes a draw that mixed `fresh` songs into the queue and goes on at `next`. A supply that
@@ -109,7 +127,6 @@ impl Supply {
     /// it brought nothing new.
     pub fn landed(&mut self, fresh: usize, next: Option<Source>) {
         self.failed = 0;
-        self.stalled = None;
         self.dry = dry_after(self.dry, fresh);
         self.fruitful |= fresh > 0;
         self.next = match next {
@@ -126,7 +143,8 @@ impl Supply {
     /// place once another row plays, and the supply is let go after [`FAILED_LIMIT`] in a row.
     pub fn failed(&mut self, playing: Option<&str>) {
         self.failed = self.failed.saturating_add(1);
-        self.stalled = playing.map(str::to_owned);
+        self.row = playing.map(str::to_owned);
+        self.drawn = ROW_DRAWS;
         if self.failed >= FAILED_LIMIT {
             self.next = None;
         }
@@ -183,8 +201,9 @@ impl<R: PartialEq> Feed<R> {
 
     /// What to do now. With no run the supply is let go, and a new run starts a new one, either
     /// of which calls off a draw still out for the run before. One draw is out at a time, and
-    /// none starts while the queue wants nothing, the provider cannot be reached or the supply
-    /// has nothing left to give.
+    /// none starts while the queue wants nothing, the provider cannot be reached, the row
+    /// playing has had its draws or the supply has nothing left to give. A draw it asks for is
+    /// counted as started.
     pub fn follow(&mut self, seen: Seen<'_, R>) -> Step {
         let Some(run) = seen.run else {
             self.supply = None;
@@ -197,11 +216,15 @@ impl<R: PartialEq> Feed<R> {
         let drawing = seen.drawing && !stale;
         let source = self
             .supply
-            .as_ref()
+            .as_mut()
             .filter(|_| !drawing && seen.wants && seen.reachable)
-            .and_then(|(_, supply)| supply.next(seen.playing));
+            .and_then(|(_, supply)| {
+                let source = supply.next(seen.playing)?.clone();
+                supply.started(seen.playing);
+                Some(source)
+            });
         match (source, stale) {
-            (Some(source), _) => Step::Draw(source.clone()),
+            (Some(source), _) => Step::Draw(source),
             (None, true) => Step::Stop,
             (None, false) => Step::Hold,
         }
@@ -267,7 +290,7 @@ pub async fn draw(
 mod tests {
     use music::connect::Shuffle;
 
-    use super::{FAILED_LIMIT, Feed, Seen, Source, Standing, Step, Supply};
+    use super::{FAILED_LIMIT, Feed, ROW_DRAWS, Seen, Source, Standing, Step, Supply};
     use crate::station::{DRY_LIMIT, Next};
 
     const MIXES: Standing = Standing {
@@ -373,9 +396,44 @@ mod tests {
         supply.failed(Some("first"));
         assert_eq!(supply.next(Some("first")), None);
         assert_eq!(supply.next(Some("second")), Some(&on(3)));
-        // a draw that lands ends the wait and the count of failures
+        // a draw that lands ends the count of failures, and goes on from where it got to
+        supply.started(Some("second"));
         supply.landed(1, Some(on(6)));
-        assert_eq!(supply.next(Some("first")), Some(&on(6)));
+        assert_eq!(supply.next(Some("second")), Some(&on(6)));
+    }
+
+    #[test]
+    fn a_row_gets_only_so_many_draws_however_long_it_plays() {
+        let mut feed = Feed::default();
+        let mut asked = 0;
+        // a queue restored and left paused changes again and again while one row waits
+        for _ in 0..20 {
+            if let Step::Draw(_) = feed.follow(seen(Some(1))) {
+                asked += 1;
+                feed.landed(&1, 1, Some(on(asked)));
+            }
+        }
+        assert_eq!(asked, usize::from(ROW_DRAWS));
+
+        // the next row gets its own
+        let next = Seen {
+            playing: Some("next"),
+            ..seen(Some(1))
+        };
+        assert!(matches!(feed.follow(next), Step::Draw(_)));
+    }
+
+    #[test]
+    fn a_draw_that_lands_offline_starts_no_other() {
+        let mut feed = Feed::default();
+        assert_eq!(feed.follow(seen(Some(1))), Step::Draw(Source::default()));
+        feed.landed(&1, 1, Some(on(3)));
+        let offline = Seen {
+            reachable: false,
+            ..seen(Some(1))
+        };
+        assert_eq!(feed.follow(offline), Step::Hold);
+        assert_eq!(feed.follow(seen(Some(1))), Step::Draw(on(3)));
     }
 
     #[test]
