@@ -12,7 +12,7 @@ use music::{Album, GenreDetail, GenreItem, GenreSection, HomeFeed, MusicApi, Sec
 use serde::{Deserialize, Serialize};
 use tokio::task::{AbortHandle, JoinError};
 
-use self::deck::{Deck, Pick, Shelved, continues, marked};
+use self::deck::{Deck, Pick, Shelved, continues, marked, sent};
 use crate::ai_filter::drop_marked;
 use crate::kept_pages::Kept;
 use crate::releases::account;
@@ -114,6 +114,9 @@ pub struct Home {
     written: Option<Keep>,
     /// Orders the writes of the kept feed, so the one asked for last is the one that stays.
     turns: Turns,
+    /// The mix this run last settled on for the account's kept feed, which outlives a reload
+    /// of the page.
+    settled: Settled,
 }
 
 /// What is kept with the feed for the next run's Quick picks.
@@ -124,7 +127,8 @@ enum Keep {
     /// None: the picks are the provider's, which its feed keeps, or songs off the shelves,
     /// which the kept shelves bring back, or the library left nothing of the mix kept before.
     Nothing,
-    /// Whatever mix is kept already, since this page load has not come to its picks yet.
+    /// Whatever mix was kept before, since this page load has not come to its picks yet: the
+    /// one this run last settled on, or else the one on disk.
     AsItWas,
 }
 
@@ -136,6 +140,27 @@ impl Keep {
             (Self::Nothing, Self::Nothing) | (Self::AsItWas, Self::AsItWas) => true,
             _ => false,
         }
+    }
+}
+
+/// The mix this run last settled on for one account's kept feed, a mix or none. It outlives
+/// the pages being dropped, so a reload that has not come to its picks yet keeps what was
+/// settled before it. What is on disk may be older than that: the write that put it there can
+/// still be waiting behind the reload's own.
+#[derive(Default)]
+struct Settled(Option<(String, Option<Rc<Vec<Pick>>>)>);
+
+impl Settled {
+    /// Notes that the kept feed of the account `scope` goes with `mix` from now on.
+    fn set(&mut self, scope: &str, mix: Option<Rc<Vec<Pick>>>) {
+        self.0 = Some((scope.to_owned(), mix));
+    }
+
+    /// The mix settled on for the account `scope`, or none at all. `None` when this run
+    /// settled nothing for it, so that only what is kept on disk can tell.
+    fn of(&self, scope: &str) -> Option<Option<Vec<Pick>>> {
+        let (settled, mix) = self.0.as_ref()?;
+        (settled == scope).then(|| mix.as_ref().map(|mix| mix.as_ref().clone()))
     }
 }
 
@@ -275,6 +300,25 @@ struct KeptFeed {
 }
 
 impl KeptFeed {
+    /// A feed that came whole as it is kept, with no mix yet. An empty list of the provider's
+    /// picks is kept as none, see [`sent`], so the next run does not start from a list that
+    /// holds the library's mix back.
+    fn of(feed: HomeFeed) -> Self {
+        Self {
+            recent: feed.listen_again,
+            picks: sent(feed.quick_picks),
+            sections: feed.sections,
+            mixed: None,
+            mix: None,
+        }
+    }
+
+    /// The provider's picks kept with the feed, where there are any. A feed kept with an empty
+    /// list has none.
+    fn take_picks(&mut self) -> Option<Vec<Track>> {
+        sent(self.picks.take())
+    }
+
     /// The mix kept with the feed, whichever build kept it. An older build's is the library's
     /// songs alone.
     fn take_mix(&mut self) -> Option<Vec<Pick>> {
@@ -323,6 +367,7 @@ impl Home {
                     let forget = crate::kept_pages::forget(Some(scope));
                     drop(this.io.spawn_blocking(forget));
                 }
+                this.settled = Settled::default();
                 this.clear();
                 cx.notify();
             }
@@ -410,6 +455,7 @@ impl Home {
             whole: None,
             written: None,
             turns: Turns::default(),
+            settled: Settled::default(),
         };
         home.feed(cx);
         home.prime(cx);
@@ -575,6 +621,11 @@ impl Home {
                     if !this.gate.current(stamp) {
                         return false;
                     }
+                    // a shelf of picks with no song on it is no picks, here and from here on
+                    let lot = lot.map(|mut feed| {
+                        feed.quick_picks = sent(feed.quick_picks.take());
+                        feed
+                    });
                     match lot {
                         Ok(feed) if this.restored => {
                             this.error = None;
@@ -606,13 +657,7 @@ impl Home {
                 // Only a feed that came whole is kept, so a later run never starts from part
                 // of one.
                 if let (Some(feed), Some(kept)) = (whole, kept) {
-                    let feed = KeptFeed {
-                        recent: feed.listen_again,
-                        picks: feed.quick_picks,
-                        sections: feed.sections,
-                        mixed: None,
-                        mix: None,
-                    };
+                    let feed = KeptFeed::of(feed);
                     // a provider that answered with nothing replaces what was kept, so the
                     // next run does not start from a feed the account no longer has
                     match feed.sections.is_empty()
@@ -710,11 +755,11 @@ impl Home {
     fn show_kept(&mut self, mut feed: KeptFeed, scope: String) {
         self.restored = true;
         self.primed = Some(scope);
-        let mix = feed.take_mix();
+        let (picks, mix) = (feed.take_picks(), feed.take_mix());
         let mut recent = feed.recent;
         recent.truncate(RECENT_LIMIT);
         self.recent = Rc::new(recent);
-        self.deck.restore(feed.picks, mix);
+        self.deck.restore(picks, mix);
         self.merge();
         self.sections = Rc::new(pruned(&feed.sections));
         self.compose();
@@ -729,9 +774,7 @@ impl Home {
         Network::reached(cx);
         // picks of the provider's own, landing now or waiting for the page to go out of sight,
         // leave a mix nothing to do, so one on its way is not let run to be thrown away
-        let sends = feed.quick_picks.is_some();
-        self.deck.promise(sends);
-        if sends {
+        if self.deck.promise(feed.quick_picks.as_deref()) {
             self.mixing = None;
         }
         if !self.visible {
@@ -779,7 +822,7 @@ impl Home {
         let mut recent = feed.listen_again;
         recent.truncate(RECENT_LIMIT);
         self.recent = Rc::new(recent);
-        if let Some(quick_picks) = feed.quick_picks {
+        if let Some(quick_picks) = sent(feed.quick_picks) {
             // the provider's picks are not a kept mix to check against the library, and no mix
             // of the library takes their place
             self.deck.provide(quick_picks);
@@ -1194,11 +1237,18 @@ impl Home {
         let (kept, mut feed) = (kept.clone(), feed.clone());
         self.written = Some(keeping.clone());
         let turn = self.turns.next();
-        // the mix to write, or `None` to carry over the one kept already
+        // the mix to write, or `None` to carry over the one on disk, which is read only where
+        // this run settled nothing: a write of what it settled may still be waiting its turn
         let settled = match keeping {
-            Keep::Mix(mix) => Some(Some(mix.as_ref().clone())),
-            Keep::Nothing => Some(None),
-            Keep::AsItWas => None,
+            Keep::Mix(mix) => {
+                self.settled.set(kept.scope(), Some(mix.clone()));
+                Some(Some(mix.as_ref().clone()))
+            }
+            Keep::Nothing => {
+                self.settled.set(kept.scope(), None);
+                Some(None)
+            }
+            Keep::AsItWas => self.settled.of(kept.scope()),
         };
         let write = move || {
             feed.mix = settled.unwrap_or_else(|| {
@@ -1325,7 +1375,11 @@ mod tests {
     use music::{Album, GenreItem, GenreSection, ItemId, Track, TrackId};
     use serde::{Deserialize, Serialize};
 
-    use super::{Gate, Halt, KeptFeed, Pick, Turns, shelf_tracks};
+    use std::rc::Rc;
+
+    use music::HomeFeed;
+
+    use super::{Gate, Halt, KeptFeed, Pick, Settled, Turns, shelf_tracks};
 
     fn track(index: usize, playable: bool) -> Track {
         Track {
@@ -1428,6 +1482,60 @@ mod tests {
         assert!(before.mixed.is_none());
         assert_eq!(before.recent, feed.recent);
         assert_eq!(before.sections, feed.sections);
+    }
+
+    #[test]
+    fn an_empty_list_of_provider_picks_is_kept_and_read_as_none() {
+        let feed = |quick_picks| HomeFeed {
+            listen_again: vec![GenreItem::Album(album(9))],
+            quick_picks,
+            sections: vec![shelf(vec![GenreItem::Track(track(7, true))])],
+        };
+
+        // the provider named the shelf and put no song on it
+        let kept = KeptFeed::of(feed(Some(Vec::new())));
+        assert!(kept.picks.is_none());
+        assert_eq!(kept.recent.len(), 1);
+        assert_eq!(kept.sections.len(), 1);
+        let text = serde_json::to_string(&kept).unwrap();
+        let mut read: KeptFeed = serde_json::from_str(&text).unwrap();
+        assert!(read.take_picks().is_none());
+
+        // picks that are there are kept as they came
+        let mut kept = KeptFeed::of(feed(Some(vec![track(1, true)])));
+        assert_eq!(kept.take_picks(), Some(vec![track(1, true)]));
+
+        // a feed an earlier build kept with an empty list reads as none, and its mix goes up
+        let before = Before {
+            recent: Vec::new(),
+            picks: Some(Vec::new()),
+            sections: Vec::new(),
+            mixed: Some(vec![track(2, true)]),
+        };
+        let text = serde_json::to_string(&before).unwrap();
+        let mut read: KeptFeed = serde_json::from_str(&text).unwrap();
+        assert!(read.take_picks().is_none());
+        assert_eq!(read.take_mix().map(|mix| mix.len()), Some(1));
+    }
+
+    #[test]
+    fn a_reload_carries_the_mix_this_run_settled_on_and_not_an_older_one_on_disk() {
+        let mut settled = Settled::default();
+        // nothing settled yet: only the disk can tell what was kept
+        assert_eq!(settled.of("youtube/ada"), None);
+
+        let checked = Rc::new(vec![Pick::beyond(track(1, true))]);
+        settled.set("youtube/ada", Some(checked.clone()));
+        assert_eq!(settled.of("youtube/ada"), Some(Some((*checked).clone())));
+
+        // no mix at all is settled too, and is carried as none rather than read from disk
+        settled.set("youtube/ada", None);
+        assert_eq!(settled.of("youtube/ada"), Some(None));
+
+        // another account never gets it
+        assert_eq!(settled.of("youtube/grace"), None);
+        settled.set("youtube/grace", Some(checked));
+        assert_eq!(settled.of("youtube/ada"), None);
     }
 
     #[test]

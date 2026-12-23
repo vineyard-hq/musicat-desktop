@@ -43,7 +43,8 @@ pub(super) enum Source {
     #[default]
     Nothing,
     /// The provider's own picks, from its feed or from the feed kept for it. No mix replaces
-    /// them.
+    /// them, and that holds for the ones a kept feed brought too: they stand for the page load
+    /// even when this run's feed then comes without picks.
     Provider,
     /// A mix an earlier run kept, and whether this run's library was checked against it. It
     /// stands unchecked until the library is listed, and checked until this run's mix is made.
@@ -123,30 +124,38 @@ impl Deck {
     }
 
     /// Puts up the picks of a kept feed: the provider's, or else the mix kept with it. Picks
-    /// this run already put up stay, since they are newer than anything kept.
+    /// this run already put up stay, since they are newer than anything kept. The provider's
+    /// then stand for the page load, whatever this run's feed brings, see [`Source::Provider`].
     pub(super) fn restore(&mut self, picks: Option<Vec<Track>>, mix: Option<Vec<Pick>>) {
         if !self.shown.is_empty() || self.held.is_some() {
             return;
         }
-        match (picks, mix) {
+        match (sent(picks), mix) {
             (Some(picks), _) => self.show(Rc::new(beyond(picks)), Source::Provider),
             (None, Some(mix)) => self.show(Rc::new(mix), Source::Kept { checked: false }),
             (None, None) => {}
         }
     }
 
-    /// Notes whether the newest lot of this run's feed carries the provider's own picks. While
-    /// it does, nothing waits to take the place of the rows on the page but those picks.
-    pub(super) fn promise(&mut self, sends: bool) {
-        self.promised = sends;
-        if sends {
+    /// Notes whether the newest lot of this run's feed carries the provider's own `picks`, and
+    /// says so. While it does, nothing waits to take the place of the rows on the page but
+    /// those picks. A list with no picks in it promises nothing, see [`sent`].
+    pub(super) fn promise(&mut self, picks: Option<&[Track]>) -> bool {
+        self.promised = picks.is_some_and(|picks| !picks.is_empty());
+        if self.promised {
             self.held = None;
         }
+        self.promised
     }
 
     /// Puts the provider's own picks on the page. `Home` lets them land in view only where they
-    /// go on from the rows already there.
+    /// go on from the rows already there. A list with no picks in it changes nothing, and
+    /// leaves the library free to fill in.
     pub(super) fn provide(&mut self, picks: Vec<Track>) {
+        let Some(picks) = sent(Some(picks)) else {
+            self.promised = false;
+            return;
+        };
         self.promised = true;
         self.held = None;
         self.show(Rc::new(beyond(picks)), Source::Provider);
@@ -297,6 +306,13 @@ fn sourced(picks: &[Pick], source: Source) -> Source {
     }
 }
 
+/// The provider's own picks, where it sent any. A provider that names the shelf and puts no
+/// song on it has sent none, so an empty list is the same as no list wherever picks are taken,
+/// promised or kept, and the library fills in as it does for a provider with no such shelf.
+pub(super) fn sent(picks: Option<Vec<Track>>) -> Option<Vec<Track>> {
+    picks.filter(|picks| !picks.is_empty())
+}
+
 /// Songs as picks the library does not vouch for.
 pub(super) fn beyond(tracks: Vec<Track>) -> Vec<Pick> {
     tracks.into_iter().map(Pick::beyond).collect()
@@ -367,7 +383,7 @@ mod tests {
 
     use music::{Album, GenreItem, ItemId, Track, TrackId};
 
-    use super::{Deck, Pick, Shelved, Source, beyond, continues, marked, rooted, standing};
+    use super::{Deck, Pick, Shelved, Source, beyond, continues, marked, rooted, sent, standing};
 
     fn track(index: usize) -> Track {
         Track {
@@ -641,7 +657,7 @@ mod tests {
         deck.check(&library);
 
         // the feed brought picks that cannot land over the deck in view
-        deck.promise(true);
+        assert!(deck.promise(Some(&[track(7)])));
         assert!(!deck.plan(&library, false, none));
         assert!(deck.kept().is_none(), "the feed keeps the provider's picks");
         // a mix that was on its way is of no use any more
@@ -656,14 +672,56 @@ mod tests {
     }
 
     #[test]
-    fn a_feed_that_stops_sending_picks_frees_the_mix() {
+    fn a_promise_a_later_lot_takes_back_frees_the_mix_where_no_picks_landed() {
         let songs = [track(1)];
         let library = snapshot(&songs, &[]);
         let mut deck = Deck::default();
-        deck.promise(true);
+        assert!(deck.promise(Some(&[track(7)])));
         assert!(!deck.plan(&library, false, none));
-        deck.promise(false);
+        assert!(!deck.promise(None));
         assert!(deck.plan(&library, false, none));
+    }
+
+    #[test]
+    fn an_empty_list_of_provider_picks_is_no_picks() {
+        let songs = [track(1)];
+        let library = snapshot(&songs, &[]);
+        assert_eq!(sent(Some(Vec::new())), None);
+        assert_eq!(sent(Some(vec![track(7)])), Some(vec![track(7)]));
+
+        // the provider named the shelf and put no song on it: the library fills in
+        let mut deck = Deck::default();
+        assert!(!deck.promise(Some(&[])));
+        deck.provide(Vec::new());
+        assert!(deck.undecided());
+        assert!(deck.plan(&library, false, none));
+        deck.mixed(mix(3), (1, 0));
+        assert_eq!(deck.shown().len(), 3);
+        assert_eq!(deck.kept().map(|kept| kept.len()), Some(3));
+
+        // and so do the songs off the shelves of a library without songs
+        let mut deck = Deck::default();
+        deck.promise(Some(&[]));
+        deck.provide(Vec::new());
+        assert!(!deck.plan(&listed(&[], &[]), false, || vec![track(8)]));
+        assert_eq!(names(deck.shown()), ["Track 8"]);
+
+        // an empty list takes no rows off the page and withdraws an earlier promise
+        let mut deck = Deck::default();
+        deck.restore(None, Some(kept_mix()));
+        deck.promise(Some(&[track(7)]));
+        deck.provide(Vec::new());
+        assert_eq!(deck.shown().len(), 4);
+        let saved = [album(1)];
+        let whole = listed(&songs, &saved);
+        deck.check(&whole);
+        assert!(deck.plan(&whole, false, none));
+
+        // a kept feed that carries one is read as having none, so its mix goes up
+        let mut deck = Deck::default();
+        deck.restore(Some(Vec::new()), Some(kept_mix()));
+        assert_eq!(deck.shown().len(), 4);
+        assert_eq!(deck.source, Source::Kept { checked: false });
     }
 
     #[test]
@@ -677,6 +735,14 @@ mod tests {
         assert!(!deck.plan(&library, false, none));
         assert_eq!(names(deck.shown()), ["Track 7"]);
         assert!(deck.kept().is_none());
+
+        // they stand for the page load, even once this run's feed came without picks and the
+        // page was left
+        assert!(!deck.promise(None));
+        deck.set_visible(true);
+        deck.set_visible(false);
+        assert!(!deck.plan(&library, false, none));
+        assert_eq!(names(deck.shown()), ["Track 7"]);
     }
 
     #[test]
@@ -792,7 +858,7 @@ mod tests {
         deck.set_visible(true);
         assert!(deck.plan(&library, false, none));
         deck.mixed(mix(3), (1, 0));
-        deck.promise(true);
+        deck.promise(Some(&[track(7)]));
 
         deck.clear();
         assert!(deck.shown().is_empty());
@@ -887,7 +953,7 @@ mod tests {
 
         // picks of the provider's own, songs off the shelves and a kept mix the library left
         // nothing of each settle that no mix is kept
-        deck.promise(true);
+        deck.promise(Some(&[track(7)]));
         assert!(!deck.undecided());
         deck.clear();
         assert!(!deck.plan(&listed(&[], &[]), false, || vec![track(7)]));
