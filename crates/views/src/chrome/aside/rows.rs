@@ -37,6 +37,12 @@ pub(super) struct RowLook {
     pub(super) fade: Option<(&'static str, u64, bool)>,
     pub(super) softness: f32,
     pub(super) row_blur: Pixels,
+    /// How far the line has come in on a sheet that rewrote it, 1 once it stands.
+    pub(super) shown: f32,
+    /// The same for the romanization under a line the sheet kept, when it rewrote only that.
+    pub(super) romanization_shown: f32,
+    /// The same for the voices behind a line the sheet kept.
+    pub(super) voices_shown: f32,
     /// The playback position, for a row whose drawing follows it and `None` for any other.
     pub(super) position: Option<Duration>,
     pub(super) verse: Pixels,
@@ -98,6 +104,9 @@ impl PartialEq for RowLook {
             && self.fade == other.fade
             && self.softness == other.softness
             && self.row_blur == other.row_blur
+            && self.shown == other.shown
+            && self.romanization_shown == other.romanization_shown
+            && self.voices_shown == other.voices_shown
             && self.position == other.position
             && self.verse == other.verse
             && self.lane_size == other.lane_size

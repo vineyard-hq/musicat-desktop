@@ -18,6 +18,7 @@ use crate::chrome::Chrome;
 mod body;
 mod placed;
 mod queue;
+mod reading;
 mod rows;
 mod sheet;
 mod verse;
