@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use cpal::traits::{DeviceTrait as _, HostTrait as _};
-use rodio::{DeviceSinkBuilder, MixerDeviceSink, Source};
+use rodio::{ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Source};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
@@ -1060,7 +1060,15 @@ impl Output {
         let (sink, source) = rodio::Player::new();
         let format = audio::PublishedFormat::default();
         let integer = matches!(device.info.format.sample, Sample::Integer(_));
-        device.add(chain.apply(source, format.clone(), device.info.format.rate, integer));
+        // a device always has a channel, and a mono one stands in for a count nothing can use
+        let channels = ChannelCount::new(device.info.format.channels).unwrap_or(ChannelCount::MIN);
+        device.add(chain.apply(
+            source,
+            format.clone(),
+            device.info.format.rate,
+            channels,
+            integer,
+        ));
         Ok(Self {
             chain,
             sink: Arc::new(sink),
