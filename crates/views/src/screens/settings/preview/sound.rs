@@ -146,14 +146,8 @@ pub(in crate::screens::settings) fn preview(
     }
     let outputs = view.outputs.read(cx);
     let device = outputs.current();
-    let label = device.map(|device| {
-        outputs
-            .devices()
-            .iter()
-            .find(|option| option.id == device.id)
-            .map(|option| option.label.clone())
-            .unwrap_or_else(|| device.name.clone())
-    });
+    // the step names the device Musicat's stream is open on, whichever engine plays
+    let label = outputs.label(false);
     steps.push(Step {
         icon: "icons/speaker.svg",
         tint: None,
@@ -282,20 +276,15 @@ fn node(step: Step, index: usize, cx: &gpui::App) -> Stateful<Div> {
 
 /// What the source step says of the track playing: its rate, then the bit rate a lossy stream
 /// comes at or the bit depth of a lossless one, as "44.1 kHz · 256 kbps". The rate stands alone
-/// when the engine reports no encoding.
+/// when nothing says either.
 fn source(rate_hz: u32, encoding: Option<Encoding>) -> SharedString {
-    let quality = match encoding {
-        Some(
-            Encoding::Aac { kbps }
-            | Encoding::Vorbis { kbps }
-            | Encoding::Mp3 { kbps }
-            | Encoding::Opus { kbps },
-        ) => Some(t!("unit-kbps", value = i64::from(kbps))),
-        Some(Encoding::Flac { depth, .. } | Encoding::Alac { depth } | Encoding::Pcm { depth }) => {
-            Some(t!("settings-signal-bits", depth = i64::from(depth)))
-        }
-        Some(Encoding::Other) | None => None,
-    };
+    let lossy = encoding
+        .and_then(Encoding::kbps)
+        .map(|kbps| t!("unit-kbps", value = i64::from(kbps)));
+    let lossless = encoding
+        .and_then(Encoding::depth)
+        .map(|depth| t!("settings-signal-bits", depth = i64::from(depth)));
+    let quality = lossy.or(lossless);
     match quality {
         Some(quality) => t!(
             "settings-signal-source-detail",
@@ -319,4 +308,58 @@ fn khz(rate: u32) -> f64 {
 /// A gain in decibels with its sign, a true minus rather than a hyphen.
 fn signed(db: f32) -> String {
     format!("{db:+.1}").replace('-', "\u{2212}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lossy_source_shows_its_rate_and_bit_rate() {
+        for encoding in [
+            Encoding::Aac { kbps: 256 },
+            Encoding::Vorbis { kbps: 256 },
+            Encoding::Mp3 { kbps: 256 },
+            Encoding::Opus { kbps: 256 },
+        ] {
+            assert_eq!(
+                source(44_100, Some(encoding)).as_ref(),
+                "44.1 kHz · 256 kbps",
+                "{encoding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lossless_source_shows_its_rate_and_bit_depth() {
+        for encoding in [
+            Encoding::Flac {
+                depth: 24,
+                rate: 96_000,
+            },
+            Encoding::Alac { depth: 24 },
+            Encoding::Pcm { depth: 24 },
+        ] {
+            assert_eq!(
+                source(96_000, Some(encoding)).as_ref(),
+                "96 kHz · 24-bit",
+                "{encoding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_nothing_is_known_of_shows_its_rate_alone() {
+        assert_eq!(source(48_000, Some(Encoding::Other)).as_ref(), "48 kHz");
+        assert_eq!(source(48_000, None).as_ref(), "48 kHz");
+    }
+
+    /// A bit rate of zero is a file whose tags could not say it, which is no figure to show.
+    #[test]
+    fn a_lossy_source_of_unknown_bit_rate_shows_its_rate_alone() {
+        assert_eq!(
+            source(48_000, Some(Encoding::Opus { kbps: 0 })).as_ref(),
+            "48 kHz"
+        );
+    }
 }
