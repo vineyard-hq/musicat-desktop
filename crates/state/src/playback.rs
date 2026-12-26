@@ -3383,13 +3383,56 @@ impl Playback {
         true
     }
 
-    /// Drops everything queued after the current track, the same as the queue's Clear button.
-    /// Does nothing while another device has playback.
+    /// Whether [`Self::clear_queued`] has queued songs, an active station, or pending station
+    /// work to drop.
+    pub fn can_clear_queued(&self, cx: &App) -> bool {
+        can_clear_queue(
+            self.queue.read(cx).sections.upcoming,
+            self.station.is_some(),
+            self.topping.is_some(),
+            self.classification.is_some(),
+            self.station_wait.is_some(),
+        )
+    }
+
+    /// Drops everything queued after the current track and lets go of any station keeping the
+    /// queue going, the same as the queue's Clear button. Does nothing while another device has
+    /// playback.
     pub fn clear_queued(&mut self, cx: &mut Context<Self>) {
         if self.steered(cx).is_some() {
             return;
         }
+        let had_station = self.station.is_some();
+        let had_station_work =
+            self.topping.is_some() || self.classification.is_some() || self.station_wait.is_some();
+        if had_station || had_station_work {
+            let similar = self.similar_classification.take();
+            self.leave_station();
+            self.similar_classification = similar;
+        }
+        let has_removable = {
+            let queue = self.queue.read(cx);
+            queue.upcoming().len() > queue.similar().count()
+        };
         self.queue.update(cx, |queue, cx| queue.clear_upcoming(cx));
+        if !has_removable && (had_station || had_station_work) {
+            Toasts::post(Toast::new(Outcome::Plain, "toast-queue-cleared"), cx);
+        }
+        if (had_station || had_station_work)
+            && queue_idle(self.track.is_some(), self.preview.as_ref())
+        {
+            self.queue.update(cx, |queue, cx| queue.clear_similar(cx));
+            if self.preview.is_some() {
+                if self.sought.is_none() {
+                    self.fetch = None;
+                }
+                self.queue.update(cx, |queue, cx| queue.finish(cx));
+            } else {
+                self.finish_exhausted(cx);
+            }
+            self.forget_similar(cx);
+        }
+        cx.notify();
     }
 
     /// Puts tracks into the queue at `placement` without a word, or starts playing them when
@@ -9349,6 +9392,27 @@ fn taken_up(
     }
 }
 
+/// Whether the queue's Clear button is enabled: anything upcoming in the queue, an attached
+/// station, or pending station work that Clear will drop.
+fn can_clear_queue(
+    upcoming: usize,
+    has_station: bool,
+    topping: bool,
+    classification: bool,
+    station_wait: bool,
+) -> bool {
+    upcoming > 0 || has_station || topping || classification || station_wait
+}
+
+/// Whether the listener's own queue has no track loaded underneath, either because nothing is
+/// loaded or because an import preview is playing over an empty player.
+fn queue_idle(track_loaded: bool, preview: Option<&Preview>) -> bool {
+    match preview {
+        Some(preview) => matches!(preview.held, Held::Nothing),
+        None => !track_loaded,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -11800,5 +11864,36 @@ mod tests {
         }
         assert_eq!(signals.of(&ids[0]), None);
         assert!(ids[1..].iter().all(|id| signals.of(id).is_some()));
+    }
+
+    #[test]
+    fn clear_button_is_enabled_for_upcoming_songs_or_station_state() {
+        assert!(!super::can_clear_queue(0, false, false, false, false));
+        assert!(super::can_clear_queue(1, false, false, false, false));
+        assert!(super::can_clear_queue(0, true, false, false, false));
+        assert!(super::can_clear_queue(0, false, true, false, false));
+        assert!(super::can_clear_queue(0, false, false, true, false));
+        assert!(super::can_clear_queue(0, false, false, false, true));
+    }
+
+    #[test]
+    fn queue_idle_sees_through_an_empty_preview() {
+        let preview = |held| super::Preview {
+            id: TrackId::Provider("preview".to_owned()),
+            held,
+        };
+        let empty = preview(super::Held::Nothing);
+        let held = preview(super::Held::Track {
+            track: Box::new(music::Track::default()),
+            at: Duration::ZERO,
+            playing: true,
+            taken: super::Taken::default(),
+        });
+
+        assert!(super::queue_idle(false, None));
+        assert!(!super::queue_idle(true, None));
+        assert!(super::queue_idle(true, Some(&empty)));
+        assert!(super::queue_idle(false, Some(&empty)));
+        assert!(!super::queue_idle(true, Some(&held)));
     }
 }
