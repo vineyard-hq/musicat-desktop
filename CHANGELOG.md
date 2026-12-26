@@ -217,6 +217,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Touchpad volume swipes turn gently and follow natural scrolling.
 - The signal path in Settings no longer shows a track's old bit rate while it loads again, as after a change of quality.
 - Refreshing the library several times in a row no longer starts its whole read over each time, and a refresh no longer waits on a read that has stalled.
+- Clearing the queue stops its station from refilling it.
 - Search stays centered in the title bar as you switch pages or resize the window.
 - A menu opened with the mouse now takes the keyboard, so the arrows no longer move the song table behind it.
 - A submenu opened by pointing stays open when you press an arrow key without moving the mouse.
