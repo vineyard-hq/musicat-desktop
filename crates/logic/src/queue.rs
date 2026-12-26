@@ -921,6 +921,9 @@ pub struct Order<O> {
     /// Monotonic counter incremented on replacements, shuffles, clears and destructive edits.
     generation: u64,
     station_generation: u64,
+    /// Invalidates explicit radio starts in flight on every whole-queue change that main's
+    /// `station_generation` covered, except Clear and natural finish.
+    start_generation: u64,
     /// Counts the times the suggestions were replaced or dropped.
     suggested: u64,
     /// Counts the times the whole queue was replaced, emptied or restored, so an answer asked
@@ -971,6 +974,7 @@ impl<O: Clone + PartialEq> Order<O> {
             revision: 0,
             generation: 0,
             station_generation: 0,
+            start_generation: 0,
             suggested: 0,
             replaced: 0,
             rebuild: 0,
@@ -1156,6 +1160,7 @@ impl<O: Clone + PartialEq> Order<O> {
     fn bump_generation(&mut self) {
         self.bump_entries();
         self.bump_station_generation();
+        self.start_generation = self.start_generation.wrapping_add(1);
     }
 
     fn changed(&mut self) {
@@ -1404,6 +1409,7 @@ impl<O: Clone + PartialEq> Order<O> {
         let revision = self.revision;
         let generation = self.generation;
         let station_generation = self.station_generation;
+        let start_generation = self.start_generation;
         let suggested = self.suggested;
         let replaced = self.replaced;
         let station_era = self.station_era;
@@ -1416,6 +1422,7 @@ impl<O: Clone + PartialEq> Order<O> {
         self.revision = revision;
         self.generation = generation;
         self.station_generation = station_generation;
+        self.start_generation = start_generation;
         self.suggested = suggested.wrapping_add(1);
         self.replaced = replaced.wrapping_add(1);
         self.station = None;
@@ -1564,6 +1571,13 @@ impl<O: Clone + PartialEq> Order<O> {
     /// valid. Clearing the queue or replacing its source invalidates the page.
     pub fn station_generation(&self) -> u64 {
         self.station_generation
+    }
+
+    /// Invalidates pending explicit radio starts on every whole-queue change (start, reset,
+    /// rewind, restore, session/remote edit, removal of the current track) while surviving Clear
+    /// and a natural finish.
+    pub fn start_generation(&self) -> u64 {
+        self.start_generation
     }
 
     /// Counts the times what is ahead was laid out afresh from the collection: by a start, a
@@ -1908,6 +1922,14 @@ impl<O: Clone + PartialEq> Order<O> {
             .is_some_and(|entry| entry.kind == QueueKind::Suggested)
     }
 
+    /// The kind of the first playable upcoming song, if any.
+    pub fn next_playable_kind(&self) -> Option<QueueKind> {
+        self.upcoming
+            .iter()
+            .find(|entry| entry.track.playable)
+            .map(|entry| entry.kind)
+    }
+
     pub fn has_previous(&self) -> bool {
         !self.past.is_empty()
     }
@@ -2005,7 +2027,8 @@ impl<O: Clone + PartialEq> Order<O> {
             station,
             era: self.station_era,
         });
-        self.bump_generation();
+        self.bump_entries();
+        self.bump_station_generation();
         if !songs.is_empty() || station.is_some() {
             self.changed();
         }
@@ -2849,7 +2872,6 @@ impl<O: Clone + PartialEq> Order<O> {
         // a recommendation that stays out still stood in the queue when the rows taken out
         // before it were, so it holds its place until they are back and leaves again after
         let mut left_out = HashSet::new();
-        let mut restored_ids = HashSet::new();
         for (
             Removed {
                 mut entry,
@@ -2876,21 +2898,11 @@ impl<O: Clone + PartialEq> Order<O> {
             if !ok {
                 left_out.insert(entry.uid.clone());
             }
-            if ok
-                && entry.kind != QueueKind::Suggested
-                && let Some(id) = entry.id().cloned()
-            {
-                restored_ids.insert(id);
-            }
             changed |= ok;
             self.upcoming.insert(index.min(self.upcoming.len()), entry);
         }
-        if !left_out.is_empty() || !restored_ids.is_empty() {
-            self.upcoming.retain(|entry| {
-                !left_out.contains(&entry.uid)
-                    && !(entry.kind == QueueKind::Suggested
-                        && entry.id().is_some_and(|id| restored_ids.contains(id)))
-            });
+        if !left_out.is_empty() {
+            self.upcoming.retain(|entry| !left_out.contains(&entry.uid));
         }
         if let Some(taken) = station
             && self.accepts_station(&taken)
@@ -6766,17 +6778,96 @@ mod tests {
     }
 
     #[test]
-    fn undo_drops_duplicate_suggestions_that_landed_while_cleared() {
+    fn start_generation_matches_main_except_clear_and_finish() {
         let mut order = super::Order::new(false);
         order.start(vec![track("a"), track("b"), track("c")], 0, Some("album"));
-        let taken = order.clear_upcoming();
-        order.suggest(vec![track("b"), track("d"), track("c")], "similar");
 
-        order.put_back(taken);
+        // Clear and natural finish do not invalidate a pending explicit radio start.
+        let before = order.start_generation();
+        let page = order.station_generation();
+        order.clear_upcoming();
+        assert_eq!(order.start_generation(), before);
+        assert_ne!(order.station_generation(), page);
 
-        let names: Vec<&str> = order.upcoming().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["b", "c", "d"]);
-        let similar: Vec<&str> = order.similar().map(|t| t.name.as_str()).collect();
-        assert_eq!(similar, ["d"]);
+        let page = order.station_generation();
+        order.finish();
+        assert_eq!(order.start_generation(), before);
+        assert_ne!(order.station_generation(), page);
+
+        // Every other event that bumped `station_generation` on main bumps `start_generation`:
+        // 1. rewind (Restart finished queue / Repeat All)
+        let before = order.start_generation();
+        assert!(order.rewind().is_some());
+        assert_ne!(order.start_generation(), before);
+
+        // 2. start (via fill)
+        let before = order.start_generation();
+        order.start(vec![track("a"), track("b")], 0, Some("album"));
+        assert_ne!(order.start_generation(), before);
+
+        // 3. reset (via fill)
+        order.remove(super::QueuePosition::Upcoming(0));
+        let before = order.start_generation();
+        order.reset();
+        assert_ne!(order.start_generation(), before);
+
+        // 4. reset keeping a hand-queued song current (via fill_around)
+        order.insert(
+            vec![track("hand")],
+            Some("hand"),
+            super::QueuePlacement::Next,
+        );
+        order.advance();
+        let before = order.start_generation();
+        order.reset();
+        assert_ne!(order.start_generation(), before);
+
+        // 5. remove_tracks removing the current occurrence
+        let current_id = order.current().unwrap().id.clone().unwrap();
+        let before = order.start_generation();
+        assert!(order.remove_tracks(&[current_id]));
+        assert_ne!(order.start_generation(), before);
+
+        // 6. share_upcoming
+        let before = order.start_generation();
+        order.share_upcoming(vec![(track("s"), false)]);
+        assert_ne!(order.start_generation(), before);
+
+        // 7. replace_remote
+        let before = order.start_generation();
+        order.replace_remote(
+            Vec::new(),
+            None,
+            Vec::new(),
+            super::Reach::Reported {
+                past: 10,
+                upcoming: 10,
+            },
+        );
+        assert_ne!(order.start_generation(), before);
+
+        // 8. take_back
+        let held = order.clone();
+        let before = order.start_generation();
+        order.take_back(held);
+        assert!(order.start_generation() > before);
+
+        // 9. purge
+        order.start(vec![track("p")], 0, Some("album"));
+        let before = order.start_generation();
+        order.purge();
+        assert_ne!(order.start_generation(), before);
+
+        // 10. revive
+        order.start(vec![track("r")], 0, Some("album"));
+        let saved = order.record("test").unwrap();
+        let before = order.start_generation();
+        order.revive(saved);
+        assert_ne!(order.start_generation(), before);
+
+        // 11. empty
+        let before = order.start_generation();
+        order.empty();
+        assert_ne!(order.start_generation(), before);
     }
 }

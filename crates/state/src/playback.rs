@@ -3242,16 +3242,8 @@ impl Playback {
                             Toasts::about(Outcome::Failed, "toast-radio-failed", title, cx);
                         }
                     }
-                    if this.track.is_none() && this.queue.read(cx).has_next() {
-                        // Selecting the next track resets intent. Keep a pause requested
-                        // during the gap so the deferred load opens the decoder paused.
-                        let intent = this.intent;
-                        this.follow_queue(Start::Segue, cx);
-                        if !intent.sounds() && this.track.is_some() {
-                            this.intent = Intent::Pause;
-                        }
-                    } else if this.topping.is_none() && this.classification.is_none() {
-                        this.stranded(cx);
+                    if this.track.is_none() {
+                        this.settle_ended_queue(true, cx);
                     }
                 },
                 cx,
@@ -3398,7 +3390,7 @@ impl Playback {
             .queue
             .update(cx, |queue, cx| queue.clear_upcoming_taken(cx));
         if had_station_work && self.track.is_none() {
-            self.station_gave_up(cx);
+            self.settle_ended(station::Ahead::None, false, cx);
         }
         if !taken.is_empty() {
             self.queue
@@ -4279,7 +4271,9 @@ impl Playback {
             cx.notify();
         }
         if let Some(seed) = origin.pinned_seed(&tracks) {
-            return self.play_radio(seed, cx);
+            self.play_radio(seed, cx);
+            self.resume_after_lookup(cx);
+            return;
         }
         let mut tracks = tracks;
         let pending = origin.filter_station(&mut tracks, self.include_music_videos);
@@ -4299,6 +4293,7 @@ impl Playback {
             return self.continue_start(origin, next, shuffled, tries, cx);
         }
         let Some(index) = self.pick_opener(&tracks, shuffled, cx) else {
+            self.resume_after_lookup(cx);
             return;
         };
         let station = next.map(|next| station::Station::of(origin.clone(), next));
@@ -4307,6 +4302,8 @@ impl Playback {
             if let Some(station) = station {
                 self.queue.update(cx, |queue, cx| queue.follow(station, cx));
             }
+        } else {
+            self.resume_after_lookup(cx);
         }
     }
 
@@ -4357,7 +4354,7 @@ impl Playback {
         let skip_ai = self.skips_ai(cx);
         let include = self.include_music_videos;
         let start = self.starts;
-        let replacements = self.queue.read(cx).replacements();
+        let start_generation = self.queue.read(cx).start_generation();
         let seed = origin.clone();
         self.start_classification = Some(Io::global(cx).load(
             async move {
@@ -4369,7 +4366,7 @@ impl Playback {
                 if this.starts != start {
                     return;
                 }
-                if this.queue.read(cx).replacements() != replacements {
+                if this.queue.read(cx).start_generation() != start_generation {
                     return this.resume_after_lookup(cx);
                 }
                 match result {
@@ -4396,7 +4393,7 @@ impl Playback {
         cx: &mut Context<Self>,
     ) {
         let start = self.starts;
-        let replacements = self.queue.read(cx).replacements();
+        let start_generation = self.queue.read(cx).start_generation();
         let mut allow_pending = self.allow_pending.subscribe();
         self.start_retry = Some(start);
         self.start_classification = Some(cx.spawn(async move |this, cx| {
@@ -4413,7 +4410,7 @@ impl Playback {
                 if this.starts != start {
                     return;
                 }
-                if this.queue.read(cx).replacements() != replacements {
+                if this.queue.read(cx).start_generation() != start_generation {
                     return this.resume_after_lookup(cx);
                 }
                 match (this.include_music_videos, target) {
@@ -4470,9 +4467,7 @@ impl Playback {
         if stopped {
             self.unanswered = 0;
             cx.notify();
-            if self.track.is_none() && self.classification.is_none() {
-                self.station_gave_up(cx);
-            }
+            self.settle_ended_queue(true, cx);
         }
     }
 
@@ -4492,34 +4487,50 @@ impl Playback {
             self.fetch = None;
         }
         self.autoplay_classification = None;
-        if self.track.is_some()
-            || self.start_classification.is_some()
-            || (self.sought.is_some() && self.fetch.is_some())
-        {
-            return;
-        }
-        if self.queue.read(cx).has_next() {
-            self.follow_station(cx);
-        } else if !self.station_pending() {
-            self.finish_exhausted(cx);
-        }
+        self.settle_ended_queue(false, cx);
     }
 
-    /// Resumes a queue after a station classification is superseded: asks the station for another
-    /// stretch if it is still attached, and otherwise moves an ended queue on (preserving a pause
-    /// asked for in the gap) or hands it off when nothing remains pending.
-    fn recover_station(&mut self, cx: &mut Context<Self>) {
-        self.continue_station(cx);
-        if self.track.is_some()
-            || self.start_classification.is_some()
-            || (self.sought.is_some() && self.fetch.is_some())
-        {
+    /// Settles an ended queue (`track.is_none()`) through [`station::settle_ended_queue`].
+    fn settle_ended_queue(&mut self, may_advance: bool, cx: &mut Context<Self>) {
+        if self.track.is_some() || self.queue.read(cx).current().is_none() {
             return;
         }
-        if self.queue.read(cx).has_next() {
-            self.follow_station(cx);
-        } else if !self.station_pending() {
-            self.station_gave_up(cx);
+        let ahead = match self.queue.read(cx).next_playable_kind() {
+            None => station::Ahead::None,
+            Some(QueueKind::Suggested) => station::Ahead::Suggested,
+            Some(QueueKind::Queued | QueueKind::Context) => station::Ahead::Chosen,
+        };
+        self.settle_ended(ahead, may_advance, cx);
+    }
+
+    /// Runs [`station::settle_ended_queue`] with an explicit `ahead` view (for Clear, where
+    /// trailing suggestions must not auto-start).
+    fn settle_ended(&mut self, ahead: station::Ahead, may_advance: bool, cx: &mut Context<Self>) {
+        if self.track.is_some() || self.queue.read(cx).current().is_none() {
+            return;
+        }
+        let action = station::settle_ended_queue(station::EndedQueue {
+            ahead,
+            explicit_start: self.start_classification.is_some()
+                || (self.sought.is_some() && self.fetch.is_some()),
+            station_fetch: self.topping.is_some(),
+            station_classification: self.classification.is_some(),
+            station_retry: self.station_wait.is_some(),
+            playing: self.intent.sounds(),
+            repeat_off: self.repeat == Repeat::Off,
+            may_advance,
+            radio: self.radio,
+        });
+        match action {
+            station::EndedAction::Wait(_) => {}
+            station::EndedAction::FollowQueue => self.follow_station(cx),
+            station::EndedAction::Stranded => {
+                if self.queue.read(cx).has_next() {
+                    let _ = self.playable_next(cx);
+                }
+                self.stranded(cx);
+            }
+            station::EndedAction::Finish => self.finish_ended(cx),
         }
     }
 
@@ -4794,16 +4805,7 @@ impl Playback {
     /// A manual addition can land after the previous track ended and before
     /// the lookup settled. Give that track precedence over autoplay.
     fn resume_after_lookup(&mut self, cx: &mut Context<Self>) {
-        if self.start_classification.is_some() || (self.sought.is_some() && self.fetch.is_some()) {
-            return;
-        }
-        if self.track.is_none() {
-            if self.queue.read(cx).has_next() {
-                self.follow_queue(Start::Segue, cx);
-            } else if !self.station_pending() {
-                self.finish_exhausted(cx);
-            }
-        }
+        self.settle_ended_queue(false, cx);
     }
 
     fn cancel_classification(&mut self) -> bool {
@@ -4844,7 +4846,7 @@ impl Playback {
         let origin = origin.clone();
         let io = Io::global(cx);
         let batch_generation: fn(&Queue) -> u64 = match target {
-            RecommendationTarget::Start { .. } => |queue| queue.replacements(),
+            RecommendationTarget::Start { .. } => |queue| queue.start_generation(),
             RecommendationTarget::Context | RecommendationTarget::Refill { .. } => {
                 |queue| queue.station_generation()
             }
@@ -4899,7 +4901,8 @@ impl Playback {
                 );
                 if this.starts != generation {
                     if station_target {
-                        this.recover_station(cx);
+                        this.continue_station(cx);
+                        this.settle_ended_queue(true, cx);
                     }
                     return;
                 }
@@ -4926,7 +4929,8 @@ impl Playback {
                     if matches!(target, RecommendationTarget::Similar(_)) {
                         this.retry_similar(cx);
                     } else if station_target {
-                        this.recover_station(cx);
+                        this.continue_station(cx);
+                        this.settle_ended_queue(true, cx);
                     } else {
                         this.resume_after_lookup(cx);
                     }
@@ -5003,12 +5007,9 @@ impl Playback {
                                 });
                             }
                         }
-                        if this.queue.read(cx).station().is_none() && this.topping.is_none() {
-                            this.station_gave_up(cx);
-                        }
+                        this.settle_ended_queue(true, cx);
                     }
                     RecommendationTarget::Context | RecommendationTarget::Refill { .. } => {
-                        let landed = !songs.is_empty();
                         if let RecommendationTarget::Refill { asked, next } = target {
                             if this.queue.read(cx).station() != Some(&asked) {
                                 return this.resume_after_lookup(cx);
@@ -5027,17 +5028,7 @@ impl Playback {
                                 .update(cx, |queue, cx| queue.extend_context(songs, origin, cx));
                         }
                         this.continue_station(cx);
-                        if this.track.is_none()
-                            && this.start_classification.is_none()
-                            && !(this.sought.is_some() && this.fetch.is_some())
-                        {
-                            if (landed || this.topping.is_none()) && this.queue.read(cx).has_next()
-                            {
-                                this.follow_station(cx);
-                            } else if this.topping.is_none() {
-                                this.station_gave_up(cx);
-                            }
-                        }
+                        this.settle_ended_queue(true, cx);
                     }
                     RecommendationTarget::Segue => {
                         if songs.is_empty() {
@@ -5485,13 +5476,12 @@ impl Playback {
                     this.topping = None;
                     cx.notify();
                     if this.queue.read(cx).station() != Some(&station) {
+                        this.settle_ended_queue(true, cx);
                         return;
                     }
                     if this.queue.read(cx).generation() != queue_generation {
                         this.continue_station(cx);
-                        if this.topping.is_none() {
-                            this.resume_after_lookup(cx);
-                        }
+                        this.settle_ended_queue(true, cx);
                         return;
                     }
                     match loaded {
@@ -5519,24 +5509,13 @@ impl Playback {
                                 );
                                 let origin = station.origin.clone();
                                 let next_station = station.clone().landed(fresh, next);
-                                let applied = this.queue.update(cx, |queue, cx| {
-                                    if !queue.advance_station(&station, next_station, cx) {
-                                        return false;
-                                    }
-                                    if !tracks.is_empty() {
+                                this.queue.update(cx, |queue, cx| {
+                                    if queue.advance_station(&station, next_station, cx)
+                                        && !tracks.is_empty()
+                                    {
                                         queue.extend_context(tracks, origin, cx);
                                     }
-                                    true
                                 });
-                                if applied
-                                    && fresh > 0
-                                    && this.track.is_none()
-                                    && this.start_classification.is_none()
-                                    && !(this.sought.is_some() && this.fetch.is_some())
-                                    && this.queue.read(cx).has_next()
-                                {
-                                    this.follow_station(cx);
-                                }
                             }
                         }
                         Err(error) => {
@@ -5546,9 +5525,8 @@ impl Playback {
                             log::warn!("playback: cannot continue the station: {error:#}");
                         }
                     }
-                    if this.queue.read(cx).station().is_none() && this.classification.is_none() {
-                        this.station_gave_up(cx);
-                    }
+                    this.continue_station(cx);
+                    this.settle_ended_queue(true, cx);
                 },
                 cx,
             ),
@@ -5575,33 +5553,10 @@ impl Playback {
                 this.station_wait = None;
                 cx.notify();
                 this.continue_station(cx);
-                if this.topping.is_none() {
-                    this.station_gave_up(cx);
-                }
+                this.settle_ended_queue(true, cx);
             })
             .ok();
         }));
-    }
-
-    /// Hands an ended queue on once the station stops covering it, whether its retries ran out,
-    /// a page failed or it ran dry. A pause asked for while it waited, by the listener or a sleep
-    /// timer, ends the queue rather than letting autoplay start something new, as a sleep timer
-    /// does when it ends, and ends it whatever repeat was set to meanwhile so Play can restart it.
-    fn station_gave_up(&mut self, cx: &mut Context<Self>) {
-        if self.start_classification.is_some() || (self.sought.is_some() && self.fetch.is_some()) {
-            return;
-        }
-        match self.intent {
-            Intent::Pause if self.queue.read(cx).has_next() => {
-                if self.track.is_none() {
-                    self.follow_station(cx);
-                }
-            }
-            Intent::Pause => self.finish_exhausted(cx),
-            // a song queued by hand while the station waited plays next, as it would have
-            Intent::Play if self.queue.read(cx).has_next() => self.resume_after_lookup(cx),
-            Intent::Play => self.stranded(cx),
-        }
     }
 
     /// Picks playback back up when the station that was covering the end of the queue stops
@@ -5900,7 +5855,7 @@ impl Playback {
                 || self.station_wait.is_some()
                 || self.start_classification.is_some()
                 || (self.sought.is_some() && self.fetch.is_some()))
-                && !self.queue.read(cx).has_next() => {}
+                && self.queue.read(cx).next_playable_kind().is_none() => {}
             _ if self.radio && !self.queue.read(cx).has_next() => {
                 let seed = ended
                     .or_else(|| self.track.clone())
@@ -5926,15 +5881,24 @@ impl Playback {
     /// listener changes repeat while its autoplay request is in flight.
     fn finish_exhausted(&mut self, cx: &mut Context<Self>) {
         if self.track.is_none() && !self.queue.read(cx).has_next() {
-            // a collection the listener asked for meanwhile is still on its way and keeps its
-            // fetch; only an autoplay fetch, which has no press behind it, is let go
-            if self.sought.is_none() {
-                self.fetch = None;
-            }
-            self.cancel_station_work();
-            self.queue.update(cx, |queue, cx| queue.finish(cx));
-            cx.notify();
+            self.finish_ended(cx);
         }
+    }
+
+    /// Ends an idle queue regardless of repeat or trailing unplayable/suggested rows so Play can
+    /// restart it.
+    fn finish_ended(&mut self, cx: &mut Context<Self>) {
+        if self.track.is_some() {
+            return;
+        }
+        // a collection the listener asked for meanwhile is still on its way and keeps its
+        // fetch; only an autoplay fetch, which has no press behind it, is let go
+        if self.sought.is_none() {
+            self.fetch = None;
+        }
+        self.cancel_station_work();
+        self.queue.update(cx, |queue, cx| queue.finish(cx));
+        cx.notify();
     }
 
     fn segue_queue(&mut self, cx: &mut Context<Self>) {
@@ -6033,9 +5997,6 @@ impl Playback {
             return;
         }
         let Some(track) = self.playable_next(cx) else {
-            if start == Start::Segue && self.station_pending() {
-                return;
-            }
             return self.finish_queue(cx);
         };
         self.load_after(&track, start, cx);

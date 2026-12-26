@@ -254,6 +254,106 @@ impl<O> Station<O> {
     }
 }
 
+/// What an ended queue (`track.is_none()`) is waiting on before it can either play on or finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waiting {
+    /// An explicit collection or radio start (`start_classification` or `sought && fetch`).
+    ExplicitStart,
+    /// A station page fetch (`topping`).
+    StationFetch,
+    /// Pending track classification for a station page (`classification`).
+    StationClassification,
+    /// A backoff timer before retrying an unanswered station stretch (`station_wait`).
+    StationRetry,
+}
+
+/// Whether anything playable is queued ahead, and whether it is a chosen/station song or only a
+/// radio suggestion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ahead {
+    /// No playable track is ahead.
+    None,
+    /// A playable queued or station track is ahead.
+    Chosen,
+    /// Only playable radio suggestions are ahead.
+    Suggested,
+}
+
+/// Inputs to [`settle_ended_queue`], the single rule deciding what happens when nothing is playing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndedQueue {
+    /// What playable track, if any, is ahead in the queue.
+    pub ahead: Ahead,
+    /// Whether an explicit collection or radio start is in flight.
+    pub explicit_start: bool,
+    /// Whether a station page fetch (`topping`) is in flight.
+    pub station_fetch: bool,
+    /// Whether a station page classification (`classification`) is in flight.
+    pub station_classification: bool,
+    /// Whether a station retry timer (`station_wait`) is armed.
+    pub station_retry: bool,
+    /// Whether the listener's intent is to play (`true`) or stay paused (`false`).
+    pub playing: bool,
+    /// Whether repeat is off (`true`) or repeating (`false`).
+    pub repeat_off: bool,
+    /// Whether the ended track may be handed to `advance` (repeat-all rewind or radio autoplay).
+    /// `false` when settling Clear or yielding an autoplay lookup so neither starts autoplay.
+    pub may_advance: bool,
+    /// Whether radio autoplay is enabled.
+    pub radio: bool,
+}
+
+/// What playback should do for an ended queue (`track.is_none()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndedAction {
+    /// Keep waiting; `Waiting` names the active work whose completion or cancellation will call
+    /// [`settle_ended_queue`] again.
+    Wait(Waiting),
+    /// Move on to the next playable queued track, preserving a pause asked for in the gap.
+    FollowQueue,
+    /// Hand the ended track back through `advance` (repeat-all rewind or radio autoplay).
+    Stranded,
+    /// Finish the queue now so Play can restart it.
+    Finish,
+}
+
+impl EndedQueue {
+    /// The station work currently in flight, if any.
+    fn station_waiting(&self) -> Option<Waiting> {
+        if self.station_fetch {
+            Some(Waiting::StationFetch)
+        } else if self.station_classification {
+            Some(Waiting::StationClassification)
+        } else if self.station_retry {
+            Some(Waiting::StationRetry)
+        } else {
+            None
+        }
+    }
+}
+
+/// Decides how an ended queue (`track.is_none()`) settles once any station or lookup callback
+/// finishes or is cancelled.
+pub fn settle_ended_queue(state: EndedQueue) -> EndedAction {
+    if state.explicit_start {
+        return EndedAction::Wait(Waiting::ExplicitStart);
+    }
+    match state.ahead {
+        Ahead::Chosen => EndedAction::FollowQueue,
+        Ahead::Suggested => match state.station_waiting() {
+            Some(waiting) => EndedAction::Wait(waiting),
+            None => EndedAction::FollowQueue,
+        },
+        Ahead::None => match state.station_waiting() {
+            Some(waiting) => EndedAction::Wait(waiting),
+            None if state.playing && state.may_advance && (state.radio || !state.repeat_off) => {
+                EndedAction::Stranded
+            }
+            None => EndedAction::Finish,
+        },
+    }
+}
+
 /// One stretch of a blended radio: the track radios of the [`BLEND_WIDTH`] seeds from `at`, asked
 /// for at once and dealt out in turn, with every seed left out. A seed whose radio fails is
 /// skipped, and the stretch fails only when every one of them did. It ends the radio once no
@@ -512,6 +612,116 @@ mod tests {
         assert_eq!(
             rows,
             [row("c", Unspecified), row("a", Song), row("b", Song)]
+        );
+    }
+
+    #[test]
+    fn ended_queue_decision_never_waits_without_work_or_strands_playback() {
+        let bools = [false, true];
+        for ahead in [Ahead::None, Ahead::Chosen, Ahead::Suggested] {
+            for explicit_start in bools {
+                for station_fetch in bools {
+                    for station_classification in bools {
+                        for station_retry in bools {
+                            for playing in bools {
+                                for repeat_off in bools {
+                                    for may_advance in bools {
+                                        for radio in bools {
+                                            let state = EndedQueue {
+                                                ahead,
+                                                explicit_start,
+                                                station_fetch,
+                                                station_classification,
+                                                station_retry,
+                                                playing,
+                                                repeat_off,
+                                                may_advance,
+                                                radio,
+                                            };
+                                            let action = settle_ended_queue(state);
+                                            let any_pending = explicit_start
+                                                || station_fetch
+                                                || station_classification
+                                                || station_retry;
+                                            // (a) Wait always names active work that will re-enter.
+                                            match action {
+                                                EndedAction::Wait(Waiting::ExplicitStart) => {
+                                                    assert!(explicit_start);
+                                                }
+                                                EndedAction::Wait(Waiting::StationFetch) => {
+                                                    assert!(station_fetch);
+                                                }
+                                                EndedAction::Wait(
+                                                    Waiting::StationClassification,
+                                                ) => {
+                                                    assert!(station_classification);
+                                                }
+                                                EndedAction::Wait(Waiting::StationRetry) => {
+                                                    assert!(station_retry);
+                                                }
+                                                EndedAction::FollowQueue => {
+                                                    assert!(!explicit_start);
+                                                    assert_ne!(ahead, Ahead::None);
+                                                }
+                                                EndedAction::Stranded => {
+                                                    assert!(!any_pending);
+                                                    assert_eq!(ahead, Ahead::None);
+                                                    assert!(playing && may_advance);
+                                                    assert!(radio || !repeat_off);
+                                                }
+                                                EndedAction::Finish => {
+                                                    assert!(!any_pending);
+                                                    assert_eq!(ahead, Ahead::None);
+                                                    assert!(
+                                                        !playing
+                                                            || !may_advance
+                                                            || (!radio && repeat_off)
+                                                    );
+                                                }
+                                            }
+                                            // (b) With nothing pending, playback never stays idle.
+                                            if !any_pending {
+                                                assert!(!matches!(action, EndedAction::Wait(_)));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // F1: a dry refill settling with a playable album queued follows it regardless of station.
+        assert_eq!(
+            settle_ended_queue(EndedQueue {
+                ahead: Ahead::Chosen,
+                explicit_start: false,
+                station_fetch: false,
+                station_classification: false,
+                station_retry: false,
+                playing: true,
+                repeat_off: true,
+                may_advance: true,
+                radio: false,
+            }),
+            EndedAction::FollowQueue
+        );
+        // F2: Clear on an ended queue never routes into autoplay.
+        assert_eq!(
+            settle_ended_queue(EndedQueue {
+                ahead: Ahead::None,
+                explicit_start: false,
+                station_fetch: false,
+                station_classification: false,
+                station_retry: false,
+                playing: true,
+                repeat_off: true,
+                may_advance: false,
+                radio: true,
+            }),
+            EndedAction::Finish
         );
     }
 }
