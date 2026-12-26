@@ -946,15 +946,12 @@ fn shareable(url: &str) -> bool {
     url.starts_with("https://") && url.encode_utf16().count() <= MAX_IMAGE_UTF16_UNITS
 }
 
-/// Track fields and localized fallbacks used to format the status name and member-list line.
+/// Track fields used to format the Discord status name and member-list line.
 #[derive(Clone, Copy)]
 pub struct StatusText<'a> {
     pub title: &'a str,
     pub artists: &'a str,
     pub album_artist: &'a str,
-    pub app_name: &'a str,
-    pub music: &'a str,
-    pub anonymous: &'a str,
 }
 
 /// Which field Discord's member list shows for `display`, falling back to the status name when
@@ -976,16 +973,15 @@ fn status_display(
 
 /// What the status calls itself for `name` and `hidden`, or `None` to leave Discord's own name,
 /// which is Musicat. A value the track leaves empty, such as an album artist the provider does
-/// not name, says `fallback` rather than borrowing another field.
+/// not name, says `Music` rather than borrowing another field.
 fn listening_name(
     name: DiscordName,
     hidden: bool,
     title: &str,
     artists: &str,
     album_artist: &str,
-    fallback: &str,
 ) -> Option<String> {
-    let music = || fit_text(fallback).or_else(|| Some(fallback.to_owned()));
+    let music = || Some(MUSIC.to_owned());
     match name.shown(hidden) {
         DiscordName::Musicat => None,
         DiscordName::Music => music(),
@@ -999,14 +995,14 @@ fn listening_name(
                 (false, false) => format!("{artists} - {title}"),
                 (false, true) => artists.to_owned(),
                 (true, false) => title.to_owned(),
-                (true, true) => fallback.to_owned(),
+                (true, true) => MUSIC.to_owned(),
             })
         }
     }
 }
 
 /// What the status calls itself for `name` and `hidden` in a preview, resolving `None` to
-/// `fields.app_name` and empty fields to `fields.music` the same way the Discord payload does.
+/// Discord's application name (`Musicat`) and empty fields to `Music` just as the payload does.
 pub fn status_name(name: DiscordName, hidden: bool, fields: StatusText<'_>) -> String {
     listening_name(
         name,
@@ -1014,13 +1010,12 @@ pub fn status_name(name: DiscordName, hidden: bool, fields: StatusText<'_>) -> S
         fields.title,
         fields.artists,
         fields.album_artist,
-        fields.music,
     )
-    .unwrap_or_else(|| fields.app_name.to_owned())
+    .unwrap_or_else(|| MUSICAT.to_owned())
 }
 
 /// What Discord's member list shows for `display`, `name` and `hidden`, matching [`activity`]'s
-/// selection and fallback rules.
+/// selection and English payload fallbacks.
 pub fn member_list_line(
     display: DiscordDisplay,
     name: DiscordName,
@@ -1029,9 +1024,9 @@ pub fn member_list_line(
 ) -> String {
     let state = (!hidden).then(|| fit_text(fields.artists)).flatten();
     match status_display(display, hidden, state.is_some()) {
-        activity::StatusDisplayType::State => state.unwrap_or_else(|| fields.app_name.to_owned()),
+        activity::StatusDisplayType::State => state.unwrap_or_else(|| MUSICAT.to_owned()),
         activity::StatusDisplayType::Details => {
-            fit_text(fields.title).unwrap_or_else(|| fields.anonymous.to_owned())
+            fit_text(fields.title).unwrap_or_else(anonymous_details)
         }
         activity::StatusDisplayType::Name => status_name(name, hidden, fields),
     }
@@ -1046,7 +1041,6 @@ fn listening(name: DiscordName, hidden: bool, track: &Track) -> Option<String> {
         &track.name,
         &track.artists,
         &track.album_artist,
-        MUSIC,
     )
 }
 
@@ -1240,32 +1234,19 @@ mod tests {
 
     #[test]
     fn empty_artist_and_hidden_details_match_between_payload_and_preview() {
-        let anonymous = anonymous_details();
         let untagged = track("  ", "");
         let untagged_fields = StatusText {
             title: &untagged.name,
             artists: &untagged.artists,
             album_artist: &untagged.album_artist,
-            app_name: MUSICAT,
-            music: MUSIC,
-            anonymous: &anonymous,
         };
-        // Artist chosen for both status name and member list falls back to "Music"
-        assert_eq!(
-            listening(DiscordName::Artist, false, &untagged).as_deref(),
-            Some(MUSIC)
-        );
-        assert!(matches!(
-            status_display(
-                DiscordDisplay::Artist,
-                false,
-                fit_text(&untagged.artists).is_some()
-            ),
-            activity::StatusDisplayType::Name
-        ));
+        // Artist chosen for both status name and member list falls back to the payload's "Music"
+        let payload_artist =
+            listening(DiscordName::Artist, false, &untagged).unwrap_or_else(|| MUSICAT.to_owned());
+        assert_eq!(payload_artist, MUSIC);
         assert_eq!(
             status_name(DiscordName::Artist, false, untagged_fields),
-            MUSIC
+            payload_artist
         );
         assert_eq!(
             member_list_line(
@@ -1274,17 +1255,16 @@ mod tests {
                 false,
                 untagged_fields
             ),
-            MUSIC
+            payload_artist
         );
 
         // Artist - Title with an empty artist shows just the title, never " - Title"
-        assert_eq!(
-            listening(DiscordName::ArtistTitle, false, &untagged).as_deref(),
-            Some("Blue Monday")
-        );
+        let payload_both = listening(DiscordName::ArtistTitle, false, &untagged)
+            .unwrap_or_else(|| MUSICAT.to_owned());
+        assert_eq!(payload_both, "Blue Monday");
         assert_eq!(
             status_name(DiscordName::ArtistTitle, false, untagged_fields),
-            "Blue Monday"
+            payload_both
         );
         assert_eq!(
             member_list_line(
@@ -1293,7 +1273,18 @@ mod tests {
                 false,
                 untagged_fields
             ),
-            "Blue Monday"
+            payload_both
+        );
+
+        // Empty title under Title display falls back to the payload's "Listening to music"
+        let blank = StatusText {
+            title: "  ",
+            artists: "",
+            album_artist: "",
+        };
+        assert_eq!(
+            member_list_line(DiscordDisplay::Title, DiscordName::Musicat, false, blank),
+            anonymous_details()
         );
 
         // Hidden details force the status name for both payload and member list
@@ -1302,27 +1293,16 @@ mod tests {
             title: &full.name,
             artists: &full.artists,
             album_artist: &full.album_artist,
-            app_name: MUSICAT,
-            music: MUSIC,
-            anonymous: &anonymous,
         };
         for display in DiscordDisplay::ALL {
-            assert!(matches!(
-                status_display(display, true, true),
-                activity::StatusDisplayType::Name
-            ));
-            assert_eq!(
-                member_list_line(display, DiscordName::Artist, true, full_fields),
-                MUSIC
-            );
-            assert_eq!(
-                member_list_line(display, DiscordName::ArtistTitle, true, full_fields),
-                MUSIC
-            );
-            assert_eq!(
-                member_list_line(display, DiscordName::Musicat, true, full_fields),
-                MUSICAT
-            );
+            for name in [
+                DiscordName::Artist,
+                DiscordName::ArtistTitle,
+                DiscordName::Musicat,
+            ] {
+                let payload = listening(name, true, &full).unwrap_or_else(|| MUSICAT.to_owned());
+                assert_eq!(member_list_line(display, name, true, full_fields), payload);
+            }
         }
     }
 }

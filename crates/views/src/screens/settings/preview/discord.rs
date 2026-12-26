@@ -255,15 +255,10 @@ pub(in crate::screens::settings) fn preview(
     };
 
     let display = settings.discord_display();
-    let music = t!("settings-discord-preview-music");
-    let anonymous = t!("discord-listening");
     let fields = DiscordStatusText {
         title: &sample.title,
         artists: &sample.artist,
         album_artist: &sample.album_artist,
-        app_name: MUSICAT,
-        music: &music,
-        anonymous: &anonymous,
     };
     let listening: SharedString = state::discord_status_name(name, hidden, fields).into();
     let listed: SharedString =
