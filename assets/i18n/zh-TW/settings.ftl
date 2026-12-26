@@ -222,7 +222,6 @@ settings-discord-buttons-detail = 狀態下方的一個連結，讓好友在歌�
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Discord 狀態預覽
 settings-discord-preview-listening = 正在收聽 { $name }
-settings-discord-preview-music = 音樂
 settings-discord-preview-elapsed = 已播放 { $time }
 settings-discord-preview-listen-on = 在 { $provider } 上收聽
 settings-discord-preview-hint = 點選名稱、徽章或按鈕即可更改

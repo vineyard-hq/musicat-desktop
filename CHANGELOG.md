@@ -59,6 +59,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Hover a greyed-out button in the queue or the equalizer to see why it is off.
 - Show a local song in its folder from the song page.
 - See the exact cover on your Discord status for local files tagged with MusicBrainz release ids.
+- Choose whether Discord's member list shows the status name, the artist or the title.
 - Drag selected songs together into a playlist or the queue.
 - Pick several songs in the queue with Ctrl or Shift and drag them to a new place together.
 - Drag several picked songs to a new place in a playlist at once.
@@ -148,6 +149,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Search from the Search tab and return to the genre browser directly from results.
 - SoundCloud songs show a logo beside the title, and song subtitles show the artist credits.
 - Quick picks made from your library include albums and songs like yours that you have not saved.
+- Home opens with Recently played and New releases.
 - Settings opens in a larger dialog with a wider sidebar and a darker backdrop.
 - Settings opens on Account, and revisited pages start at the top.
 - Musicat automatically chooses word-synced lyrics when available and keeps the same lyrics throughout playback.
@@ -211,12 +213,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A cover's tooltip no longer flashes over the cover viewer after you click the cover.
+- A song with a broken MP4 header no longer stops playback.
 - On Windows, Musicat keeps taking clicks and keys after a sign-in window closes.
 - A notification you were pointing at when the window closed to the tray no longer stays on screen after you open it again.
 - On Linux, Musicat names its audio stream, so volume mixers list it as Musicat and remember its volume, and Discord screen share can find it.
 - Touchpad volume swipes turn gently and follow natural scrolling.
 - The signal path in Settings no longer shows a track's old bit rate while it loads again, as after a change of quality.
 - Refreshing the library several times in a row no longer starts its whole read over each time, and a refresh no longer waits on a read that has stalled.
+- Clearing the queue stops its station from refilling it.
 - Search stays centered in the title bar as you switch pages or resize the window.
 - A menu opened with the mouse now takes the keyboard, so the arrows no longer move the song table behind it.
 - A submenu opened by pointing stays open when you press an arrow key without moving the mouse.

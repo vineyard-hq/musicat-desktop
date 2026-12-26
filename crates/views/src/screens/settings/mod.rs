@@ -1287,6 +1287,8 @@ impl SettingsView {
                 [
                     "settings-discord-name",
                     "settings-discord-name-detail",
+                    "settings-discord-display",
+                    "settings-discord-display-detail",
                     "settings-discord-badge",
                     "settings-discord-badge-detail",
                     "settings-discord-buttons",

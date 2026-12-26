@@ -1235,6 +1235,23 @@ impl MusicApi for LocalClient {
 
         let mut sections = Vec::new();
 
+        let mut newest: Vec<(music::ReleaseDate, &Album)> = albums
+            .iter()
+            .filter_map(|album| Some((album.release_date?, album)))
+            .collect();
+        newest.sort_by_key(|(date, _)| std::cmp::Reverse(*date));
+        if !newest.is_empty() {
+            sections.push(GenreSection {
+                title: "home-newest-releases".to_owned(),
+                items: newest
+                    .into_iter()
+                    .take(15)
+                    .map(|(_, album)| GenreItem::Album(album.clone()))
+                    .collect(),
+                more: None,
+            });
+        }
+
         let mut recent_albums: Vec<&Album> = albums.iter().collect();
         recent_albums.sort_by_key(|album| std::cmp::Reverse(album.added_at.unwrap_or(i64::MIN)));
         let recent_items: Vec<GenreItem> = recent_albums
@@ -2441,6 +2458,47 @@ mod tests {
         for id in ["local:0", "local:1", "local:2"] {
             assert!(quick.iter().any(|track| track.has_id(id)));
         }
+    }
+
+    #[tokio::test]
+    async fn home_feed_leads_with_newest_dated_albums() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let db = Database::at(dir.join("state.sqlite"));
+        let index = Index::new(storage::Cache::at(dir.join("cache.sqlite")));
+
+        let album = |id: &str, date: Option<&str>| Album {
+            id: ItemId::local(format!("local:album:{id}")),
+            name: id.to_owned(),
+            release_date: date.and_then(music::ReleaseDate::parse),
+            ..Album::default()
+        };
+        let scanned = Scanned {
+            tracks: vec![],
+            albums: vec![
+                album("undated", None),
+                album("old", Some("2020-01-01")),
+                album("mid", Some("2024")),
+                album("new", Some("2025-06-15")),
+            ],
+            portraits: HashMap::new(),
+            banners: HashMap::new(),
+            artists: vec![],
+            report: ScanReport::default(),
+        };
+
+        let client = LocalClient::new(scanned, db, index);
+        let feed = client.home().await.unwrap();
+        assert_eq!(feed.sections[0].title, "home-newest-releases");
+        let names: Vec<&str> = feed.sections[0]
+            .items
+            .iter()
+            .map(|item| match item {
+                GenreItem::Album(album) => album.name.as_str(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(names, ["new", "mid", "old"]);
     }
 
     #[tokio::test]

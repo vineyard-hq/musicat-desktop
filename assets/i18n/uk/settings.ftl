@@ -215,7 +215,6 @@ settings-discord-buttons-detail = Посилання під статусом, з
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Попередній перегляд статусу Discord
 settings-discord-preview-listening = Слухає { $name }
-settings-discord-preview-music = Музика
 settings-discord-preview-elapsed = Минуло { $time }
 settings-discord-preview-listen-on = Слухати в { $provider }
 settings-discord-preview-hint = Натисніть назву, значок або кнопку, щоб змінити їх

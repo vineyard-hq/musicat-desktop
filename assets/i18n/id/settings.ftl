@@ -225,7 +225,6 @@ settings-discord-buttons-detail = Tautan di bawah status agar teman Anda bisa me
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Pratinjau status Discord
 settings-discord-preview-listening = Mendengarkan { $name }
-settings-discord-preview-music = Musik
 settings-discord-preview-elapsed = { $time } berlalu
 settings-discord-preview-listen-on = Dengarkan di { $provider }
 settings-discord-preview-hint = Klik nama, lencana, atau tombol untuk mengubahnya

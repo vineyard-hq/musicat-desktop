@@ -214,7 +214,6 @@ settings-discord-buttons-detail = Um link abaixo do status para seus amigos abri
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Prévia do status no Discord
 settings-discord-preview-listening = Ouvindo { $name }
-settings-discord-preview-music = Música
 settings-discord-preview-elapsed = { $time } decorridos
 settings-discord-preview-listen-on = Ouvir no { $provider }
 settings-discord-preview-hint = Clique no nome, no selo ou em um botão para alterá-lo

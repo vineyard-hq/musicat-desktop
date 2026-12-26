@@ -171,6 +171,8 @@ struct Held {
     /// The account whose snapshot the shelf started from, until the shelf is cleared. A shelf
     /// primed before any account signed in is checked against the one that does.
     primed_for: Option<String>,
+    /// The `<provider>/<account>` scope the shelf's loaded or primed rows belong to.
+    owner: Option<String>,
 }
 
 impl Held {
@@ -203,7 +205,31 @@ impl Held {
             outlining: None,
             unlisted: Vec::new(),
             primed_for: None,
+            owner: None,
         }
+    }
+
+    /// Whether the shelf's rows belong to `scope` (`<provider>/<account>`). The local shelf
+    /// belongs to this computer rather than to any account.
+    fn owns(&self, shelf: Shelf, scope: Option<&str>) -> bool {
+        match shelf {
+            Shelf::Local => true,
+            Shelf::Streaming => matches!(
+                (self.owner.as_deref(), scope),
+                (Some(owner), Some(scope)) if owner == scope
+            ),
+        }
+    }
+
+    /// Clears the shelf when a streaming load switches away from an earlier owner, then records
+    /// `owner` so stale rows stay only across same-owner refreshes.
+    fn adopt_owner(&mut self, shelf: Shelf, shape: Shape, owner: Option<String>) -> bool {
+        let changed = shelf == Shelf::Streaming && self.owner.is_some() && self.owner != owner;
+        if changed {
+            self.clear(shape);
+        }
+        self.owner = owner;
+        changed
     }
 
     /// Whether a load is still reading from the provider and young enough to wait for. One
@@ -4125,6 +4151,7 @@ impl Library {
                     albums.len(),
                     artists.len()
                 );
+                held.owner = Some(crate::kept_pages::scope_of(provider, &owner));
                 held.primed_for = Some(owner);
                 held.shape = shape;
                 held.expected = totals;
@@ -4221,6 +4248,12 @@ impl Library {
         drop(self.io.spawn_blocking(move || snapshots.forget(provider)));
     }
 
+    /// Whether `shelf`'s loaded rows belong to `scope` (`<provider>/<account>`). The local
+    /// shelf belongs to this computer rather than to any account.
+    pub(crate) fn owns(&self, shelf: Shelf, scope: Option<&str>) -> bool {
+        self.held(shelf).owns(shelf, scope)
+    }
+
     /// The account a shelf's snapshots belong to: the signed-in account's for the streaming
     /// shelf, and for the local shelf this computer's own files, which no account owns.
     fn owner_of(&self, shelf: Shelf, cx: &App) -> Option<String> {
@@ -4241,6 +4274,14 @@ impl Library {
             Shelf::Streaming => session.saved_account(),
             Shelf::Local => Some(session.local_slug().to_owned()),
         }
+    }
+
+    /// The `<provider>/<account>` scope that owns `shelf`'s live rows, or `None` when no
+    /// provider or account is signed in.
+    fn scope_of(&self, shelf: Shelf, cx: &App) -> Option<String> {
+        self.provider_of(shelf, cx)
+            .zip(self.owner_of(shelf, cx))
+            .map(|(provider, account)| crate::kept_pages::scope_of(provider, &account))
     }
 
     /// The provider whose name a shelf's snapshots are filed under.
@@ -9156,7 +9197,9 @@ impl Library {
         // a change whose request is still out may be missed by the read about to start; one
         // the provider has answered is in what it reads
         let asked: HashSet<TrackId> = self.pending.keys().cloned().collect();
+        let owner = self.scope_of(shelf, cx);
         let held = self.held_mut(shelf);
+        held.adopt_owner(shelf, shape, owner);
         held.retry_listing = false;
         held.shape = shape;
         held.arrival = arrival;
@@ -12017,5 +12060,47 @@ mod tests {
             .await
             .unwrap()
         );
+    }
+
+    #[test]
+    fn streaming_shelf_ownership_matches_only_its_recorded_scope() {
+        let mut held = super::Held::empty(Shape::Saved);
+        assert!(!held.owns(super::Shelf::Streaming, None));
+        assert!(!held.owns(super::Shelf::Streaming, Some("musicat/a")));
+        assert!(held.owns(super::Shelf::Local, None));
+        assert!(held.owns(super::Shelf::Local, Some("musicat/a")));
+
+        held.owner = Some("musicat/a".to_owned());
+        assert!(held.owns(super::Shelf::Streaming, Some("musicat/a")));
+        assert!(!held.owns(super::Shelf::Streaming, Some("musicat/b")));
+        assert!(!held.owns(super::Shelf::Streaming, None));
+
+        held.clear(Shape::Saved);
+        assert!(!held.owns(super::Shelf::Streaming, Some("musicat/a")));
+    }
+
+    #[test]
+    fn switching_streaming_owner_drops_stale_rows_while_same_owner_keeps_them() {
+        let mut held = super::Held::empty(Shape::Saved);
+        held.owner = Some("musicat/a".to_owned());
+        held.stale.insert(LibraryPart::Tracks);
+        held.state = LibraryState::Ready(super::Ready::default());
+
+        assert!(!held.adopt_owner(
+            super::Shelf::Streaming,
+            Shape::Saved,
+            Some("musicat/a".to_owned()),
+        ));
+        assert!(held.stale.contains(&LibraryPart::Tracks));
+        assert!(matches!(held.state, LibraryState::Ready(_)));
+
+        assert!(held.adopt_owner(
+            super::Shelf::Streaming,
+            Shape::Saved,
+            Some("musicat/b".to_owned()),
+        ));
+        assert!(held.stale.is_empty());
+        assert!(matches!(held.state, LibraryState::Empty));
+        assert!(held.owns(super::Shelf::Streaming, Some("musicat/b")));
     }
 }

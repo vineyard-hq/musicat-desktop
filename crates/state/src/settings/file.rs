@@ -280,6 +280,7 @@ const PLACES: &[(&str, &str)] = &[
     ("spotify_connect", "cast.youtube"),
     ("discord_presence", "discord.presence"),
     ("discord_name", "discord.name"),
+    ("discord_display", "discord.display"),
     ("discord_show_paused", "discord.show_paused"),
     ("discord_badge", "discord.badge"),
     ("discord_without_details", "discord.without_details"),

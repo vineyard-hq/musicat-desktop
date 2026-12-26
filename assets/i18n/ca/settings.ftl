@@ -214,7 +214,6 @@ settings-discord-buttons-detail = Un enllaç sota l'estat perquè els teus amics
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Previsualització de l'estat de Discord
 settings-discord-preview-listening = Escoltant { $name }
-settings-discord-preview-music = Música
 settings-discord-preview-elapsed = Temps transcorregut: { $time }
 settings-discord-preview-listen-on = Escolta a { $provider }
 settings-discord-preview-hint = Fes clic al nom, a la insígnia o a un botó per canviar-lo
