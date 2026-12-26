@@ -525,6 +525,11 @@ impl<O> Taken<O> {
         self.songs.is_empty() && self.station.is_none()
     }
 
+    /// Whether at least one removed song is held.
+    pub fn has_songs(&self) -> bool {
+        !self.songs.is_empty()
+    }
+
     /// How many songs it holds.
     pub fn len(&self) -> usize {
         self.songs.len()
@@ -1144,9 +1149,13 @@ impl<O: Clone + PartialEq> Order<O> {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    fn bump_station_generation(&mut self) {
+        self.station_generation = self.station_generation.wrapping_add(1);
+    }
+
     fn bump_generation(&mut self) {
         self.bump_entries();
-        self.station_generation = self.generation;
+        self.bump_station_generation();
     }
 
     fn changed(&mut self) {
@@ -1394,6 +1403,7 @@ impl<O: Clone + PartialEq> Order<O> {
         };
         let revision = self.revision;
         let generation = self.generation;
+        let station_generation = self.station_generation;
         let suggested = self.suggested;
         let replaced = self.replaced;
         let station_era = self.station_era;
@@ -1405,8 +1415,10 @@ impl<O: Clone + PartialEq> Order<O> {
         self.paused = paused;
         self.revision = revision;
         self.generation = generation;
+        self.station_generation = station_generation;
         self.suggested = suggested.wrapping_add(1);
         self.replaced = replaced.wrapping_add(1);
+        self.station = None;
         self.station_era = station_era.wrapping_add(1);
         self.bump_generation();
         self.changed();
@@ -1918,12 +1930,27 @@ impl<O: Clone + PartialEq> Order<O> {
         self.changed();
     }
 
-    /// Updates the station the queue follows, or lets go of it when `station` is `None`.
-    pub fn set_station(&mut self, station: Option<Station<O>>) {
-        match station {
-            Some(station) => self.follow(station),
-            None => self.leave_station(),
+    /// Advances the followed station from `asked` to `next`, or lets go of it when `next` is
+    /// `None`. Returns `false` if the queue no longer follows `asked`, so a late refill never
+    /// overwrites or resurrects a detached station, while an active station still progresses even
+    /// if the collection origin changed underneath it.
+    pub fn advance_station(&mut self, asked: &Station<O>, next: Option<Station<O>>) -> bool {
+        if self.station.as_ref() != Some(asked) {
+            return false;
         }
+        match next {
+            Some(next) => {
+                if self.station.as_ref() != Some(&next) {
+                    self.station = Some(next);
+                    self.changed();
+                }
+            }
+            None => {
+                self.end_station();
+                self.changed();
+            }
+        }
+        true
     }
 
     /// Drops any station the queue follows and invalidates earlier Clear Undo station snapshots.
@@ -2283,7 +2310,14 @@ impl<O: Clone + PartialEq> Order<O> {
         }
         self.suggested += 1;
         self.replaced = self.replaced.wrapping_add(1);
-        self.station_era = self.station_era.wrapping_add(1);
+        match reach {
+            Reach::Handed => {
+                self.end_station();
+            }
+            Reach::Reported { .. } => {
+                self.station_era = self.station_era.wrapping_add(1);
+            }
+        }
         self.bump_generation();
         self.changed();
     }
@@ -2743,6 +2777,19 @@ impl<O: Clone + PartialEq> Order<O> {
         self.put_back_excluding(removed, |_| false);
     }
 
+    /// Whether the detached station snapshot `taken` can still be reattached to this order.
+    fn accepts_station(&self, taken: &TakenStation<O>) -> bool {
+        self.station.is_none() && self.station_era == taken.era && self.current.is_some()
+    }
+
+    /// Whether the station snapshot in `taken` can still be reattached to this order.
+    pub fn can_restore_station(&self, taken: &Taken<O>) -> bool {
+        taken
+            .station
+            .as_ref()
+            .is_some_and(|taken| self.accepts_station(taken))
+    }
+
     /// Restores removals newest first while excluding upcoming entries that match `exclude`, and
     /// marking matching history entries as filtered so they cannot reappear in future playback.
     pub fn put_back_excluding(
@@ -2802,6 +2849,7 @@ impl<O: Clone + PartialEq> Order<O> {
         // a recommendation that stays out still stood in the queue when the rows taken out
         // before it were, so it holds its place until they are back and leaves again after
         let mut left_out = HashSet::new();
+        let mut restored_ids = HashSet::new();
         for (
             Removed {
                 mut entry,
@@ -2828,17 +2876,24 @@ impl<O: Clone + PartialEq> Order<O> {
             if !ok {
                 left_out.insert(entry.uid.clone());
             }
+            if ok
+                && entry.kind != QueueKind::Suggested
+                && let Some(id) = entry.id().cloned()
+            {
+                restored_ids.insert(id);
+            }
             changed |= ok;
             self.upcoming.insert(index.min(self.upcoming.len()), entry);
         }
-        if !left_out.is_empty() {
-            self.upcoming.retain(|entry| !left_out.contains(&entry.uid));
+        if !left_out.is_empty() || !restored_ids.is_empty() {
+            self.upcoming.retain(|entry| {
+                !left_out.contains(&entry.uid)
+                    && !(entry.kind == QueueKind::Suggested
+                        && entry.id().is_some_and(|id| restored_ids.contains(id)))
+            });
         }
         if let Some(taken) = station
-            && self.station.is_none()
-            && self.station_era == taken.era
-            && self.current.is_some()
-            && self.context_origin().or_else(|| self.origin()) == Some(&taken.station.origin)
+            && self.accepts_station(&taken)
         {
             self.station = Some(taken.station);
             changed = true;
@@ -2873,11 +2928,13 @@ impl<O: Clone + PartialEq> Order<O> {
         let station = self.end_station();
         let Some(last) = self.current.take() else {
             if station {
+                self.bump_station_generation();
                 self.changed();
             }
             return;
         };
         self.past.push(last);
+        self.bump_station_generation();
         self.changed();
     }
 
@@ -6429,9 +6486,10 @@ mod tests {
     fn can_clear_and_undo_cover_a_station_with_nothing_queued_ahead() {
         let mut order = super::Order::new(false);
         order.start(vec![track("seed")], 0, Some("radio"));
-        let opening = crate::station::Station::opening("radio");
+        let station =
+            crate::station::Station::of("radio", crate::station::Next::Provider("more".to_owned()));
         assert!(!order.can_clear());
-        order.follow(opening.clone());
+        order.follow(station.clone());
         assert!(order.can_clear());
 
         let before = order.revision();
@@ -6446,7 +6504,7 @@ mod tests {
         let cleared = order.revision();
         order.put_back(taken);
 
-        assert_eq!(order.station(), Some(&opening));
+        assert_eq!(order.station(), Some(&station));
         assert!(order.can_clear());
         assert_ne!(order.revision(), cleared);
     }
@@ -6480,7 +6538,10 @@ mod tests {
         // replaced by another active station
         let (mut order, taken) = cleared_radio();
         order.start(vec![track("y")], 0, Some("other-radio"));
-        let other = crate::station::Station::opening("other-radio");
+        let other = crate::station::Station::of(
+            "other-radio",
+            crate::station::Next::Provider("other".to_owned()),
+        );
         order.follow(other.clone());
         order.put_back(taken);
         assert_eq!(order.station(), Some(&other));
@@ -6525,7 +6586,10 @@ mod tests {
             let mut order = super::Order::new(false);
             order.start(vec![track("seed")], 0, Some("radio"));
             order.suggest(vec![track("sim")], "similar");
-            order.follow(crate::station::Station::opening("radio"));
+            order.follow(crate::station::Station::of(
+                "radio",
+                crate::station::Next::Provider("more".to_owned()),
+            ));
             order
         };
 
@@ -6544,5 +6608,175 @@ mod tests {
         revived.revive(saved);
         assert_eq!(revived.station(), None);
         assert_eq!(revived.upcoming().len(), 0);
+    }
+
+    #[test]
+    fn advance_station_progresses_cursor_and_dry_count_after_source_changes() {
+        let mut order = super::Order::new(false);
+        order.start(vec![track("seed")], 0, Some("radio"));
+        let first =
+            crate::station::Station::of("radio", crate::station::Next::Provider("p1".to_owned()));
+        order.follow(first.clone());
+
+        // Hand-queue an album, advance into it, remove the original radio song from history,
+        // and rewind so the queue's collection origin now names the album.
+        order.insert(
+            vec![track("alb-1"), track("alb-2")],
+            Some("album"),
+            super::QueuePlacement::End,
+        );
+        order.advance();
+        order.remove(super::QueuePosition::Past(0));
+        assert!(order.rewind().is_some());
+        assert_eq!(order.context_origin(), Some(&"album"));
+        assert_eq!(order.station(), Some(&first));
+
+        // Clear and Undo still restore the surviving station after the collection origin changed.
+        let cleared = order.clear_upcoming();
+        assert_eq!(order.station(), None);
+        assert!(order.can_restore_station(&cleared));
+        order.put_back(cleared);
+        assert_eq!(order.station(), Some(&first));
+
+        // Even with the changed collection origin, advancing from the asked station moves
+        // the continuation and dry count forward and stops once dry runs out.
+        let second = first
+            .clone()
+            .landed(0, Some(crate::station::Next::Provider("p2".to_owned())))
+            .unwrap();
+        assert!(order.advance_station(&first, Some(second.clone())));
+        assert_eq!(order.station(), Some(&second));
+
+        // A stale callback naming the previous cursor is refused.
+        let stale = first
+            .clone()
+            .landed(1, Some(crate::station::Next::Provider("stale".to_owned())))
+            .unwrap();
+        assert!(!order.advance_station(&first, Some(stale)));
+        assert_eq!(order.station(), Some(&second));
+
+        let third = second
+            .clone()
+            .landed(0, Some(crate::station::Next::Provider("p3".to_owned())))
+            .unwrap();
+        assert!(order.advance_station(&second, Some(third.clone())));
+        assert_eq!(order.station(), Some(&third));
+
+        assert!(
+            third
+                .clone()
+                .landed(0, Some(crate::station::Next::Provider("p4".to_owned())))
+                .is_none()
+        );
+        assert!(order.advance_station(&third, None));
+        assert_eq!(order.station(), None);
+    }
+
+    #[test]
+    fn finish_invalidates_station_generation_and_refuses_refill_advance() {
+        let mut order = super::Order::new(false);
+        order.start(vec![track("seed")], 0, Some("radio"));
+        let station =
+            crate::station::Station::of("radio", crate::station::Next::Provider("p1".to_owned()));
+        order.follow(station.clone());
+        let page = order.station_generation();
+        let entries = order.generation();
+
+        order.finish();
+
+        assert_eq!(order.station(), None);
+        assert_ne!(order.station_generation(), page);
+        assert_eq!(order.generation(), entries);
+        let next = station
+            .clone()
+            .landed(1, Some(crate::station::Next::Provider("p2".to_owned())))
+            .unwrap();
+        assert!(!order.advance_station(&station, Some(next)));
+        assert_eq!(order.station(), None);
+    }
+
+    #[test]
+    fn station_ownership_across_session_and_remote_updates() {
+        let radio = || {
+            let mut order = super::Order::new(false);
+            order.start(vec![track("seed"), track("a")], 0, Some("radio"));
+            let station = crate::station::Station::of(
+                "radio",
+                crate::station::Next::Provider("p1".to_owned()),
+            );
+            order.follow(station.clone());
+            (order, station)
+        };
+
+        // Leaving a listen-together session restores the personal queue without its old station,
+        // and keeps `station_generation` moving monotonically forward.
+        let (held, _) = radio();
+        let mut session = super::Order::new(false);
+        session.start(vec![track("host")], 0, Some("session"));
+        session.finish();
+        session.start(vec![track("host-2")], 0, Some("session"));
+        let before_take_back = session.station_generation();
+        session.take_back(held);
+        assert_eq!(session.station(), None);
+        assert!(session.station_generation() > before_take_back);
+
+        // Sharing upcoming tracks in a session keeps a live station, but invalidates an
+        // earlier Clear Undo snapshot.
+        let (mut order, station) = radio();
+        order.share_upcoming(vec![(track("a"), false)]);
+        assert_eq!(order.station(), Some(&station));
+
+        let (mut order, _) = radio();
+        let taken = order.clear_upcoming();
+        order.share_upcoming(vec![(track("shared"), true)]);
+        order.put_back(taken);
+        assert_eq!(order.station(), None);
+
+        // A remote handover drops the station; a reported remote edit keeps a live station
+        // while invalidating an earlier Clear Undo snapshot.
+        let (mut order, _) = radio();
+        order.replace_remote(Vec::new(), None, Vec::new(), super::Reach::Handed);
+        assert_eq!(order.station(), None);
+
+        let (mut order, station) = radio();
+        order.replace_remote(
+            Vec::new(),
+            None,
+            Vec::new(),
+            super::Reach::Reported {
+                past: 10,
+                upcoming: 10,
+            },
+        );
+        assert_eq!(order.station(), Some(&station));
+
+        let (mut order, _) = radio();
+        let taken = order.clear_upcoming();
+        order.replace_remote(
+            Vec::new(),
+            None,
+            Vec::new(),
+            super::Reach::Reported {
+                past: 10,
+                upcoming: 10,
+            },
+        );
+        order.put_back(taken);
+        assert_eq!(order.station(), None);
+    }
+
+    #[test]
+    fn undo_drops_duplicate_suggestions_that_landed_while_cleared() {
+        let mut order = super::Order::new(false);
+        order.start(vec![track("a"), track("b"), track("c")], 0, Some("album"));
+        let taken = order.clear_upcoming();
+        order.suggest(vec![track("b"), track("d"), track("c")], "similar");
+
+        order.put_back(taken);
+
+        let names: Vec<&str> = order.upcoming().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["b", "c", "d"]);
+        let similar: Vec<&str> = order.similar().map(|t| t.name.as_str()).collect();
+        assert_eq!(similar, ["d"]);
     }
 }

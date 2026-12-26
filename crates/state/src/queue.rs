@@ -366,9 +366,14 @@ impl Queue {
         self.edit(cx, |order| order.follow(station));
     }
 
-    /// Updates the station the queue follows, or lets go of it when `station` is `None`.
-    pub(crate) fn set_station(&mut self, station: Option<Station<Origin>>, cx: &mut Context<Self>) {
-        self.edit(cx, |order| order.set_station(station));
+    /// Advances the attached station after a stretch fetched from `asked` settles.
+    pub(crate) fn advance_station(
+        &mut self,
+        asked: &Station<Origin>,
+        next: Option<Station<Origin>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.edit(cx, |order| order.advance_station(asked, next))
     }
 
     /// Lets go of the station keeping the queue going so no further stretch is fetched.
@@ -377,11 +382,20 @@ impl Queue {
     }
 
     /// Drops everything queued and lets go of any station keeping the queue going, keeping the
-    /// suggestions, and posts a toast whose Undo puts them back. Every clear gets a toast and an
-    /// Undo of its own.
-    pub fn clear_upcoming(&mut self, cx: &mut Context<Self>) {
-        let taken = self.edit(cx, Order::clear_upcoming);
+    /// suggestions, and returns what was removed without posting a toast yet.
+    pub(crate) fn clear_upcoming_taken(&mut self, cx: &mut Context<Self>) -> Taken {
+        self.edit(cx, Order::clear_upcoming)
+    }
+
+    /// Posts the cleared-queue toast for `taken`, attaching Undo only while at least one song or
+    /// the detached station can still be restored.
+    pub(crate) fn report_cleared(&mut self, taken: Taken, cx: &mut Context<Self>) {
         if taken.is_empty() {
+            return;
+        }
+        let restorable = taken.has_songs() || self.order.can_restore_station(&taken);
+        if !restorable {
+            Toasts::post(Toast::new(Outcome::Plain, "toast-queue-cleared"), cx);
             return;
         }
         let snapshot = Rc::new(RefCell::new(Some(taken)));
@@ -394,6 +408,14 @@ impl Queue {
         let toast = Toasts::post(toast, cx);
         self.cleared.push(Reported { toast, undo });
         self.keep_pause(cx);
+    }
+
+    /// Drops everything queued and lets go of any station keeping the queue going, keeping the
+    /// suggestions, and posts a toast whose Undo puts them back. Every clear gets a toast and an
+    /// Undo of its own.
+    pub fn clear_upcoming(&mut self, cx: &mut Context<Self>) {
+        let taken = self.clear_upcoming_taken(cx);
+        self.report_cleared(taken, cx);
     }
 
     pub fn reset(&mut self, cx: &mut Context<Self>) -> Option<Track> {

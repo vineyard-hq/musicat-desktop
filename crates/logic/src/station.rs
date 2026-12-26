@@ -218,37 +218,27 @@ pub async fn songs_radio(
 }
 
 /// A station a queue is following: the collection its tracks are tagged with, where its next
-/// stretch goes on from (`None` while its first page is still on its way), and how many stretches
-/// in a row brought nothing new.
+/// stretch goes on from, and how many stretches in a row brought nothing new.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Station<O> {
     pub origin: O,
-    next: Option<Next>,
+    next: Next,
     dry: u8,
 }
 
 impl<O> Station<O> {
-    /// The station of `origin` whose first page is still on its way.
-    pub fn opening(origin: O) -> Self {
-        Self {
-            origin,
-            next: None,
-            dry: 0,
-        }
-    }
-
     /// The station of `origin`, which goes on from `next`.
     pub fn of(origin: O, next: Next) -> Self {
         Self {
             origin,
-            next: Some(next),
+            next,
             dry: 0,
         }
     }
 
-    /// Where the next stretch goes on from, or `None` while the first page has not landed yet.
-    pub fn next(&self) -> Option<&Next> {
-        self.next.as_ref()
+    /// Where the next stretch goes on from.
+    pub fn next(&self) -> &Next {
+        &self.next
     }
 
     /// The station after a stretch landed with `fresh` tracks the queue had not heard and the
@@ -258,7 +248,7 @@ impl<O> Station<O> {
         let dry = dry_after(self.dry, fresh);
         next.filter(|_| !ran_dry(dry)).map(|next| Self {
             origin: self.origin,
-            next: Some(next),
+            next,
             dry,
         })
     }

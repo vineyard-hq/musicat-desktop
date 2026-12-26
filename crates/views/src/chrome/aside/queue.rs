@@ -354,7 +354,7 @@ impl QueuePanel {
                     .small()
                     .label(t!("queue-clear"))
                     .tint(theme.muted_foreground)
-                    .disabled(!self.queue.read(cx).can_clear())
+                    .disabled(!self.playback.read(cx).can_clear_queued(cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.playback
                             .update(cx, |playback, cx| playback.clear_queued(cx));
