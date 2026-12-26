@@ -137,6 +137,9 @@ pub struct Releases {
     /// The newest releases as the feed listed them when it was last read to its end, here
     /// before the feed is read and without reading it.
     latest: Rc<Vec<Album>>,
+    /// The `<provider>/<account>` scope that `latest` belongs to, so another account never
+    /// reads releases left in memory across an offline transition.
+    latest_owner: Option<String>,
     /// When `latest` came from the provider, in Unix seconds.
     latest_saved: Option<u64>,
     /// Reads `latest` from `cache.sqlite`.
@@ -250,6 +253,7 @@ impl Releases {
             error: None,
             task: None,
             latest: Rc::new(Vec::new()),
+            latest_owner: None,
             latest_saved: None,
             peeking: None,
             peeked: false,
@@ -263,6 +267,13 @@ impl Releases {
     /// stored ones or the feed has been read.
     pub fn latest(&self) -> Rc<Vec<Album>> {
         self.latest.clone()
+    }
+
+    /// The newest releases when they belong to `scope` (`<provider>/<account>`), or empty
+    /// otherwise, so an account change without sign-out never shows the previous account's
+    /// releases.
+    pub(crate) fn latest_for(&self, scope: Option<&str>) -> Rc<Vec<Album>> {
+        scoped_latest(self.latest_owner.as_deref(), scope, &self.latest)
     }
 
     /// Brings back the newest releases stored by the last read of the feed, without asking the
@@ -283,6 +294,7 @@ impl Releases {
             return;
         };
 
+        let owner = crate::kept_pages::scope_of(slug, &account);
         self.stored = Some(newest_key(slug, &account));
         let cache = self.cache.clone();
         let read = self
@@ -296,6 +308,7 @@ impl Releases {
                     && this.latest_saved.is_none()
                 {
                     this.latest = Rc::new(stored.albums);
+                    this.latest_owner = Some(owner);
                     this.latest_saved = Some(stored.saved);
                     cx.notify();
                 }
@@ -456,6 +469,9 @@ impl Releases {
         };
         let slug = session.provider_slug().unwrap_or("streaming");
         let listener = account(session);
+        let owner = listener
+            .as_deref()
+            .map(|account| crate::kept_pages::scope_of(slug, account));
         if let Some(account) = &listener {
             self.stored = Some(newest_key(slug, account));
         }
@@ -612,6 +628,7 @@ impl Releases {
                             .map(|release| release.album.clone())
                             .collect(),
                     );
+                    this.latest_owner = owner.clone();
                 }
                 let newest = (this.state == ReleasesState::Ready && whole).then(|| {
                     this.latest_saved = Some(read);
@@ -680,6 +697,7 @@ impl Releases {
         self.peeked = false;
         self.freshening = false;
         self.latest = Rc::new(Vec::new());
+        self.latest_owner = None;
         self.latest_saved = None;
     }
 
@@ -743,6 +761,19 @@ fn keep_newest(cache: &storage::Cache, key: &str, stored: Newest, started: i64) 
 /// account follows, so another account on the same provider never reads them.
 fn newest_key(slug: &str, account: &str) -> String {
     format!("releases-newest-v2/{slug}/{account}")
+}
+
+/// Returns `latest` only when its recorded `owner` matches `scope`, so another account never
+/// inherits releases held in memory across an offline transition.
+fn scoped_latest(
+    owner: Option<&str>,
+    scope: Option<&str>,
+    latest: &Rc<Vec<Album>>,
+) -> Rc<Vec<Album>> {
+    match (owner, scope) {
+        (Some(owner), Some(scope)) if owner == scope => latest.clone(),
+        _ => Rc::new(Vec::new()),
+    }
 }
 
 /// The id of the signed-in account, which what is stored for one listener is kept under.
@@ -1272,5 +1303,15 @@ mod tests {
                 (october, vec!["october".to_owned()]),
             ]
         );
+    }
+
+    #[test]
+    fn latest_releases_are_returned_only_for_their_owning_scope() {
+        let albums = Rc::new(vec![album("a1", "One", "2024-11-17", ReleaseType::Album)]);
+        let matched = scoped_latest(Some("musicat/a"), Some("musicat/a"), &albums);
+        assert!(Rc::ptr_eq(&matched, &albums));
+        assert!(scoped_latest(Some("musicat/a"), Some("musicat/b"), &albums).is_empty());
+        assert!(scoped_latest(Some("musicat/a"), None, &albums).is_empty());
+        assert!(scoped_latest(None, Some("musicat/a"), &albums).is_empty());
     }
 }
