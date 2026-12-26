@@ -148,6 +148,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Search from the Search tab and return to the genre browser directly from results.
 - SoundCloud songs show a logo beside the title, and song subtitles show the artist credits.
 - Quick picks made from your library include albums and songs like yours that you have not saved.
+- Home opens with Recently played and New releases.
 - Settings opens in a larger dialog with a wider sidebar and a darker backdrop.
 - Settings opens on Account, and revisited pages start at the top.
 - Musicat automatically chooses word-synced lyrics when available and keeps the same lyrics throughout playback.

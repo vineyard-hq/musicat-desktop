@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, Context, Entity, Task};
 use logic::home::{
-    RECENT_LIMIT, blank, composed, editors_shelf, library_mix, pruned, quick_picks,
+    RECENT_LIMIT, blank, composed, editors_shelf, library_mix, played_shelf, pruned, quick_picks,
 };
 use music::features::{AiMarks, EditorsPicks, Radio, ShelfPicks};
 use music::{Album, GenreItem, GenreSection, HomeFeed, MusicApi, SectionLink, Track};
@@ -19,7 +19,7 @@ use crate::ai_filter::drop_marked;
 use crate::kept_pages::Kept;
 use crate::releases::account;
 use crate::{
-    Halt, Io, Library, LibraryPart, LibraryState, Musicat, Network, Releases, Session,
+    Halt, History, Io, Library, LibraryPart, LibraryState, Musicat, Network, Releases, Session,
     SessionEvent, SessionState, Shelf, join,
 };
 
@@ -52,8 +52,12 @@ pub struct Home {
     mixing: Option<Task<()>>,
     /// The provider's shelves, as its feed listed them.
     sections: Rc<Vec<GenreSection>>,
-    /// `sections` with the shelves Musicat adds among them, which is what the page draws.
+    /// The shelves every page opens with, then the rest of `sections`, which is what the page
+    /// draws.
     page: Rc<Vec<GenreSection>>,
+    history: Entity<History>,
+    /// What the history lists as played lately.
+    played: Option<GenreSection>,
     releases: Entity<Releases>,
     /// The newest releases last put on the page, to tell when the feed of them lists others.
     released: Rc<Vec<Album>>,
@@ -336,6 +340,7 @@ impl Home {
         library: Entity<Library>,
         session: Entity<Session>,
         releases: Entity<Releases>,
+        history: Entity<History>,
         io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -344,6 +349,15 @@ impl Home {
             // and the provider's takes its place once it has all come
             SessionEvent::SignedIn => {
                 let scope = Kept::home(this.session.read(cx)).map(|kept| kept.scope().to_owned());
+                let same = this.owner == scope;
+                this.owner = scope.clone();
+                this.played = match same {
+                    true => played_shelf(this.history.read(cx).tracks()),
+                    false => None,
+                };
+                if !same {
+                    this.released = Rc::new(Vec::new());
+                }
                 match this.restored && this.primed.is_some() && this.primed == scope {
                     true => this.fetch(true, cx),
                     false => this.reload(cx),
@@ -356,6 +370,8 @@ impl Home {
                     let forget = crate::kept_pages::forget(Some(scope));
                     drop(this.io.spawn_blocking(forget));
                 }
+                this.played = None;
+                this.released = Rc::new(Vec::new());
                 this.settled = Settled::default();
                 this.clear();
                 cx.notify();
@@ -386,8 +402,25 @@ impl Home {
                 return;
             }
             this.released = latest;
+            let before = this.page.clone();
             this.compose();
-            cx.notify();
+            if this.page != before {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&history, |this, history, cx| {
+            let played = played_shelf(history.read(cx).tracks());
+            if played == this.played {
+                return;
+            }
+            this.played = played;
+            let before = this.page.clone();
+            this.compose();
+            // A page in view keeps its shelf as songs change, and a notice would close its menus.
+            if this.page != before {
+                cx.notify();
+            }
         })
         .detach();
         // A restore that ends offline sends no event of its own, and Quick picks wait for it.
@@ -395,15 +428,22 @@ impl Home {
         // up; one that fails to sign back in takes it down again.
         cx.observe(&session, |this, session, cx| {
             if let Some(kept) = Kept::home(session.read(cx)) {
-                this.owner = Some(kept.scope().to_owned());
+                let scope = kept.scope();
+                if this.owner.as_deref() != Some(scope) {
+                    this.played = None;
+                    this.released = Rc::new(Vec::new());
+                    this.owner = Some(scope.to_owned());
+                }
             }
-            if this.primed.is_some()
-                && matches!(
-                    session.read(cx).state(),
-                    SessionState::Failed(_) | SessionState::SignedOut
-                )
-            {
-                this.clear();
+            if matches!(
+                session.read(cx).state(),
+                SessionState::Failed(_) | SessionState::SignedOut
+            ) {
+                this.played = None;
+                this.released = Rc::new(Vec::new());
+                if this.primed.is_some() {
+                    this.clear();
+                }
             }
             this.prime(cx);
             this.mix(cx);
@@ -411,6 +451,9 @@ impl Home {
         })
         .detach();
 
+        let owner = Kept::home(session.read(cx)).map(|kept| kept.scope().to_owned());
+        let played = played_shelf(history.read(cx).tracks());
+        let released = releases.read(cx).latest();
         let mut home = Self {
             library,
             session,
@@ -421,8 +464,10 @@ impl Home {
             mixing: None,
             sections: Rc::new(Vec::new()),
             page: Rc::new(Vec::new()),
+            history,
+            played,
             releases,
-            released: Rc::new(Vec::new()),
+            released,
             editors: None,
             cache: storage::Cache::standard(),
             picking: None,
@@ -435,7 +480,7 @@ impl Home {
             task: None,
             naming: None,
             kept: None,
-            owner: None,
+            owner,
             restoring: None,
             restored: false,
             fresh: None,
@@ -451,8 +496,8 @@ impl Home {
         home
     }
 
-    /// The shelves the page draws: the provider's, and among them the new releases and the
-    /// editors' picks where the provider has those pages but no shelf of its own for them.
+    /// The shelves the page draws: what was played lately, the new releases and the editors'
+    /// picks, then the provider's other ones.
     pub fn sections(&self) -> Rc<Vec<GenreSection>> {
         self.page.clone()
     }
@@ -863,8 +908,11 @@ impl Home {
             if let Ok(Some(shelf)) = stored {
                 let kept = this.update(cx, |this, cx| {
                     this.editors = Some(shelf);
+                    let before = this.page.clone();
                     this.compose();
-                    cx.notify();
+                    if this.page != before {
+                        cx.notify();
+                    }
                 });
                 if kept.is_err() {
                     return;
@@ -887,20 +935,23 @@ impl Home {
             }
             this.update(cx, |this, cx| {
                 this.editors = shelf;
+                let before = this.page.clone();
                 this.compose();
-                cx.notify();
+                if this.page != before {
+                    cx.notify();
+                }
             })
             .ok();
         }));
     }
 
-    /// Rebuilds what the page draws: the provider's shelves, with the new releases and the
-    /// editors' picks among them unless the provider has a shelf of its own that opens their
-    /// page. With the page in view a shelf already drawn stays where it is with the cards it
-    /// has, and one that only arrives now goes to the end, so nothing moves under the
-    /// listener's eyes, and one whose cards are gone stays as it was drawn. Out of sight each
-    /// goes to its place near the top. While the feed is still on its way and has brought no
-    /// shelf yet, the added ones wait for it rather than be pushed aside when it lands.
+    /// Rebuilds what the page draws: what was played lately, the new releases and the editors'
+    /// picks, then the provider's shelves of anything else. With the page in view a shelf already
+    /// drawn stays where it is with the cards it has, and one that only arrives now goes to the
+    /// end, so nothing moves under the listener's eyes, and one whose cards are gone stays as it
+    /// was drawn. Out of sight each goes to its place at the top. While the feed is still on its
+    /// way and has brought no shelf yet, the added ones wait for it rather than be pushed aside
+    /// when it lands.
     fn compose(&mut self) {
         if self.sections.is_empty() && (self.gate.feeding() || self.recent.is_empty()) {
             self.page = Rc::new(Vec::new());
@@ -909,7 +960,7 @@ impl Home {
         let drawn = (self.visible && !self.page.is_empty()).then(|| self.page.as_slice());
         self.page = Rc::new(composed(
             &self.sections,
-            None,
+            self.played.as_ref(),
             &self.released,
             self.editors.as_ref(),
             drawn,
