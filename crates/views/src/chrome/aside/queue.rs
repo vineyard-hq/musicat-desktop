@@ -278,7 +278,7 @@ impl QueuePanel {
     }
 
     /// The controls that change this app's own queue, at the end of the panel's title row.
-    fn controls(&self, sections: &Sections, cx: &mut Context<Self>) -> Div {
+    fn controls(&self, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
 
         div()
@@ -354,7 +354,7 @@ impl QueuePanel {
                     .small()
                     .label(t!("queue-clear"))
                     .tint(theme.muted_foreground)
-                    .disabled(sections.upcoming == 0)
+                    .disabled(!self.queue.read(cx).can_clear())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.playback
                             .update(cx, |playback, cx| playback.clear_queued(cx));
@@ -1186,7 +1186,7 @@ impl Render for QueuePanel {
             self.pin(&sections, window, cx);
         }
 
-        let controls = (!remote).then(|| self.controls(&sections, cx));
+        let controls = (!remote).then(|| self.controls(cx));
         // the list is one stop for Tab, its songs walked with the arrows and Enter playing the
         // one marked
         let walk = CardWalk::open("queue-keys", window, cx);

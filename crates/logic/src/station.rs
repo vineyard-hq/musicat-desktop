@@ -217,33 +217,38 @@ pub async fn songs_radio(
     }
 }
 
-/// A station a queue is following: the track it grew from, the continuation its next stretch is
-/// fetched with, and how many stretches in a row brought nothing new.
+/// A station a queue is following: the collection its tracks are tagged with, where its next
+/// stretch goes on from (`None` while its first page is still on its way), and how many stretches
+/// in a row brought nothing new.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Station {
-    seed: String,
-    next: Next,
+pub struct Station<O> {
+    pub origin: O,
+    next: Option<Next>,
     dry: u8,
 }
 
-impl Station {
-    /// The station grown from `seed`, which goes on from `next`.
-    pub fn new(seed: impl Into<String>, next: Next) -> Self {
+impl<O> Station<O> {
+    /// The station of `origin` whose first page is still on its way.
+    pub fn opening(origin: O) -> Self {
         Self {
-            seed: seed.into(),
-            next,
+            origin,
+            next: None,
             dry: 0,
         }
     }
 
-    /// The id of the track the station grew from.
-    pub fn seed(&self) -> &str {
-        &self.seed
+    /// The station of `origin`, which goes on from `next`.
+    pub fn of(origin: O, next: Next) -> Self {
+        Self {
+            origin,
+            next: Some(next),
+            dry: 0,
+        }
     }
 
-    /// Where the next stretch goes on from.
-    pub fn next(&self) -> &Next {
-        &self.next
+    /// Where the next stretch goes on from, or `None` while the first page has not landed yet.
+    pub fn next(&self) -> Option<&Next> {
+        self.next.as_ref()
     }
 
     /// The station after a stretch landed with `fresh` tracks the queue had not heard and the
@@ -252,8 +257,8 @@ impl Station {
     pub fn landed(self, fresh: usize, next: Option<Next>) -> Option<Self> {
         let dry = dry_after(self.dry, fresh);
         next.filter(|_| !ran_dry(dry)).map(|next| Self {
-            seed: self.seed,
-            next,
+            origin: self.origin,
+            next: Some(next),
             dry,
         })
     }

@@ -239,6 +239,22 @@ impl Io {
         })
     }
 
+    /// Like [`Self::load`], and stops the work on tokio if the caller drops the task.
+    pub(crate) fn load_halted<E: 'static, T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+        apply: impl FnOnce(&mut E, Result<T>, &mut Context<E>) + 'static,
+        cx: &mut Context<E>,
+    ) -> Task<()> {
+        let work = self.spawn(work);
+        let halt = Halt::of(&work);
+        cx.spawn(async move |this, cx| {
+            let _halt = halt;
+            let loaded = join(work).await;
+            this.update(cx, |this, cx| apply(this, loaded, cx)).ok();
+        })
+    }
+
     pub fn spawn_blocking<F, R>(&self, func: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,

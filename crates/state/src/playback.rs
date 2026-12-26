@@ -280,8 +280,11 @@ enum RecommendationTarget {
     Segue,
     Context,
     /// A stretch with nothing but unknown tracks, and the station it was fetched from, which is
-    /// asked again if no verdict comes back.
-    Refill(Station),
+    /// asked again if no verdict comes back, along with where the station goes on once it answers.
+    Refill {
+        asked: station::Station<Origin>,
+        next: Option<station::Next>,
+    },
     Similar(usize),
 }
 
@@ -1022,24 +1025,6 @@ enum Loaded {
     },
 }
 
-/// A station the queue was started from: the collection its tracks are tagged with, and the
-/// continuation its next stretch is fetched with.
-#[derive(Clone, PartialEq)]
-struct Station {
-    origin: Origin,
-    rest: station::Station,
-}
-
-impl Station {
-    /// The station of `origin`, a radio, that the provider continues at `next`.
-    fn of(origin: Origin, next: station::Next) -> Self {
-        Self {
-            rest: station::Station::new(origin.id.to_string(), next),
-            origin,
-        }
-    }
-}
-
 /// Where files dropped on the queue go: `gap` upcoming tracks in, before the track whose queue
 /// uid is `before`. The uid wins once the files are read, since the queue may have moved on.
 struct DropAt {
@@ -1462,12 +1447,8 @@ pub struct Playback {
     autoplay_classification: Option<Task<()>>,
     /// The track the current similar-tracks suggestions were drawn from.
     seeded: Option<TrackId>,
-    /// The station the queue is playing, while the provider has more of it.
-    station: Option<Station>,
     /// The fetch of the station's next stretch; done once it lands, so one runs at a time.
     topping: Option<Task<()>>,
-    /// Continuations in a row that brought no track the queue had not already heard.
-    dry: u8,
     /// Times in a row the station's stretch came back with no verdict for any of its tracks.
     unanswered: u8,
     /// The pause before such a stretch is asked for again; the station waits while it is set.
@@ -1773,7 +1754,9 @@ impl Playback {
                 );
             }
             this.look_up_bare(cx);
+            this.sync_station(cx);
             this.continue_station(cx);
+            this.yield_autoplay(cx);
             this.suggest_similar(false, cx);
             this.reline(cx);
             if let Some(engine) = this.active_engine() {
@@ -1922,9 +1905,7 @@ impl Playback {
             similar_classification: None,
             autoplay_classification: None,
             seeded: None,
-            station: None,
             topping: None,
-            dry: 0,
             unanswered: 0,
             station_wait: None,
             task: None,
@@ -3122,7 +3103,7 @@ impl Playback {
         else {
             return false;
         };
-        self.leave_station();
+        self.leave_station(cx);
         self.load_from(&track, at, Start::Pick, cx)
     }
 
@@ -3215,9 +3196,10 @@ impl Playback {
         self.starts += 1;
         let start = self.starts;
         let marks = self.ai_marks(shelf, cx);
+        let follow = origin.clone();
         // The seed can finish before this first page arrives. Keep the same
         // end-of-queue wait as subsequent station pages, even with autoplay off.
-        self.topping = Some(Io::global(cx).load(
+        self.topping = Some(Io::global(cx).load_halted(
             async move {
                 let heard = HashSet::from([id.clone()]);
                 let (tracks, next) =
@@ -3235,13 +3217,36 @@ impl Playback {
                 match loaded {
                     Ok((mut tracks, next)) => {
                         // Apply the current preference even if the request began with videos on.
-                        this.filter_recommendations(&mut tracks, &origin, false, cx);
-                        this.station = next.map(|next| Station::of(origin.clone(), next));
-                        this.queue
-                            .update(cx, |queue, cx| queue.extend_context(tracks, origin, cx));
-                        this.continue_station(cx);
+                        let pending =
+                            station::recommendations(&mut tracks, this.include_music_videos);
+                        if tracks.is_empty() && !pending.is_empty() {
+                            this.resolve_pending(
+                                pending,
+                                &origin,
+                                RecommendationTarget::Refill {
+                                    asked: station::Station::opening(origin.clone()),
+                                    next,
+                                },
+                                cx,
+                            );
+                        } else {
+                            this.resolve_pending(
+                                pending,
+                                &origin,
+                                RecommendationTarget::Context,
+                                cx,
+                            );
+                            let station =
+                                next.map(|next| station::Station::of(origin.clone(), next));
+                            this.queue.update(cx, |queue, cx| {
+                                queue.set_station(station, cx);
+                                queue.extend_context(tracks, origin, cx);
+                            });
+                            this.continue_station(cx);
+                        }
                     }
                     Err(error) => {
+                        this.queue.update(cx, |queue, cx| queue.leave_station(cx));
                         log::error!("playback: cannot load radio queue: {error:#}");
                         crate::noted(&error, cx);
                         Toasts::about(Outcome::Failed, "toast-radio-failed", title, cx);
@@ -3261,6 +3266,9 @@ impl Playback {
             },
             cx,
         ));
+        self.queue.update(cx, |queue, cx| {
+            queue.follow(station::Station::opening(follow), cx)
+        });
     }
 
     /// Appends a track, or starts playing it when nothing is queued.
@@ -3383,13 +3391,26 @@ impl Playback {
         true
     }
 
-    /// Drops everything queued after the current track, the same as the queue's Clear button.
-    /// Does nothing while another device has playback.
+    /// Drops everything queued after the current track and lets go of any station keeping the
+    /// queue going, the same as the queue's Clear button. Does nothing while another device has
+    /// playback.
     pub fn clear_queued(&mut self, cx: &mut Context<Self>) {
         if self.steered(cx).is_some() {
             return;
         }
+        let had_station_work = self.station_pending();
+        if !self.queue.read(cx).can_clear() && !had_station_work {
+            return;
+        }
+        self.cancel_station_work();
+        if self.queue.read(cx).similar().next().is_none() {
+            // the last similar-tracks answer left out what the queue held then
+            self.seeded = None;
+        }
         self.queue.update(cx, |queue, cx| queue.clear_upcoming(cx));
+        if had_station_work && self.track.is_none() {
+            self.station_gave_up(cx);
+        }
     }
 
     /// Puts tracks into the queue at `placement` without a word, or starts playing them when
@@ -4284,10 +4305,12 @@ impl Playback {
         let Some(index) = self.pick_opener(&tracks, shuffled, cx) else {
             return;
         };
-        let station = next.map(|next| Station::of(origin.clone(), next));
+        let station = next.map(|next| station::Station::of(origin.clone(), next));
         if self.begin(tracks, index, Some(origin.clone()), shuffled, cx) {
-            self.station = station;
             self.resolve_pending(pending, &origin, RecommendationTarget::Context, cx);
+            if let Some(station) = station {
+                self.queue.update(cx, |queue, cx| queue.follow(station, cx));
+            }
         }
     }
 
@@ -4423,15 +4446,58 @@ impl Playback {
         waiting
     }
 
-    /// Drops the station the queue was playing, continuation and fetch alike, once the queue
-    /// is something else.
-    fn leave_station(&mut self) {
-        self.cancel_classification();
-        self.station = None;
+    /// Whether a station fetch, classification or retry wait is still pending for the queue.
+    fn station_pending(&self) -> bool {
+        self.topping.is_some() || self.classification.is_some() || self.station_wait.is_some()
+    }
+
+    /// Calls off any in-flight station fetch, classification or retry wait.
+    fn cancel_station_work(&mut self) {
+        self.classification = None;
         self.topping = None;
-        self.dry = 0;
         self.unanswered = 0;
         self.station_wait = None;
+    }
+
+    /// Drops any station fetch or retry wait once the queue no longer follows a station.
+    fn sync_station(&mut self, cx: &mut Context<Self>) {
+        if self.queue.read(cx).station().is_some() {
+            return;
+        }
+        let stopped = self.topping.take().is_some() || self.station_wait.take().is_some();
+        if stopped {
+            self.unanswered = 0;
+            if self.track.is_none() && self.classification.is_none() {
+                self.station_gave_up(cx);
+            }
+        }
+    }
+
+    /// Yields an in-flight end-of-queue autoplay lookup once the queue again has songs or a
+    /// station of its own, as after Undo on a cleared queue.
+    fn yield_autoplay(&mut self, cx: &mut Context<Self>) {
+        let autoplay = (self.sought.is_none() && self.fetch.is_some())
+            || self.autoplay_classification.is_some();
+        if !autoplay {
+            return;
+        }
+        let queue = self.queue.read(cx);
+        if !queue.has_next() && queue.station().is_none() {
+            return;
+        }
+        if self.sought.is_none() {
+            self.fetch = None;
+        }
+        self.autoplay_classification = None;
+        self.resume_after_lookup(cx);
+    }
+
+    /// Drops the station the queue was playing, continuation and fetch alike, once the queue
+    /// is something else.
+    fn leave_station(&mut self, cx: &mut Context<Self>) {
+        self.cancel_classification();
+        self.cancel_station_work();
+        self.queue.update(cx, |queue, cx| queue.leave_station(cx));
     }
 
     /// Reports why a start target was rejected before handing over or mutating the queue.
@@ -4518,7 +4584,7 @@ impl Playback {
             self.unavailable(None, cx);
             return false;
         };
-        self.leave_station();
+        self.leave_station(cx);
         self.load_from(&track, Duration::ZERO, Start::Pick, cx)
     }
 
@@ -4540,7 +4606,7 @@ impl Playback {
             self.unavailable(None, cx);
             return false;
         };
-        self.leave_station();
+        self.leave_station(cx);
         self.load_from(&track, Duration::ZERO, Start::Pick, cx)
     }
 
@@ -4699,7 +4765,7 @@ impl Playback {
         if self.track.is_none() {
             if self.queue.read(cx).has_next() {
                 self.follow_queue(Start::Segue, cx);
-            } else {
+            } else if !self.station_pending() {
                 self.finish_exhausted(cx);
             }
         }
@@ -4744,7 +4810,7 @@ impl Playback {
         let station_page = matches!(
             target,
             RecommendationTarget::Context
-                | RecommendationTarget::Refill(_)
+                | RecommendationTarget::Refill { .. }
                 | RecommendationTarget::Start { .. }
         );
         let batch_generation = move |queue: &Queue| {
@@ -4786,7 +4852,7 @@ impl Playback {
                     RecommendationTarget::Start { .. } => this.start_classification = None,
                     RecommendationTarget::Segue => this.autoplay_classification = None,
                     RecommendationTarget::Similar(_) => this.similar_classification = None,
-                    RecommendationTarget::Context | RecommendationTarget::Refill(_) => {
+                    RecommendationTarget::Context | RecommendationTarget::Refill { .. } => {
                         this.classification = None
                     }
                 }
@@ -4801,10 +4867,14 @@ impl Playback {
                 {
                     return;
                 }
-                // A manual pick can reuse the same queue row while classification
-                // runs. It owns the decoder and must not be replaced by autoplay.
+                // A manual pick or restored queue can supersede autoplay while classification runs.
                 if matches!(target, RecommendationTarget::Segue)
-                    && (this.track.is_some() || stale || !this.radio || this.repeat != Repeat::Off)
+                    && (this.track.is_some()
+                        || stale
+                        || !this.radio
+                        || this.repeat != Repeat::Off
+                        || this.queue.read(cx).station().is_some()
+                        || this.queue.read(cx).has_next())
                 {
                     return this.resume_after_lookup(cx);
                 }
@@ -4863,7 +4933,7 @@ impl Playback {
                         this.queue
                             .update(cx, |queue, cx| queue.extend_similar(songs, origin, cx));
                     }
-                    RecommendationTarget::Refill(asked) if songs.is_empty() && unanswered => {
+                    RecommendationTarget::Refill { asked, .. } if songs.is_empty() && unanswered => {
                         // Not knowing is not running dry: wait and ask for the same stretch again.
                         match station::unanswered_retry(this.unanswered) {
                             Some(delay) => {
@@ -4872,28 +4942,30 @@ impl Playback {
                                     "playback: no verdict for the station's stretch, asking again in {}s",
                                     delay.as_secs()
                                 );
-                                this.station = Some(asked);
                                 this.wait_for_station(delay, cx);
+                                this.queue.update(cx, |queue, cx| queue.follow(asked, cx));
                             }
                             None => {
                                 log::warn!("playback: the station's stretch stayed unanswered, dropping it");
                                 this.unanswered = 0;
-                                this.station = None;
+                                this.queue.update(cx, |queue, cx| queue.leave_station(cx));
                             }
                         }
-                        if this.station.is_none() && this.topping.is_none() {
+                        if this.queue.read(cx).station().is_none() && this.topping.is_none() {
                             this.station_gave_up(cx);
                         }
                     }
-                    RecommendationTarget::Context | RecommendationTarget::Refill(_) => {
-                        if matches!(target, RecommendationTarget::Refill(_)) {
+                    RecommendationTarget::Context | RecommendationTarget::Refill { .. } => {
+                        if let RecommendationTarget::Refill { asked, next } = target {
                             this.unanswered = 0;
-                            this.dry = station::dry_after(this.dry, songs.len());
-                            if station::ran_dry(this.dry) {
-                                this.station = None;
-                            }
-                        }
-                        if !songs.is_empty() {
+                            let next_station = asked.landed(songs.len(), next);
+                            this.queue.update(cx, |queue, cx| {
+                                if !songs.is_empty() {
+                                    queue.extend_context(songs, origin, cx);
+                                }
+                                queue.set_station(next_station, cx);
+                            });
+                        } else if !songs.is_empty() {
                             this.queue
                                 .update(cx, |queue, cx| queue.extend_context(songs, origin, cx));
                         }
@@ -4908,6 +4980,7 @@ impl Playback {
                         if songs.is_empty() {
                             return this.resume_after_lookup(cx);
                         }
+                        this.leave_station(cx);
                         this.queue
                             .update(cx, |queue, cx| queue.extend_context(songs, origin, cx));
                         this.follow_queue(Start::Segue, cx);
@@ -5316,7 +5389,7 @@ impl Playback {
         {
             return;
         }
-        let Some(station) = self.station.clone() else {
+        let Some(station) = self.queue.read(cx).station().cloned() else {
             return;
         };
         if !station.origin.shelf().local() && Network::lost(cx) {
@@ -5329,21 +5402,21 @@ impl Playback {
         let heard = self.queue.read(cx).ids();
         let features = self.features(station.origin.shelf(), cx);
         let seed = station.origin.clone();
-        let token = station.rest.next().clone();
+        let token = station.next().cloned();
         let skip_ai = self.skips_ai(cx);
         let include_videos = self.include_music_videos;
         let queue_generation = self.queue.read(cx).generation();
-        self.topping = Some(Io::global(cx).load(
+        self.topping = Some(Io::global(cx).load_halted(
             async move {
                 let (mut tracks, next) = seed
-                    .station(&*client, &features, Some(&token), skip_ai, include_videos)
+                    .station(&*client, &features, token.as_ref(), skip_ai, include_videos)
                     .await?;
                 unheard(&mut tracks, &heard);
                 anyhow::Ok((tracks, next))
             },
             move |this, loaded, cx| {
                 this.topping = None;
-                if this.station.as_ref() != Some(&station) {
+                if this.queue.read(cx).station() != Some(&station) {
                     return;
                 }
                 if this.queue.read(cx).generation() != queue_generation {
@@ -5357,31 +5430,43 @@ impl Playback {
                     Ok((mut tracks, next)) => {
                         let pending =
                             station::recommendations(&mut tracks, this.include_music_videos);
-                        let target = if tracks.is_empty() && !pending.is_empty() {
-                            RecommendationTarget::Refill(station.clone())
+                        let idle = this.track.is_none() && !this.queue.read(cx).has_next();
+                        if tracks.is_empty() && !pending.is_empty() {
+                            this.resolve_pending(
+                                pending,
+                                &station.origin,
+                                RecommendationTarget::Refill {
+                                    asked: station.clone(),
+                                    next,
+                                },
+                                cx,
+                            );
                         } else {
                             this.unanswered = 0;
-                            this.dry = station::dry_after(this.dry, tracks.len());
-                            RecommendationTarget::Context
-                        };
-                        this.resolve_pending(pending, &station.origin, target, cx);
-                        this.station = next
-                            .filter(|_| !station::ran_dry(this.dry))
-                            .map(|next| Station::of(station.origin.clone(), next));
-                        let idle = this.track.is_none() && !this.queue.read(cx).has_next();
-                        this.queue.update(cx, |queue, cx| {
-                            queue.extend_context(tracks, station.origin.clone(), cx)
-                        });
-                        if idle && this.queue.read(cx).has_next() {
-                            this.follow_station(cx);
+                            let fresh = tracks.len();
+                            this.resolve_pending(
+                                pending,
+                                &station.origin,
+                                RecommendationTarget::Context,
+                                cx,
+                            );
+                            let origin = station.origin.clone();
+                            let next_station = station.landed(fresh, next);
+                            this.queue.update(cx, |queue, cx| {
+                                queue.extend_context(tracks, origin, cx);
+                                queue.set_station(next_station, cx);
+                            });
+                            if idle && this.queue.read(cx).has_next() {
+                                this.follow_station(cx);
+                            }
                         }
                     }
                     Err(error) => {
-                        this.station = None;
+                        this.queue.update(cx, |queue, cx| queue.leave_station(cx));
                         log::warn!("playback: cannot continue the station: {error:#}");
                     }
                 }
-                if this.station.is_none() && this.classification.is_none() {
+                if this.queue.read(cx).station().is_none() && this.classification.is_none() {
                     this.station_gave_up(cx);
                 }
             },
@@ -5789,44 +5874,51 @@ impl Playback {
             .uid(QueuePosition::Current)
             .map(str::to_owned);
         let include_videos = self.include_music_videos;
-        self.fetch = Some(Io::global(cx).load(
+        self.fetch = Some(Io::global(cx).load_halted(
             async move {
                 let (tracks, _) = track_pages(&*radio, &id, &heard, marks, include_videos).await?;
                 anyhow::Ok(tracks)
             },
-            move |this, loaded, cx| match loaded {
-                _ if this.track.is_some()
-                    || this.starts != generation
-                    || this.queue.read(cx).uid(QueuePosition::Current) != current.as_deref() => {}
-                _ if this.queue.read(cx).generation() != queue_generation
-                    || !this.radio
-                    || this.repeat != Repeat::Off =>
-                {
-                    this.resume_after_lookup(cx)
-                }
-                Ok(mut tracks) => {
-                    this.leave_station();
-                    let pending = station::recommendations(&mut tracks, this.include_music_videos);
-                    if tracks.is_empty() {
-                        if pending.is_empty() {
-                            return this.resume_after_lookup(cx);
-                        }
-                        return this.resolve_pending(
-                            pending,
-                            &origin,
-                            RecommendationTarget::Segue,
-                            cx,
-                        );
+            move |this, loaded, cx| {
+                this.fetch = None;
+                match loaded {
+                    _ if this.track.is_some()
+                        || this.starts != generation
+                        || this.queue.read(cx).uid(QueuePosition::Current)
+                            != current.as_deref() => {}
+                    _ if this.queue.read(cx).generation() != queue_generation
+                        || !this.radio
+                        || this.repeat != Repeat::Off
+                        || this.queue.read(cx).station().is_some()
+                        || this.queue.read(cx).has_next() =>
+                    {
+                        this.resume_after_lookup(cx)
                     }
-                    this.queue.update(cx, |queue, cx| {
-                        queue.extend_context(tracks, origin.clone(), cx)
-                    });
-                    this.follow_queue(Start::Segue, cx);
-                    this.resolve_pending(pending, &origin, RecommendationTarget::Context, cx);
-                }
-                Err(error) => {
-                    log::warn!("playback: cannot extend radio: {error:#}");
-                    this.resume_after_lookup(cx);
+                    Ok(mut tracks) => {
+                        let pending =
+                            station::recommendations(&mut tracks, this.include_music_videos);
+                        if tracks.is_empty() {
+                            if pending.is_empty() {
+                                return this.resume_after_lookup(cx);
+                            }
+                            return this.resolve_pending(
+                                pending,
+                                &origin,
+                                RecommendationTarget::Segue,
+                                cx,
+                            );
+                        }
+                        this.leave_station(cx);
+                        this.queue.update(cx, |queue, cx| {
+                            queue.extend_context(tracks, origin.clone(), cx)
+                        });
+                        this.follow_queue(Start::Segue, cx);
+                        this.resolve_pending(pending, &origin, RecommendationTarget::Context, cx);
+                    }
+                    Err(error) => {
+                        log::warn!("playback: cannot extend radio: {error:#}");
+                        this.resume_after_lookup(cx);
+                    }
                 }
             },
             cx,
@@ -5849,6 +5941,9 @@ impl Playback {
             return;
         }
         let Some(track) = self.playable_next(cx) else {
+            if start == Start::Segue && self.station_pending() {
+                return;
+            }
             return self.finish_queue(cx);
         };
         self.load_after(&track, start, cx);
@@ -5871,7 +5966,7 @@ impl Playback {
             let suggested = self.queue.read(cx).next_is_suggested();
             let track = self.queue.update(cx, |queue, cx| queue.next(cx))?;
             if suggested {
-                self.leave_station();
+                self.leave_station(cx);
             }
             if self.is_selectable(&track) {
                 return Some(track);
@@ -6082,7 +6177,7 @@ impl Playback {
             .update(cx, |queue, cx| queue.select(position, cx));
         let Some(track) = track else { return };
         if suggested {
-            self.leave_station();
+            self.leave_station(cx);
         }
         self.load_after(&track, Start::Pick, cx);
     }
@@ -6122,7 +6217,7 @@ impl Playback {
                 .update(cx, |queue, cx| queue.set_shuffle(shuffle, cx));
         }
         if suggested {
-            self.leave_station();
+            self.leave_station(cx);
         }
         self.load_from(&track, at, Start::Pick, cx)
     }
@@ -6694,7 +6789,7 @@ impl Playback {
         self.call_off_starts(cx);
         let Some(track) = self.playable_next(cx) else {
             // A pending radio page must not wake playback after the timer expires.
-            self.leave_station();
+            self.leave_station(cx);
             return self.finish_queue(cx);
         };
         self.take_up_occurrence(&track, cx);
@@ -8179,7 +8274,7 @@ impl Playback {
         }
 
         if self.lane() != Some(Lane::Local) {
-            self.forget_track();
+            self.forget_track(cx);
             self.stored = Duration::ZERO;
             self.sleep = None;
             self.sleep_task = None;
@@ -8222,14 +8317,14 @@ impl Playback {
 
     /// Lets go of the current track and everything asked of it: its load, fetch, suggestions,
     /// station, failures, seeks and the place it was to resume from.
-    fn forget_track(&mut self) {
+    fn forget_track(&mut self, cx: &mut Context<Self>) {
         self.play_request = None;
         self.load = None;
         self.fetch = None;
         self.sought = None;
         self.suggest = None;
         self.seeded = None;
-        self.leave_station();
+        self.leave_station(cx);
         self.preloaded = None;
         self.skipped = None;
         self.blocked_until = None;

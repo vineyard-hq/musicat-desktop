@@ -4,6 +4,7 @@ use std::rc::{Rc, Weak};
 
 use gpui::{App, Context, Entity};
 use logic::queue::{Order, QueueEntry, Removed};
+use logic::station::Station;
 use music::connect::{QueuedTrack, Shuffle};
 use music::{ItemId, Track, TrackId};
 
@@ -17,8 +18,8 @@ pub use view::{QueueView, RemoteQueuePick};
 /// A queue as it is saved for the next launch.
 pub type Resume = logic::queue::Resume<Origin>;
 
-/// A track removed from the queue on its own, and where it sat.
-type Taken = Removed<Origin>;
+/// What was taken out of the queue: songs, and any station a clear let go of.
+type Taken = logic::queue::Taken<Origin>;
 
 /// What an Undo on a queue toast puts back. The toast's handler holds the only strong
 /// reference, so the tracks are let go once the toast is, and taking them empties it.
@@ -51,9 +52,9 @@ impl<T> Reported<T> {
 pub struct Queue {
     order: Order<Origin>,
     /// The toast counting tracks removed one by one while it may still be up.
-    removed: Option<Reported<Vec<Taken>>>,
+    removed: Option<Reported<Taken>>,
     /// The toasts of the clears whose Undo may still be on offer.
-    cleared: Vec<Reported<Vec<Taken>>>,
+    cleared: Vec<Reported<Taken>>,
     session: Entity<Session>,
     settings: Entity<AppSettings>,
     /// Whether a listen together session plays through the queue, so what it holds is not saved
@@ -360,14 +361,30 @@ impl Queue {
         self.edit(cx, |order| order.remove_tracks(ids))
     }
 
-    /// Drops everything queued, keeping the suggestions, and posts a toast whose Undo puts it
-    /// back. Every clear gets a toast and an Undo of its own.
+    /// Follows `station` from here on, which is the one the queue was started from.
+    pub(crate) fn follow(&mut self, station: Station<Origin>, cx: &mut Context<Self>) {
+        self.edit(cx, |order| order.follow(station));
+    }
+
+    /// Updates the station the queue follows, or lets go of it when `station` is `None`.
+    pub(crate) fn set_station(&mut self, station: Option<Station<Origin>>, cx: &mut Context<Self>) {
+        self.edit(cx, |order| order.set_station(station));
+    }
+
+    /// Lets go of the station keeping the queue going so no further stretch is fetched.
+    pub(crate) fn leave_station(&mut self, cx: &mut Context<Self>) {
+        self.edit(cx, Order::leave_station);
+    }
+
+    /// Drops everything queued and lets go of any station keeping the queue going, keeping the
+    /// suggestions, and posts a toast whose Undo puts them back. Every clear gets a toast and an
+    /// Undo of its own.
     pub fn clear_upcoming(&mut self, cx: &mut Context<Self>) {
-        let removed = self.edit(cx, Order::clear_upcoming);
-        if removed.is_empty() {
+        let taken = self.edit(cx, Order::clear_upcoming);
+        if taken.is_empty() {
             return;
         }
-        let snapshot = Rc::new(RefCell::new(Some(removed)));
+        let snapshot = Rc::new(RefCell::new(Some(taken)));
         let undo = Rc::downgrade(&snapshot);
         let toast = self.undo_toast(
             Toast::new(Outcome::Plain, "toast-queue-cleared"),
@@ -478,7 +495,7 @@ impl Queue {
 
     /// Adds a removed track to the toast that reports removals, or posts a new one once the
     /// last has gone. Every removal restarts its clock.
-    fn report_removal(&mut self, taken: Taken, cx: &mut Context<Self>) {
+    fn report_removal(&mut self, taken: Removed<Origin>, cx: &mut Context<Self>) {
         let live = self
             .removed
             .as_ref()
@@ -492,7 +509,7 @@ impl Queue {
                 Toasts::settle(id, toast, cx);
             }
             None => {
-                let snapshot = Rc::new(RefCell::new(Some(vec![taken])));
+                let snapshot = Rc::new(RefCell::new(Some(Taken::one(taken))));
                 let undo = Rc::downgrade(&snapshot);
                 let toast = self.removal_toast(snapshot, cx);
                 let toast = Toasts::post(toast, cx);
@@ -504,25 +521,20 @@ impl Queue {
 
     /// The toast for tracks removed one by one, naming one and counting several. Its Undo hands
     /// `snapshot` back to the queue once.
-    fn removal_toast(&self, snapshot: Snapshot<Vec<Taken>>, cx: &mut Context<Self>) -> Toast {
-        let toast = match snapshot.borrow().as_deref() {
-            Some([only]) => {
-                Toast::new(Outcome::Plain, "toast-queue-removed-track").name(only.name().to_owned())
+    fn removal_toast(&self, snapshot: Snapshot<Taken>, cx: &mut Context<Self>) -> Toast {
+        let toast = match snapshot.borrow().as_ref().and_then(Taken::only_name) {
+            Some(name) => {
+                Toast::new(Outcome::Plain, "toast-queue-removed-track").name(name.to_owned())
             }
-            removed => Toast::new(Outcome::Plain, "toast-queue-removed-tracks")
-                .count(removed.map_or(0, <[Taken]>::len)),
+            None => Toast::new(Outcome::Plain, "toast-queue-removed-tracks")
+                .count(snapshot.borrow().as_ref().map_or(0, Taken::len)),
         };
         self.undo_toast(toast, snapshot, cx)
     }
 
     /// Builds the same one-shot Undo for clearing a queue and removing individual songs. It does
     /// nothing once a listen together session took the queue over or gave it back.
-    fn undo_toast(
-        &self,
-        toast: Toast,
-        snapshot: Snapshot<Vec<Taken>>,
-        cx: &mut Context<Self>,
-    ) -> Toast {
+    fn undo_toast(&self, toast: Toast, snapshot: Snapshot<Taken>, cx: &mut Context<Self>) -> Toast {
         let queue = cx.entity().downgrade();
         let era = self.era;
         toast.undo(move |cx| {
@@ -544,7 +556,7 @@ impl Queue {
     /// Restores removals newest first, clamping positions to today's queue. Occurrences already
     /// played, recommendations from a replaced batch, and upcoming automatic radio videos when
     /// music videos are disabled are not restored.
-    fn put_back(&mut self, removed: Vec<Taken>, cx: &mut Context<Self>) {
+    fn put_back(&mut self, removed: Taken, cx: &mut Context<Self>) {
         let include_videos = self.settings.read(cx).include_music_videos();
         self.edit(cx, |order| put_back_order(order, removed, include_videos));
     }
@@ -583,7 +595,7 @@ pub(crate) fn filter_radio_order(order: &mut Order<Origin>) {
 
 /// Restores removed entries into `order`, omitting upcoming automatic radio videos and marking
 /// restored automatic radio history entries as filtered when `include_videos` is `false`.
-fn put_back_order(order: &mut Order<Origin>, removed: Vec<Taken>, include_videos: bool) {
+fn put_back_order(order: &mut Order<Origin>, removed: impl Into<Taken>, include_videos: bool) {
     match include_videos {
         true => order.put_back(removed),
         false => order.put_back_excluding(removed, is_filtered_radio_entry),

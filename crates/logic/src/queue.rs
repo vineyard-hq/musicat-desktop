@@ -13,6 +13,8 @@ use music::connect::{QueuedTrack, Shuffle};
 use music::{ArtistRef, ItemId, ReleaseDate, Track, TrackId, TrackMeta};
 use serde::{Deserialize, Serialize};
 
+use crate::station::Station;
+
 mod sections;
 pub use sections::{QueuePosition, QueueSections, QueueSlot};
 
@@ -490,6 +492,62 @@ impl<O> Removed<O> {
     }
 }
 
+/// A station detached by clearing the queue, with the queue's station era so Undo never attaches
+/// it after the queue was replaced, finished, or moved into radio suggestions.
+struct TakenStation<O> {
+    station: Station<O>,
+    era: u64,
+}
+
+/// What was taken out of the queue: songs, and any station a clear let go of. Handing it back
+/// to [`Order::put_back`] undoes that.
+pub struct Taken<O> {
+    songs: Vec<Removed<O>>,
+    station: Option<TakenStation<O>>,
+}
+
+impl<O> Taken<O> {
+    /// A single removed song with no station.
+    pub fn one(song: Removed<O>) -> Self {
+        Self {
+            songs: vec![song],
+            station: None,
+        }
+    }
+
+    /// Adds a song removed after this, so both go back together.
+    pub fn push(&mut self, song: Removed<O>) {
+        self.songs.push(song);
+    }
+
+    /// Whether there is nothing to put back.
+    pub fn is_empty(&self) -> bool {
+        self.songs.is_empty() && self.station.is_none()
+    }
+
+    /// How many songs it holds.
+    pub fn len(&self) -> usize {
+        self.songs.len()
+    }
+
+    /// The name of the only song it holds, when it holds exactly one.
+    pub fn only_name(&self) -> Option<&str> {
+        match self.songs.as_slice() {
+            [only] => Some(only.name()),
+            _ => None,
+        }
+    }
+}
+
+impl<O> From<Vec<Removed<O>>> for Taken<O> {
+    fn from(songs: Vec<Removed<O>>) -> Self {
+        Self {
+            songs,
+            station: None,
+        }
+    }
+}
+
 fn stub(track: &Track) -> Option<Stub> {
     Some(Stub {
         id: track.id.clone()?,
@@ -888,6 +946,11 @@ pub struct Order<O> {
     /// taken out of it. A recommendation mixed in meanwhile would stand where Undo is about to
     /// put a row back. Unlike closing, the wait takes nothing out of what is ahead.
     paused: bool,
+    /// The station keeping the queue going, while the provider has more of it.
+    station: Option<Station<O>>,
+    /// Moves on whenever a station ends for good (queue replaced, finished, moved into radio
+    /// suggestions, or left), so a Clear Undo from before cannot reattach an old station.
+    station_era: u64,
 }
 
 impl<O: Clone + PartialEq> Order<O> {
@@ -913,6 +976,8 @@ impl<O: Clone + PartialEq> Order<O> {
             shared: false,
             away: false,
             paused: false,
+            station: None,
+            station_era: 0,
         }
     }
 
@@ -1235,6 +1300,7 @@ impl<O: Clone + PartialEq> Order<O> {
             Some(true) | None => self.history_gap().unwrap_or(0),
         });
         self.replaced = self.replaced.wrapping_add(1);
+        self.end_station();
         self.bump_generation();
         self.changed();
         self.current().cloned()
@@ -1330,6 +1396,7 @@ impl<O: Clone + PartialEq> Order<O> {
         let generation = self.generation;
         let suggested = self.suggested;
         let replaced = self.replaced;
+        let station_era = self.station_era;
         let (shared, away, paused) = (self.shared, self.away, self.paused);
         *self = held;
         self.shuffle = shuffle;
@@ -1340,6 +1407,7 @@ impl<O: Clone + PartialEq> Order<O> {
         self.generation = generation;
         self.suggested = suggested.wrapping_add(1);
         self.replaced = replaced.wrapping_add(1);
+        self.station_era = station_era.wrapping_add(1);
         self.bump_generation();
         self.changed();
     }
@@ -1351,19 +1419,22 @@ impl<O: Clone + PartialEq> Order<O> {
         self.bump_generation();
         self.rebuild += 1;
         self.consumed.clear();
+        let station = self.end_station();
         if sift(
             &mut self.past,
             &mut self.current,
             &mut self.upcoming,
             &mut self.source,
             |_| false,
-        ) {
+        ) || station
+        {
             self.changed();
         }
     }
 
     /// Keep only local files when the streaming account becomes unavailable.
     pub fn purge(&mut self) {
+        let station = self.end_station();
         let suggested = self.drop_suggested();
         self.suggested += 1;
         self.replaced = self.replaced.wrapping_add(1);
@@ -1375,7 +1446,7 @@ impl<O: Clone + PartialEq> Order<O> {
             &mut self.source,
             |entry| local(&entry.track),
         );
-        if suggested || sifted {
+        if station || suggested || sifted {
             self.changed();
         }
     }
@@ -1446,7 +1517,16 @@ impl<O: Clone + PartialEq> Order<O> {
                 changed = true;
             }
         }
+        if self
+            .station
+            .as_ref()
+            .is_some_and(|station| gone(&station.origin))
+        {
+            self.station = None;
+            changed = true;
+        }
         if changed {
+            self.station_era = self.station_era.wrapping_add(1);
             self.changed();
         }
         changed
@@ -1820,10 +1900,59 @@ impl<O: Clone + PartialEq> Order<O> {
         !self.past.is_empty()
     }
 
-    /// Drops everything queued, keeping the suggestions, and answers what it dropped so the
-    /// owner can offer to put it back.
-    pub fn clear_upcoming(&mut self) -> Vec<Removed<O>> {
-        let mut removed = Vec::new();
+    /// The station keeping the queue going, while the provider has more of it.
+    pub fn station(&self) -> Option<&Station<O>> {
+        self.station.as_ref()
+    }
+
+    /// Follows `station` from here on, which is the one the queue was started from. A queue that
+    /// holds another collection by now stays as it is.
+    pub fn follow(&mut self, station: Station<O>) {
+        if self.context_origin().or_else(|| self.origin()) != Some(&station.origin) {
+            return;
+        }
+        if self.station.as_ref() == Some(&station) {
+            return;
+        }
+        self.station = Some(station);
+        self.changed();
+    }
+
+    /// Updates the station the queue follows, or lets go of it when `station` is `None`.
+    pub fn set_station(&mut self, station: Option<Station<O>>) {
+        match station {
+            Some(station) => self.follow(station),
+            None => self.leave_station(),
+        }
+    }
+
+    /// Drops any station the queue follows and invalidates earlier Clear Undo station snapshots.
+    fn end_station(&mut self) -> bool {
+        self.station_era = self.station_era.wrapping_add(1);
+        self.station.take().is_some()
+    }
+
+    /// Lets go of the station keeping the queue going so no further stretch is fetched.
+    pub fn leave_station(&mut self) {
+        if self.end_station() {
+            self.changed();
+        }
+    }
+
+    /// Whether [`Order::clear_upcoming`] has a song to drop or a station to let go of.
+    pub fn can_clear(&self) -> bool {
+        self.station.is_some()
+            || self
+                .upcoming
+                .iter()
+                .any(|entry| entry.kind != QueueKind::Suggested)
+    }
+
+    /// Drops everything queued and lets go of the station that would fill the queue again,
+    /// keeping the radio suggestions. Answers what it dropped so the owner can offer to put it
+    /// back.
+    pub fn clear_upcoming(&mut self) -> Taken<O> {
+        let mut songs = Vec::new();
         let mut kept = 0;
         let batch = self.suggested;
         let generation = self.rebuild;
@@ -1834,7 +1963,7 @@ impl<O: Clone + PartialEq> Order<O> {
                 kept += 1;
                 return true;
             }
-            removed.push(Removed {
+            songs.push(Removed {
                 entry: entry.clone(),
                 index: kept,
                 batch,
@@ -1845,11 +1974,15 @@ impl<O: Clone + PartialEq> Order<O> {
             });
             false
         });
+        let station = self.station.take().map(|station| TakenStation {
+            station,
+            era: self.station_era,
+        });
         self.bump_generation();
-        if !removed.is_empty() {
+        if !songs.is_empty() || station.is_some() {
             self.changed();
         }
-        removed
+        Taken { songs, station }
     }
 
     /// Whether the play order differs from the collection's, which is what Reset undoes. A
@@ -1940,6 +2073,7 @@ impl<O: Clone + PartialEq> Order<O> {
             .count();
         let tracks = tracks.into_iter().filter(included);
         self.consumed.clear();
+        self.end_station();
         // a new collection replaces the queue, where Reset and a repeat rebuild the same one
         self.replaced = self.replaced.wrapping_add(1);
         self.fill(tagged(tracks, origin, QueueKind::Context).collect(), index)
@@ -2149,6 +2283,7 @@ impl<O: Clone + PartialEq> Order<O> {
         }
         self.suggested += 1;
         self.replaced = self.replaced.wrapping_add(1);
+        self.station_era = self.station_era.wrapping_add(1);
         self.bump_generation();
         self.changed();
     }
@@ -2248,6 +2383,7 @@ impl<O: Clone + PartialEq> Order<O> {
         self.upcoming = shared.chain(tail).chain(kept).collect();
         self.suggested += 1;
         self.replaced = self.replaced.wrapping_add(1);
+        self.station_era = self.station_era.wrapping_add(1);
         self.bump_generation();
         self.changed();
     }
@@ -2601,8 +2737,9 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Restores removals newest first, clamping positions to today's queue. Occurrences already
     /// played and recommendations from a replaced batch are not restored, and neither is one of
     /// smart shuffle's that [`Self::takes_back`] turns down. A song taken from the history goes
-    /// back there unless the queue holds that occurrence again by then.
-    pub fn put_back(&mut self, removed: Vec<Removed<O>>) {
+    /// back there unless the queue holds that occurrence again by then. A station detached by a
+    /// clear is followed again unless the queue was replaced, finished, or already follows one.
+    pub fn put_back(&mut self, removed: impl Into<Taken<O>>) {
         self.put_back_excluding(removed, |_| false);
     }
 
@@ -2610,9 +2747,13 @@ impl<O: Clone + PartialEq> Order<O> {
     /// marking matching history entries as filtered so they cannot reappear in future playback.
     pub fn put_back_excluding(
         &mut self,
-        removed: Vec<Removed<O>>,
+        removed: impl Into<Taken<O>>,
         exclude: impl Fn(QueueEntry<'_, O>) -> bool,
     ) {
+        let Taken {
+            songs: removed,
+            station,
+        } = removed.into();
         let before_upcoming = self.upcoming.len();
         let heard: HashSet<&str> = self
             .past
@@ -2693,6 +2834,15 @@ impl<O: Clone + PartialEq> Order<O> {
         if !left_out.is_empty() {
             self.upcoming.retain(|entry| !left_out.contains(&entry.uid));
         }
+        if let Some(taken) = station
+            && self.station.is_none()
+            && self.station_era == taken.era
+            && self.current.is_some()
+            && self.context_origin().or_else(|| self.origin()) == Some(&taken.station.origin)
+        {
+            self.station = Some(taken.station);
+            changed = true;
+        }
         if changed {
             self.changed();
         }
@@ -2701,6 +2851,9 @@ impl<O: Clone + PartialEq> Order<O> {
     /// Moves on to the next song and answers it, or nothing when the queue has run out.
     pub fn advance(&mut self) -> Option<Track> {
         let next = self.upcoming.pop_front()?;
+        if next.kind == QueueKind::Suggested {
+            self.end_station();
+        }
         if let Some(played) = self.current.replace(next) {
             self.past.push(played);
         }
@@ -2717,7 +2870,11 @@ impl<O: Clone + PartialEq> Order<O> {
 
     /// Ends a queue that has run out. Its last song moves to the queue history.
     pub fn finish(&mut self) {
+        let station = self.end_station();
         let Some(last) = self.current.take() else {
+            if station {
+                self.changed();
+            }
             return;
         };
         self.past.push(last);
@@ -2794,7 +2951,11 @@ impl<O: Clone + PartialEq> Order<O> {
                 self.upcoming.retain(|entry| !entry.filtered);
             }
             QueuePosition::Upcoming(index) => {
-                let preserve = self.upcoming.get(index)?.kind == QueueKind::Context;
+                let kind = self.upcoming.get(index)?.kind;
+                let preserve = kind == QueueKind::Context;
+                if kind == QueueKind::Suggested {
+                    self.end_station();
+                }
                 let skipped_start = self.past.len() + usize::from(self.current.is_some());
                 select_upcoming(
                     &mut self.past,
@@ -6221,5 +6382,167 @@ mod tests {
         assert!(!order.wants_recommendations());
         order.set_paused(false);
         assert!(order.wants_recommendations());
+    }
+
+    #[test]
+    fn clear_upcoming_detaches_station_and_undo_restores_it() {
+        let mut order = super::Order::new(false);
+        order.start(
+            vec![track("seed"), track("a"), track("b")],
+            0,
+            Some("radio"),
+        );
+        order.suggest(vec![track("sim")], "similar");
+        let station =
+            crate::station::Station::of("radio", crate::station::Next::Provider("more".to_owned()));
+        order.follow(station.clone());
+        assert!(order.can_clear());
+        let page = order.station_generation();
+
+        let taken = order.clear_upcoming();
+
+        assert!(!taken.is_empty());
+        assert_eq!(taken.len(), 2);
+        assert_eq!(order.station(), None);
+        assert_ne!(order.station_generation(), page);
+        let names = |order: &super::Order<&str>| {
+            order
+                .upcoming()
+                .map(|track| track.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&order), ["sim"]);
+        assert!(!order.can_clear());
+        // a second clear with only suggestions left is a no-op
+        let revision = order.revision();
+        assert!(order.clear_upcoming().is_empty());
+        assert_eq!(order.revision(), revision);
+
+        order.put_back(taken);
+
+        assert_eq!(names(&order), ["a", "b", "sim"]);
+        assert_eq!(order.station(), Some(&station));
+        assert!(order.can_clear());
+    }
+
+    #[test]
+    fn can_clear_and_undo_cover_a_station_with_nothing_queued_ahead() {
+        let mut order = super::Order::new(false);
+        order.start(vec![track("seed")], 0, Some("radio"));
+        let opening = crate::station::Station::opening("radio");
+        assert!(!order.can_clear());
+        order.follow(opening.clone());
+        assert!(order.can_clear());
+
+        let before = order.revision();
+        let taken = order.clear_upcoming();
+
+        assert!(!taken.is_empty());
+        assert_eq!(taken.len(), 0);
+        assert_eq!(order.station(), None);
+        assert!(!order.can_clear());
+        assert_ne!(order.revision(), before);
+
+        let cleared = order.revision();
+        order.put_back(taken);
+
+        assert_eq!(order.station(), Some(&opening));
+        assert!(order.can_clear());
+        assert_ne!(order.revision(), cleared);
+    }
+
+    #[test]
+    fn undo_never_attaches_cleared_station_to_another_or_finished_queue() {
+        let cleared_radio = || {
+            let mut order = super::Order::new(false);
+            order.start(vec![track("seed"), track("a")], 0, Some("radio"));
+            let station = crate::station::Station::of(
+                "radio",
+                crate::station::Next::Provider("more".to_owned()),
+            );
+            order.follow(station);
+            let taken = order.clear_upcoming();
+            (order, taken)
+        };
+
+        // replaced by another collection
+        let (mut order, taken) = cleared_radio();
+        order.start(vec![track("x")], 0, Some("album"));
+        order.put_back(taken);
+        assert_eq!(order.station(), None);
+
+        // replaced by a fresh start of the same radio
+        let (mut order, taken) = cleared_radio();
+        order.start(vec![track("seed")], 0, Some("radio"));
+        order.put_back(taken);
+        assert_eq!(order.station(), None);
+
+        // replaced by another active station
+        let (mut order, taken) = cleared_radio();
+        order.start(vec![track("y")], 0, Some("other-radio"));
+        let other = crate::station::Station::opening("other-radio");
+        order.follow(other.clone());
+        order.put_back(taken);
+        assert_eq!(order.station(), Some(&other));
+
+        // queue ended before Undo, even if a past song is replayed afterwards
+        let (mut order, taken) = cleared_radio();
+        order.finish();
+        order.previous();
+        order.put_back(taken);
+        assert_eq!(order.station(), None);
+
+        // moved into radio suggestions before Undo (songs still restore, station does not)
+        let mut order = super::Order::new(false);
+        order.start(vec![track("seed"), track("a")], 0, Some("radio"));
+        order.suggest(vec![track("sim")], "similar");
+        order.follow(crate::station::Station::of(
+            "radio",
+            crate::station::Next::Provider("more".to_owned()),
+        ));
+        let taken = order.clear_upcoming();
+        order.advance();
+        order.put_back(taken);
+        assert_eq!(order.station(), None);
+        assert_eq!(
+            order
+                .upcoming()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+
+        // origin forgotten before Undo
+        let (mut order, taken) = cleared_radio();
+        assert!(order.forget_origins(|origin| *origin == "radio"));
+        order.put_back(taken);
+        assert_eq!(order.station(), None);
+    }
+
+    #[test]
+    fn reaching_suggestions_or_relaunching_leaves_no_station() {
+        let radio = || {
+            let mut order = super::Order::new(false);
+            order.start(vec![track("seed")], 0, Some("radio"));
+            order.suggest(vec![track("sim")], "similar");
+            order.follow(crate::station::Station::opening("radio"));
+            order
+        };
+
+        let mut order = radio();
+        order.advance();
+        assert_eq!(order.station(), None);
+
+        let mut order = radio();
+        order.select(super::QueuePosition::Upcoming(0));
+        assert_eq!(order.station(), None);
+
+        let mut order = radio();
+        order.clear_upcoming();
+        let saved = order.record("test").unwrap();
+        let mut revived = super::Order::new(false);
+        revived.revive(saved);
+        assert_eq!(revived.station(), None);
+        assert_eq!(revived.upcoming().len(), 0);
     }
 }

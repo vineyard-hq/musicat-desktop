@@ -1084,7 +1084,7 @@ impl Playback {
         self.sought = None;
         self.vetting = None;
         self.unvetted = false;
-        self.leave_station();
+        self.leave_station(cx);
         self.preloaded = None;
         self.seek_in_flight = None;
         self.seek_next = None;

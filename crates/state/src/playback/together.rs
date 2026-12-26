@@ -192,7 +192,7 @@ impl Playback {
         self.forget_queue_work();
         self.vetting = vetting;
         self.looking_up = looking_up;
-        self.forget_track();
+        self.forget_track(cx);
         self.pending_open = None;
         self.opening = false;
         self.intent = Intent::Pause;

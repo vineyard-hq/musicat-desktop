@@ -200,10 +200,11 @@ impl<R: PartialEq> Feed<R> {
     }
 
     /// What to do now. With no run the supply is let go, and a new run starts a new one, either
-    /// of which calls off a draw still out for the run before. One draw is out at a time, and
-    /// none starts while the queue wants nothing, the provider cannot be reached, the row
-    /// playing has had its draws or the supply has nothing left to give. A draw it asks for is
-    /// counted as started.
+    /// of which calls off a draw still out for the run before. A draw still out is also called
+    /// off once the queue wants no recommendations, as after a clear or while an Undo is on offer.
+    /// One draw is out at a time, and none starts while the queue wants nothing, the provider
+    /// cannot be reached, the row playing has had its draws or the supply has nothing left to
+    /// give. A draw it asks for is counted as started.
     pub fn follow(&mut self, seen: Seen<'_, R>) -> Step {
         let Some(run) = seen.run else {
             self.supply = None;
@@ -213,11 +214,14 @@ impl<R: PartialEq> Feed<R> {
         if stale {
             self.supply = Some((run, Supply::default()));
         }
+        if !seen.wants {
+            return Step::Stop;
+        }
         let drawing = seen.drawing && !stale;
         let source = self
             .supply
             .as_mut()
-            .filter(|_| !drawing && seen.wants && seen.reachable)
+            .filter(|_| !drawing && seen.reachable)
             .and_then(|(_, supply)| {
                 let source = supply.next(seen.playing)?.clone();
                 supply.started(seen.playing);
@@ -552,5 +556,23 @@ mod tests {
             assert!(asked <= usize::from(DRY_LIMIT), "asked without end");
         }
         assert_eq!(asked, usize::from(DRY_LIMIT));
+    }
+
+    #[test]
+    fn a_draw_in_flight_is_called_off_when_the_queue_stops_wanting_recommendations() {
+        let mut feed = Feed::default();
+        assert_eq!(feed.follow(seen(Some(1))), Step::Draw(Source::default()));
+        // a clear or an Undo offer makes wants false while the draw is still out
+        assert_eq!(
+            feed.follow(Seen {
+                wants: false,
+                drawing: true,
+                ..seen(Some(1))
+            }),
+            Step::Stop
+        );
+        assert_eq!(feed.run(), Some(&1));
+        // once the queue wants recommendations again, as after Undo, it draws again
+        assert_eq!(feed.follow(seen(Some(1))), Step::Draw(Source::default()));
     }
 }
