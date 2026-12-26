@@ -123,10 +123,10 @@ fn index(sidx: &[u8], end: usize, head: usize) -> Option<Segments> {
         }
         segments.push(Segment {
             at: offset,
-            start: Duration::from_secs_f64(ticks as f64 / timescale as f64),
+            start: Duration::try_from_secs_f64(ticks as f64 / timescale as f64).ok()?,
         });
         offset = offset.checked_add((reference & 0x7fff_ffff) as usize)?;
-        ticks += u64::from(duration);
+        ticks = ticks.checked_add(u64::from(duration))?;
     }
     Some(Segments { head, segments })
 }
@@ -137,4 +137,35 @@ fn read_u32(data: &[u8], at: usize) -> Option<u32> {
 
 fn read_u64(data: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = (body.len() as u32 + 8).to_be_bytes();
+        [&size, kind.as_slice(), body].concat()
+    }
+
+    fn sidx_v1(timescale: u32, earliest: u64, duration: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[1, 0, 0, 0]);
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&timescale.to_be_bytes());
+        body.extend_from_slice(&earliest.to_be_bytes());
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&100u32.to_be_bytes());
+        body.extend_from_slice(&duration.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        [atom(b"moov", &[]), atom(b"sidx", &body)].concat()
+    }
+
+    #[test]
+    fn a_sidx_whose_times_no_clock_can_hold_reads_as_none() {
+        assert!(Segments::read(&sidx_v1(1, u64::MAX, 1)).is_none());
+        assert!(Segments::read(&sidx_v1(2, u64::MAX - 1, 10)).is_none());
+    }
 }
