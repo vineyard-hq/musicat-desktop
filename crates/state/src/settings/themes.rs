@@ -222,8 +222,9 @@ pub(super) fn catalog(user: &[ThemeVariant]) -> Vec<ThemeFamily> {
 }
 
 /// Loads every valid theme in `directory`: loose JSON files and JSON files one folder down, any of
-/// which may be a symlink. A file that fails to read or parse keeps its `previous` value, so a
-/// half-written save does not make a theme flicker away.
+/// which may be a symlink. A `directory` that is itself a symlink is followed and used as the
+/// themes folder. A file that fails to read or parse keeps its `previous` value, so a half-written
+/// save does not make a theme flicker away.
 pub(super) fn load(directory: &Path, previous: &[ThemeVariant]) -> Loaded {
     let kept = |retry| Loaded {
         themes: previous.to_vec(),
@@ -480,7 +481,9 @@ fn clean(value: &serde_json::Value) -> Result<(ThemeVariant, Vec<u8>)> {
 /// becomes a loose file and a family a folder, under the id the offer asks for. It replaces an
 /// installed family only when that one has the same name and authors, and then deletes the
 /// variants the offer no longer has. Otherwise it takes the first numbered id that no bundled
-/// theme, reserved id or existing file or folder holds. A symlinked theme is never written over.
+/// theme, reserved id or existing file or folder holds. When `directory` itself is a symlink,
+/// installs write into the folder it points at; a symlinked theme file or family folder inside
+/// `directory` is never written over.
 pub(super) fn install(
     offer: &ThemeOffer,
     directory: &Path,
@@ -580,25 +583,30 @@ fn stem(id: &str) -> &str {
 }
 
 /// Deletes every file of the user's `family` from `directory`, then its folder once nothing else
-/// is left in it. A file already gone counts as deleted. Only the link of a symlinked file or
-/// folder is deleted, never what it points at. Bundled families are refused.
+/// is left in it. A file already gone counts as deleted. When `directory` itself is a symlink,
+/// deletes act inside the folder it points at; for a symlinked file or family folder inside
+/// `directory`, only the link is deleted, never what it points at. Bundled families are refused.
 pub(super) fn remove(family: &ThemeFamily, directory: &Path) -> Result<()> {
     anyhow::ensure!(!family.bundled, "cannot delete bundled theme {}", family.id);
     // only the variants of a folder carry a slash in their id
-    let folder = family
+    let mut folder = family
         .variants
         .iter()
         .any(|variant| variant.id.contains('/'))
         .then(|| directory.join(&family.id));
-    if let Some(folder) = folder.as_ref().filter(|folder| folder.is_symlink()) {
+    let unlinked = folder.as_ref().is_some_and(|folder| folder.is_symlink());
+    if unlinked && let Some(folder) = folder.take() {
         // Windows deletes a link to a folder the way it deletes a folder
         match cfg!(windows) {
-            true => fs::remove_dir(folder),
-            false => fs::remove_file(folder),
+            true => fs::remove_dir(&folder),
+            false => fs::remove_file(&folder),
         }
         .with_context(|| format!("cannot delete {}", folder.display()))?;
     }
     for variant in &family.variants {
+        if unlinked && variant.id.contains('/') {
+            continue;
+        }
         let path = directory.join(format!("{}.json", variant.id));
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -897,5 +905,52 @@ mod tests {
         let installed = load(&themes, &[]).themes;
         assert_eq!(install(&offer, &themes, &installed).unwrap(), "broken-2");
         assert!(broken.join("dark.json").is_symlink());
+    }
+
+    #[test]
+    fn a_linked_themes_folder_acts_as_the_themes_folder_while_inner_links_stay_protected() {
+        let (root, _themes, source) = dotfiles();
+        let linked = root.path().join("linked");
+        symlink(&source, &linked).unwrap();
+
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("pinned.json"), theme("Pinned")).unwrap();
+        symlink(outside.join("pinned.json"), source.join("pinned.json")).unwrap();
+
+        assert_eq!(ids(&linked), ["loose", "pinned", "family/dark"]);
+
+        let update = URL_SAFE_NO_PAD.encode(
+            r##"{"name":"Loose","author":"Tester","version":1,"theme":{"primary":"#112233"}}"##,
+        );
+        let offer = read_link(&format!("{SCHEME}{THEME_PATH}{update}")).unwrap();
+        let installed = load(&linked, &[]).themes;
+        assert_eq!(install(&offer, &linked, &installed).unwrap(), "loose");
+        assert!(
+            fs::read_to_string(source.join("loose.json"))
+                .unwrap()
+                .contains("#112233")
+        );
+
+        let pinned_offer = read_link(&format!(
+            "{SCHEME}{THEME_PATH}{}",
+            URL_SAFE_NO_PAD.encode(theme("Pinned"))
+        ))
+        .unwrap();
+        let installed = load(&linked, &[]).themes;
+        assert_eq!(
+            install(&pinned_offer, &linked, &installed).unwrap(),
+            "pinned-2"
+        );
+        assert!(source.join("pinned.json").is_symlink());
+
+        for family in catalog(&load(&linked, &[]).themes) {
+            if matches!(family.id.as_str(), "loose" | "pinned") {
+                remove(&family, &linked).unwrap();
+            }
+        }
+        assert!(!source.join("loose.json").exists());
+        assert!(fs::symlink_metadata(source.join("pinned.json")).is_err());
+        assert!(outside.join("pinned.json").exists());
     }
 }
