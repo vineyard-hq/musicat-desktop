@@ -9,7 +9,7 @@ This table is generated. Run `scripts/i18n-coverage.py` to refresh it; `scripts/
 | Language | Translated | Coverage |
 | --- | --- | --- |
 | English (`en-US`) | 1964/1964 | 100% |
-| Deutsch (`de`) | 1284/1964 | 65% |
+| Deutsch (`de`) | 1314/1964 | 67% |
 | Español (`es`) | 1440/1964 | 73% |
 | Català (`ca`) | 1290/1964 | 66% |
 | Français (`fr`) | 1259/1964 | 64% |
