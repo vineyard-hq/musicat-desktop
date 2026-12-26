@@ -358,6 +358,12 @@ impl Purge {
     }
 }
 
+/// `<provider>/<account>` for one streaming account, shared across kept pages and the caches
+/// that scope themselves to the same owner.
+pub(crate) fn scope_of(provider: &str, account: &str) -> String {
+    format!("{provider}/{account}")
+}
+
 /// `<provider>/<account>` for the account of a streaming run: the signed-in one, or the stored
 /// one while it signs back in or carries on offline, never one guessed from what was kept.
 fn scope(session: &Session) -> Option<String> {
@@ -366,7 +372,7 @@ fn scope(session: &Session) -> Option<String> {
     }
     let provider = session.provider_slug()?;
     let account = session.saved_account()?;
-    Some(format!("{provider}/{account}"))
+    Some(scope_of(provider, &account))
 }
 
 fn writes() -> MutexGuard<'static, Option<Fences>> {
