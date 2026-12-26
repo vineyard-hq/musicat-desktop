@@ -238,7 +238,6 @@ settings-discord-buttons-detail = 친구들이 해당 서비스에서 트랙을 
 settings-discord-preview = Discord 상태 미리보기
 settings-discord-preview-listening = { $name } 듣는 중
 settings-discord-preview-member-list = Discord 멤버 목록 미리보기
-settings-discord-preview-music = 음악
 settings-discord-preview-elapsed = { $time } 경과
 settings-discord-preview-listen-on = { $provider }에서 듣기
 settings-discord-preview-hint = 이름, 배지 또는 버튼을 클릭하여 변경하세요.

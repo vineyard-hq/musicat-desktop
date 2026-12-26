@@ -214,7 +214,6 @@ settings-discord-buttons-detail = Një lidhje nën status që miqtë ta hapin k�
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Pamja paraprake e statusit Discord
 settings-discord-preview-listening = Duke dëgjuar { $name }
-settings-discord-preview-music = Muzikë
 settings-discord-preview-elapsed = { $time } kaluar
 settings-discord-preview-listen-on = Dëgjo në { $provider }
 settings-discord-preview-hint = Kliko emrin, emblemën ose një buton për ta ndryshuar

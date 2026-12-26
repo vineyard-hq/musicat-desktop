@@ -213,7 +213,6 @@ settings-discord-buttons-detail = Một liên kết bên dưới trạng thái �
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Xem trước trạng thái Discord
 settings-discord-preview-listening = Đang nghe { $name }
-settings-discord-preview-music = Nhạc
 settings-discord-preview-elapsed = Đã phát { $time }
 settings-discord-preview-listen-on = Nghe trên { $provider }
 settings-discord-preview-hint = Nhấp vào tên, huy hiệu hoặc một nút để thay đổi

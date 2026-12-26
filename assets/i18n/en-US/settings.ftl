@@ -253,7 +253,6 @@ settings-discord-provider-button-warning = Musicat can't add a Discord button fo
 settings-discord-preview = Discord status preview
 settings-discord-preview-listening = Listening to { $name }
 settings-discord-preview-member-list = Discord member list preview
-settings-discord-preview-music = Music
 settings-discord-preview-elapsed = { $time } elapsed
 settings-discord-preview-listen-on = Listen on { $provider }
 settings-discord-preview-hint = Click a name, the badge or a button to change it

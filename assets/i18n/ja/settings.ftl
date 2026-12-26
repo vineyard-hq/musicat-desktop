@@ -213,7 +213,6 @@ settings-discord-buttons-detail = ステータスの下に、フレンドが提�
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Discord ステータスのプレビュー
 settings-discord-preview-listening = { $name } を再生中
-settings-discord-preview-music = 音楽
 settings-discord-preview-elapsed = { $time } 経過
 settings-discord-preview-listen-on = { $provider } で聴く
 settings-discord-preview-hint = 名前、バッジ、ボタンをクリックして変更

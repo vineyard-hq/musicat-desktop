@@ -236,7 +236,6 @@ settings-discord-buttons-detail = پیوندی زیر وضعیت تا دوستا
 # what screen readers call the preview of the Discord status
 settings-discord-preview = پیش‌نمایش وضعیت Discord
 settings-discord-preview-listening = در حال گوش دادن به { $name }
-settings-discord-preview-music = موسیقی
 settings-discord-preview-elapsed = { $time } گذشته است
 settings-discord-preview-listen-on = گوش دادن در { $provider }
 settings-discord-preview-hint = برای تغییر آن، روی نام، نشان یا یک دکمه کلیک کنید
