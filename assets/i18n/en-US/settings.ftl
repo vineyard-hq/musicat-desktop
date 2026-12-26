@@ -228,6 +228,8 @@ settings-discord = Show on Discord
 settings-discord-detail = Put the track you are playing on your Discord profile
 settings-discord-name = Status name
 settings-discord-name-detail = What the status is called after the "Listening to" that your friends see
+settings-discord-display = Member list
+settings-discord-display-detail = What friends see under your name in the member list: the status name, the artist or the title
 settings-discord-name-music = Music
 settings-discord-name-title = Title
 settings-discord-name-artist = Artist
@@ -245,14 +247,16 @@ settings-discord-show-album = Show album
 settings-discord-show-album-detail = Name the album on the line under the artist
 settings-discord-buttons = Buttons
 settings-discord-buttons-detail = A link under the status for your friends to open the track on its service
+settings-discord-provider-button-warning = Only appears for songs with a public page, not local files or uploaded songs
 
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Discord status preview
 settings-discord-preview-listening = Listening to { $name }
+settings-discord-preview-member-list = Discord member list preview
 settings-discord-preview-music = Music
 settings-discord-preview-elapsed = { $time } elapsed
 settings-discord-preview-listen-on = Listen on { $provider }
-settings-discord-preview-hint = Click the name, the badge or a button to change it
+settings-discord-preview-hint = Click a name, the badge or a button to change it
 
 # the Discord status when the track is left out of it
 discord-listening = Listening to music

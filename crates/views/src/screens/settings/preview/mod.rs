@@ -64,6 +64,8 @@ pub(super) struct Sample {
     pub(super) album_id: Option<ItemId>,
     pub(super) cover: Option<String>,
     pub(super) duration: Duration,
+    /// Whether the track is a private upload with no public page to link.
+    pub(super) upload: bool,
 }
 
 /// A redraw asked for after a wait, at most one at a time, for a preview that moves slower than
@@ -151,6 +153,7 @@ impl Sample {
             album_id: track.album_id.clone(),
             cover: track.cover.as_deref().map(str::to_owned),
             duration: track.duration,
+            upload: track.content_kind == music::ContentKind::Upload,
         }
     }
 
@@ -166,6 +169,7 @@ impl Sample {
             album_id: None,
             cover: None,
             duration: PLACEHOLDER_LENGTH,
+            upload: false,
         }
     }
 

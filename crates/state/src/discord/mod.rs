@@ -11,8 +11,8 @@ use music::{ContentKind, ItemId, MediaKind, MusicProvider, Track, TrackId};
 use tokio::sync::watch;
 
 use crate::{
-    AppSettings, Cover, DiscordBadge, DiscordName, Io, Playback, Portraits, Session, SessionEvent,
-    Shelf, join,
+    AppSettings, Cover, DiscordBadge, DiscordDisplay, DiscordName, Io, Playback, Portraits,
+    Session, SessionEvent, Shelf, join,
 };
 
 #[cfg(unix)]
@@ -75,6 +75,8 @@ enum Shown {
 struct Presence {
     /// What the status calls itself, or `None` for Discord's own name, which is Musicat.
     listening: Option<String>,
+    /// Which line Discord's member list shows.
+    display: DiscordDisplay,
     badge: Option<Badge>,
     details: String,
     state: Option<String>,
@@ -424,6 +426,7 @@ impl Discord {
         if hidden {
             return Shown::On(Box::new(Presence {
                 listening: named,
+                display: DiscordDisplay::Name,
                 badge,
                 details: anonymous_details(),
                 state: None,
@@ -446,6 +449,7 @@ impl Discord {
         let upload = !public_art && settings.discord_upload_covers();
         Shown::On(Box::new(Presence {
             listening: named,
+            display: settings.discord_display(),
             badge,
             details: fit_text(&track.name).unwrap_or_else(anonymous_details),
             state: fit_text(&track.artists),
@@ -759,8 +763,15 @@ fn activity(shown: &Shown) -> Option<activity::Activity<'_>> {
         return None;
     };
 
+    // the member list names the status itself when there is no artist to show
+    let display = match presence.display {
+        DiscordDisplay::Artist if presence.state.is_some() => activity::StatusDisplayType::State,
+        DiscordDisplay::Title => activity::StatusDisplayType::Details,
+        DiscordDisplay::Name | DiscordDisplay::Artist => activity::StatusDisplayType::Name,
+    };
     let mut activity = activity::Activity::new()
         .activity_type(activity::ActivityType::Listening)
+        .status_display_type(display)
         .details(presence.details.as_str());
     if let Some(listening) = presence.listening.as_deref() {
         activity = activity.name(listening);
@@ -834,11 +845,7 @@ fn buttons(
     let mut buttons = Vec::new();
     if settings.discord_provider_button()
         && let Some((provider, id)) = track
-        && let Some(url) = session
-            .client_of(Shelf::Streaming)
-            .and_then(|client| client.share_url(MediaKind::Track, id))
-            // Discord opens only web links, and a link only this app reads means nothing there
-            .filter(|url| url.starts_with("https://"))
+        && let Some(url) = public_page(session, MediaKind::Track, id)
     {
         buttons.push(Button {
             label: format!("Listen on {}", provider.name()),
@@ -848,22 +855,30 @@ fn buttons(
     (!buttons.is_empty()).then_some(buttons)
 }
 
+/// The page of a song that the provider button of the status opens, or nothing for a song whose
+/// status goes out without that button.
+pub fn song_page(session: &Session, id: &TrackId) -> Option<String> {
+    public_page(session, MediaKind::Track, id.provider()?)
+}
+
+/// A page of the public streaming service in use. A link Discord would refuse is left out rather
+/// than losing the whole status.
+fn public_page(session: &Session, kind: MediaKind, id: &str) -> Option<String> {
+    session
+        .client_of(Shelf::Streaming)
+        .filter(|_| session.features_of(Shelf::Streaming).has::<PublicService>())
+        .and_then(|client| client.share_url(kind, id))
+        .filter(|url| linkable(url))
+}
+
 /// The pages behind the status lines, for a song of a public streaming service. A page names
 /// the service, so the lines link only while the listener keeps the button that opens the song
-/// there. A song of the listener's own server or a file gets none, since its page means nothing
-/// to anyone else, and a link Discord would refuse is left out rather than losing the whole
-/// status.
+/// there. A local file, a radio station or an uploaded song gets none.
 fn links(settings: &AppSettings, session: &Session, track: &Track) -> Links {
     let Some(id) = public_id(track).filter(|_| settings.discord_provider_button()) else {
         return Links::default();
     };
-    let Some(client) = session
-        .client_of(Shelf::Streaming)
-        .filter(|_| session.features_of(Shelf::Streaming).has::<PublicService>())
-    else {
-        return Links::default();
-    };
-    let page = |kind: MediaKind, id: &str| client.share_url(kind, id).filter(|url| linkable(url));
+    let page = |kind: MediaKind, id: &str| public_page(session, kind, id);
     Links {
         track: page(MediaKind::Track, id),
         artist: first_artist(track)
@@ -1038,6 +1053,7 @@ mod tests {
 
         let presence = Presence {
             listening: None,
+            display: DiscordDisplay::Name,
             badge: None,
             details: "Blue Monday".to_owned(),
             state: Some("New Order".to_owned()),
@@ -1057,5 +1073,29 @@ mod tests {
         assert_eq!(sent["details_url"], "https://example.org/track");
         assert_eq!(sent["state_url"], "https://example.org/artist");
         assert_eq!(sent["assets"]["large_url"], "https://example.org/album");
+    }
+
+    #[test]
+    fn the_member_list_shows_the_chosen_field() {
+        let field = |display: DiscordDisplay, state: Option<&str>| {
+            let shown = Shown::On(Box::new(Presence {
+                listening: None,
+                display,
+                badge: None,
+                details: "Blue Monday".to_owned(),
+                state: state.map(str::to_owned),
+                image: None,
+                image_text: None,
+                started_at: None,
+                ends_at: None,
+                buttons: None,
+                links: Links::default(),
+            }));
+            serde_json::to_value(activity(&shown)).unwrap()["status_display_type"].clone()
+        };
+        assert_eq!(field(DiscordDisplay::Name, Some("New Order")), 0);
+        assert_eq!(field(DiscordDisplay::Artist, Some("New Order")), 1);
+        assert_eq!(field(DiscordDisplay::Title, Some("New Order")), 2);
+        assert_eq!(field(DiscordDisplay::Artist, None), 0);
     }
 }
