@@ -3825,6 +3825,9 @@ pub struct Library {
     /// Counts the accounts and folder sets each shelf has had, so an Undo made under one never
     /// acts on the next.
     epochs: [u64; 2],
+    /// The streaming provider whose snapshots are in use, kept until `SessionEvent::SignedOut`
+    /// purges them so a provider switch never forgets the incoming provider instead.
+    streaming_provider: Option<&'static str>,
     /// A rescan of the same roots still writes to the same local playlists.
     local_roots: HashSet<PathBuf>,
     /// Every installed scan replaces the client, even when the folder set stays the same.
@@ -3875,6 +3878,7 @@ impl Library {
         cx.subscribe(&session, |this, session, event, cx| match event {
             SessionEvent::SignedIn => {
                 this.epochs[Shelf::Streaming.slot()] += 1;
+                this.streaming_provider = session.read(cx).provider_slug();
                 this.smart_opening += 1;
                 this.smart_editing = None;
                 this.pin_task = None;
@@ -3992,27 +3996,39 @@ impl Library {
         .detach();
         // An account still signing back in, or kept offline, which never signs in at all, starts
         // from what the last run kept of the stored account the moment the session says which
-        // that is, whether at launch or after a switch.
-        cx.observe(&session, |this, session, cx| {
-            let session = session.read(cx);
-            let settling = matches!(
-                session.state(),
-                SessionState::Restoring | SessionState::Offline(_)
-            );
-            let held = this.held(Shelf::Streaming);
-            let bare = held.primed_for.is_none()
-                && matches!(held.state, LibraryState::Empty | LibraryState::Loading);
-            let account = session.saved_account();
-            if settling
-                && bare
-                && account.is_some()
-                && account != this.asked[Shelf::Streaming.slot()]
-            {
-                this.prime(Shelf::Streaming, cx);
-            }
+        // that is, whether at launch or after a switch. Deferred so a `SignedOut` emitted in the
+        // same session update clears the outgoing provider before this adopts and primes the next.
+        cx.observe(&session, |_, _, cx| {
+            let library = cx.weak_entity();
+            cx.defer(move |cx| {
+                library
+                    .update(cx, |this, cx| {
+                        let session = this.session.read(cx);
+                        let settling = matches!(
+                            session.state(),
+                            SessionState::Restoring | SessionState::Offline(_)
+                        );
+                        if settling {
+                            this.streaming_provider = session.provider_slug();
+                        }
+                        let held = this.held(Shelf::Streaming);
+                        let bare = held.primed_for.is_none()
+                            && matches!(held.state, LibraryState::Empty | LibraryState::Loading);
+                        let account = session.saved_account();
+                        if settling
+                            && bare
+                            && account.is_some()
+                            && account != this.asked[Shelf::Streaming.slot()]
+                        {
+                            this.prime(Shelf::Streaming, cx);
+                        }
+                    })
+                    .ok();
+            });
         })
         .detach();
 
+        let streaming_provider = session.read(cx).provider_slug();
         let local_roots = session.read(cx).local_roots();
         let mut library = Self {
             shelves: [
@@ -4043,6 +4059,7 @@ impl Library {
             primed: [true, true],
             asked: [None, None],
             epochs: [0, 0],
+            streaming_provider,
             local_roots,
             local_scan: 0,
             sweeps: HashMap::new(),
@@ -4239,7 +4256,11 @@ impl Library {
 
     /// Drops what a shelf remembered, so signing out of a provider takes its library with it.
     fn forget(&mut self, shelf: Shelf, cx: &App) {
-        let Some(provider) = self.provider_of(shelf, cx) else {
+        let provider = match shelf {
+            Shelf::Streaming => self.streaming_provider.take(),
+            Shelf::Local => self.provider_of(shelf, cx),
+        };
+        let Some(provider) = provider else {
             return;
         };
         self.priming[shelf.slot()] = None;
