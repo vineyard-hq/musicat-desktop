@@ -909,6 +909,7 @@ impl Home {
         let drawn = (self.visible && !self.page.is_empty()).then(|| self.page.as_slice());
         self.page = Rc::new(composed(
             &self.sections,
+            None,
             &self.released,
             self.editors.as_ref(),
             drawn,
