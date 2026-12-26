@@ -421,7 +421,7 @@ impl Discord {
         let session = self.session.read(cx);
         let provider = track.id.as_ref().and_then(|id| session.provider_for(id));
         let hidden = settings.discord_without_details();
-        let named = listening(settings.discord_name().shown(hidden), track);
+        let named = listening(settings.discord_name(), hidden, track);
         let badge = self.badge(settings.discord_badge(), track, provider, hidden, cx);
         if hidden {
             return Shown::On(Box::new(Presence {
@@ -764,11 +764,7 @@ fn activity(shown: &Shown) -> Option<activity::Activity<'_>> {
     };
 
     // the member list names the status itself when there is no artist to show
-    let display = match presence.display {
-        DiscordDisplay::Artist if presence.state.is_some() => activity::StatusDisplayType::State,
-        DiscordDisplay::Title => activity::StatusDisplayType::Details,
-        DiscordDisplay::Name | DiscordDisplay::Artist => activity::StatusDisplayType::Name,
-    };
+    let display = status_display(presence.display, false, presence.state.is_some());
     let mut activity = activity::Activity::new()
         .activity_type(activity::ActivityType::Listening)
         .status_display_type(display)
@@ -836,49 +832,80 @@ fn assets(presence: &Presence) -> Option<activity::Assets<'_>> {
 
 /// The buttons the settings ask for, or nothing when there are none. The provider button links
 /// the track itself, so `track` is `None` when the details are hidden and the link would give
-/// them away, and a provider without a public page for the track gets no button either.
+/// them away, and a track without an https page Discord accepts gets no button either. Unlike
+/// [`links`], the button does not require [`PublicService`], since a Musicat account's guest
+/// YouTube catalogue omits that fact while still answering `share_url`.
 fn buttons(
     settings: &AppSettings,
     session: &Session,
     track: Option<(&dyn MusicProvider, &str)>,
 ) -> Option<Vec<Button>> {
-    let mut buttons = Vec::new();
-    if settings.discord_provider_button()
-        && let Some((provider, id)) = track
-        && let Some(url) = public_page(session, MediaKind::Track, id)
-    {
-        buttons.push(Button {
-            label: format!("Listen on {}", provider.name()),
-            url,
-        });
+    let client = session.client_of(Shelf::Streaming);
+    buttons_with(
+        settings.discord_provider_button(),
+        track.map(|(provider, id)| (provider.name(), id)),
+        |kind, id| client.as_deref()?.share_url(kind, id),
+    )
+}
+
+/// The page of `track` that the provider button of the status opens, or nothing when the status
+/// goes out without that button (such as a local file, uploaded song, station or outside song).
+pub fn song_page(session: &Session, track: &Track) -> Option<String> {
+    let client = session.client_of(Shelf::Streaming)?;
+    button_url(|kind, id| client.share_url(kind, id), public_id(track)?)
+}
+
+/// Validates a track's share link for the provider button without requiring [`PublicService`].
+fn button_url(
+    share_url: impl FnOnce(MediaKind, &str) -> Option<String>,
+    id: &str,
+) -> Option<String> {
+    share_url(MediaKind::Track, id).filter(|url| linkable(url))
+}
+
+/// Builds the provider button from an explicit `share_url` resolver.
+fn buttons_with(
+    enabled: bool,
+    track: Option<(&str, &str)>,
+    share_url: impl FnOnce(MediaKind, &str) -> Option<String>,
+) -> Option<Vec<Button>> {
+    if !enabled {
+        return None;
     }
-    (!buttons.is_empty()).then_some(buttons)
-}
-
-/// The page of a song that the provider button of the status opens, or nothing for a song whose
-/// status goes out without that button.
-pub fn song_page(session: &Session, id: &TrackId) -> Option<String> {
-    public_page(session, MediaKind::Track, id.provider()?)
-}
-
-/// A page of the public streaming service in use. A link Discord would refuse is left out rather
-/// than losing the whole status.
-fn public_page(session: &Session, kind: MediaKind, id: &str) -> Option<String> {
-    session
-        .client_of(Shelf::Streaming)
-        .filter(|_| session.features_of(Shelf::Streaming).has::<PublicService>())
-        .and_then(|client| client.share_url(kind, id))
-        .filter(|url| linkable(url))
+    let (provider, id) = track?;
+    let url = button_url(share_url, id)?;
+    Some(vec![Button {
+        label: format!("Listen on {provider}"),
+        url,
+    }])
 }
 
 /// The pages behind the status lines, for a song of a public streaming service. A page names
 /// the service, so the lines link only while the listener keeps the button that opens the song
-/// there. A local file, a radio station or an uploaded song gets none.
+/// there. A song of the listener's own server, a local file, a radio station or an uploaded song
+/// gets none, and a link Discord would refuse is left out rather than losing the whole status.
 fn links(settings: &AppSettings, session: &Session, track: &Track) -> Links {
-    let Some(id) = public_id(track).filter(|_| settings.discord_provider_button()) else {
+    let client = session.client_of(Shelf::Streaming);
+    links_with(
+        settings.discord_provider_button(),
+        session.features_of(Shelf::Streaming),
+        track,
+        |kind, id| client.as_deref()?.share_url(kind, id),
+    )
+}
+
+/// Builds the status-line links from explicit `features` and `share_url`, requiring
+/// [`PublicService`].
+fn links_with(
+    enabled: bool,
+    features: &music::Features,
+    track: &Track,
+    share_url: impl Fn(MediaKind, &str) -> Option<String>,
+) -> Links {
+    let Some(id) = public_id(track).filter(|_| enabled && features.has::<PublicService>()) else {
         return Links::default();
     };
-    let page = |kind: MediaKind, id: &str| public_page(session, kind, id);
+    let page = |kind: MediaKind, id: &str| share_url(kind, id).filter(|url| linkable(url));
     Links {
         track: page(MediaKind::Track, id),
         artist: first_artist(track)
@@ -919,28 +946,108 @@ fn shareable(url: &str) -> bool {
     url.starts_with("https://") && url.encode_utf16().count() <= MAX_IMAGE_UTF16_UNITS
 }
 
-/// What the status calls itself for `name`, or `None` to leave Discord's own name, which is
-/// Musicat. A value the track leaves empty, such as an album artist the provider does not name,
-/// says Music rather than borrowing another field.
-fn listening(name: DiscordName, track: &Track) -> Option<String> {
-    let music = || Some(MUSIC.to_owned());
-    match name {
+/// Track fields and localized fallbacks used to format the status name and member-list line.
+#[derive(Clone, Copy)]
+pub struct StatusText<'a> {
+    pub title: &'a str,
+    pub artists: &'a str,
+    pub album_artist: &'a str,
+    pub app_name: &'a str,
+    pub music: &'a str,
+    pub anonymous: &'a str,
+}
+
+/// Which field Discord's member list shows for `display`, falling back to the status name when
+/// details are hidden or no artist line is sent.
+fn status_display(
+    display: DiscordDisplay,
+    hidden: bool,
+    has_artist: bool,
+) -> activity::StatusDisplayType {
+    if hidden {
+        return activity::StatusDisplayType::Name;
+    }
+    match display {
+        DiscordDisplay::Artist if has_artist => activity::StatusDisplayType::State,
+        DiscordDisplay::Title => activity::StatusDisplayType::Details,
+        DiscordDisplay::Name | DiscordDisplay::Artist => activity::StatusDisplayType::Name,
+    }
+}
+
+/// What the status calls itself for `name` and `hidden`, or `None` to leave Discord's own name,
+/// which is Musicat. A value the track leaves empty, such as an album artist the provider does
+/// not name, says `fallback` rather than borrowing another field.
+fn listening_name(
+    name: DiscordName,
+    hidden: bool,
+    title: &str,
+    artists: &str,
+    album_artist: &str,
+    fallback: &str,
+) -> Option<String> {
+    let music = || fit_text(fallback).or_else(|| Some(fallback.to_owned()));
+    match name.shown(hidden) {
         DiscordName::Musicat => None,
         DiscordName::Music => music(),
-        DiscordName::Title => fit_text(&track.name).or_else(music),
-        DiscordName::Artist => fit_text(&track.artists).or_else(music),
-        DiscordName::AlbumArtist => fit_text(&track.album_artist).or_else(music),
+        DiscordName::Title => fit_text(title).or_else(music),
+        DiscordName::Artist => fit_text(artists).or_else(music),
+        DiscordName::AlbumArtist => fit_text(album_artist).or_else(music),
         DiscordName::ArtistTitle => {
-            let artists = track.artists.trim();
-            let title = track.name.trim();
+            let artists = artists.trim();
+            let title = title.trim();
             fit_text(&match (artists.is_empty(), title.is_empty()) {
                 (false, false) => format!("{artists} - {title}"),
                 (false, true) => artists.to_owned(),
                 (true, false) => title.to_owned(),
-                (true, true) => MUSIC.to_owned(),
+                (true, true) => fallback.to_owned(),
             })
         }
     }
+}
+
+/// What the status calls itself for `name` and `hidden` in a preview, resolving `None` to
+/// `fields.app_name` and empty fields to `fields.music` the same way the Discord payload does.
+pub fn status_name(name: DiscordName, hidden: bool, fields: StatusText<'_>) -> String {
+    listening_name(
+        name,
+        hidden,
+        fields.title,
+        fields.artists,
+        fields.album_artist,
+        fields.music,
+    )
+    .unwrap_or_else(|| fields.app_name.to_owned())
+}
+
+/// What Discord's member list shows for `display`, `name` and `hidden`, matching [`activity`]'s
+/// selection and fallback rules.
+pub fn member_list_line(
+    display: DiscordDisplay,
+    name: DiscordName,
+    hidden: bool,
+    fields: StatusText<'_>,
+) -> String {
+    let state = (!hidden).then(|| fit_text(fields.artists)).flatten();
+    match status_display(display, hidden, state.is_some()) {
+        activity::StatusDisplayType::State => state.unwrap_or_else(|| fields.app_name.to_owned()),
+        activity::StatusDisplayType::Details => {
+            fit_text(fields.title).unwrap_or_else(|| fields.anonymous.to_owned())
+        }
+        activity::StatusDisplayType::Name => status_name(name, hidden, fields),
+    }
+}
+
+/// What the status calls itself for `name` and `hidden`, or `None` to leave Discord's own name,
+/// which is Musicat.
+fn listening(name: DiscordName, hidden: bool, track: &Track) -> Option<String> {
+    listening_name(
+        name,
+        hidden,
+        &track.name,
+        &track.artists,
+        &track.album_artist,
+        MUSIC,
+    )
 }
 
 /// What the status says when the track is deliberately left out of it.
@@ -1008,14 +1115,14 @@ mod tests {
     #[test]
     fn the_album_artist_names_the_status() {
         let track = track("New Order, Arthur Baker", "New Order");
-        let name = listening(DiscordName::AlbumArtist, &track);
+        let name = listening(DiscordName::AlbumArtist, false, &track);
         assert_eq!(name.as_deref(), Some("New Order"));
     }
 
     #[test]
     fn a_missing_album_artist_says_music_rather_than_the_track_artists() {
         let track = track("New Order, Arthur Baker", "  ");
-        let name = listening(DiscordName::AlbumArtist, &track);
+        let name = listening(DiscordName::AlbumArtist, false, &track);
         assert_eq!(name.as_deref(), Some(MUSIC));
     }
 
@@ -1026,18 +1133,18 @@ mod tests {
             .into_iter()
             .filter(|name| name.names_track())
         {
-            let shown = listening(name.shown(true), &track);
+            let shown = listening(name, true, &track);
             assert_eq!(shown.as_deref(), Some(MUSIC), "{name:?} leaked the track");
         }
-        assert_eq!(listening(DiscordName::Musicat.shown(true), &track), None);
+        assert_eq!(listening(DiscordName::Musicat, true, &track), None);
     }
 
     #[test]
     fn the_track_artists_still_name_the_status() {
         let track = track("New Order, Arthur Baker", "New Order");
-        let name = listening(DiscordName::Artist, &track);
+        let name = listening(DiscordName::Artist, false, &track);
         assert_eq!(name.as_deref(), Some("New Order, Arthur Baker"));
-        let both = listening(DiscordName::ArtistTitle, &track);
+        let both = listening(DiscordName::ArtistTitle, false, &track);
         assert_eq!(
             both.as_deref(),
             Some("New Order, Arthur Baker - Blue Monday")
@@ -1097,5 +1204,125 @@ mod tests {
         assert_eq!(field(DiscordDisplay::Artist, Some("New Order")), 1);
         assert_eq!(field(DiscordDisplay::Title, Some("New Order")), 2);
         assert_eq!(field(DiscordDisplay::Artist, None), 0);
+    }
+
+    #[test]
+    fn a_client_without_public_service_still_gets_the_provider_button() {
+        let song = Track {
+            id: Some(TrackId::Provider("dQw4w9WgXcQ".to_owned())),
+            ..Default::default()
+        };
+        let url = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+        let share = |kind: MediaKind, id: &str| {
+            (kind == MediaKind::Track && id == "dQw4w9WgXcQ").then(|| url.to_owned())
+        };
+        let features = music::Features::default();
+        assert!(!features.has::<PublicService>());
+
+        let got = buttons_with(true, Some((MUSICAT, public_id(&song).unwrap())), share);
+        assert_eq!(
+            got,
+            Some(vec![Button {
+                label: "Listen on Musicat".to_owned(),
+                url: url.to_owned(),
+            }])
+        );
+        // status-line links still require PublicService, as on main
+        assert_eq!(links_with(true, &features, &song, share), Links::default());
+        // an http link or a track without a public id gets no button
+        assert_eq!(
+            buttons_with(true, Some((MUSICAT, "dQw4w9WgXcQ")), |_, _| {
+                Some("http://music.youtube.com/watch?v=dQw4w9WgXcQ".to_owned())
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn empty_artist_and_hidden_details_match_between_payload_and_preview() {
+        let anonymous = anonymous_details();
+        let untagged = track("  ", "");
+        let untagged_fields = StatusText {
+            title: &untagged.name,
+            artists: &untagged.artists,
+            album_artist: &untagged.album_artist,
+            app_name: MUSICAT,
+            music: MUSIC,
+            anonymous: &anonymous,
+        };
+        // Artist chosen for both status name and member list falls back to "Music"
+        assert_eq!(
+            listening(DiscordName::Artist, false, &untagged).as_deref(),
+            Some(MUSIC)
+        );
+        assert!(matches!(
+            status_display(
+                DiscordDisplay::Artist,
+                false,
+                fit_text(&untagged.artists).is_some()
+            ),
+            activity::StatusDisplayType::Name
+        ));
+        assert_eq!(
+            status_name(DiscordName::Artist, false, untagged_fields),
+            MUSIC
+        );
+        assert_eq!(
+            member_list_line(
+                DiscordDisplay::Artist,
+                DiscordName::Artist,
+                false,
+                untagged_fields
+            ),
+            MUSIC
+        );
+
+        // Artist - Title with an empty artist shows just the title, never " - Title"
+        assert_eq!(
+            listening(DiscordName::ArtistTitle, false, &untagged).as_deref(),
+            Some("Blue Monday")
+        );
+        assert_eq!(
+            status_name(DiscordName::ArtistTitle, false, untagged_fields),
+            "Blue Monday"
+        );
+        assert_eq!(
+            member_list_line(
+                DiscordDisplay::Artist,
+                DiscordName::ArtistTitle,
+                false,
+                untagged_fields
+            ),
+            "Blue Monday"
+        );
+
+        // Hidden details force the status name for both payload and member list
+        let full = track("New Order", "New Order");
+        let full_fields = StatusText {
+            title: &full.name,
+            artists: &full.artists,
+            album_artist: &full.album_artist,
+            app_name: MUSICAT,
+            music: MUSIC,
+            anonymous: &anonymous,
+        };
+        for display in DiscordDisplay::ALL {
+            assert!(matches!(
+                status_display(display, true, true),
+                activity::StatusDisplayType::Name
+            ));
+            assert_eq!(
+                member_list_line(display, DiscordName::Artist, true, full_fields),
+                MUSIC
+            );
+            assert_eq!(
+                member_list_line(display, DiscordName::ArtistTitle, true, full_fields),
+                MUSIC
+            );
+            assert_eq!(
+                member_list_line(display, DiscordName::Musicat, true, full_fields),
+                MUSICAT
+            );
+        }
     }
 }

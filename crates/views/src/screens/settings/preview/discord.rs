@@ -20,8 +20,9 @@ use gpui::{
     Subscription, Window, div, px, relative, rgb, rgba, svg,
 };
 use i18n::t;
-use music::features::PublicService;
-use state::{DiscordBadge, DiscordDisplay, DiscordName, Musicat, PlaybackState, Shelf};
+use state::{
+    DiscordBadge, DiscordDisplay, DiscordName, DiscordStatusText, Musicat, PlaybackState, Shelf,
+};
 use ui::ActiveTheme as _;
 use ui::Glowing as _;
 use ui::KeyboardStop as _;
@@ -60,6 +61,8 @@ const APP_ICON: u32 = 0xffffff;
 const APP_MARK: u32 = 0x000000;
 /// The badge's disc is the provider's own colour with its mark in white on it.
 const BADGE_MARK: u32 = 0xffffff;
+/// The green of the note Discord draws in front of the member list's status.
+const LISTENING: u32 = 0x23a55a;
 /// How wide the card stands and how far its content sits from its edge.
 const CARD_WIDTH: Pixels = px(372.);
 const CARD_PAD: Pixels = px(12.);
@@ -109,11 +112,9 @@ const PLUS: Pixels = px(14.);
 /// how far it sits from the button's edge.
 const CROSS: Pixels = px(12.);
 const CROSS_INSET: Pixels = px(10.);
-/// The avatar in the member list, the size of the status line beside it and the green of the
-/// note Discord draws in front of that line.
+/// The avatar in the member list and the size of the status line beside it.
 const MEMBER_AVATAR: Pixels = px(32.);
 const MEMBER_STATUS_SIZE: Pixels = px(13.);
-const LISTENING: u32 = 0x23a55a;
 /// The popover keys of the menus of the status name and of the member list, how far the hover
 /// fill of either line reaches past its text, and the fill itself, white at low strength over
 /// the card.
@@ -225,10 +226,19 @@ pub(in crate::screens::settings) fn preview(
         .map(|provider| provider.name())
         .or_else(|| session.provider_name());
     let local = sample.id.as_ref().is_some_and(music::TrackId::is_local);
-    // the placeholder track stands for any song of the service in use
-    let linked = match &sample.id {
-        Some(id) => !sample.upload && state::discord_song_page(session, id).is_some(),
-        None => session.features_of(Shelf::Streaming).has::<PublicService>(),
+    let current = playback.track();
+    // Warn only when a track is currently loaded, a streaming client exists to ask, and that
+    // track has no public page for the provider button.
+    let unlinked = current.is_some_and(|track| {
+        session.client_of(Shelf::Streaming).is_some()
+            && state::discord_song_page(session, track).is_none()
+    });
+    let button_shown = match on {
+        true => true,
+        false => match current {
+            Some(track) => state::discord_song_page(session, track).is_some(),
+            None => !local,
+        },
     };
     // music whose own art cannot be shared shows a cover only when the listener allowed a lookup
     // by name, as the status itself does
@@ -245,26 +255,19 @@ pub(in crate::screens::settings) fn preview(
     };
 
     let display = settings.discord_display();
-    let listening: SharedString = match name.shown(hidden) {
-        DiscordName::Musicat => MUSICAT.into(),
-        DiscordName::Music => t!("settings-discord-preview-music"),
-        DiscordName::Title => sample.title.clone(),
-        DiscordName::Artist => sample.artist.clone(),
-        // an album with no artist named falls back the way the status itself does
-        DiscordName::AlbumArtist => match sample.album_artist.trim().is_empty() {
-            true => t!("settings-discord-preview-music"),
-            false => sample.album_artist.clone(),
-        },
-        DiscordName::ArtistTitle => format!("{} - {}", sample.artist, sample.title).into(),
+    let music = t!("settings-discord-preview-music");
+    let anonymous = t!("discord-listening");
+    let fields = DiscordStatusText {
+        title: &sample.title,
+        artists: &sample.artist,
+        album_artist: &sample.album_artist,
+        app_name: MUSICAT,
+        music: &music,
+        anonymous: &anonymous,
     };
-    // hidden details and a track with no artist leave the member list the status name
-    let listed = match display {
-        DiscordDisplay::Artist if !hidden && !sample.artist.trim().is_empty() => {
-            sample.artist.clone()
-        }
-        DiscordDisplay::Title if !hidden => sample.title.clone(),
-        _ => listening.clone(),
-    };
+    let listening: SharedString = state::discord_status_name(name, hidden, fields).into();
+    let listed: SharedString =
+        state::discord_member_list_line(display, name, hidden, fields).into();
     let elapsed = state.since.get().elapsed();
     let timing = timing(paused, hidden, sample.duration, position, elapsed);
     // the second-hand keeps step with the clock the card shows
@@ -323,14 +326,14 @@ pub(in crate::screens::settings) fn preview(
     // offers it, outlined as a warning, as the card is the one place it is turned on and off
     let mut buttons = Vec::new();
     if !hidden
-        && (linked || on)
+        && button_shown
         && let Some(name) = listen_on
     {
         buttons.push(Link {
             id: "discord-preview-provider-button",
             label: t!("settings-discord-preview-listen-on", provider = name),
             on: provider_button,
-            note: (!linked).then(|| t!("settings-discord-provider-button-warning")),
+            note: unlinked.then(|| t!("settings-discord-provider-button-warning")),
             warning: theme.status_warning,
             press: on.then(|| -> Press {
                 Box::new(cx.listener(move |this, _, _, cx| {

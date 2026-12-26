@@ -72,7 +72,10 @@ pub use control::Control;
 pub use cover::Cover;
 pub use detail::{Collection, Detail, DetailEvent, Header, Reorder};
 pub use devices::Devices;
-pub use discord::song_page as discord_song_page;
+pub use discord::{
+    StatusText as DiscordStatusText, member_list_line as discord_member_list_line,
+    song_page as discord_song_page, status_name as discord_status_name,
+};
 pub use downloads::{
     Active, Downloads, DownloadsChanged, Pending, Progress, Remaining, Subject, downloaded,
 };

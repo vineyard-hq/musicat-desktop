@@ -247,7 +247,7 @@ settings-discord-show-album = Show album
 settings-discord-show-album-detail = Name the album on the line under the artist
 settings-discord-buttons = Buttons
 settings-discord-buttons-detail = A link under the status for your friends to open the track on its service
-settings-discord-provider-button-warning = Only appears for songs with a public page, not local files or uploaded songs
+settings-discord-provider-button-warning = This song has no public page to link to
 
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Discord status preview
