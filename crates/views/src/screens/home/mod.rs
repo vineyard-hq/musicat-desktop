@@ -30,6 +30,8 @@ pub(crate) struct HomeView {
     /// The submenu state of a track's context menu.
     menus: ItemMenu,
     context_menu: Option<(Item, Point<Pixels>)>,
+    /// The Quick picks rows last seen, so a shelf change below them does not close their menu.
+    shown_picks: Rc<Vec<GenreItem>>,
 }
 
 #[derive(Default)]
@@ -66,9 +68,17 @@ impl HomeView {
         let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(me));
         let menus = ItemMenu::new(playlist_scrollbar, cx);
 
-        cx.observe(&home, |this, _, cx| {
-            this.menus.reset(cx);
-            this.context_menu = None;
+        let shown_picks = home.read(cx).quick_picks();
+        cx.observe(&home, |this, home, cx| {
+            let picks = home.read(cx).quick_picks();
+            if !Rc::ptr_eq(&this.shown_picks, &picks) {
+                let changed = *this.shown_picks != *picks;
+                this.shown_picks = picks;
+                if changed {
+                    this.menus.reset(cx);
+                    this.context_menu = None;
+                }
+            }
             cx.notify();
         })
         .detach();
@@ -99,6 +109,7 @@ impl HomeView {
             scrollbar: cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(me)),
             menus,
             context_menu: None,
+            shown_picks,
         }
     }
 
