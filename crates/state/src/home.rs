@@ -170,6 +170,10 @@ impl Owner {
         Self(scope)
     }
 
+    fn scope(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+
     fn take(&mut self) -> Option<String> {
         self.0.take()
     }
@@ -454,8 +458,10 @@ impl Home {
 
         cx.observe(&library, |this, _, cx| this.mix(cx)).detach();
         cx.observe(&releases, |this, releases, cx| {
-            let latest = releases.read(cx).latest();
-            if Rc::ptr_eq(&latest, &this.released) {
+            let latest = releases.read(cx).latest_for(this.owner.scope());
+            if Rc::ptr_eq(&latest, &this.released)
+                || (latest.is_empty() && this.released.is_empty())
+            {
                 return;
             }
             this.released = latest;
@@ -482,18 +488,26 @@ impl Home {
         .detach();
         // A restore that ends offline sends no event of its own, and Quick picks wait for it.
         // While the stored account signs back in, or carries on offline, the feed it kept goes
-        // up; one that fails to sign back in takes it down again.
-        cx.observe(&session, |this, session, cx| {
-            this.sync_owner(session.read(cx));
-            this.prime(cx);
-            this.mix(cx);
-            cx.notify();
+        // up; one that fails to sign back in takes it down again. Deferred so a `SignedOut`
+        // emitted in the same session update (as on a provider switch) consumes the previous
+        // owner before this adopts and primes the next one.
+        cx.observe(&session, |_, _, cx| {
+            let home = cx.weak_entity();
+            cx.defer(move |cx| {
+                home.update(cx, |this, cx| {
+                    this.sync_owner(this.session.read(cx));
+                    this.prime(cx);
+                    this.mix(cx);
+                    cx.notify();
+                })
+                .ok();
+            });
         })
         .detach();
 
         let owner = Owner::new(Kept::home(session.read(cx)).map(|kept| kept.scope().to_owned()));
         let played = played_shelf(history.read(cx).tracks());
-        let released = releases.read(cx).latest();
+        let released = releases.read(cx).latest_for(owner.scope());
         let mut home = Self {
             library,
             session,
@@ -701,9 +715,10 @@ impl Home {
         }
         self.kept = kept.clone();
         self.pick(cx);
+        let scope = kept.as_ref().map(Kept::scope);
         self.released = self.releases.update(cx, |releases, cx| {
             releases.peek(cx);
-            releases.latest()
+            releases.latest_for(scope)
         });
         let io = self.io.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
@@ -1188,6 +1203,9 @@ impl Home {
         let before = self.deck.shown().clone();
         let rows = {
             let library = self.library.read(cx);
+            if !library.owns(shelf, self.owner.scope()) {
+                return;
+            }
             let LibraryState::Ready(ready) = library.state(shelf) else {
                 return;
             };
@@ -1735,6 +1753,7 @@ mod tests {
             owner.update(Some("musicat/b"), false, false, true),
             Ownership::Changed
         );
+        assert_eq!(owner.scope(), Some("musicat/b"));
         // Once switched, repeating the same scope is a no-op.
         assert_eq!(
             owner.update(Some("musicat/b"), false, false, false),
@@ -1743,7 +1762,9 @@ mod tests {
 
         // Authorizing does not discard the established owner yet; losing it offline does.
         assert_eq!(owner.update(None, false, true, true), Ownership::Same);
+        assert_eq!(owner.scope(), Some("musicat/b"));
         assert_eq!(owner.update(None, false, false, true), Ownership::Changed);
+        assert_eq!(owner.scope(), None);
 
         // Moving from a drawn local page onto a streaming account drops the local page.
         assert_eq!(
