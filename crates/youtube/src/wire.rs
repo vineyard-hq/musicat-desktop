@@ -303,7 +303,7 @@ pub fn artist(source: ytmusic::Artist) -> Artist {
         monthly_listeners: None,
         followers: None,
         top_tracks,
-        albums,
+        albums: music::newest_first(albums),
     }
 }
 
@@ -672,5 +672,40 @@ mod tests {
             list_item_content_kind(&overlay_fallback, Some("other")),
             ContentKind::Unknown
         );
+    }
+
+    #[test]
+    fn artist_lists_albums_and_singles_together_newest_first() {
+        let release = |id: &str, kind: ytmusic::AlbumKind, year: Option<i32>| ytmusic::Album {
+            browse_id: id.to_owned(),
+            playlist_id: None,
+            title: id.to_owned(),
+            artists: Vec::new(),
+            kind,
+            year,
+            track_count: None,
+            thumbnails: Vec::new(),
+        };
+        let source = ytmusic::Artist {
+            browse_id: "UCartist".to_owned(),
+            name: "Artist".to_owned(),
+            description: None,
+            subscribers: None,
+            thumbnails: Vec::new(),
+            top_tracks: Vec::new(),
+            songs: None,
+            albums: vec![
+                release("album-2024", ytmusic::AlbumKind::Album, Some(2024)),
+                release("album-2020", ytmusic::AlbumKind::Album, Some(2020)),
+            ],
+            singles: vec![
+                release("single-2025", ytmusic::AlbumKind::Single, Some(2025)),
+                release("ep-2022", ytmusic::AlbumKind::Ep, Some(2022)),
+            ],
+        };
+
+        let page = artist(source);
+        let ids: Vec<&str> = page.albums.iter().map(|album| album.id.as_str()).collect();
+        assert_eq!(ids, ["single-2025", "album-2024", "ep-2022", "album-2020"]);
     }
 }
