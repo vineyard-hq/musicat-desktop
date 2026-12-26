@@ -213,6 +213,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A cover's tooltip no longer flashes over the cover viewer after you click the cover.
 - On Windows, Musicat keeps taking clicks and keys after a sign-in window closes.
 - A notification you were pointing at when the window closed to the tray no longer stays on screen after you open it again.
+- Symlinked themes load, so Home Manager can manage them.
 - On Linux, Musicat names its audio stream, so volume mixers list it as Musicat and remember its volume, and Discord screen share can find it.
 - Touchpad volume swipes turn gently and follow natural scrolling.
 - The signal path in Settings no longer shows a track's old bit rate while it loads again, as after a change of quality.
