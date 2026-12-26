@@ -211,6 +211,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A cover's tooltip no longer flashes over the cover viewer after you click the cover.
+- A song with a broken MP4 header no longer stops playback.
 - On Windows, Musicat keeps taking clicks and keys after a sign-in window closes.
 - A notification you were pointing at when the window closed to the tray no longer stays on screen after you open it again.
 - On Linux, Musicat names its audio stream, so volume mixers list it as Musicat and remember its volume, and Discord screen share can find it.
