@@ -87,7 +87,7 @@ pub struct Home {
     kept: Option<Kept>,
     /// The provider and account whose pages were last in use, signed in, signing back in or
     /// offline, which is what signing out drops even when no fetch ever started for it.
-    owner: Option<String>,
+    owner: Owner,
     /// Reads the kept feed while the provider's is on its way.
     restoring: Option<Task<()>>,
     /// Whether the page shows the kept feed. The provider's then lands whole once it has all
@@ -142,6 +142,65 @@ impl Keep {
             (Self::Mix(mix), Self::Mix(written)) => Rc::ptr_eq(mix, written),
             (Self::Nothing, Self::Nothing) | (Self::AsItWas, Self::AsItWas) => true,
             _ => false,
+        }
+    }
+}
+
+/// Which account's pages [`Home`] currently holds, and whether a new session scope belongs to
+/// the same owner. Moving off an established owner drops the drawn page, plays, releases and
+/// pending lots so the in-view keep rule never carries one account's shelves onto another.
+#[derive(Default)]
+struct Owner(Option<String>);
+
+/// What [`Home`] must drop when the session reports a new owner state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ownership {
+    /// Same owner, or adopting the first owner while nothing is drawn.
+    Same,
+    /// Moved to another account or lost an established owner while offline: drop the old page,
+    /// plays, releases, kept handle and settled mix before priming or loading the new scope.
+    Changed,
+    /// The session signed out or failed to restore: drop any drawn page, plays and releases, while
+    /// keeping the recorded owner until `SessionEvent::SignedOut` forgets its kept pages.
+    Ended,
+}
+
+impl Owner {
+    fn new(scope: Option<String>) -> Self {
+        Self(scope)
+    }
+
+    fn take(&mut self) -> Option<String> {
+        self.0.take()
+    }
+
+    /// Reconciles the recorded owner with the session's current `scope` and returns what [`Home`]
+    /// must drop. `drawn` is true when shelves are currently held on the page (such as a local
+    /// page before adopting a streaming owner).
+    fn update(
+        &mut self,
+        scope: Option<&str>,
+        ended: bool,
+        authorizing: bool,
+        drawn: bool,
+    ) -> Ownership {
+        if ended {
+            return Ownership::Ended;
+        }
+        let changed = match (self.0.as_deref(), scope) {
+            (Some(old), Some(new)) => old != new,
+            (Some(_), None) => !authorizing,
+            (None, Some(_)) => drawn,
+            (None, None) => false,
+        };
+        match scope {
+            Some(scope) if self.0.as_deref() != Some(scope) => self.0 = Some(scope.to_owned()),
+            None if changed => self.0 = None,
+            _ => {}
+        }
+        match changed {
+            true => Ownership::Changed,
+            false => Ownership::Same,
         }
     }
 }
@@ -349,15 +408,11 @@ impl Home {
             // and the provider's takes its place once it has all come
             SessionEvent::SignedIn => {
                 let scope = Kept::home(this.session.read(cx)).map(|kept| kept.scope().to_owned());
-                let same = this.owner == scope;
-                this.owner = scope.clone();
-                this.played = match same {
-                    true => played_shelf(this.history.read(cx).tracks()),
-                    false => None,
+                let outcome = this.sync_owner(this.session.read(cx));
+                this.played = match outcome {
+                    Ownership::Same => played_shelf(this.history.read(cx).tracks()),
+                    Ownership::Changed | Ownership::Ended => None,
                 };
-                if !same {
-                    this.released = Rc::new(Vec::new());
-                }
                 match this.restored && this.primed.is_some() && this.primed == scope {
                     true => this.fetch(true, cx),
                     false => this.reload(cx),
@@ -385,9 +440,11 @@ impl Home {
             // dropped and counts for nothing once the account signs in again. A mix still on its
             // way may be asking the radio, so it is made again without it.
             SessionEvent::WentOffline => {
+                this.sync_owner(this.session.read(cx));
                 this.task = None;
                 this.gate.cut();
                 this.mixing = None;
+                this.prime(cx);
                 this.mix(cx);
                 cx.notify();
             }
@@ -427,31 +484,14 @@ impl Home {
         // While the stored account signs back in, or carries on offline, the feed it kept goes
         // up; one that fails to sign back in takes it down again.
         cx.observe(&session, |this, session, cx| {
-            if let Some(kept) = Kept::home(session.read(cx)) {
-                let scope = kept.scope();
-                if this.owner.as_deref() != Some(scope) {
-                    this.played = None;
-                    this.released = Rc::new(Vec::new());
-                    this.owner = Some(scope.to_owned());
-                }
-            }
-            if matches!(
-                session.read(cx).state(),
-                SessionState::Failed(_) | SessionState::SignedOut
-            ) {
-                this.played = None;
-                this.released = Rc::new(Vec::new());
-                if this.primed.is_some() {
-                    this.clear();
-                }
-            }
+            this.sync_owner(session.read(cx));
             this.prime(cx);
             this.mix(cx);
             cx.notify();
         })
         .detach();
 
-        let owner = Kept::home(session.read(cx)).map(|kept| kept.scope().to_owned());
+        let owner = Owner::new(Kept::home(session.read(cx)).map(|kept| kept.scope().to_owned()));
         let played = played_shelf(history.read(cx).tracks());
         let released = releases.read(cx).latest();
         let mut home = Self {
@@ -545,6 +585,42 @@ impl Home {
 
     pub fn is_local(&self, cx: &App) -> bool {
         self.shelf(cx) == Shelf::Local
+    }
+
+    /// Drops anything held for a previous owner when the session moves off it, so the in-view keep
+    /// rule never carries one account's drawn shelves onto another.
+    fn sync_owner(&mut self, session: &Session) -> Ownership {
+        let scope = Kept::home(session);
+        let ended = matches!(
+            session.state(),
+            SessionState::Failed(_) | SessionState::SignedOut
+        );
+        let authorizing = matches!(session.state(), SessionState::Authorizing(_));
+        let drawn = !self.page.is_empty()
+            || !self.sections.is_empty()
+            || !self.recent.is_empty()
+            || !self.quick_picks.is_empty();
+        let outcome = self
+            .owner
+            .update(scope.as_ref().map(Kept::scope), ended, authorizing, drawn);
+        match outcome {
+            Ownership::Same => {}
+            Ownership::Changed => {
+                self.kept = None;
+                self.played = None;
+                self.released = Rc::new(Vec::new());
+                self.settled = Settled::default();
+                self.clear();
+            }
+            Ownership::Ended => {
+                self.played = None;
+                self.released = Rc::new(Vec::new());
+                if self.primed.is_some() || drawn {
+                    self.clear();
+                }
+            }
+        }
+        outcome
     }
 
     fn clear(&mut self) {
@@ -1316,7 +1392,7 @@ mod tests {
     use music::HomeFeed;
 
     use super::deck::{Deck, Shelved};
-    use super::{Gate, Keep, KeptFeed, Pick, Settled, Turns, shelf_tracks};
+    use super::{Gate, Keep, KeptFeed, Owner, Ownership, Pick, Settled, Turns, shelf_tracks};
 
     fn track(index: usize, playable: bool) -> Track {
         Track {
@@ -1639,5 +1715,44 @@ mod tests {
             .collect();
 
         assert_eq!(ids, [TrackId::from("track-1"), TrackId::from("track-3")]);
+    }
+
+    #[test]
+    fn switching_owners_without_sign_out_drops_the_previous_accounts_page() {
+        let mut owner = Owner::default();
+        // Adopting the first owner on an empty cold start drops nothing.
+        assert_eq!(
+            owner.update(Some("musicat/a"), false, false, false),
+            Ownership::Same
+        );
+        assert_eq!(
+            owner.update(Some("musicat/a"), false, false, true),
+            Ownership::Same
+        );
+
+        // Going offline onto another stored account drops the drawn page before priming.
+        assert_eq!(
+            owner.update(Some("musicat/b"), false, false, true),
+            Ownership::Changed
+        );
+        // Once switched, repeating the same scope is a no-op.
+        assert_eq!(
+            owner.update(Some("musicat/b"), false, false, false),
+            Ownership::Same
+        );
+
+        // Authorizing does not discard the established owner yet; losing it offline does.
+        assert_eq!(owner.update(None, false, true, true), Ownership::Same);
+        assert_eq!(owner.update(None, false, false, true), Ownership::Changed);
+
+        // Moving from a drawn local page onto a streaming account drops the local page.
+        assert_eq!(
+            owner.update(Some("musicat/c"), false, false, true),
+            Ownership::Changed
+        );
+
+        // Sign-out or failed restore ends the page while leaving `owner` for `kept_pages::forget`.
+        assert_eq!(owner.update(None, true, false, true), Ownership::Ended);
+        assert_eq!(owner.take().as_deref(), Some("musicat/c"));
     }
 }
