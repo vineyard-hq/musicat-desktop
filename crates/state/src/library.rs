@@ -221,6 +221,17 @@ impl Held {
         }
     }
 
+    /// Clears the shelf when a streaming load switches away from an earlier owner, then records
+    /// `owner` so stale rows stay only across same-owner refreshes.
+    fn adopt_owner(&mut self, shelf: Shelf, shape: Shape, owner: Option<String>) -> bool {
+        let changed = shelf == Shelf::Streaming && self.owner.is_some() && self.owner != owner;
+        if changed {
+            self.clear(shape);
+        }
+        self.owner = owner;
+        changed
+    }
+
     /// Whether a load is still reading from the provider and young enough to wait for. One
     /// older than [`LOAD_PATIENCE`] has likely stalled on a dead connection, so a refresh
     /// replaces it instead.
@@ -3898,11 +3909,15 @@ impl Library {
                 // writes queued before this sign-in were another sign-in's, which may have been
                 // another account's
                 this.snapshots.retire();
-                // rows the launch started from belong to whoever kept them, so another account
-                // signing in begins from nothing rather than from them
+                // rows the launch started from, or an earlier account left behind across an
+                // offline transition, belong to that account, so another account signing in
+                // begins from nothing rather than from them
                 let account = session.read(cx).account_id().map(str::to_owned);
+                let scope = this.scope_of(Shelf::Streaming, cx);
                 let held = this.held_mut(Shelf::Streaming);
-                if held.primed_for.is_some() && held.primed_for != account {
+                if (held.owner.is_some() && held.owner != scope)
+                    || (held.primed_for.is_some() && held.primed_for != account)
+                {
                     let shape = held.shape;
                     held.clear(shape);
                     held.state = LibraryState::Loading;
@@ -4263,6 +4278,14 @@ impl Library {
             Shelf::Streaming => session.saved_account(),
             Shelf::Local => Some(session.local_slug().to_owned()),
         }
+    }
+
+    /// The `<provider>/<account>` scope that owns `shelf`'s live rows, or `None` when no
+    /// provider or account is signed in.
+    fn scope_of(&self, shelf: Shelf, cx: &App) -> Option<String> {
+        self.provider_of(shelf, cx)
+            .zip(self.owner_of(shelf, cx))
+            .map(|(provider, account)| crate::kept_pages::scope_of(provider, &account))
     }
 
     /// The provider whose name a shelf's snapshots are filed under.
@@ -9178,12 +9201,9 @@ impl Library {
         // a change whose request is still out may be missed by the read about to start; one
         // the provider has answered is in what it reads
         let asked: HashSet<TrackId> = self.pending.keys().cloned().collect();
-        let owner = self
-            .provider_of(shelf, cx)
-            .zip(self.owner_of(shelf, cx))
-            .map(|(provider, account)| crate::kept_pages::scope_of(provider, &account));
+        let owner = self.scope_of(shelf, cx);
         let held = self.held_mut(shelf);
-        held.owner = owner;
+        held.adopt_owner(shelf, shape, owner);
         held.retry_listing = false;
         held.shape = shape;
         held.arrival = arrival;
@@ -12061,5 +12081,30 @@ mod tests {
 
         held.clear(Shape::Saved);
         assert!(!held.owns(super::Shelf::Streaming, Some("musicat/a")));
+    }
+
+    #[test]
+    fn switching_streaming_owner_drops_stale_rows_while_same_owner_keeps_them() {
+        let mut held = super::Held::empty(Shape::Saved);
+        held.owner = Some("musicat/a".to_owned());
+        held.stale.insert(LibraryPart::Tracks);
+        held.state = LibraryState::Ready(super::Ready::default());
+
+        assert!(!held.adopt_owner(
+            super::Shelf::Streaming,
+            Shape::Saved,
+            Some("musicat/a".to_owned()),
+        ));
+        assert!(held.stale.contains(&LibraryPart::Tracks));
+        assert!(matches!(held.state, LibraryState::Ready(_)));
+
+        assert!(held.adopt_owner(
+            super::Shelf::Streaming,
+            Shape::Saved,
+            Some("musicat/b".to_owned()),
+        ));
+        assert!(held.stale.is_empty());
+        assert!(matches!(held.state, LibraryState::Empty));
+        assert!(held.owns(super::Shelf::Streaming, Some("musicat/b")));
     }
 }

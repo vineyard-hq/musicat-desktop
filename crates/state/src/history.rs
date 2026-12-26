@@ -223,8 +223,17 @@ impl History {
             SessionEvent::LocalChanged => this.refresh(cx),
         })
         .detach();
-        cx.observe(&session, |this, _, cx| this.on_session_changed(cx))
-            .detach();
+        // Deferred so a `SignedOut` emitted in the same session update (as on a provider switch
+        // that enters offline mode directly) resets the previous scope before this loads the next.
+        cx.observe(&session, |_, _, cx| {
+            let history = cx.weak_entity();
+            cx.defer(move |cx| {
+                history
+                    .update(cx, |this, cx| this.on_session_changed(cx))
+                    .ok();
+            });
+        })
+        .detach();
         cx.observe(&settings, |this, _, cx| this.on_settings_changed(cx))
             .detach();
         cx.subscribe(network, |this, _, _: &Reconnected, cx| {
