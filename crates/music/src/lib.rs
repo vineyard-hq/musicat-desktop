@@ -60,7 +60,7 @@ pub use models::{
     MusicBrainzRelease, OutlineEntry, PinOutcome, PinTarget, PinTargetKind, Playlist,
     PlaylistDetail, PlaylistFolder, ReleaseType, RomanizedText, SavedArtist, ScanDepth, ScanReport,
     SectionLink, SkipSegment, SongNotes, Track, TrackKey, TrackMeta, TrackTags, UpcomingRelease,
-    UserDetail, UserProfile, Voice, WritingSystem, share_text,
+    UserDetail, UserProfile, Voice, WritingSystem, newest_first, share_text,
 };
 pub use redact::redact;
 pub use smart::{
