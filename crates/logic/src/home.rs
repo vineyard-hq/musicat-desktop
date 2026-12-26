@@ -1,18 +1,33 @@
-//! What Quick picks on the home page are made of when the provider picks nothing itself: a mix
-//! of the library, songs like it that are not in it and albums of both.
+//! Home page shelf composition and what Quick picks are made of when the provider picks nothing
+//! itself: a mix of the library, songs like it that are not in it and albums of both.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::time::Duration;
 
 use music::features::Radio;
-use music::{Album, GenreItem, ItemId, ReleaseType, Track, TrackId};
+use music::{
+    Album, GenreDetail, GenreItem, GenreSection, ItemId, ReleaseType, SectionLink, Track, TrackId,
+};
 
 use crate::station;
 
 /// How many rows Quick picks holds at most: the provider's own recent items first, then its
 /// picks up to here.
 pub const PICKS_LIMIT: usize = 30;
+
+/// How many of the provider's recent items lead Quick picks at most, whatever the provider lists.
+pub const RECENT_LIMIT: usize = 10;
+
+/// How many cards a shelf holds that Musicat adds to the provider's feed.
+pub const ADDED_LIMIT: usize = 20;
+
+/// Where an added shelf goes when the feed has no shelf to follow: after the provider's first.
+pub const ADDED_PLACE: usize = 1;
+
+/// The Fluent keys the added shelves are titled with, the names of the pages they open.
+pub const RELEASES_TITLE: &str = "nav-releases";
+pub const EDITORS_TITLE: &str = "nav-new";
 
 /// How many rows a mix of the library has at most.
 const LIMIT: usize = PICKS_LIMIT;
@@ -29,6 +44,118 @@ const SIMILAR_COUNT: usize = 12;
 const SIMILAR_STRETCHES: usize = 3;
 /// How long a mix waits for the radio before it makes do with what came.
 const SIMILAR_WAIT: Duration = Duration::from_secs(6);
+
+/// Whether a card has nothing to show yet, as a playlist does that came without its name.
+pub fn blank(item: &GenreItem) -> bool {
+    match item {
+        GenreItem::Playlist(playlist) => playlist.name.is_empty(),
+        _ => false,
+    }
+}
+
+/// Drops unnamed placeholder cards and any shelf they leave empty.
+pub fn pruned(sections: &[GenreSection]) -> Vec<GenreSection> {
+    sections
+        .iter()
+        .filter_map(|section| {
+            let items: Vec<GenreItem> = section
+                .items
+                .iter()
+                .filter(|item| !blank(item))
+                .cloned()
+                .collect();
+
+            (!items.is_empty()).then(|| GenreSection {
+                title: section.title.clone(),
+                items,
+                more: section.more.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The shelf of editors' picks a provider's page of them makes: what the page leads with, or
+/// its first shelf when it leads with nothing. `None` for a page with neither.
+pub fn editors_shelf(detail: GenreDetail) -> Option<GenreSection> {
+    let mut items: Vec<GenreItem> = detail
+        .featured
+        .into_iter()
+        .map(|featured| featured.item)
+        .collect();
+    if items.is_empty() {
+        items = detail
+            .sections
+            .into_iter()
+            .find(|section| !section.items.is_empty())?
+            .items;
+    }
+    items.truncate(ADDED_LIMIT);
+
+    Some(GenreSection {
+        title: EDITORS_TITLE.to_owned(),
+        items,
+        more: Some(SectionLink::Picks),
+    })
+}
+
+/// The page made of the provider's `sections`, with the new releases and the editors' picks among
+/// them unless the provider has a shelf of its own that opens their page. `drawn` is the page the
+/// listener looks at. A shelf already drawn there stays where it is with the cards it has, and one
+/// that only arrives now goes to the end, so nothing moves under their eyes. Without it each goes
+/// to its place near the top.
+pub fn composed(
+    sections: &[GenreSection],
+    released: &[Album],
+    editors: Option<&GenreSection>,
+    drawn: Option<&[GenreSection]>,
+) -> Vec<GenreSection> {
+    let mut page = sections.to_vec();
+    let releases = (!released.is_empty()).then(|| GenreSection {
+        title: RELEASES_TITLE.to_owned(),
+        items: released
+            .iter()
+            .take(ADDED_LIMIT)
+            .cloned()
+            .map(GenreItem::Album)
+            .collect(),
+        more: Some(SectionLink::Releases),
+    });
+
+    let place = |link: &SectionLink| {
+        drawn?
+            .iter()
+            .position(|section| section.more.as_ref() == Some(link))
+    };
+    let shown = drawn.unwrap_or_default();
+    // The drawn ones go back first and from the top down, so each lands where it was.
+    let mut added = [
+        (SectionLink::Releases, releases),
+        (SectionLink::Picks, editors.cloned()),
+    ]
+    .map(|(link, added)| (place(&link), link, added));
+    added.sort_by_key(|(place, ..)| place.unwrap_or(usize::MAX));
+    for (place, link, added) in added {
+        let link = Some(link);
+        if page.iter().any(|section| section.more == link) {
+            continue;
+        }
+        match (place, added) {
+            (Some(at), _) => page.insert(at.min(page.len()), shown[at].clone()),
+            (None, None) => {}
+            (None, Some(added)) if drawn.is_some() => page.push(added),
+            (None, Some(added)) => {
+                // The editors' picks follow the new releases, whichever of the two put
+                // that shelf on the page.
+                let at = page
+                    .iter()
+                    .position(|section| section.more == Some(SectionLink::Releases))
+                    .map_or(ADDED_PLACE, |at| at + 1);
+                page.insert(at.min(page.len()), added);
+            }
+        }
+    }
+    page
+}
 
 /// A mix for a provider that picks nothing itself: songs of the library, songs like them that are
 /// not in it, and albums of both. What is not in the library comes from the radios of a few of its
@@ -349,11 +476,15 @@ mod tests {
     use anyhow::Result;
     use async_trait::async_trait;
     use music::features::Radio;
-    use music::{Album, ArtistRef, ContentKind, GenreItem, ItemId, ReleaseType, Track, TrackId};
+    use music::{
+        Album, ArtistRef, ContentKind, Featured, GenreDetail, GenreItem, GenreSection, ItemId,
+        Playlist, ReleaseType, SectionLink, Track, TrackId,
+    };
 
     use super::{
-        ALBUM_COUNT, ALBUM_EVERY, LIMIT, SIMILAR_COUNT, SIMILAR_STRETCHES, SIMILAR_WAIT,
-        library_mix, mixable, mixed, quick_picks,
+        ADDED_LIMIT, ALBUM_COUNT, ALBUM_EVERY, EDITORS_TITLE, LIMIT, RELEASES_TITLE, SIMILAR_COUNT,
+        SIMILAR_STRETCHES, SIMILAR_WAIT, composed, editors_shelf, library_mix, mixable, mixed,
+        pruned, quick_picks,
     };
 
     /// How many songs seed one stretch of a blended radio, as `station` sets it.
@@ -774,5 +905,129 @@ mod tests {
         let picks = [song.clone(), other.clone(), album.clone()];
         let shown = quick_picks(&[album.clone(), song.clone()], &picks);
         assert_eq!(shown, [album, song, other]);
+    }
+
+    fn shelf(title: &str, id: usize) -> GenreSection {
+        GenreSection {
+            title: title.to_owned(),
+            items: vec![GenreItem::Track(track(title, id, id))],
+            more: None,
+        }
+    }
+
+    fn titles(page: &[GenreSection]) -> Vec<&str> {
+        page.iter().map(|section| section.title.as_str()).collect()
+    }
+
+    #[test]
+    fn added_shelves_follow_the_first_shelf_and_skip_provider_duplicates() {
+        let editors = GenreSection {
+            more: Some(SectionLink::Picks),
+            ..shelf(EDITORS_TITLE, 1)
+        };
+        let feed = [shelf("First", 1), shelf("Second", 2)];
+
+        let page = composed(&feed, &albums(2), Some(&editors), None);
+        assert_eq!(
+            titles(&page),
+            ["First", RELEASES_TITLE, EDITORS_TITLE, "Second"]
+        );
+
+        // Editors' picks follow a provider's own releases shelf rather than adding another.
+        let own_releases = GenreSection {
+            more: Some(SectionLink::Releases),
+            ..shelf("Provider Releases", 3)
+        };
+        let feed = [shelf("First", 1), shelf("Second", 2), own_releases];
+        let page = composed(&feed, &albums(2), Some(&editors), None);
+        assert_eq!(
+            titles(&page),
+            ["First", "Second", "Provider Releases", EDITORS_TITLE]
+        );
+    }
+
+    #[test]
+    fn a_drawn_page_holds_its_added_shelves_and_appends_late_ones() {
+        let editors = GenreSection {
+            more: Some(SectionLink::Picks),
+            ..shelf(EDITORS_TITLE, 1)
+        };
+        let feed = [shelf("First", 1), shelf("Second", 2)];
+        let drawn = composed(&feed, &albums(1), None, None);
+        assert_eq!(titles(&drawn), ["First", RELEASES_TITLE, "Second"]);
+
+        // New releases arrived with different albums and editors' picks arrived late in view.
+        let page = composed(&feed, &albums(3), Some(&editors), Some(&drawn));
+        assert_eq!(
+            titles(&page),
+            ["First", RELEASES_TITLE, "Second", EDITORS_TITLE]
+        );
+        assert_eq!(
+            page[1].items.len(),
+            1,
+            "drawn releases keep their cards in view"
+        );
+    }
+
+    #[test]
+    fn pruned_drops_unnamed_playlists_and_empty_shelves() {
+        let blank_playlist = GenreItem::Playlist(Playlist {
+            id: ItemId::provider("blank"),
+            ..Playlist::default()
+        });
+        let named_playlist = GenreItem::Playlist(Playlist {
+            id: ItemId::provider("named"),
+            name: "Named".to_owned(),
+            ..Playlist::default()
+        });
+        let sections = [
+            GenreSection {
+                title: "Empty".to_owned(),
+                items: vec![blank_playlist.clone()],
+                more: None,
+            },
+            GenreSection {
+                title: "Mixed".to_owned(),
+                items: vec![blank_playlist, named_playlist.clone()],
+                more: None,
+            },
+        ];
+
+        let kept = pruned(&sections);
+        assert_eq!(titles(&kept), ["Mixed"]);
+        assert_eq!(kept[0].items, [named_playlist]);
+    }
+
+    #[test]
+    fn editors_shelf_prefers_featured_and_falls_back_to_first_section() {
+        let detail = GenreDetail {
+            name: "New".to_owned(),
+            featured: (0..ADDED_LIMIT + 3)
+                .map(|index| Featured {
+                    badge: String::new(),
+                    item: GenreItem::Track(track("feat", index, index)),
+                })
+                .collect(),
+            sections: vec![shelf("Fallback", 1)],
+        };
+        let shelf_from_featured = editors_shelf(detail).unwrap();
+        assert_eq!(shelf_from_featured.title, EDITORS_TITLE);
+        assert_eq!(shelf_from_featured.more, Some(SectionLink::Picks));
+        assert_eq!(shelf_from_featured.items.len(), ADDED_LIMIT);
+
+        let fallback = GenreDetail {
+            name: "New".to_owned(),
+            featured: Vec::new(),
+            sections: vec![
+                GenreSection {
+                    title: "Empty".to_owned(),
+                    items: Vec::new(),
+                    more: None,
+                },
+                shelf("First", 1),
+            ],
+        };
+        let shelf_from_section = editors_shelf(fallback).unwrap();
+        assert_eq!(shelf_from_section.items.len(), 1);
     }
 }

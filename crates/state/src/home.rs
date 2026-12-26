@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, Context, Entity, Task};
-use logic::home::{library_mix, quick_picks};
+use logic::home::{
+    RECENT_LIMIT, blank, composed, editors_shelf, library_mix, pruned, quick_picks,
+};
 use music::features::{AiMarks, EditorsPicks, Radio, ShelfPicks};
-use music::{Album, GenreDetail, GenreItem, GenreSection, HomeFeed, MusicApi, SectionLink, Track};
+use music::{Album, GenreItem, GenreSection, HomeFeed, MusicApi, SectionLink, Track};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinError;
 
@@ -29,22 +31,8 @@ const RETRIES: [Duration; 3] = [
     Duration::from_secs(30),
 ];
 
-/// How many of the provider's recent items lead Quick picks at most, whatever the provider
-/// lists.
-const RECENT_LIMIT: usize = 10;
-
-/// How many cards a shelf holds that Musicat adds to the provider's feed.
-const ADDED_LIMIT: usize = 20;
-
-/// Where an added shelf goes when the feed has no shelf to follow: after the provider's first.
-const ADDED_PLACE: usize = 1;
-
 /// How long the stored editors' picks stand in for the provider's own at the start of a run.
 const KEEP_EDITORS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
-/// The Fluent keys the added shelves are titled with, the names of the pages they open.
-const RELEASES_TITLE: &str = "nav-releases";
-const EDITORS_TITLE: &str = "nav-new";
 
 pub struct Home {
     library: Entity<Library>,
@@ -914,58 +902,17 @@ impl Home {
     /// goes to its place near the top. While the feed is still on its way and has brought no
     /// shelf yet, the added ones wait for it rather than be pushed aside when it lands.
     fn compose(&mut self) {
-        let mut page = self.sections.as_ref().clone();
-        if page.is_empty() && (self.gate.feeding() || self.recent.is_empty()) {
-            self.page = Rc::new(page);
+        if self.sections.is_empty() && (self.gate.feeding() || self.recent.is_empty()) {
+            self.page = Rc::new(Vec::new());
             return;
         }
-        let held = self.visible && !self.page.is_empty();
-        let releases = (!self.released.is_empty()).then(|| GenreSection {
-            title: RELEASES_TITLE.to_owned(),
-            items: self
-                .released
-                .iter()
-                .take(ADDED_LIMIT)
-                .cloned()
-                .map(GenreItem::Album)
-                .collect(),
-            more: Some(SectionLink::Releases),
-        });
-
-        let drawn = |link: &SectionLink| {
-            self.page
-                .iter()
-                .position(|section| section.more.as_ref() == Some(link))
-                .filter(|_| held)
-        };
-        // The drawn ones go back first and from the top down, so each lands where it was.
-        let mut added = [
-            (SectionLink::Releases, releases),
-            (SectionLink::Picks, self.editors.clone()),
-        ]
-        .map(|(link, added)| (drawn(&link), link, added));
-        added.sort_by_key(|(drawn, ..)| drawn.unwrap_or(usize::MAX));
-        for (drawn, link, added) in added {
-            let link = Some(link);
-            if page.iter().any(|section| section.more == link) {
-                continue;
-            }
-            match (drawn, added) {
-                (Some(at), _) => page.insert(at.min(page.len()), self.page[at].clone()),
-                (None, None) => {}
-                (None, Some(added)) if held => page.push(added),
-                (None, Some(added)) => {
-                    // The editors' picks follow the new releases, whichever of the two put
-                    // that shelf on the page.
-                    let at = page
-                        .iter()
-                        .position(|section| section.more == Some(SectionLink::Releases))
-                        .map_or(ADDED_PLACE, |at| at + 1);
-                    page.insert(at.min(page.len()), added);
-                }
-            }
-        }
-        self.page = Rc::new(page);
+        let drawn = (self.visible && !self.page.is_empty()).then(|| self.page.as_slice());
+        self.page = Rc::new(composed(
+            &self.sections,
+            &self.released,
+            self.editors.as_ref(),
+            drawn,
+        ));
     }
 
     /// Rebuilds what the page draws as Quick picks: the recent items, then the picks that are
@@ -1249,13 +1196,6 @@ impl Home {
     }
 }
 
-fn blank(item: &GenreItem) -> bool {
-    match item {
-        GenreItem::Playlist(playlist) => playlist.name.is_empty(),
-        _ => false,
-    }
-}
-
 /// The playable songs on the shelves, in the order the page shows them, each once.
 fn shelf_tracks(sections: &[GenreSection]) -> Vec<Track> {
     let mut seen = HashSet::new();
@@ -1269,50 +1209,6 @@ fn shelf_tracks(sections: &[GenreSection]) -> Vec<Track> {
         .filter(|track| track.playable && track.id.as_ref().is_some_and(|id| seen.insert(id)))
         .cloned()
         .collect()
-}
-
-fn pruned(sections: &[GenreSection]) -> Vec<GenreSection> {
-    sections
-        .iter()
-        .filter_map(|section| {
-            let items: Vec<GenreItem> = section
-                .items
-                .iter()
-                .filter(|item| !blank(item))
-                .cloned()
-                .collect();
-
-            (!items.is_empty()).then(|| GenreSection {
-                title: section.title.clone(),
-                items,
-                more: section.more.clone(),
-            })
-        })
-        .collect()
-}
-
-/// The shelf of editors' picks a provider's page of them makes: what the page leads with, or
-/// its first shelf when it leads with nothing. `None` for a page with neither.
-fn editors_shelf(detail: GenreDetail) -> Option<GenreSection> {
-    let mut items: Vec<GenreItem> = detail
-        .featured
-        .into_iter()
-        .map(|featured| featured.item)
-        .collect();
-    if items.is_empty() {
-        items = detail
-            .sections
-            .into_iter()
-            .find(|section| !section.items.is_empty())?
-            .items;
-    }
-    items.truncate(ADDED_LIMIT);
-
-    Some(GenreSection {
-        title: EDITORS_TITLE.to_owned(),
-        items,
-        more: Some(SectionLink::Picks),
-    })
 }
 
 /// The shelf of editors' picks stored under `key` within `KEEP_EDITORS`. This blocks on
