@@ -223,7 +223,6 @@ settings-discord-buttons-detail = Odkaz pod stavem, přes který si tvoji přát
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Náhled stavu na Discordu
 settings-discord-preview-listening = Poslouchá { $name }
-settings-discord-preview-music = Hudba
 settings-discord-preview-elapsed = Uplynulo { $time }
 settings-discord-preview-listen-on = Poslouchat na { $provider }
 settings-discord-preview-hint = Kliknutím na název, odznak nebo tlačítko je změníš

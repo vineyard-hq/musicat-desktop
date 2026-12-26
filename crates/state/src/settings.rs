@@ -160,6 +160,41 @@ impl DiscordName {
     }
 }
 
+/// What Discord's member list shows of the status: the name set by [`DiscordName`], the track's
+/// artists or its title. The profile card is the same whichever is picked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscordDisplay {
+    #[default]
+    Name,
+    Artist,
+    Title,
+}
+
+impl DiscordDisplay {
+    pub const ALL: [Self; 3] = [Self::Name, Self::Artist, Self::Title];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Artist => "artist",
+            Self::Title => "title",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Name => "settings-discord-name",
+            Self::Artist => "settings-discord-name-artist",
+            Self::Title => "settings-discord-name-title",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|display| display.id() == id)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FullscreenControlsAutohide {
@@ -574,6 +609,8 @@ struct Values {
     discord_presence: bool,
     #[serde(deserialize_with = "read_or_default")]
     discord_name: DiscordName,
+    #[serde(deserialize_with = "read_discord_display")]
+    discord_display: DiscordDisplay,
     discord_show_paused: bool,
     discord_badge: DiscordBadge,
     discord_without_details: bool,
@@ -1096,6 +1133,7 @@ impl Default for Values {
             youtube_cast: true,
             discord_presence: false,
             discord_name: DiscordName::Musicat,
+            discord_display: DiscordDisplay::Name,
             discord_show_paused: false,
             discord_badge: DiscordBadge::Off,
             discord_without_details: false,
@@ -1820,6 +1858,11 @@ impl AppSettings {
     /// What the Discord status names itself after "listening to".
     pub fn discord_name(&self) -> DiscordName {
         self.values.discord_name
+    }
+
+    /// What Discord's member list shows of the status.
+    pub fn discord_display(&self) -> DiscordDisplay {
+        self.values.discord_display
     }
 
     /// Whether the Discord status stays up while the track is paused.
@@ -2609,6 +2652,11 @@ impl AppSettings {
 
     pub fn set_discord_name(&mut self, name: DiscordName, cx: &mut Context<Self>) {
         self.values.discord_name = name;
+        self.schedule_save(cx);
+    }
+
+    pub fn set_discord_display(&mut self, display: DiscordDisplay, cx: &mut Context<Self>) {
+        self.values.discord_display = display;
         self.schedule_save(cx);
     }
 
@@ -4695,6 +4743,22 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// Reads `discord.display`, logging a warning and keeping the default when the file holds an
+/// unknown value rather than rejecting the whole settings file.
+fn read_discord_display<'de, D>(deserializer: D) -> Result<DiscordDisplay, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match serde_json::from_value(value.clone()) {
+        Ok(display) => Ok(display),
+        Err(_) => {
+            log::warn!("settings: discord.display is {value}, keeping the default");
+            Ok(DiscordDisplay::default())
+        }
+    }
+}
+
 /// Reads a frame rate cap, taking the `off`, `light`, `medium` and `strong` steps `battery_saver`
 /// was saved as before it took a number.
 fn read_frame_rate<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
@@ -4834,6 +4898,37 @@ mod tests {
         let values: Values = serde_json::from_value(saved).unwrap();
         assert_eq!(values.discord_name, DiscordName::Musicat);
         assert_eq!(values.discord_presence, !Values::default().discord_presence);
+    }
+
+    #[test]
+    fn discord_display_round_trips_and_falls_back_on_unknown_values() {
+        // the default writes nothing into settings.toml
+        assert_eq!(
+            file::write(&Values::default().settled(), "").unwrap(),
+            file::HEADER
+        );
+
+        for (choice, saved) in [
+            (DiscordDisplay::Artist, "artist"),
+            (DiscordDisplay::Title, "title"),
+        ] {
+            let mut values = Values::default().settled();
+            values.discord_display = choice;
+            let text = file::write(&values, "").unwrap();
+            assert!(
+                text.contains(&format!("[discord]\ndisplay = \"{saved}\"")),
+                "{text}"
+            );
+            let loaded = file::read(&text).expect("written settings read back");
+            assert_eq!(loaded.discord_display, choice);
+            assert_eq!(DiscordDisplay::from_id(saved), Some(choice));
+        }
+
+        // an unknown value falls back to Name without rejecting the file or losing other settings
+        let loaded = file::read("[discord]\npresence = true\ndisplay = \"album\"\n")
+            .expect("unknown discord.display does not make the file unreadable");
+        assert_eq!(loaded.discord_display, DiscordDisplay::Name);
+        assert!(loaded.discord_presence);
     }
 
     #[test]

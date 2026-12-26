@@ -4,12 +4,14 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, MouseButton, SharedString, StyleRefinement, Window, div,
+    AnyElement, App, ClickEvent, Div, ElementId, MouseButton, SharedString, StyleRefinement,
+    Window, div,
 };
 
-use crate::button::{Button, Expands as _};
+use crate::button::{Button, Expands as _, KeyboardStop as _, Stop};
 use crate::long_press::{self, LongPress};
 use crate::menu::{Menu, Trigger};
+use crate::theme::ActiveTheme as _;
 
 /// Runs when a click or a long press on the trigger opens the popover.
 pub(crate) type Open = Rc<dyn Fn(&(), &mut Window, &mut App) + 'static>;
@@ -73,6 +75,7 @@ pub struct Popover {
     selected: bool,
     disabled: bool,
     commands: bool,
+    reachable: bool,
     on_open: Option<Open>,
 }
 
@@ -90,6 +93,7 @@ impl Popover {
             selected: false,
             disabled: false,
             commands: false,
+            reachable: false,
             on_open: None,
         }
     }
@@ -140,6 +144,13 @@ impl Popover {
         self
     }
 
+    /// Makes a face trigger a stop for Tab, which Enter and Space press to open the menu. A button
+    /// trigger sets reachability on its own [`Button`].
+    pub fn reachable(mut self) -> Self {
+        self.reachable = true;
+        self
+    }
+
     /// Runs `handler` when a click or a long press opens the popover, not when a click closes
     /// it, as for reading afresh what the menu lists.
     pub fn on_open(mut self, handler: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
@@ -168,6 +179,7 @@ impl RenderOnce for Popover {
             selected,
             disabled,
             commands,
+            reachable,
             on_open,
         } = self;
         let overrides = std::mem::take(base.style());
@@ -201,22 +213,43 @@ impl RenderOnce for Popover {
         let head = head(trigger.clone())
             .when_some(press, |head, press| long_press::track(head, press, on_open));
         let head = match (face, button) {
-            (Some(face), _) => Some(
-                head.max_w_full().child(
-                    div()
-                        .id(key)
-                        .role(gpui::accesskit::Role::Button)
-                        .when_some(name, |this, name| this.aria_label(name))
-                        .aria_disabled(disabled)
-                        .max_w_full()
-                        .when(!disabled, |this| {
-                            this.cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .expands(open, move |event, window, cx| toggle(event, window, cx))
+            (Some(face), _) => {
+                let stop = (reachable && !disabled).then(|| {
+                    window
+                        .use_keyed_state((ElementId::from(key), "focus"), cx, |_, cx| {
+                            cx.focus_handle().tab_stop(true)
                         })
-                        .child(face),
-                ),
-            ),
+                        .read(cx)
+                        .clone()
+                });
+                Some(
+                    head.max_w_full().child(
+                        div()
+                            .id(key)
+                            .role(gpui::accesskit::Role::Button)
+                            .when_some(name, |this, name| this.aria_label(name))
+                            .aria_disabled(disabled)
+                            .max_w_full()
+                            .when_some(stop, |this, focus| {
+                                this.rounded(cx.theme().radius).keyboard_stop(
+                                    Stop::Press,
+                                    &focus,
+                                    cx,
+                                )
+                            })
+                            .when(!disabled, |this| {
+                                this.cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .expands(open, move |event, window, cx| {
+                                        toggle(event, window, cx)
+                                    })
+                            })
+                            .child(face),
+                    ),
+                )
+            }
             (None, Some(button)) => Some(
                 head.child(
                     button

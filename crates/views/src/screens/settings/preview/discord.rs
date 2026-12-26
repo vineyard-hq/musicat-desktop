@@ -1,13 +1,14 @@
-//! A replica of the activity card Discord shows in a profile for the status Musicat sets, in
-//! Discord's own dark theme, sizes and type. It follows every setting on the page and draws the
-//! status the way `state::discord` would send it for the track playing, or the last one played
-//! while nothing is loaded. It is also where those settings change: the status name opens a menu
-//! of names, the badge opens a menu of pictures and shows a pencil while hovered, and the buttons
-//! turn on and off where they stand.
+//! A replica of the activity card Discord shows in a profile for the status Musicat sets, and of
+//! the line its member list shows, in Discord's own dark theme, sizes and type. It follows every
+//! setting on the page and draws the status the way `state::discord` would send it for the track
+//! playing, or the last one played while nothing is loaded. It is also where those settings
+//! change: the status name and the member list status each open a menu of names, the badge opens a
+//! menu of pictures and shows a pencil while hovered, and the buttons turn on and off where they
+//! stand.
 //! A badge or button that is off is drawn as a dashed outline with a plus, and a button that is
 //! on carries a cross while it can be changed. Screen readers hear it as a named group of its
-//! text lines, the pickers of the name and the badge and, while the card can be changed, a toggle
-//! button for each button.
+//! text lines, the pickers of the name, the member list and the badge and, while the card can be
+//! changed, a toggle button for each button.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -15,14 +16,21 @@ use std::time::{Duration, Instant};
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight, Pixels, SharedString,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight, Hsla, Pixels, SharedString,
     Subscription, Window, div, px, relative, rgb, rgba, svg,
 };
 use i18n::t;
-use state::{DiscordBadge, DiscordName, Musicat, PlaybackState};
+use state::{
+    DiscordBadge, DiscordDisplay, DiscordName, DiscordStatusText, Musicat, PlaybackState, Shelf,
+};
 use ui::ActiveTheme as _;
 use ui::Glowing as _;
-use ui::{Artwork, HoverFade, Label, Menu, MenuItem, Picker, Popover, Popovers, Text, tabular};
+use ui::KeyboardStop as _;
+use ui::Tipped as _;
+use ui::{
+    Artwork, HoverFade, Label, Menu, MenuItem, Perch, Picker, Popover, Popovers, Stop, Text,
+    tabular,
+};
 
 use super::PreviewFrame;
 use super::Tick;
@@ -53,6 +61,8 @@ const APP_ICON: u32 = 0xffffff;
 const APP_MARK: u32 = 0x000000;
 /// The badge's disc is the provider's own colour with its mark in white on it.
 const BADGE_MARK: u32 = 0xffffff;
+/// The green of the note Discord draws in front of the member list's status.
+const LISTENING: u32 = 0x23a55a;
 /// How wide the card stands and how far its content sits from its edge.
 const CARD_WIDTH: Pixels = px(372.);
 const CARD_PAD: Pixels = px(12.);
@@ -102,9 +112,14 @@ const PLUS: Pixels = px(14.);
 /// how far it sits from the button's edge.
 const CROSS: Pixels = px(12.);
 const CROSS_INSET: Pixels = px(10.);
-/// The popover key of the status name's menu, how far the header's hover fill reaches past
-/// its text, and the fill itself, white at low strength over the card.
+/// The avatar in the member list and the size of the status line beside it.
+const MEMBER_AVATAR: Pixels = px(32.);
+const MEMBER_STATUS_SIZE: Pixels = px(13.);
+/// The popover keys of the menus of the status name and of the member list, how far the hover
+/// fill of either line reaches past its text, and the fill itself, white at low strength over
+/// the card.
 const NAME_MENU: &str = "discord-name";
+const LIST_MENU: &str = "discord-display";
 const NAME_INSET: Pixels = px(4.);
 const NAME_HOVER: u32 = 0xffffff14;
 /// The popover key of the badge's menu.
@@ -211,6 +226,20 @@ pub(in crate::screens::settings) fn preview(
         .map(|provider| provider.name())
         .or_else(|| session.provider_name());
     let local = sample.id.as_ref().is_some_and(music::TrackId::is_local);
+    let current = playback.track();
+    // Warn only when a track is currently loaded, a streaming client exists to ask, and that
+    // track has no public page for the provider button.
+    let unlinked = current.is_some_and(|track| {
+        session.client_of(Shelf::Streaming).is_some()
+            && state::discord_song_page(session, track).is_none()
+    });
+    let button_shown = match on {
+        true => true,
+        false => match current {
+            Some(track) => state::discord_song_page(session, track).is_some(),
+            None => !local,
+        },
+    };
     // music whose own art cannot be shared shows a cover only when the listener allowed a lookup
     // by name, as the status itself does
     let public_art = sample
@@ -225,18 +254,15 @@ pub(in crate::screens::settings) fn preview(
         false => provider,
     };
 
-    let listening: SharedString = match name.shown(hidden) {
-        DiscordName::Musicat => MUSICAT.into(),
-        DiscordName::Music => t!("settings-discord-preview-music"),
-        DiscordName::Title => sample.title.clone(),
-        DiscordName::Artist => sample.artist.clone(),
-        // an album with no artist named falls back the way the status itself does
-        DiscordName::AlbumArtist => match sample.album_artist.trim().is_empty() {
-            true => t!("settings-discord-preview-music"),
-            false => sample.album_artist.clone(),
-        },
-        DiscordName::ArtistTitle => format!("{} - {}", sample.artist, sample.title).into(),
+    let display = settings.discord_display();
+    let fields = DiscordStatusText {
+        title: &sample.title,
+        artists: &sample.artist,
+        album_artist: &sample.album_artist,
     };
+    let listening: SharedString = state::discord_status_name(name, hidden, fields).into();
+    let listed: SharedString =
+        state::discord_member_list_line(display, name, hidden, fields).into();
     let elapsed = state.since.get().elapsed();
     let timing = timing(paused, hidden, sample.duration, position, elapsed);
     // the second-hand keeps step with the clock the card shows
@@ -290,18 +316,20 @@ pub(in crate::screens::settings) fn preview(
             (view.popovers.clone(), menu)
         }),
     };
-    // the provider's button never goes out with hidden details or a local file, so the card
-    // leaves it out for them, except that a local track shown on the card still offers it
-    // while the card can be changed, as the card is the one place it is turned on and off
+    // the provider's button never goes out with hidden details or for a song without a public
+    // page, so the card leaves it out for them. While the card can be changed such a song still
+    // offers it, outlined as a warning, as the card is the one place it is turned on and off
     let mut buttons = Vec::new();
     if !hidden
-        && (!local || on)
+        && button_shown
         && let Some(name) = listen_on
     {
         buttons.push(Link {
             id: "discord-preview-provider-button",
             label: t!("settings-discord-preview-listen-on", provider = name),
             on: provider_button,
+            note: unlinked.then(|| t!("settings-discord-provider-button-warning")),
+            warning: theme.status_warning,
             press: on.then(|| -> Press {
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.settings.update(cx, |settings, cx| {
@@ -323,49 +351,19 @@ pub(in crate::screens::settings) fn preview(
         .text_color(rgb(HEADER))
         .truncate();
     let header = match on {
-        true => Popover::new(NAME_MENU, view.popovers.clone())
-            .name(t!("settings-discord-name"))
-            .face(
-                div()
-                    .id("discord-preview-name")
-                    .flex()
-                    .items_center()
-                    .gap(NAME_INSET)
-                    .min_w_0()
-                    .mx(-NAME_INSET)
-                    .px(NAME_INSET)
-                    .rounded(BUTTON_RADIUS)
-                    .hover(|style| style.bg(rgba(NAME_HOVER)))
-                    .child(header)
-                    .child(
-                        svg()
-                            .path(icons::path("icons/chevron-down.svg"))
-                            .size(PLUS)
-                            .flex_none()
-                            .text_color(rgb(HEADER)),
-                    ),
-            )
-            .menu(
-                Menu::new("discord-name-menu")
-                    .name(t!("settings-discord-name"))
-                    .w(Picker::NARROW)
-                    .left_0()
-                    .items(DiscordName::ALL.map(|choice| {
-                        MenuItem::new(choice.id(), i18n::lookup(choice.key(), None))
-                            .selected(choice == name)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings.update(cx, |settings, cx| {
-                                    settings.set_discord_name(choice, cx)
-                                });
-                                cx.notify();
-                            }))
-                    })),
-            )
-            .commands()
-            // the hover fill hugs the name rather than spanning the card
-            .self_start()
-            .max_w_full()
-            .into_any_element(),
+        true => {
+            let menu = Menu::new("discord-name-menu").items(DiscordName::ALL.map(|choice| {
+                MenuItem::new(choice.id(), i18n::lookup(choice.key(), None))
+                    .selected(choice == name)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings
+                            .update(cx, |settings, cx| settings.set_discord_name(choice, cx));
+                        cx.notify();
+                    }))
+            }));
+            let title = t!("settings-discord-name");
+            chooser(NAME_MENU, title, header, menu, view.popovers.clone())
+        }
         false => header.into_any_element(),
     };
 
@@ -400,14 +398,66 @@ pub(in crate::screens::settings) fn preview(
                 .child(details(title, artist, album, timing)),
         )
         .when(!buttons.is_empty(), |card| {
-            card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(BUTTON_GAP)
-                    .children(buttons.into_iter().map(link)),
-            )
+            card.child(div().flex().flex_col().gap(BUTTON_GAP).children(buttons))
         });
+
+    // the member list shows the chosen line alone, beside Discord's green note
+    let status = div()
+        .flex()
+        .items_center()
+        .gap(NAME_INSET)
+        .min_w_0()
+        .child(
+            svg()
+                .path(icons::path("icons/music-filled.svg"))
+                .size(PLUS)
+                .flex_none()
+                .text_color(rgb(LISTENING)),
+        )
+        .child(
+            Label::new(listed)
+                .spoken("discord-preview-list-status")
+                .min_w_0()
+                .text_size(MEMBER_STATUS_SIZE)
+                .text_color(rgb(HEADER))
+                .truncate(),
+        );
+    let status = match on {
+        true => {
+            let menu = Menu::new("discord-display-menu").items(DiscordDisplay::ALL.map(|choice| {
+                MenuItem::new(choice.id(), i18n::lookup(choice.key(), None))
+                    .selected(choice == display)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings
+                            .update(cx, |settings, cx| settings.set_discord_display(choice, cx));
+                        cx.notify();
+                    }))
+            }));
+            let title = t!("settings-discord-display");
+            chooser(LIST_MENU, title, status, menu, view.popovers.clone())
+        }
+        false => status.into_any_element(),
+    };
+    let member_list = div()
+        .id("discord-preview-member-list")
+        .role(Role::Group)
+        .aria_label(t!("settings-discord-preview-member-list"))
+        .w(CARD_WIDTH)
+        .max_w_full()
+        .p(CARD_PAD)
+        .flex()
+        .items_center()
+        .gap(ART_GAP)
+        .rounded(CARD_RADIUS)
+        .bg(rgb(CARD))
+        .font_family(FONT)
+        .child(app_icon(
+            MEMBER_AVATAR,
+            MEMBER_AVATAR / 2.,
+            MUSICAT_MARK_SHARE,
+        ))
+        .child(div().flex_1().min_w_0().flex().flex_col().child(status))
+        .when(!on, |card| card.opacity(super::DIMMED));
 
     PreviewFrame::new(
         div()
@@ -419,6 +469,7 @@ pub(in crate::screens::settings) fn preview(
             .p(SURFACE_PAD)
             .bg(theme.background)
             .child(card.when(!on, |card| card.opacity(super::DIMMED)))
+            .child(member_list)
             .when(on, |surface| {
                 surface.child(
                     Label::new(t!("settings-discord-preview-hint"))
@@ -444,79 +495,152 @@ enum Face {
     Musicat,
 }
 
-/// One button under the status: its id, its label, whether the status carries it, and what a
-/// click on it does while the card can be changed.
+/// A line of the preview that opens `menu` on a click or keyboard press, with a chevron after it.
+/// `key` names its popover and `name` is what screen readers call it and the menu.
+fn chooser(
+    key: &'static str,
+    name: SharedString,
+    line: impl IntoElement,
+    menu: Menu,
+    popovers: Popovers,
+) -> AnyElement {
+    Popover::new(key, popovers)
+        .name(name.clone())
+        .reachable()
+        .face(
+            div()
+                .id((ElementId::from(key), "face"))
+                .flex()
+                .items_center()
+                .gap(NAME_INSET)
+                .min_w_0()
+                .mx(-NAME_INSET)
+                .px(NAME_INSET)
+                .rounded(BUTTON_RADIUS)
+                .hover(|style| style.bg(rgba(NAME_HOVER)))
+                .child(line)
+                .child(
+                    svg()
+                        .path(icons::path("icons/chevron-down.svg"))
+                        .size(PLUS)
+                        .flex_none()
+                        .text_color(rgb(HEADER)),
+                ),
+        )
+        .menu(menu.name(name).w(Picker::NARROW).left_0())
+        .commands()
+        // the hover fill hugs the line rather than spanning the card
+        .self_start()
+        .max_w_full()
+        .into_any_element()
+}
+
+/// One button under the status: its id, its label, whether it is turned on, why the status goes
+/// out without it all the same, the warning colour for that outline, and what a click on it does
+/// while the card can be changed.
+#[derive(IntoElement)]
 struct Link {
     id: &'static str,
     label: SharedString,
     on: bool,
+    note: Option<SharedString>,
+    warning: Hsla,
     press: Option<Press>,
 }
 
 /// A button under the status the way Discord draws it while `on`, with a cross at its right end
-/// while it can be changed, or a dashed outline with a plus while off. One that can be changed
-/// is a toggle button to screen readers, and a plain button otherwise.
-fn link(link: Link) -> impl IntoElement {
-    let Link {
-        id,
-        label,
-        on,
-        press,
-    } = link;
-    let editable = press.is_some();
+/// while it can be changed, or a dashed outline with a plus while off. A button with a `note` is
+/// outlined in `warning` and shows the note on hover. One that can be changed is a reachable
+/// toggle button to the keyboard and screen readers, and a plain button otherwise.
+impl RenderOnce for Link {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            id,
+            label,
+            on,
+            note,
+            warning,
+            press,
+        } = self;
+        let editable = press.is_some();
+        let noted = note.is_some();
+        let (edge, ghost) = match noted {
+            true => (warning, warning),
+            false => (rgba(GHOST_EDGE).into(), rgba(GHOST_TEXT).into()),
+        };
+        let stop = editable.then(|| {
+            window
+                .use_keyed_state((ElementId::from(id), "focus"), cx, |_, cx| {
+                    cx.focus_handle().tab_stop(true)
+                })
+                .read(cx)
+                .clone()
+        });
 
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .when(editable, |this| {
-            this.aria_toggled(gpui::accesskit::Toggled::from(on))
-        })
-        .relative()
-        .h(BUTTON_HEIGHT)
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap_1()
-        .rounded(BUTTON_RADIUS)
-        .text_size(BUTTON_SIZE)
-        .font_weight(FontWeight::MEDIUM)
-        .map(|this| match on {
-            true => this.bg(rgb(BUTTON)).text_color(rgb(BUTTON_TEXT)),
-            false => this
-                .border_1()
-                .border_dashed()
-                .border_color(rgba(GHOST_EDGE))
-                .text_color(rgba(GHOST_TEXT))
-                .child(
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .when(editable, |this| {
+                this.aria_toggled(gpui::accesskit::Toggled::from(on))
+            })
+            .when_some(note, |this, note| {
+                this.aria_description(note.clone())
+                    .tip_label(note, Perch::Below)
+                    .tooltip_show_delay(Duration::ZERO)
+            })
+            .when_some(stop, |this, focus| {
+                this.keyboard_stop(Stop::Press, &focus, cx)
+            })
+            .relative()
+            .h(BUTTON_HEIGHT)
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .rounded(BUTTON_RADIUS)
+            .text_size(BUTTON_SIZE)
+            .font_weight(FontWeight::MEDIUM)
+            .map(|this| match on {
+                true => this
+                    .bg(rgb(BUTTON))
+                    .text_color(rgb(BUTTON_TEXT))
+                    .when(noted, |this| this.border_1().border_color(edge)),
+                false => this
+                    .border_1()
+                    .border_dashed()
+                    .border_color(edge)
+                    .text_color(ghost)
+                    .child(
+                        svg()
+                            .path(icons::path("icons/plus.svg"))
+                            .size(PLUS)
+                            .flex_none()
+                            .text_color(ghost),
+                    ),
+            })
+            .child(label)
+            .when(on && editable, |this| {
+                this.child(
                     svg()
-                        .path(icons::path("icons/plus.svg"))
-                        .size(PLUS)
-                        .flex_none()
+                        .path(icons::path("icons/x.svg"))
+                        .absolute()
+                        .right(CROSS_INSET)
+                        .top((BUTTON_HEIGHT - CROSS) / 2.)
+                        .size(CROSS)
                         .text_color(rgba(GHOST_TEXT)),
-                ),
-        })
-        .child(label)
-        .when(on && editable, |this| {
-            this.child(
-                svg()
-                    .path(icons::path("icons/x.svg"))
-                    .absolute()
-                    .right(CROSS_INSET)
-                    .top((BUTTON_HEIGHT - CROSS) / 2.)
-                    .size(CROSS)
-                    .text_color(rgba(GHOST_TEXT)),
-            )
-        })
-        .when_some(press, |this, press| {
-            this.cursor_pointer()
-                .on_click(move |event, window, cx| press(event, window, cx))
-        })
-        .glowed(match on {
-            true => rgb(BUTTON_HOVER).into(),
-            false => rgb(BUTTON).into(),
-        })
+                )
+            })
+            .when_some(press, |this, press| {
+                this.cursor_pointer()
+                    .on_click(move |event, window, cx| press(event, window, cx))
+            })
+            .glowed(match on {
+                true => rgb(BUTTON_HOVER).into(),
+                false => rgb(BUTTON).into(),
+            })
+    }
 }
 
 /// The large image with the badge at its bottom right, or Musicat's application icon when the
@@ -570,6 +694,7 @@ fn image(art: Option<String>, badge: Badge) -> Div {
     let badge = match menu {
         Some((popovers, menu)) => Popover::new(BADGE_MENU, popovers)
             .name(t!("settings-discord-badge"))
+            .reachable()
             .face(Shaded { ring })
             .menu(menu)
             .commands()
@@ -644,6 +769,7 @@ impl RenderOnce for Shaded {
 fn app_icon(size: Pixels, radius: Pixels, share: f32) -> AnyElement {
     div()
         .size(size)
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()

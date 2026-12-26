@@ -72,6 +72,10 @@ pub use control::Control;
 pub use cover::Cover;
 pub use detail::{Collection, Detail, DetailEvent, Header, Reorder};
 pub use devices::Devices;
+pub use discord::{
+    StatusText as DiscordStatusText, member_list_line as discord_member_list_line,
+    song_page as discord_song_page, status_name as discord_status_name,
+};
 pub use downloads::{
     Active, Downloads, DownloadsChanged, Pending, Progress, Remaining, Subject, downloaded,
 };
@@ -127,10 +131,11 @@ pub use scrobble::{ScrobbleRow, ScrobbleState, Scrobbling};
 pub use search::{AlbumHit, Answer, ArtistHit, Hit, Kind, PlaylistHit, Search, Section};
 pub use session::{Failure, Outside, ProviderInfo, Session, SessionEvent, SessionState, Source};
 pub use settings::{
-    AppSettings, DiscordBadge, DiscordName, FilterValue, FullscreenControlsAutohide,
-    MUSICAT_SOURCE, PageWidth, PlayerBarIsland, PlayerBarLayout, Reloaded, RomanizationScripts,
-    SYSTEM_FONT, SideTab, ThemeFamily, ThemeOffer, ThemeVariant, VisualizerScreens, YOUTUBE_SOURCE,
-    check_settings, equalizer_profile_label, remember_window, window_placement,
+    AppSettings, DiscordBadge, DiscordDisplay, DiscordName, FilterValue,
+    FullscreenControlsAutohide, MUSICAT_SOURCE, PageWidth, PlayerBarIsland, PlayerBarLayout,
+    Reloaded, RomanizationScripts, SYSTEM_FONT, SideTab, ThemeFamily, ThemeOffer, ThemeVariant,
+    VisualizerScreens, YOUTUBE_SOURCE, check_settings, equalizer_profile_label, remember_window,
+    window_placement,
 };
 pub use signal::{Change, Equalizing, FLOAT_BITS, Following, Signal, SignalPath};
 pub use smart::SmartShuffle;

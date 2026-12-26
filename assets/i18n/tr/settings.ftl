@@ -234,7 +234,6 @@ settings-discord-buttons-detail = Durumun altında, arkadaşlarının parçayı 
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Discord durumunun önizlemesi
 settings-discord-preview-listening = { $name } dinliyor
-settings-discord-preview-music = Müzik
 settings-discord-preview-elapsed = { $time } geçti
 settings-discord-preview-listen-on = { $provider } üzerinde dinle
 settings-discord-preview-hint = Değiştirmek için ada, rozete ya da bir düğmeye tıkla
