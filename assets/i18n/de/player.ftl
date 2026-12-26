@@ -25,6 +25,9 @@ player-mute = Stummschalten
 player-unmute = Ton einschalten
 player-previous = Vorheriger Titel
 player-next = Nächster Titel
+player-previous-station = Vorheriger Sender
+player-next-station = Nächster Sender
+player-session-held = Es wird gewartet, bis die Session über { $name } hinausgeht
 player-fullscreen = Läuft gerade
 player-fullscreen-leave = „Läuft gerade“ verlassen
 player-time-left = -{ $time }
@@ -59,10 +62,59 @@ fullscreen-panels = Ansichten von „Läuft gerade“
 
 # play button
 play-pause = Pause
+play-stop = Stopp
 play-resume = Fortsetzen
 signal-path-codec-alac = ALAC
 signal-path-codec-pcm = PCM
 signal-path-codec-other = Anderer Codec
+
+# comments
+comments-title = Kommentare
+comments-nothing = Spiele etwas ab, um zu lesen, was Hörer dazu sagen
+comments-unsupported = Der Dienst dieses Songs speichert keine Kommentare
+comments-failed = Kommentare konnten nicht geladen werden
+comments-empty = Zu diesem Song hat noch niemand einen Kommentar geschrieben
+comments-loading = Weitere Kommentare werden geladen…
+comments-row = { $name }: { $text }
+comments-row-at = { $name } bei { $time }: { $text }
+comments-play-from = Ab { $time } abspielen
+comments-artist = Künstler
+comments-replies = { $count ->
+    [one] { $count } Antwort
+   *[other] { $count } Antworten
+}
+comments-replies-hide = Antworten ausblenden
+comments-replies-more = Weitere Antworten
+comments-read-more = Mehr anzeigen
+comments-loading-replies = Antworten werden geladen…
+comments-likes = { $count ->
+    [one] { $count } Like
+   *[other] { $count } Likes
+}
+comments-age-minutes = { $count ->
+    [one] Vor einer Minute
+   *[other] Vor { $count } Minuten
+}
+comments-age-hours = { $count ->
+    [one] Vor einer Stunde
+   *[other] Vor { $count } Stunden
+}
+comments-age-days = { $count ->
+    [one] Vor einem Tag
+   *[other] Vor { $count } Tagen
+}
+comments-age-weeks = { $count ->
+    [one] Vor einer Woche
+   *[other] Vor { $count } Wochen
+}
+comments-age-months = { $count ->
+    [one] Vor einem Monat
+   *[other] Vor { $count } Monaten
+}
+comments-age-years = { $count ->
+    [one] Vor einem Jahr
+   *[other] Vor { $count } Jahren
+}
 
 # lyrics
 lyrics-title = Songtext
@@ -77,3 +129,7 @@ lyrics-source = Songtext von { $source }
 lyrics-source-local = Songtext aus der lokalen Datei
 lyrics-writers = Geschrieben von { $writers }
 lyrics-instrumental-break = Instrumentalteil
+
+# the audio stream, as volume mixers list it
+output-stream-track = Musicat · { $title } - { $artists }
+output-stream-title = Musicat · { $title }
