@@ -219,6 +219,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Symlinked themes load, so Home Manager can manage them.
 - On Linux, Musicat names its audio stream, so volume mixers list it as Musicat and remember its volume, and Discord screen share can find it.
 - Touchpad volume swipes turn gently and follow natural scrolling.
+- YouTube Music artist pages list albums and singles together, newest first.
 - The signal path in Settings no longer shows a track's old bit rate while it loads again, as after a change of quality.
 - Refreshing the library several times in a row no longer starts its whole read over each time, and a refresh no longer waits on a read that has stalled.
 - Clearing the queue stops its station from refilling it.

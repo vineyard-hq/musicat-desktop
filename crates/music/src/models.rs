@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -1062,6 +1063,8 @@ pub struct Artist {
     /// listeners. Left empty rather than zero when the provider does not say.
     pub followers: Option<u64>,
     pub top_tracks: Vec<Track>,
+    /// Releases of every kind together, in the order the provider lists them; YouTube Music and
+    /// local libraries run them through [`newest_first`].
     pub albums: Vec<Album>,
     pub upcoming_release: Option<UpcomingRelease>,
 }
@@ -1074,10 +1077,19 @@ pub struct UpcomingRelease {
     pub release_at: i64,
 }
 
+/// Orders releases by release date, newest first. Releases of one day keep the order they came in
+/// and those without a date go last.
+pub fn newest_first(mut albums: Vec<Album>) -> Vec<Album> {
+    albums.sort_by_key(|album| Reverse(album.release_date));
+    albums
+}
+
 /// What an artist page fills in once its overview is already on screen. Every list
 /// replaces what `MusicApi::artist` answered with, and an empty one leaves that part alone.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArtistCatalogue {
+    /// Releases of every kind together. YouTube Music runs them through [`newest_first`], while
+    /// the feed of new releases orders them itself.
     pub albums: Vec<Album>,
     pub top_tracks: Vec<Track>,
     /// What the artist guests on, from the provider's appears-on listing.
@@ -1748,5 +1760,37 @@ mod tests {
         let encoded = serde_json::to_value(&cached).unwrap();
         let decoded: Playlist = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.cover_origin, CoverOrigin::Provider);
+    }
+
+    #[test]
+    fn newest_first_orders_by_date_preserves_ties_and_puts_undated_last() {
+        let release = |id: &str, kind: ReleaseType, date: Option<&str>| Album {
+            id: ItemId::provider(id),
+            release_type: kind,
+            release_date: date.and_then(ReleaseDate::parse),
+            ..Album::default()
+        };
+        let ordered = newest_first(vec![
+            release("undated-first", ReleaseType::Album, None),
+            release("album-2023", ReleaseType::Album, Some("2023")),
+            release("single-2024-first", ReleaseType::Single, Some("2024-06-15")),
+            release("ep-2024-year", ReleaseType::Ep, Some("2024")),
+            release("single-2025", ReleaseType::Single, Some("2025-01-01")),
+            release("album-2024-second", ReleaseType::Album, Some("2024-06-15")),
+            release("undated-second", ReleaseType::Single, None),
+        ]);
+        let ids: Vec<&str> = ordered.iter().map(|album| album.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "single-2025",
+                "single-2024-first",
+                "album-2024-second",
+                "ep-2024-year",
+                "album-2023",
+                "undated-first",
+                "undated-second",
+            ]
+        );
     }
 }
