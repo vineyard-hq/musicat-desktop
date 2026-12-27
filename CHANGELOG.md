@@ -124,7 +124,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- See SoundCloud matches sooner when YouTube Music is slow. Command-line searches return playable YouTube results without waiting for SoundCloud.
+- Search shows YouTube Music results as they arrive and adds SoundCloud songs even when they arrive later.
+- Command-line searches return playable YouTube Music results without waiting for SoundCloud.
 - Use your Musicat account for up to eight simultaneous lyrics lookups while signed in.
 - Liked songs play or join the queue at once from their pin or menu once the library has loaded them.
 - Search from the center of the title bar on any page, replacing the sidebar Search tab.
@@ -144,7 +145,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Musicat calls itself Musicat in Settings, update notices, the command line, the macOS and Linux app menus, cast receivers, the sound mixer and ListenBrainz.
 - Musicat keeps its data in a folder named musicat, so it starts once signed out, with default settings and no offline downloads. Turn on launch at login again if you used it.
 - See songs, artists, albums and playlists as they arrive in quick search and on the results page.
-- Search shows YouTube Music matches without waiting for slower SoundCloud results.
 - Search lists only songs from SoundCloud, so its artists, albums and playlists no longer crowd YouTube Music's. Pasted SoundCloud links to artists, sets and likes still open.
 - Search answers sooner while typing, shows a recent search again at once, and pressing Enter no longer asks for the same results twice.
 - Search from the Search tab and return to the genre browser directly from results.

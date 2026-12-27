@@ -13,8 +13,8 @@ use anyhow::Result;
 use music::{Found, SearchPart, Track};
 use tokio::sync::mpsc::Sender;
 
-/// The desktop and command line both take the first playable primary answer. Include guest
-/// songs when ready and keep waiting for them when the primary has nothing playable.
+/// Desktop can display the primary answer while the same search waits for guest tracks.
+/// The command line has one response, so it only waits if the primary has nothing playable.
 pub(super) async fn interactive(
     query: &str,
     primary: impl Future<Output = Found>,
@@ -35,8 +35,26 @@ pub(super) async fn interactive(
             merge(query, primary.await, extra)
         }
         found = &mut primary => {
-            if found.tracks.as_ref().is_ok_and(|rows| rows.iter().any(|track| track.playable)) {
-                return found;
+            if let Ok(rows) = &found.tracks
+                && rows.iter().any(|track| track.playable)
+            {
+                let Some(tx) = preview else { return found };
+                // Earlier song previews can be missing videos. Publish the full track list
+                // before waiting for SoundCloud, including a possible video-only answer.
+                if let Ok(slot) = tx.try_reserve() {
+                    slot.send(SearchPart::Tracks(rows.clone()));
+                }
+                // Keep both futures owned by the query. Closing the results or replacing
+                // the query must not leave a background request behind.
+                let extra = tokio::select! {
+                    biased;
+                    () = tx.closed() => return found,
+                    extra = &mut guest => extra,
+                };
+                return match extra {
+                    Ok(rows) if !rows.is_empty() => merge(query, found, Ok(rows)),
+                    _ => found,
+                };
             }
             merge(query, found, guest.await)
         }
@@ -150,6 +168,11 @@ fn unique_tracks(rows: Vec<Track>) -> Vec<Track> {
                             && isrc(other).is_some_and(|other| code.eq_ignore_ascii_case(other))
                     })
         {
+            // Keep the stronger rank, but never replace a playable primary result the
+            // listener may have selected with another service's copy of that recording.
+            if row.playable && matches!(row.id, Some(TrackId::Provider(_))) {
+                kept[index].0 = row;
+            }
             paired.insert(index);
             continue;
         }
@@ -258,6 +281,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn desktop_search_shows_primary_before_late_guest_and_keeps_both() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let primary = async { tracks_only(vec![yt_track("yt", "Song", "Artist", 180)]) };
+        let guest = async {
+            wait.await.unwrap();
+            Ok(vec![sc_track("sc", "Song Remix", "Artist", 220)])
+        };
+        let mut result = std::pin::pin!(interactive("song", primary, guest, Some(&tx)));
+        let preview = tokio::select! {
+            biased;
+            _ = &mut result => panic!("desktop dropped the guest search"),
+            part = rx.recv() => part,
+            () = tokio::time::sleep(Duration::from_secs(1)) => panic!("primary was held back"),
+        };
+        let Some(SearchPart::Tracks(rows)) = preview else {
+            panic!("missing primary tracks")
+        };
+        assert_eq!(rows[0].id, Some(TrackId::Provider("yt".into())));
+        release.send(()).unwrap();
+        let tracks = result.await.tracks.unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, rows[0].id);
+        assert_eq!(tracks[1].id, Some(TrackId::outside("soundcloud", "sc")));
+    }
+
+    #[tokio::test]
+    async fn closing_the_preview_cancels_a_stalled_guest_without_losing_primary() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let guest = async move {
+            wait.await.unwrap();
+            Ok(Vec::new())
+        };
+        let primary = async { tracks_only(vec![yt_track("yt", "Song", "Artist", 180)]) };
+        let observe = async move {
+            assert!(matches!(rx.recv().await, Some(SearchPart::Tracks(_))));
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(interactive("song", primary, guest, Some(&tx)), observe)
+        })
+        .await
+        .unwrap();
+        assert!(release.is_closed());
+        assert_eq!(result.tracks.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_guest_failure_or_empty_response_keeps_the_displayed_order() {
+        for extra in [Err(anyhow!("unavailable")), Ok(Vec::new())] {
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let primary = async {
+                tracks_only(vec![
+                    yt_track("original", "Original", "Artist", 180),
+                    yt_track("other", "Other", "Artist", 200),
+                ])
+            };
+            let guest = async {
+                tokio::task::yield_now().await;
+                extra
+            };
+            let result = interactive("other", primary, guest, Some(&tx)).await;
+            assert_eq!(result.tracks.unwrap()[0].name, "Original");
+        }
+    }
+
+    #[tokio::test]
     async fn search_waits_for_playable_guest_songs_if_primary_hits_are_unavailable() {
         let mut song = yt_track("yt", "Song", "Artist", 180);
         song.playable = false;
@@ -362,8 +452,8 @@ mod tests {
     }
 
     #[test]
-    fn dedups_same_recording_and_keeps_stronger_or_playable_source() {
-        // SoundCloud at rank 0 beats a buried YouTube duplicate of the same recording.
+    fn dedups_same_recording_at_the_stronger_rank_and_keeps_playable_primary_identity() {
+        // The stronger SoundCloud score promotes the same playable YouTube recording.
         let mut primary_tracks: Vec<Track> = (0..8)
             .map(|i| yt_track(&format!("yt-other-{i}"), "Different Track", "Someone", 210))
             .collect();
@@ -388,8 +478,8 @@ mod tests {
             .filter(|track| track.name == "Get Lucky")
             .collect();
         assert_eq!(lucky.len(), 1);
-        assert_eq!(lucky[0].id, Some(TrackId::outside("soundcloud", "sc-top")));
-        assert_eq!(tracks[0].id, Some(TrackId::outside("soundcloud", "sc-top")));
+        assert_eq!(lucky[0].id, Some(TrackId::Provider("yt-buried".into())));
+        assert_eq!(tracks[0].id, lucky[0].id);
 
         // Playable SoundCloud copy beats an unplayable YouTube copy at the same rank.
         let mut unplayable_yt = with_isrc(

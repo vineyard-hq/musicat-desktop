@@ -956,7 +956,7 @@ impl Search {
     }
 
     pub fn best(&self) -> Option<&Hit> {
-        self.hits.first()
+        self.hits.first().or_else(|| self.visible_hits().first())
     }
 
     pub fn is_loading(&self) -> bool {
