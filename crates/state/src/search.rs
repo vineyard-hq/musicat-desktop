@@ -23,10 +23,10 @@ use crate::{
 };
 
 /// How long typing pauses before the query is asked, so each keystroke does not send a request.
-const TYPING_PAUSE: Duration = Duration::from_millis(150);
+const TYPING_PAUSE: Duration = Duration::from_millis(300);
 /// How long a burst of library pages settles before the results are ranked against them again.
 const LIBRARY_PAUSE: Duration = Duration::from_millis(250);
-/// How long a complete provider answer is reused when the same query is asked again.
+/// How long provider answers can supply results when the same query is asked again.
 const RECENT_FOR: Duration = Duration::from_secs(5 * 60);
 /// How many recent provider answers one search keeps.
 const RECENT_ANSWERS: usize = 32;
@@ -281,7 +281,6 @@ impl Catalog {
         }
     }
 
-    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.tracks.is_empty()
             && self.albums.is_empty()
@@ -513,10 +512,9 @@ impl Ranked {
     }
 }
 
-/// Complete provider answers to recent plain-text queries, all from one browsing client, so
-/// asking a query again within [`RECENT_FOR`] ranks the kept answer instead of sending a
-/// request. An answer is kept as the provider sent it, hidden songs included, so the library of
-/// the moment filters and ranks it each time it is reused.
+/// Recent plain-text answers from one browsing client. Complete answers save a request,
+/// while partial answers supply a preview during retry. Each reuse applies today's library
+/// filters to the original provider rows.
 struct RecentAnswers<C: ?Sized = dyn MusicApi> {
     /// The client every kept answer came from. Holding it weakly keeps its address from being
     /// reused by another client while answers are kept.
@@ -524,11 +522,12 @@ struct RecentAnswers<C: ?Sized = dyn MusicApi> {
     answers: VecDeque<RecentAnswer>,
 }
 
-/// One complete answer, with the revision of the request that brought it.
+/// One answer, with the revision of the request that brought it.
 struct RecentAnswer {
     query: String,
     at: Instant,
     revision: u64,
+    complete: bool,
     catalog: Arc<Catalog>,
 }
 
@@ -544,31 +543,31 @@ impl<C: ?Sized> Default for RecentAnswers<C> {
 impl<C: ?Sized> RecentAnswers<C> {
     /// The revision and catalog `client` answered `query` with, unless it is older than
     /// [`RECENT_FOR`] at `now`.
-    fn get(&mut self, client: &Arc<C>, query: &str, now: Instant) -> Option<(u64, Arc<Catalog>)> {
+    fn get(&mut self, client: &Arc<C>, query: &str, now: Instant) -> Option<&RecentAnswer> {
         if !self.serves(client) {
             return None;
         }
         self.answers
             .retain(|answer| now.saturating_duration_since(answer.at) < RECENT_FOR);
-        self.answers
-            .iter()
-            .find(|answer| answer.query == query)
-            .map(|answer| (answer.revision, answer.catalog.clone()))
+        self.answers.iter().find(|answer| answer.query == query)
     }
 
-    /// Keeps `client`'s complete answer to `query`, forgetting every answer of another client
-    /// and the oldest one past [`RECENT_ANSWERS`]. A late answer never replaces a newer one.
-    fn keep(
-        &mut self,
-        client: &Arc<C>,
-        query: &str,
-        revision: u64,
-        catalog: Arc<Catalog>,
-        now: Instant,
-    ) {
+    /// An empty failure never evicts useful rows or renews their lifetime. A complete
+    /// empty answer is still authoritative.
+    fn keep(&mut self, client: &Arc<C>, query: &str, revision: u64, found: &Found, now: Instant) {
         if !self.serves(client) {
             self.answers.clear();
             self.client = Some(Arc::downgrade(client));
+        }
+        let complete = all_categories_answered(found);
+        let catalog = Catalog {
+            tracks: found.tracks.as_ref().ok().cloned().unwrap_or_default(),
+            albums: found.albums.as_ref().ok().cloned().unwrap_or_default(),
+            playlists: found.playlists.as_ref().ok().cloned().unwrap_or_default(),
+            artists: found.artists.as_ref().ok().cloned().unwrap_or_default(),
+        };
+        if !complete && catalog.is_empty() {
+            return;
         }
         if let Some(at) = self.answers.iter().position(|answer| answer.query == query) {
             if self.answers[at].revision > revision {
@@ -583,7 +582,8 @@ impl<C: ?Sized> RecentAnswers<C> {
             query: query.to_owned(),
             at: now,
             revision,
-            catalog,
+            complete,
+            catalog: Arc::new(catalog),
         });
     }
 
@@ -1201,11 +1201,9 @@ impl Search {
             return true;
         }
 
-        self.rank(cx);
-
         let Some(client) = self.session.read(cx).browsing_client() else {
             self.loading = false;
-            cx.notify();
+            self.rank(cx);
             return true;
         };
         // an offline run searches the local files, which say nothing about the network
@@ -1215,23 +1213,28 @@ impl Search {
             && self.session.read(cx).provider_slug() != Some(*slug)
         {
             self.loading = false;
-            cx.notify();
+            self.rank(cx);
             return true;
         }
         let plain = linked.is_none() && !local;
         if plain
-            && let Some((revision, catalog)) = self.recent.get(&client, &query, Instant::now())
-            && self.answer_revision.is_none_or(|held| held < revision)
+            && let Some(answer) = self.recent.get(&client, &query, Instant::now())
+            && self
+                .answer_revision
+                .is_none_or(|held| held < answer.revision)
         {
-            self.loading = false;
-            self.served = Some(query.clone());
-            self.answer_revision = Some(revision);
-            self.catalog = catalog;
+            self.answer_revision = Some(answer.revision);
+            self.catalog = answer.catalog.clone();
             Self::filter_hidden(&mut self.catalog, self.library.read(cx));
-            self.rank(cx);
-            return true;
+            if answer.complete {
+                self.loading = false;
+                self.served = Some(query.clone());
+                self.rank(cx);
+                return true;
+            }
         }
         self.loading = true;
+        self.rank(cx);
         cx.notify();
         if let Some(source) = follow
             && plain
@@ -1436,14 +1439,9 @@ impl Search {
                     &mut this.served,
                     &mut this.answer_revision,
                 );
-                if plain && let Some(complete) = complete_catalog(&found) {
-                    this.recent.keep(
-                        &answered_by,
-                        &query,
-                        revision,
-                        Arc::new(complete),
-                        Instant::now(),
-                    );
+                if plain {
+                    this.recent
+                        .keep(&answered_by, &query, revision, &found, Instant::now());
                 }
                 let library = this.library.read(cx);
                 let trouble = Self::accept_catalog(
@@ -2059,26 +2057,16 @@ fn record_answer(
         || found.albums.is_ok()
         || found.playlists.is_ok()
         || found.artists.is_ok();
-    let all_ok = found.tracks.is_ok()
-        && found.albums.is_ok()
-        && found.playlists.is_ok()
-        && found.artists.is_ok();
     if any_ok {
         *answer_revision = Some(answer_revision.map_or(revision, |current| current.max(revision)));
     }
-    if all_ok {
+    if all_categories_answered(found) {
         *served = Some(query.to_owned());
     }
 }
 
-/// The whole answer as a catalog when every category came back, so it can be kept for reuse.
-fn complete_catalog(found: &Found) -> Option<Catalog> {
-    Some(Catalog {
-        tracks: found.tracks.as_ref().ok()?.clone(),
-        albums: found.albums.as_ref().ok()?.clone(),
-        playlists: found.playlists.as_ref().ok()?.clone(),
-        artists: found.artists.as_ref().ok()?.clone(),
-    })
+fn all_categories_answered(found: &Found) -> bool {
+    found.tracks.is_ok() && found.albums.is_ok() && found.playlists.is_ok() && found.artists.is_ok()
 }
 
 /// Waits out `pause` unless `hurry` is notified first. A notification sent before the wait
@@ -5265,11 +5253,13 @@ mod tests {
         assert!(format!("{err:#}").contains("cannot resolve SoundCloud URL"));
     }
 
-    fn answer(title: &str) -> Arc<Catalog> {
-        Arc::new(Catalog {
-            tracks: vec![track(title, "Artist", "Album")],
-            ..Catalog::default()
-        })
+    fn answer(title: &str) -> Found {
+        Found {
+            tracks: Ok(vec![track(title, "Artist", "Album")]),
+            albums: Ok(Vec::new()),
+            playlists: Ok(Vec::new()),
+            artists: Ok(Vec::new()),
+        }
     }
 
     fn kept_title(
@@ -5280,7 +5270,7 @@ mod tests {
     ) -> Option<String> {
         recent
             .get(client, query, now)
-            .map(|(_, catalog)| catalog.tracks[0].name.clone())
+            .map(|answer| answer.catalog.tracks[0].name.clone())
     }
 
     #[test]
@@ -5289,7 +5279,7 @@ mod tests {
         let account = Arc::new(1u8);
         let other = Arc::new(2u8);
         let mut recent = RecentAnswers::<u8>::default();
-        recent.keep(&account, "queen", 1, answer("Bohemian"), start);
+        recent.keep(&account, "queen", 1, &answer("Bohemian"), start);
 
         let later = start + RECENT_FOR - Duration::from_secs(1);
         assert_eq!(
@@ -5304,8 +5294,8 @@ mod tests {
         );
 
         // An answer from another client drops everything the first one answered.
-        recent.keep(&account, "queen", 2, answer("Bohemian"), start);
-        recent.keep(&other, "abba", 3, answer("Waterloo"), start);
+        recent.keep(&account, "queen", 2, &answer("Bohemian"), start);
+        recent.keep(&other, "abba", 3, &answer("Waterloo"), start);
         assert_eq!(kept_title(&mut recent, &account, "queen", start), None);
         assert_eq!(
             kept_title(&mut recent, &other, "abba", start).as_deref(),
@@ -5321,17 +5311,17 @@ mod tests {
         let now = Instant::now();
         let client = Arc::new(0u8);
         let mut recent = RecentAnswers::<u8>::default();
-        recent.keep(&client, "queen", 5, answer("Newer"), now);
-        recent.keep(&client, "queen", 4, answer("Older"), now);
+        recent.keep(&client, "queen", 5, &answer("Newer"), now);
+        recent.keep(&client, "queen", 4, &answer("Older"), now);
         assert_eq!(
             recent
                 .get(&client, "queen", now)
-                .map(|(revision, _)| revision),
+                .map(|answer| answer.revision),
             Some(5)
         );
 
         for at in 0..RECENT_ANSWERS {
-            recent.keep(&client, &format!("query {at}"), 10, answer("Filler"), now);
+            recent.keep(&client, &format!("query {at}"), 10, &answer("Filler"), now);
         }
         assert_eq!(recent.answers.len(), RECENT_ANSWERS);
         assert!(recent.get(&client, "queen", now).is_none());
@@ -5339,22 +5329,33 @@ mod tests {
     }
 
     #[test]
-    fn only_a_complete_answer_is_kept_for_reuse() {
-        let complete = Found {
-            tracks: Ok(vec![dora()]),
-            albums: Ok(Vec::new()),
-            playlists: Ok(Vec::new()),
-            artists: Ok(Vec::new()),
-        };
-        assert_eq!(
-            complete_catalog(&complete).map(|catalog| catalog.tracks.len()),
-            Some(1)
-        );
+    fn partial_answers_preview_immediately_but_stay_retryable_until_complete() {
+        let mut recent = RecentAnswers::<u8>::default();
+        let client = Arc::new(0u8);
+        let now = Instant::now();
         let partial = Found {
             tracks: Ok(vec![dora()]),
             ..Found::failed(anyhow::anyhow!("refused"))
         };
-        assert!(complete_catalog(&partial).is_none());
+        recent.keep(&client, "dora", 1, &partial, now);
+        let preview = recent.get(&client, "dora", now).unwrap();
+        assert!(!preview.complete);
+        assert_eq!(preview.catalog.tracks.len(), 1);
+
+        let failed = Found::failed(anyhow::anyhow!("still refused"));
+        recent.keep(&client, "dora", 2, &failed, now);
+        assert_eq!(recent.get(&client, "dora", now).unwrap().revision, 1);
+        recent.keep(&client, "other", 3, &failed, now);
+        assert!(recent.get(&client, "other", now).is_none());
+
+        let empty = Found {
+            tracks: Ok(Vec::new()),
+            ..answer("unused")
+        };
+        recent.keep(&client, "dora", 4, &empty, now);
+        let final_answer = recent.get(&client, "dora", now).unwrap();
+        assert!(final_answer.complete);
+        assert!(final_answer.catalog.is_empty());
     }
 
     fn leader(query: &str) -> Progress<'_> {

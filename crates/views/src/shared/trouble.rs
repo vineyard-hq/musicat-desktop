@@ -86,6 +86,25 @@ pub(crate) fn local_failure(
     retryable(id, vacancy, retry)
 }
 
+/// Both search surfaces explain a provider pause without implying that playback is blocked.
+pub(crate) fn search_lost(
+    id: impl Into<ElementId>,
+    reason: Option<&str>,
+    retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Vacancy {
+    if !Network::offline(cx) && reason.is_some_and(music::trouble::youtube_blocked) {
+        return retryable(
+            id,
+            Vacancy::new(t!("search-youtube-paused"))
+                .detail(t!("search-youtube-paused-detail"))
+                .icon("icons/clock.svg"),
+            retry,
+        );
+    }
+    lost(id, t!("trouble-not-loaded"), reason, retry, cx)
+}
+
 fn retryable(
     id: impl Into<ElementId>,
     vacancy: Vacancy,

@@ -4,26 +4,108 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use music::{ContentKind, SearchPart, Track};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::Sender;
+use tokio::sync::{Mutex, Notify, mpsc::Sender};
+use tokio::time::{Instant, timeout};
 use ytmusic::nav::Nav as _;
-use ytmusic::{Client, YtMusic, parse};
+use ytmusic::{Client, NetworkBlocked, YtMusic, parse};
 
 use crate::wire;
 
 /// How long song results wait on the optional video search before going out without it.
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Give songs the first chance to detect a refusal without stalling every other category.
+const FIRST_REQUEST_LEAD: Duration = Duration::from_secs(1);
+/// Includes time waiting for the first request, so a hung connection cannot hold the page open.
+const SEARCH_LIMIT: Duration = Duration::from_secs(8);
+const SEARCH_PAUSE: Duration = Duration::from_secs(60);
+
+/// One request goes first on a new client and after a refusal. Healthy searches stream
+/// categories in parallel. Browsing and playback never use this gate.
+#[derive(Default)]
+pub(crate) struct SearchGate {
+    state: Mutex<Availability>,
+    refused: Notify,
+}
+
+#[derive(Default)]
+enum Availability {
+    #[default]
+    Unknown,
+    Ready,
+    Paused(Instant),
+}
+
+impl SearchGate {
+    pub(crate) async fn run<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
+        timeout(SEARCH_LIMIT, self.guarded(request))
+            .await
+            .context("youtube music search took too long")?
+    }
+
+    /// Dropping a superseded search releases its probe lock. Only an explicit provider
+    /// block cancels sibling requests, so an ordinary category failure stays isolated.
+    async fn guarded<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
+        let state = self.state.lock().await;
+        let refused = self.refused.notified();
+        let cold = matches!(*state, Availability::Unknown);
+        let mut probe = match *state {
+            Availability::Paused(until) if Instant::now() < until => {
+                return Err(NetworkBlocked.into());
+            }
+            Availability::Unknown | Availability::Paused(_) => Some(state),
+            Availability::Ready => {
+                drop(state);
+                None
+            }
+        };
+        tokio::pin!(request, refused);
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = &mut refused => return Err(NetworkBlocked.into()),
+                result = &mut request => break result,
+                () = tokio::time::sleep(FIRST_REQUEST_LEAD), if cold && probe.is_some() => {
+                    // After a known block keep recovery to one request even on slow networks.
+                    if let Some(mut state) = probe.take() {
+                        *state = Availability::Ready;
+                    }
+                }
+            }
+        };
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<NetworkBlocked>())
+        {
+            let mut state = match probe {
+                Some(state) => state,
+                None => self.state.lock().await,
+            };
+            *state = Availability::Paused(Instant::now() + SEARCH_PAUSE);
+            self.refused.notify_waiters();
+        } else if let Some(mut state) = probe {
+            *state = Availability::Ready;
+        }
+        result
+    }
+}
 
 /// Songs first, then music videos, since YouTube Music indexes both and a video may be the only
 /// upload of a track. A failed or slow video search leaves the songs standing.
 pub async fn tracks(
     api: &YtMusic,
+    gate: &SearchGate,
     query: &str,
     updates: Option<&Sender<SearchPart>>,
 ) -> Result<Vec<Track>> {
-    with_videos(songs(api, query), videos(api, query), updates).await
+    with_videos(
+        gate.run(songs(api, query)),
+        gate.run(videos(api, query)),
+        updates,
+    )
+    .await
 }
 
 /// Show songs without waiting for videos, but keep the same merged answer for all callers.
@@ -33,6 +115,7 @@ async fn with_videos(
     updates: Option<&Sender<SearchPart>>,
 ) -> Result<Vec<Track>> {
     let (song_hits, video_hits) = tokio::join!(
+        biased;
         preview(songs, updates, SearchPart::Tracks),
         tokio::time::timeout(VIDEO_TIMEOUT, videos),
     );
@@ -118,6 +201,80 @@ mod tests {
     use music::TrackId;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_search_sends_one_request_and_waits_for_a_new_query_after_the_pause() {
+        let gate = SearchGate::default();
+        let calls = std::cell::Cell::new(0);
+        let refused = || {
+            gate.run(async {
+                calls.set(calls.get() + 1);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err::<(), _>(anyhow::Error::new(NetworkBlocked).context("search refused"))
+            })
+        };
+        let answers = futures::future::join_all((0..5).map(|_| refused())).await;
+        assert!(
+            answers
+                .iter()
+                .all(|r| r.as_ref().unwrap_err().is::<NetworkBlocked>())
+        );
+        assert_eq!(calls.get(), 1);
+        tokio::time::advance(SEARCH_PAUSE - Duration::from_millis(1)).await;
+        assert!(refused().await.is_err());
+        assert_eq!(calls.get(), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let (first, queued) = tokio::join!(refused(), refused());
+        assert!(first.is_err() && queued.is_err());
+        assert_eq!(calls.get(), 2);
+        tokio::time::advance(SEARCH_PAUSE).await;
+        assert_eq!(gate.run(async { Ok(7) }).await.unwrap(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_block_cancels_pending_categories_but_ordinary_failures_do_not() {
+        let gate = SearchGate::default();
+        gate.run(async { Ok(()) }).await.unwrap();
+        let mut pending = std::pin::pin!(gate.run(std::future::pending::<Result<()>>()));
+        assert!(futures::poll!(&mut pending).is_pending());
+        let missed: Result<()> = gate.run(async { anyhow::bail!("bad category") }).await;
+        assert!(missed.is_err());
+        assert!(futures::poll!(&mut pending).is_pending());
+        let blocked: Result<()> = gate.run(async { Err(NetworkBlocked.into()) }).await;
+        assert!(blocked.is_err());
+        assert!(
+            pending
+                .now_or_never()
+                .unwrap()
+                .unwrap_err()
+                .is::<NetworkBlocked>()
+        );
+        assert!(SearchGate::default().run(async { Ok(()) }).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_first_request_cannot_stall_the_other_categories() {
+        let gate = SearchGate::default();
+        let start = Instant::now();
+        let mut first = std::pin::pin!(gate.run(std::future::pending::<Result<()>>()));
+        assert!(futures::poll!(&mut first).is_pending());
+        let (late, other) = tokio::join!(&mut first, gate.run(async { Ok(Instant::now()) }));
+        assert_eq!(other.unwrap() - start, FIRST_REQUEST_LEAD);
+        assert_eq!(Instant::now() - start, SEARCH_LIMIT);
+        assert!(late.is_err());
+        assert!(gate.run(async { Ok(()) }).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changing_the_query_releases_an_unfinished_probe() {
+        let gate = SearchGate::default();
+        let mut first = Box::pin(gate.run(std::future::pending::<Result<()>>()));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut next = std::pin::pin!(gate.run(async { Ok(()) }));
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(first);
+        assert!(next.await.is_ok());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn song_preview_precedes_videos_and_never_blocks_the_final_answer() {

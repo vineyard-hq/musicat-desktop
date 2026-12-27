@@ -1545,6 +1545,9 @@ impl SearchView {
 
         let vacancy = match local {
             true => trouble::local_failure(id, move |_, _, cx| retry(cx)),
+            false if asked => {
+                trouble::search_lost(id, reason.as_deref(), move |_, _, cx| retry(cx), cx)
+            }
             false => trouble::lost(
                 id,
                 t!("trouble-not-loaded"),

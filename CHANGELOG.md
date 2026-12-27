@@ -212,6 +212,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- See recent search results while missing categories reload, and avoid repeated requests when YouTube Music blocks search.
 - A cover's tooltip no longer flashes over the cover viewer after you click the cover.
 - A song with a broken MP4 header no longer stops playback.
 - On Windows, Musicat keeps taking clicks and keys after a sign-in window closes.

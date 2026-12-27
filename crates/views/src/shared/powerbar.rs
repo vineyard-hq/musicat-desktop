@@ -570,9 +570,8 @@ impl Powerbar {
             let again = self.search.clone();
             let query = search.query().to_owned();
             return Some(
-                trouble::lost(
+                trouble::search_lost(
                     "powerbar-lost",
-                    t!("trouble-not-loaded"),
                     Some(reason),
                     move |_, _, cx| again.update(cx, |search, cx| search.ask(&query, cx)),
                     cx,
