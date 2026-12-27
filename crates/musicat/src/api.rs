@@ -773,10 +773,9 @@ impl AccountApi {
     /// the guest for songs alone, and a guest link resolves in full so its artist, set or likes
     /// page still opens.
     async fn combined(&self, query: &str, preview: Option<Sender<SearchPart>>) -> Found {
-        let interactive = preview.is_some();
         let primary = async {
-            match preview {
-                Some(tx) => self.0.catalog.search_with_preview(query, tx).await,
+            match &preview {
+                Some(tx) => self.0.catalog.search_with_preview(query, tx.clone()).await,
                 None => self.0.catalog.search_all(query).await,
             }
         };
@@ -792,11 +791,7 @@ impl AccountApi {
         if web_link(query) || !self.0.soundcloud_search.load(Ordering::Relaxed) {
             return primary.await;
         }
-        if interactive {
-            return blend::interactive(query, primary, guest.search_tracks(query)).await;
-        }
-        let (primary, extra) = tokio::join!(primary, guest.search_tracks(query));
-        blend::merge(query, primary, extra)
+        blend::interactive(query, primary, guest.search_tracks(query), preview.as_ref()).await
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {

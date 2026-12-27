@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// How long typing pauses before the query is asked, so each keystroke does not send a request.
-const TYPING_PAUSE: Duration = Duration::from_millis(300);
+const TYPING_PAUSE: Duration = Duration::from_millis(250);
 /// How long a burst of library pages settles before the results are ranked against them again.
 const LIBRARY_PAUSE: Duration = Duration::from_millis(250);
 /// How long provider answers can supply results when the same query is asked again.
@@ -292,6 +292,11 @@ impl Catalog {
     fn apply_part(&mut self, part: SearchPart) {
         match part {
             SearchPart::Tracks(rows) => self.tracks = rows,
+            SearchPart::FallbackTracks(rows) => {
+                if self.tracks.is_empty() {
+                    self.tracks = rows;
+                }
+            }
             SearchPart::Albums(rows) => self.albums = rows,
             SearchPart::Artists(rows) => self.artists = rows,
             SearchPart::Playlists(rows) => self.playlists = rows,
@@ -1324,7 +1329,8 @@ impl Search {
                 }
             }
 
-            let (preview, mut updates) = tokio::sync::mpsc::channel(4);
+            // One update per primary category plus optional early guest songs.
+            let (preview, mut updates) = tokio::sync::mpsc::channel(5);
             let mut request =
                 io.spawn(async move { client.search_with_preview(&asked, preview).await });
             let _abort =
@@ -4460,6 +4466,17 @@ mod tests {
             (false, OutsideAction::Clear)
         );
     }
+    #[test]
+    fn guest_preview_fills_empty_results_without_replacing_primary_or_cached_songs() {
+        let mut pending = Catalog::default();
+        pending.apply_part(SearchPart::FallbackTracks(vec![dora()]));
+        assert_eq!(pending.tracks[0].name, dora().name);
+        pending.apply_part(SearchPart::Tracks(vec![rhapsody()]));
+        pending.apply_part(SearchPart::FallbackTracks(vec![dora()]));
+        assert_eq!(pending.tracks.len(), 1);
+        assert_eq!(pending.tracks[0].name, rhapsody().name);
+    }
+
     #[test]
     fn changed_query_isolates_previews_and_failed_categories() {
         let mut current = "queen".to_owned();

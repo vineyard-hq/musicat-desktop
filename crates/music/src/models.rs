@@ -872,6 +872,8 @@ pub struct GenreSection {
 /// One completed category from a provider search.
 pub enum SearchPart {
     Tracks(Vec<Track>),
+    /// Early matches from a secondary catalogue, only for an empty song list.
+    FallbackTracks(Vec<Track>),
     Albums(Vec<Album>),
     Artists(Vec<SavedArtist>),
     Playlists(Vec<Playlist>),

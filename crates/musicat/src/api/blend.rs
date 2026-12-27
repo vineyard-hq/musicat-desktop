@@ -10,21 +10,32 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::Result;
-use music::{Found, Track};
+use music::{Found, SearchPart, Track};
+use tokio::sync::mpsc::Sender;
 
-/// Include the guest songs if they are ready by the time the primary catalogue answers.
-/// Wait for the guest whenever the primary has no songs, even if other categories matched.
+/// The desktop and command line both take the first playable primary answer. Include guest
+/// songs when ready and keep waiting for them when the primary has nothing playable.
 pub(super) async fn interactive(
     query: &str,
     primary: impl Future<Output = Found>,
     guest: impl Future<Output = Result<Vec<Track>>>,
+    preview: Option<&Sender<SearchPart>>,
 ) -> Found {
     tokio::pin!(primary, guest);
     tokio::select! {
         biased;
-        extra = &mut guest => merge(query, primary.await, extra),
+        extra = &mut guest => {
+            if let Some(tx) = preview
+                && let Ok(rows) = &extra
+                && !rows.is_empty()
+                && let Ok(slot) = tx.try_reserve()
+            {
+                slot.send(SearchPart::FallbackTracks(rows.clone()));
+            }
+            merge(query, primary.await, extra)
+        }
         found = &mut primary => {
-            if found.tracks.as_ref().is_ok_and(|rows| !rows.is_empty()) {
+            if found.tracks.as_ref().is_ok_and(|rows| rows.iter().any(|track| track.playable)) {
                 return found;
             }
             merge(query, found, guest.await)
@@ -34,7 +45,7 @@ pub(super) async fn interactive(
 
 /// Blends the guest songs into the primary answer. Every other kind stays the primary's own,
 /// a failure included, since the guest was never asked for it.
-pub(super) fn merge(query: &str, primary: Found, guest: Result<Vec<Track>>) -> Found {
+fn merge(query: &str, primary: Found, guest: Result<Vec<Track>>) -> Found {
     let query = words(query);
     let query: Vec<_> = query.split_whitespace().collect();
     Found {
@@ -224,11 +235,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_previews_guest_songs_before_the_primary_answers_and_merges_both() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let primary = async {
+            wait.await.unwrap();
+            tracks_only(vec![yt_track("yt", "Song", "Artist", 180)])
+        };
+        let guest = async { Ok(vec![sc_track("sc", "Remix", "Artist", 210)]) };
+        let mut result = std::pin::pin!(interactive("artist", primary, guest, Some(&tx)));
+        tokio::select! {
+            biased;
+            _ = &mut result => panic!("search finished before the primary answered"),
+            () = std::future::ready(()) => {}
+        }
+        let SearchPart::FallbackTracks(rows) = rx.try_recv().unwrap() else {
+            panic!("expected a guest preview");
+        };
+        assert_eq!(rows[0].name, "Remix");
+        release.send(()).unwrap();
+        assert_eq!(result.await.tracks.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn search_waits_for_playable_guest_songs_if_primary_hits_are_unavailable() {
+        let mut song = yt_track("yt", "Song", "Artist", 180);
+        song.playable = false;
+        let primary = async { tracks_only(vec![song]) };
+        let guest = async {
+            tokio::task::yield_now().await;
+            Ok(vec![sc_track("sc", "Song", "Artist", 180)])
+        };
+        let tracks = interactive("song", primary, guest, None)
+            .await
+            .tracks
+            .unwrap();
+        assert!(tracks[0].playable);
+    }
+
+    #[tokio::test]
     async fn interactive_search_never_waits_for_guest_when_primary_has_songs() {
         let primary = async { tracks_only(vec![yt_track("yt", "Song", "Artist", 180)]) };
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            interactive("song", primary, std::future::pending()),
+            interactive("song", primary, std::future::pending(), None),
         )
         .await
         .expect("a stalled guest held up the primary answer");
@@ -245,10 +295,15 @@ mod tests {
             }]),
             ..tracks_only(Vec::new())
         };
-        let result = interactive("artist", async { primary }, async {
-            tokio::task::yield_now().await;
-            Ok(vec![sc_track("sc", "Song", "Artist", 180)])
-        })
+        let result = interactive(
+            "artist",
+            async { primary },
+            async {
+                tokio::task::yield_now().await;
+                Ok(vec![sc_track("sc", "Song", "Artist", 180)])
+            },
+            None,
+        )
         .await;
         assert_eq!(result.artists.unwrap()[0].id, ItemId::provider("yt-artist"));
         assert_eq!(
@@ -261,13 +316,18 @@ mod tests {
     async fn interactive_search_keeps_ready_guest_hits_and_waits_when_primary_is_empty() {
         let guest = || Ok(vec![sc_track("sc", "Song", "Artist", 180)]);
         let primary = async { tracks_only(vec![yt_track("yt", "Song", "Artist", 180)]) };
-        let both = interactive("song", primary, async { guest() }).await;
+        let both = interactive("song", primary, async { guest() }, None).await;
         assert_eq!(both.tracks.unwrap().len(), 2);
 
-        let fallback = interactive("song", async { tracks_only(vec![]) }, async {
-            tokio::task::yield_now().await;
-            guest()
-        })
+        let fallback = interactive(
+            "song",
+            async { tracks_only(vec![]) },
+            async {
+                tokio::task::yield_now().await;
+                guest()
+            },
+            None,
+        )
         .await;
         assert_eq!(
             fallback.tracks.unwrap()[0].id,

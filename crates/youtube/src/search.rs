@@ -17,7 +17,7 @@ use crate::wire;
 /// How long song results wait on the optional video search before going out without it.
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Give songs the first chance to detect a refusal without stalling every other category.
-const FIRST_REQUEST_LEAD: Duration = Duration::from_secs(1);
+const FIRST_REQUEST_LEAD: Duration = Duration::from_millis(100);
 /// Includes time waiting for the first request, so a hung connection cannot hold the page open.
 const SEARCH_LIMIT: Duration = Duration::from_secs(8);
 const SEARCH_PAUSE: Duration = Duration::from_secs(60);
@@ -263,6 +263,25 @@ mod tests {
         assert_eq!(Instant::now() - start, SEARCH_LIMIT);
         assert!(late.is_err());
         assert!(gate.run(async { Ok(()) }).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_after_a_block_never_fans_out_on_a_slow_response() {
+        let gate = SearchGate::default();
+        let refused = || gate.run(async { Err::<(), _>(NetworkBlocked.into()) });
+        assert!(refused().await.is_err());
+        tokio::time::advance(SEARCH_PAUSE).await;
+        let mut probe = std::pin::pin!(gate.run(async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Err::<(), _>(NetworkBlocked.into())
+        }));
+        assert!(futures::poll!(&mut probe).is_pending());
+        let mut queued = std::pin::pin!(gate.run(async { Ok(()) }));
+        tokio::time::advance(FIRST_REQUEST_LEAD).await;
+        assert!(futures::poll!(&mut probe).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        let (first, second) = tokio::join!(probe, queued);
+        assert!(first.is_err() && second.is_err());
     }
 
     #[tokio::test(start_paused = true)]
