@@ -87,8 +87,12 @@ fn ranked<T, K: Ord>(
     let (left, right) = match (left, right) {
         (Ok(a), Ok(b)) => (a, b),
         // An empty page from one service cannot prove that the other has no
-        // matches. Keep the query retryable without marking both services offline.
-        (Ok(rows), Err(_)) | (Err(_), Ok(rows)) if rows.is_empty() => {
+        // matches. Preserve a YouTube pause, but don't mark both services offline
+        // when just one timed out.
+        (Ok(rows), Err(error)) | (Err(error), Ok(rows)) if rows.is_empty() => {
+            if music::trouble::youtube_blocked(&format!("{error:#}")) {
+                return Err(error);
+            }
             anyhow::bail!("incomplete catalogue search")
         }
         (other, Err(_)) | (Err(_), other) => return other,
@@ -674,6 +678,17 @@ mod tests {
         assert_eq!(merged.albums.unwrap_err().to_string(), "yt albums failed");
         assert_eq!(merged.playlists.unwrap()[0].id, ItemId::provider("yt-pl-1"));
         assert_eq!(merged.artists.unwrap()[0].id, ItemId::provider("yt-art"));
+    }
+
+    #[test]
+    fn empty_guest_results_preserve_a_youtube_pause_on_tracks_alone() {
+        let primary = Found {
+            tracks: Err(anyhow!("YouTube refuses requests from this network").context("songs")),
+            ..tracks_only(Vec::new())
+        };
+        let merged = merge("song", primary, Ok(Vec::new()));
+        let error = merged.tracks.unwrap_err();
+        assert!(music::trouble::youtube_blocked(&format!("{error:#}")));
     }
 
     #[test]

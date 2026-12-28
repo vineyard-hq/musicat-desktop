@@ -557,35 +557,42 @@ impl<C: ?Sized> RecentAnswers<C> {
         self.answers.iter().find(|answer| answer.query == query)
     }
 
-    /// An empty failure never evicts useful rows or renews their lifetime. A complete
-    /// empty answer is still authoritative.
+    /// As in the visible catalog, an empty success clears that category and a failure
+    /// keeps its previous rows. A retry cannot extend the lifetime of retained rows.
     fn keep(&mut self, client: &Arc<C>, query: &str, revision: u64, found: &Found, now: Instant) {
         if !self.serves(client) {
             self.answers.clear();
             self.client = Some(Arc::downgrade(client));
         }
-        let complete = all_categories_answered(found);
-        let catalog = Catalog {
-            tracks: found.tracks.as_ref().ok().cloned().unwrap_or_default(),
-            albums: found.albums.as_ref().ok().cloned().unwrap_or_default(),
-            playlists: found.playlists.as_ref().ok().cloned().unwrap_or_default(),
-            artists: found.artists.as_ref().ok().cloned().unwrap_or_default(),
-        };
-        if !complete && catalog.is_empty() {
+        if found.is_failed() {
             return;
         }
-        if let Some(at) = self.answers.iter().position(|answer| answer.query == query) {
-            if self.answers[at].revision > revision {
-                return;
-            }
-            self.answers.remove(at);
+        let previous = self.get(client, query, now);
+        if previous.is_some_and(|answer| answer.revision > revision) {
+            return;
         }
+        let complete = all_categories_answered(found);
+        let empty = Catalog::default();
+        let kept = previous.map_or(&empty, |answer| answer.catalog.as_ref());
+        let catalog = Catalog {
+            tracks: found.tracks.as_ref().unwrap_or(&kept.tracks).clone(),
+            albums: found.albums.as_ref().unwrap_or(&kept.albums).clone(),
+            playlists: found.playlists.as_ref().unwrap_or(&kept.playlists).clone(),
+            artists: found.artists.as_ref().unwrap_or(&kept.artists).clone(),
+        };
+        if !complete && previous.is_none() && catalog.is_empty() {
+            return;
+        }
+        let at = previous
+            .filter(|_| !complete)
+            .map_or(now, |answer| answer.at);
+        self.answers.retain(|answer| answer.query != query);
         if self.answers.len() >= RECENT_ANSWERS {
             self.answers.pop_front();
         }
         self.answers.push_back(RecentAnswer {
             query: query.to_owned(),
-            at: now,
+            at,
             revision,
             complete,
             catalog: Arc::new(catalog),
@@ -5343,6 +5350,51 @@ mod tests {
         assert_eq!(recent.answers.len(), RECENT_ANSWERS);
         assert!(recent.get(&client, "queen", now).is_none());
         assert!(recent.get(&client, "query 0", now).is_some());
+    }
+
+    #[test]
+    fn partial_retries_only_replace_categories_that_answered() {
+        let mut recent = RecentAnswers::<u8>::default();
+        let client = Arc::new(0u8);
+        let now = Instant::now();
+        let songs = Found {
+            tracks: Ok(vec![dora()]),
+            ..Found::failed(anyhow::anyhow!("refused"))
+        };
+        let albums = Found {
+            albums: Ok(vec![local_album("a", "Дорадура", "Дора")]),
+            ..Found::failed(anyhow::anyhow!("refused"))
+        };
+        recent.keep(&client, "dora", 1, &songs, now);
+        let later = now + Duration::from_secs(1);
+        recent.keep(&client, "dora", 2, &albums, later);
+        let preview = recent.get(&client, "dora", later).unwrap();
+        assert!(!preview.complete);
+        assert_eq!(preview.catalog.tracks.len(), 1);
+        assert_eq!(preview.catalog.albums.len(), 1);
+
+        let expired = now + RECENT_FOR;
+        recent.keep(&client, "dora", 3, &albums, expired);
+        let preview = recent.get(&client, "dora", expired).unwrap();
+        assert!(preview.catalog.tracks.is_empty());
+        assert_eq!(preview.catalog.albums.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_success_clears_cached_songs_even_if_every_other_category_failed() {
+        let mut recent = RecentAnswers::<u8>::default();
+        let client = Arc::new(0u8);
+        let now = Instant::now();
+        recent.keep(&client, "dora", 1, &answer("Dora"), now);
+        let empty = Found {
+            tracks: Ok(Vec::new()),
+            ..Found::failed(anyhow::anyhow!("refused"))
+        };
+        recent.keep(&client, "dora", 2, &empty, now);
+        let preview = recent.get(&client, "dora", now).unwrap();
+        assert!(!preview.complete);
+        assert!(preview.catalog.is_empty());
+        assert_eq!(preview.revision, 2);
     }
 
     #[test]

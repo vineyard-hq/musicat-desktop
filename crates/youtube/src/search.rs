@@ -38,16 +38,25 @@ enum Availability {
     Paused(Instant),
 }
 
+enum Category {
+    Required,
+    OptionalVideo,
+}
+
 impl SearchGate {
     pub(crate) async fn run<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
-        timeout(SEARCH_LIMIT, self.guarded(request))
+        timeout(SEARCH_LIMIT, self.guarded(request, Category::Required))
             .await
             .context("youtube music search took too long")?
     }
 
-    /// Dropping a superseded search releases its probe lock. Only an explicit provider
-    /// block cancels sibling requests, so an ordinary category failure stays isolated.
-    async fn guarded<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
+    /// Dropping a superseded search releases its probe lock. A video refusal pauses new
+    /// requests but leaves the required categories already in flight alone.
+    async fn guarded<T>(
+        &self,
+        request: impl Future<Output = Result<T>>,
+        category: Category,
+    ) -> Result<T> {
         let state = self.state.lock().await;
         let refused = self.refused.notified();
         let cold = matches!(*state, Availability::Unknown);
@@ -84,7 +93,9 @@ impl SearchGate {
                 None => self.state.lock().await,
             };
             *state = Availability::Paused(Instant::now() + SEARCH_PAUSE);
-            self.refused.notify_waiters();
+            if matches!(category, Category::Required) {
+                self.refused.notify_waiters();
+            }
         } else if let Some(mut state) = probe {
             *state = Availability::Ready;
         }
@@ -102,7 +113,7 @@ pub async fn tracks(
 ) -> Result<Vec<Track>> {
     with_videos(
         gate.run(songs(api, query)),
-        gate.run(videos(api, query)),
+        gate.guarded(videos(api, query), Category::OptionalVideo),
         updates,
     )
     .await
@@ -229,6 +240,29 @@ mod tests {
         assert_eq!(calls.get(), 2);
         tokio::time::advance(SEARCH_PAUSE).await;
         assert_eq!(gate.run(async { Ok(7) }).await.unwrap(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_video_refusal_pauses_new_searches_without_cancelling_songs() {
+        let gate = SearchGate::default();
+        let songs = gate.run(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(vec![Track {
+                name: "Song".into(),
+                ..Track::default()
+            }])
+        });
+        let videos = gate.guarded(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err(NetworkBlocked.into())
+            },
+            Category::OptionalVideo,
+        );
+        let rows = with_videos(songs, videos, None).await.unwrap();
+        assert_eq!(rows[0].name, "Song");
+        let next = gate.run(async { Ok(()) }).await;
+        assert!(next.unwrap_err().is::<NetworkBlocked>());
     }
 
     #[tokio::test(start_paused = true)]
