@@ -235,6 +235,40 @@ pub(crate) struct Catalog {
     pub(crate) artists: Vec<SavedArtist>,
 }
 
+/// Only the categories this request has actually delivered. A following search
+/// can have a different cached answer, even when both share the same library.
+#[derive(Clone, Default)]
+struct PreviewParts {
+    tracks: Option<Vec<Track>>,
+    albums: Option<Vec<Album>>,
+    playlists: Option<Vec<Playlist>>,
+    artists: Option<Vec<SavedArtist>>,
+}
+
+impl PreviewParts {
+    fn apply_part(&mut self, part: SearchPart) {
+        match part {
+            SearchPart::Tracks(rows) => self.tracks = Some(rows),
+            SearchPart::Albums(rows) => self.albums = Some(rows),
+            SearchPart::Artists(rows) => self.artists = Some(rows),
+            SearchPart::Playlists(rows) => self.playlists = Some(rows),
+        }
+    }
+
+    fn over(&self, retained: &Catalog) -> Catalog {
+        Catalog {
+            tracks: self.tracks.as_ref().unwrap_or(&retained.tracks).clone(),
+            albums: self.albums.as_ref().unwrap_or(&retained.albums).clone(),
+            playlists: self
+                .playlists
+                .as_ref()
+                .unwrap_or(&retained.playlists)
+                .clone(),
+            artists: self.artists.as_ref().unwrap_or(&retained.artists).clone(),
+        }
+    }
+}
+
 impl Catalog {
     /// The found songs whose credits and album may stand as cards of their own, leaving out
     /// what a guest catalogue found.
@@ -296,16 +330,6 @@ impl Catalog {
             && self.albums.is_empty()
             && self.playlists.is_empty()
             && self.artists.is_empty()
-    }
-
-    /// Replaces one category with a streamed preview part.
-    fn apply_part(&mut self, part: SearchPart) {
-        match part {
-            SearchPart::Tracks(rows) => self.tracks = rows,
-            SearchPart::Albums(rows) => self.albums = rows,
-            SearchPart::Artists(rows) => self.artists = rows,
-            SearchPart::Playlists(rows) => self.playlists = rows,
-        }
     }
 
     /// Whether `found` successfully replaces at least one category that already holds rows.
@@ -721,6 +745,7 @@ pub struct Search {
     /// Keys of hits in `hits` that came from the listener's library during the last rank.
     library_keys: HashSet<String>,
     preview_hits: Option<Ranked>,
+    preview_parts: Option<Arc<PreviewParts>>,
     preview_generation: u64,
     loading: bool,
     error: Option<String>,
@@ -880,6 +905,7 @@ impl Search {
             hits: Vec::new(),
             library_keys: HashSet::new(),
             preview_hits: None,
+            preview_parts: None,
             preview_generation: 0,
             loading: false,
             error: None,
@@ -1006,6 +1032,7 @@ impl Search {
         self.hits.clear();
         self.library_keys.clear();
         self.preview_hits = None;
+        self.preview_parts = None;
         self.loading = false;
         self.error = None;
         self.sections.clear();
@@ -1111,6 +1138,7 @@ impl Search {
         self.hits = from.hits.clone();
         self.library_keys = from.library_keys.clone();
         self.preview_hits = None;
+        self.preview_parts = None;
         self.loading = false;
         self.error = None;
         adopt_portraits(&mut self.portraits, &from.portraits, &mut self.hits);
@@ -1146,10 +1174,21 @@ impl Search {
                 return;
             }
             Handoff::Wait => {
-                if let Some(preview) = &from.preview_hits {
+                if self.catalog.is_empty() {
+                    let Some(preview) = &from.preview_hits else {
+                        return;
+                    };
                     self.preview_hits = Some(preview.clone());
                     self.preview_generation = self.rank_generation;
                     cx.notify();
+                } else if let Some(parts) = &from.preview_parts
+                    && !self
+                        .preview_parts
+                        .as_ref()
+                        .is_some_and(|old| Arc::ptr_eq(old, parts))
+                {
+                    self.preview_parts = Some(parts.clone());
+                    self.rank(cx);
                 }
                 return;
             }
@@ -1195,6 +1234,7 @@ impl Search {
             self.library_keys.clear();
         }
         self.preview_hits = None;
+        self.preview_parts = None;
         self.matching = query.clone();
         self.linked = None;
         self.error = None;
@@ -1355,18 +1395,18 @@ impl Search {
                 DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
             let found = {
                 let preview_loop = async {
-                    let mut pending = None;
+                    let mut started = false;
                     let mut updates_open = true;
                     loop {
                         let mut parts = Vec::new();
                         tokio::select! {
                             biased;
-                            () = preview_refresh.notified(), if pending.is_some() => {}
+                            () = preview_refresh.notified(), if started => {}
                             part = updates.recv(), if updates_open => match part {
                                 Some(part) => parts.push(part),
                                 None => {
                                     updates_open = false;
-                                    if pending.is_none() {
+                                    if !started {
                                         break;
                                     }
                                     continue;
@@ -1382,13 +1422,12 @@ impl Search {
                             if this.query != query {
                                 return None;
                             }
-                            let pending = pending.get_or_insert_with(|| this.catalog.clone());
+                            started = true;
+                            let pending = this.preview_parts.get_or_insert_with(Arc::default);
                             for part in parts {
                                 Arc::make_mut(pending).apply_part(part);
                             }
-                            let library = this.library.read(cx);
-                            Self::filter_hidden(pending, library);
-                            Some((this.rank_generation, this.rank_job(pending, cx)))
+                            Some((this.rank_generation, this.preview_job(cx)))
                         });
                         let Ok(Some((generation, job))) = job else {
                             return false;
@@ -1452,6 +1491,7 @@ impl Search {
                     return;
                 }
                 this.loading = false;
+                this.preview_parts = None;
 
                 // a part that failed keeps what it showed before, so a refused request
                 // never blanks the page; the query counts as served only once every part
@@ -1821,9 +1861,21 @@ impl Search {
         }
     }
 
+    fn preview_job(&self, cx: &Context<Self>) -> Option<RankJob> {
+        let mut catalog = Arc::new(self.preview_parts.as_ref()?.over(&self.catalog));
+        Self::filter_hidden(&mut catalog, self.library.read(cx));
+        self.rank_job(&catalog, cx)
+    }
+
     fn rank(&mut self, cx: &mut Context<Self>) {
         self.cancel_ranking();
-        let Some(job) = self.rank_job(&self.catalog, cx) else {
+        let following_preview = self.following.is_some() && self.preview_parts.is_some();
+        let job = if following_preview {
+            self.preview_job(cx)
+        } else {
+            self.rank_job(&self.catalog, cx)
+        };
+        let Some(job) = job else {
             self.hits.clear();
             self.library_keys.clear();
             self.preview_hits = None;
@@ -1857,6 +1909,12 @@ impl Search {
                     library,
                     &this.portraits,
                 );
+                if following_preview {
+                    this.preview_hits = Some(ranked);
+                    this.preview_generation = generation;
+                    cx.notify();
+                    return;
+                }
                 this.hits = ranked.hits;
                 this.library_keys = ranked.library_keys;
                 if !this.loading {
@@ -4563,6 +4621,41 @@ mod tests {
         );
     }
     #[test]
+    fn following_an_album_preview_keeps_the_pages_own_songs_until_tracks_answer() {
+        let retained = Catalog {
+            tracks: vec![
+                rhapsody(),
+                track("Killer Queen", "Queen", "Sheer Heart Attack"),
+            ],
+            ..Catalog::default()
+        };
+        let quick = Catalog {
+            tracks: vec![dora()],
+            ..Catalog::default()
+        };
+        let mut stream = Arc::new(PreviewParts::default());
+        Arc::make_mut(&mut stream).apply_part(SearchPart::Albums(vec![local_album(
+            "a", "Queen II", "Queen",
+        )]));
+        let following = stream.clone();
+        let preview = following.over(&retained);
+        let hits = super::rank(&[], &[], &[], &preview, &HashMap::new(), "queen");
+        assert_eq!(titles(&hits), ["Bohemian Rhapsody", "Killer Queen"]);
+        assert!(
+            hits.iter()
+                .any(|hit| matches!(hit, Hit::Album(album) if album.name == "Queen II"))
+        );
+        assert_eq!(stream.over(&quick).tracks[0].name, dora().name);
+
+        Arc::make_mut(&mut stream).apply_part(SearchPart::Tracks(Vec::new()));
+        assert!(!Arc::ptr_eq(&following, &stream));
+        let updated = stream.over(&retained);
+        assert!(updated.tracks.is_empty());
+        assert_eq!(updated.albums.len(), 1);
+        assert_eq!(following.over(&retained).tracks.len(), 2);
+    }
+
+    #[test]
     fn changed_query_isolates_previews_and_failed_categories() {
         let mut current = "queen".to_owned();
         let mut served = Some("queen".to_owned());
@@ -4581,8 +4674,9 @@ mod tests {
             false,
             "дора",
         );
-        let mut pending = (*catalog).clone();
-        pending.apply_part(SearchPart::Tracks(vec![dora()]));
+        let mut parts = PreviewParts::default();
+        parts.apply_part(SearchPart::Tracks(vec![dora()]));
+        let pending = parts.over(&catalog);
         let preview = super::rank(&[], &[], &[], &pending, &HashMap::new(), &current);
         assert!(pending.albums.is_empty());
         assert_eq!(titles(&preview), ["Дорога"]);
@@ -4654,12 +4748,13 @@ mod tests {
         );
         assert_eq!(retry.as_deref(), Some("дора"));
 
-        let mut pending = (*catalog).clone();
-        pending.apply_part(SearchPart::Albums(vec![local_album(
+        let mut parts = PreviewParts::default();
+        parts.apply_part(SearchPart::Albums(vec![local_album(
             "a",
             "Дорадура",
             "Дора",
         )]));
+        let pending = parts.over(&catalog);
         assert_eq!((pending.tracks.len(), pending.albums.len()), (1, 1));
 
         hits.push(Hit::Song(Box::new(dora())));

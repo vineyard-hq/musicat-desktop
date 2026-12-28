@@ -14,11 +14,11 @@ use ytmusic::{Client, NetworkBlocked, YtMusic, parse};
 
 use crate::wire;
 
-/// How long song results wait on the optional video search before going out without it.
+/// How long the optional video request can run after admission.
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Give songs the first chance to detect a refusal without stalling every other category.
 const FIRST_REQUEST_LEAD: Duration = Duration::from_millis(100);
-/// Includes time waiting for the first request, so a hung connection cannot hold the page open.
+/// Allow up to one probe window to enter the gate, then time the request separately.
 const SEARCH_LIMIT: Duration = Duration::from_secs(8);
 const SEARCH_PAUSE: Duration = Duration::from_secs(60);
 
@@ -45,9 +45,7 @@ enum Category {
 
 impl SearchGate {
     pub(crate) async fn run<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
-        timeout(SEARCH_LIMIT, self.guarded(request, Category::Required))
-            .await
-            .context("youtube music search took too long")?
+        self.guarded(request, Category::Required).await
     }
 
     /// Dropping a superseded search releases its probe lock. A video refusal pauses new
@@ -57,7 +55,9 @@ impl SearchGate {
         request: impl Future<Output = Result<T>>,
         category: Category,
     ) -> Result<T> {
-        let state = self.state.lock().await;
+        let state = timeout(SEARCH_LIMIT, self.state.lock())
+            .await
+            .context("youtube music search waited too long for recovery")?;
         let refused = self.refused.notified();
         let cold = matches!(*state, Availability::Unknown);
         let mut probe = match *state {
@@ -70,12 +70,17 @@ impl SearchGate {
                 None
             }
         };
+        let limit = match category {
+            Category::Required => SEARCH_LIMIT,
+            Category::OptionalVideo => VIDEO_TIMEOUT,
+        };
+        let request = timeout(limit, request);
         tokio::pin!(request, refused);
         let result = loop {
             tokio::select! {
                 biased;
                 () = &mut refused => return Err(NetworkBlocked.into()),
-                result = &mut request => break result,
+                result = &mut request => break result.context("youtube music search took too long")?,
                 () = tokio::time::sleep(FIRST_REQUEST_LEAD), if cold && probe.is_some() => {
                     // After a known block keep recovery to one request even on slow networks.
                     if let Some(mut state) = probe.take() {
@@ -128,11 +133,10 @@ async fn with_videos(
     let (song_hits, video_hits) = tokio::join!(
         biased;
         preview(songs, updates, SearchPart::Tracks),
-        tokio::time::timeout(VIDEO_TIMEOUT, videos),
+        videos,
     );
     let tracks = song_hits?;
-    let videos = video_hits.ok().and_then(Result::ok).unwrap_or_default();
-    Ok(merge(tracks, videos))
+    Ok(merge(tracks, video_hits.unwrap_or_default()))
 }
 
 /// Offer a nonempty category immediately. A busy or closed preview channel must never
@@ -297,6 +301,57 @@ mod tests {
         assert_eq!(Instant::now() - start, SEARCH_LIMIT);
         assert!(late.is_err());
         assert!(gate.run(async { Ok(()) }).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_categories_get_their_own_request_windows_after_slow_recovery() {
+        let gate = SearchGate::default();
+        assert!(
+            gate.run(async { Err::<(), _>(NetworkBlocked.into()) })
+                .await
+                .is_err()
+        );
+        tokio::time::advance(SEARCH_PAUSE).await;
+        let start = Instant::now();
+        let songs = gate.run(async {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            Ok(vec![Track::default()])
+        });
+        let videos = gate.guarded(
+            async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Ok(vec![Track {
+                    id: Some(TrackId::Provider("video".into())),
+                    ..Track::default()
+                }])
+            },
+            Category::OptionalVideo,
+        );
+        let albums = gate.run(async {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            Ok(())
+        });
+        let (tracks, albums) = tokio::join!(biased; with_videos(songs, videos, None), albums);
+        assert_eq!(tracks.unwrap().len(), 2);
+        albums.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(14));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_and_optional_video_timeouts_are_bounded() {
+        let gate = SearchGate::default();
+        let lock = gate.state.lock().await;
+        let start = Instant::now();
+        assert!(gate.run(async { Ok(()) }).await.is_err());
+        assert_eq!(start.elapsed(), SEARCH_LIMIT);
+        drop(lock);
+        let start = Instant::now();
+        let videos = gate.guarded(
+            std::future::pending::<Result<()>>(),
+            Category::OptionalVideo,
+        );
+        assert!(videos.await.is_err());
+        assert_eq!(start.elapsed(), VIDEO_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]
