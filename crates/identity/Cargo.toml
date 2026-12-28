@@ -8,8 +8,6 @@ license.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 instance.workspace = true
-# The OS keychain: Credential Manager, the macOS keychain and the Secret Service.
-keyring.workspace = true
 log.workspace = true
 reqwest.workspace = true
 ring.workspace = true
@@ -17,6 +15,13 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+dbus-secret-service-keyring-store.workspace = true
+keyring-core.workspace = true
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))'.dependencies]
+keyring.workspace = true
 
 [dev-dependencies]
 rustls.workspace = true

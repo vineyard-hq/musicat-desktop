@@ -215,6 +215,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A cover's tooltip no longer flashes over the cover viewer after you click the cover.
 - A song with a broken MP4 header no longer stops playback.
 - On Windows, Musicat keeps taking clicks and keys after a sign-in window closes.
+- On Linux, unfamiliar D-Bus message headers no longer disconnect Musicat from desktop controls.
 - A notification you were pointing at when the window closed to the tray no longer stays on screen after you open it again.
 - Symlinked themes load, so Home Manager can manage them.
 - On Linux, Musicat names its audio stream, so volume mixers list it as Musicat and remember its volume, and Discord screen share can find it.
