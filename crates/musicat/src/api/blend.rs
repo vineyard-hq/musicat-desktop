@@ -1,4 +1,4 @@
-//! Compare the first page from each service on the same scale. Only the search
+//! Rank playable primary songs before guest uploads. Only the search
 //! result is deduplicated. Queue entries and saved recordings keep their own ids.
 //!
 //! The guest catalogue answers an ordinary search with songs alone, so artists, albums and
@@ -24,16 +24,8 @@ pub(super) async fn interactive(
     tokio::pin!(primary, guest);
     tokio::select! {
         biased;
-        extra = &mut guest => {
-            if let Some(tx) = preview
-                && let Ok(rows) = &extra
-                && !rows.is_empty()
-                && let Ok(slot) = tx.try_reserve()
-            {
-                slot.send(SearchPart::FallbackTracks(rows.clone()));
-            }
-            merge(query, primary.await, extra)
-        }
+        // A fast guest must not take the first selectable slot while songs are loading.
+        extra = &mut guest => merge(query, primary.await, extra),
         found = &mut primary => {
             if let Ok(rows) = &found.tracks
                 && rows.iter().any(|track| track.playable)
@@ -69,7 +61,7 @@ fn merge(query: &str, primary: Found, guest: Result<Vec<Track>>) -> Found {
     Found {
         tracks: ranked(primary.tracks, guest, |track, rank| {
             (
-                track.playable,
+                Reverse(track.search_priority()),
                 relevance(&query, &track.name, &track.artists, rank),
             )
         })
@@ -262,8 +254,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_previews_guest_songs_before_the_primary_answers_and_merges_both() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    async fn fast_guest_waits_for_primary_before_showing_both() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
         let (release, wait) = tokio::sync::oneshot::channel();
         let primary = async {
             wait.await.unwrap();
@@ -276,12 +268,12 @@ mod tests {
             _ = &mut result => panic!("search finished before the primary answered"),
             () = std::future::ready(()) => {}
         }
-        let SearchPart::FallbackTracks(rows) = rx.try_recv().unwrap() else {
-            panic!("expected a guest preview");
-        };
-        assert_eq!(rows[0].name, "Remix");
+        assert!(rx.is_empty());
         release.send(()).unwrap();
-        assert_eq!(result.await.tracks.unwrap().len(), 2);
+        let tracks = result.await.tracks.unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].name, "Song");
+        assert_eq!(tracks[1].name, "Remix");
     }
 
     #[tokio::test]
@@ -430,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn blends_tracks_by_relevance_without_blindly_preferring_youtube() {
+    fn youtube_precedes_even_an_exact_soundcloud_match() {
         let primary = tracks_only(vec![yt_track(
             "yt-loose",
             "Midnight Rain",
@@ -449,15 +441,14 @@ mod tests {
             .unwrap();
         assert_eq!(tracks.len(), 2);
         assert_eq!(
-            tracks[0].id,
+            tracks[1].id,
             Some(TrackId::outside("soundcloud", "sc-exact"))
         );
-        assert_eq!(tracks[1].id, Some(TrackId::Provider("yt-loose".to_owned())));
+        assert_eq!(tracks[0].id, Some(TrackId::Provider("yt-loose".to_owned())));
     }
 
     #[test]
-    fn dedups_same_recording_at_the_stronger_rank_and_keeps_playable_primary_identity() {
-        // The stronger SoundCloud score promotes the same playable YouTube recording.
+    fn dedups_same_recording_and_keeps_playable_primary_identity() {
         let mut primary_tracks: Vec<Track> = (0..8)
             .map(|i| yt_track(&format!("yt-other-{i}"), "Different Track", "Someone", 210))
             .collect();
@@ -620,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn ranks_requested_remix_first_and_demotes_unasked_variants() {
+    fn soundcloud_remix_stays_after_youtube_even_when_requested() {
         let yt = yt_track("yt-orig", "Midnight City", "M83", 243);
         let sc = sc_track(
             "sc-prydz",
@@ -637,7 +628,7 @@ mod tests {
         .tracks
         .unwrap();
         assert_eq!(
-            asked_remix[0].id,
+            asked_remix[1].id,
             Some(TrackId::outside("soundcloud", "sc-prydz"))
         );
 

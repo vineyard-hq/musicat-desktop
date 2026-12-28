@@ -124,7 +124,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Search shows YouTube Music results as they arrive and adds SoundCloud songs even when they arrive later.
+- Search shows playable YouTube Music results first, followed by SoundCloud matches.
 - Command-line searches return playable YouTube Music results without waiting for SoundCloud.
 - Use your Musicat account for up to eight simultaneous lyrics lookups while signed in.
 - Liked songs play or join the queue at once from their pin or menu once the library has loaded them.

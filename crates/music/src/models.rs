@@ -869,11 +869,39 @@ pub struct GenreSection {
     pub more: Option<SectionLink>,
 }
 
+/// Sort before relevance, both when combining providers and when ranking against the library.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SearchPriority {
+    Primary,
+    SoundCloud,
+    Unavailable,
+}
+
+impl SearchPriority {
+    pub fn for_item(id: Option<&ItemId>) -> Self {
+        if id.and_then(ItemId::soundcloud_id).is_some() {
+            Self::SoundCloud
+        } else {
+            Self::Primary
+        }
+    }
+}
+
+impl Track {
+    pub fn search_priority(&self) -> SearchPriority {
+        if !self.playable {
+            SearchPriority::Unavailable
+        } else if self.id.as_ref().and_then(TrackId::service) == Some(crate::SOUNDCLOUD) {
+            SearchPriority::SoundCloud
+        } else {
+            SearchPriority::Primary
+        }
+    }
+}
+
 /// One completed category from a provider search.
 pub enum SearchPart {
     Tracks(Vec<Track>),
-    /// Early matches from a secondary catalogue, only for an empty song list.
-    FallbackTracks(Vec<Track>),
     Albums(Vec<Album>),
     Artists(Vec<SavedArtist>),
     Playlists(Vec<Playlist>),

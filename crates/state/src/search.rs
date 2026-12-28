@@ -11,7 +11,8 @@ use music::features::ArtistProfiles;
 use music::link::{self, Linked};
 use music::text::{fold_into, fold_non_ascii};
 use music::{
-    Album, ArtistRef, Found, ItemId, MusicApi, Playlist, SavedArtist, SearchPart, Track, TrackId,
+    Album, ArtistRef, Found, ItemId, MusicApi, Playlist, SavedArtist, SearchPart, SearchPriority,
+    Track, TrackId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -103,6 +104,15 @@ pub enum Hit {
 }
 
 impl Hit {
+    fn priority(&self) -> SearchPriority {
+        match self {
+            Self::Song(track) => track.search_priority(),
+            Self::Artist(artist) => SearchPriority::for_item(artist.id.as_ref()),
+            Self::Album(album) => SearchPriority::for_item(Some(&album.id)),
+            Self::Playlist(list) => SearchPriority::for_item(Some(&list.id)),
+        }
+    }
+
     /// The page the hit opens that is worth reading ahead while the pointer rests on it.
     pub fn peek(&self) -> Option<Peek> {
         match self {
@@ -292,11 +302,6 @@ impl Catalog {
     fn apply_part(&mut self, part: SearchPart) {
         match part {
             SearchPart::Tracks(rows) => self.tracks = rows,
-            SearchPart::FallbackTracks(rows) => {
-                if self.tracks.is_empty() {
-                    self.tracks = rows;
-                }
-            }
             SearchPart::Albums(rows) => self.albums = rows,
             SearchPart::Artists(rows) => self.artists = rows,
             SearchPart::Playlists(rows) => self.playlists = rows,
@@ -415,6 +420,7 @@ impl Query {
 /// A candidate with what orders it. Ranking keeps `T` borrowed from the library while it picks
 /// the best and builds a `Hit` only for those.
 struct Scored<T = Hit> {
+    priority: SearchPriority,
     score: u32,
     popularity: u32,
     from_library: bool,
@@ -424,6 +430,7 @@ struct Scored<T = Hit> {
 impl<T> Scored<T> {
     fn map<U>(self, into: impl FnOnce(T) -> U) -> Scored<U> {
         Scored {
+            priority: self.priority,
             score: self.score,
             popularity: self.popularity,
             from_library: self.from_library,
@@ -963,7 +970,11 @@ impl Search {
     }
 
     pub fn best(&self) -> Option<&Hit> {
-        self.hits.first().or_else(|| self.visible_hits().first())
+        self.hits
+            .first()
+            .into_iter()
+            .chain(self.visible_hits().first())
+            .min_by_key(|hit| hit.priority())
     }
 
     pub fn is_loading(&self) -> bool {
@@ -1336,7 +1347,7 @@ impl Search {
                 }
             }
 
-            // One update per primary category plus optional early guest songs.
+            // One update per primary category plus the final song and video list.
             let (preview, mut updates) = tokio::sync::mpsc::channel(5);
             let mut request =
                 io.spawn(async move { client.search_with_preview(&asked, preview).await });
@@ -2441,9 +2452,34 @@ fn diversify_songs<'a>(
     }
 }
 
+/// Diversify within each provider so a saved upload or remix cannot displace a primary hit.
+fn shortlist(
+    hits: &[Hit],
+    limit: usize,
+    asked: &str,
+    albums: &[Album],
+    saved: impl Fn(&Hit) -> bool,
+) -> Vec<Hit> {
+    let split = hits
+        .iter()
+        .position(|hit| hit.priority() == SearchPriority::SoundCloud);
+    let (primary, fallback) = hits.split_at(split.unwrap_or(hits.len()));
+    let mut selected = shortlist_group(primary, limit, asked, albums, &saved);
+    if selected.len() < limit && !fallback.is_empty() {
+        selected.extend(shortlist_group(
+            fallback,
+            limit - selected.len(),
+            asked,
+            albums,
+            saved,
+        ));
+    }
+    selected
+}
+
 /// Let one unsaved playlist compete for a row. Take more in rank order only when
 /// music and saved playlists would otherwise leave the dropdown short.
-fn shortlist(
+fn shortlist_group(
     hits: &[Hit],
     limit: usize,
     asked: &str,
@@ -2763,6 +2799,7 @@ fn songs(
         };
 
         scored.push(Scored {
+            priority: track.search_priority(),
             score,
             popularity: track.popularity,
             from_library: rank.is_none(),
@@ -2903,6 +2940,7 @@ fn albums_of(
         seen.insert(row.id);
 
         scored.push(Scored {
+            priority: SearchPriority::for_item(Some(row.id)),
             score,
             popularity: row.popularity,
             from_library: row.rank.is_none(),
@@ -2955,6 +2993,7 @@ fn playlists_of(
         seen.insert(&playlist.id);
 
         scored.push(Scored {
+            priority: SearchPriority::for_item(Some(&playlist.id)),
             score,
             popularity: 0,
             from_library: rank.is_none(),
@@ -3059,6 +3098,7 @@ impl<'a> Tallies<'a> {
                 }
             }
             self.rows.push(Scored {
+                priority: SearchPriority::for_item(id),
                 score,
                 popularity,
                 from_library,
@@ -3082,6 +3122,7 @@ impl<'a> Tallies<'a> {
             && row.hit.id.is_none()
         {
             row.hit.id = Some(id);
+            row.priority = SearchPriority::for_item(Some(id));
             let name = row.hit.name;
             self.nameless.remove(name);
             self.identified(name, id, at);
@@ -3230,11 +3271,11 @@ fn order(scored: &mut [Scored], query: &Query) {
     });
 }
 
-/// Puts the higher score first, and the more popular of two equal scores.
+/// Apply provider priority before both the category limit and the final ranking.
 fn ahead<T>(left: &Scored<T>, right: &Scored<T>) -> std::cmp::Ordering {
-    right
-        .score
-        .cmp(&left.score)
+    left.priority
+        .cmp(&right.priority)
+        .then(right.score.cmp(&left.score))
         .then(right.popularity.cmp(&left.popularity))
 }
 
@@ -4031,6 +4072,54 @@ mod tests {
     }
 
     #[test]
+    fn youtube_beats_exact_popular_and_saved_soundcloud_hits_in_both_search_views() {
+        let mut upload = liked("Remix", "Producer", "Mix", u32::MAX);
+        upload.id = Some(TrackId::outside(music::SOUNDCLOUD, "42"));
+        upload.album_id = Some(ItemId::soundcloud("mix"));
+        let catalog = [upload.clone(), rhapsody(), dora()];
+        for library in [&[][..], std::slice::from_ref(&upload)] {
+            let hits = rank(library, &[], &catalog, "remix");
+            assert_eq!(titles(&hits), ["Bohemian Rhapsody", "Дорога", "Remix"]);
+            // Artist and album cards compete for dropdown slots alongside songs.
+            let primary_count = hits
+                .iter()
+                .take_while(|hit| hit.priority() == SearchPriority::Primary)
+                .count();
+            let quick = shortlist(&hits, primary_count, "remix", &[], |hit| {
+                !library.is_empty() && hit.priority() == SearchPriority::SoundCloud
+            });
+            assert_eq!(quick.len(), primary_count);
+            assert!(
+                quick
+                    .iter()
+                    .all(|hit| hit.priority() == SearchPriority::Primary)
+            );
+            assert_eq!(titles(&quick), ["Bohemian Rhapsody", "Дорога"]);
+        }
+    }
+
+    #[test]
+    fn a_soundcloud_hit_cannot_crowd_out_a_youtube_song_at_the_result_limit() {
+        let mut upload = track("Exact", "Someone", "Upload");
+        upload.id = Some(TrackId::outside(music::SOUNDCLOUD, "42"));
+        let mut catalog = vec![upload];
+        catalog.extend((0..LIMIT).map(|i| track(&format!("Song {i}"), "Group", "Record")));
+        let hits = rank(&[], &[], &catalog, "exact");
+        assert_eq!(count(&hits, Kind::Song), LIMIT);
+        assert!(!titles(&hits).contains(&"Exact"));
+    }
+
+    #[test]
+    fn playable_guest_is_available_when_youtube_only_has_an_unavailable_copy() {
+        let mut unavailable = rhapsody();
+        unavailable.playable = false;
+        let mut upload = track("Live upload", "Queen", "Live");
+        upload.id = Some(TrackId::outside(music::SOUNDCLOUD, "42"));
+        let hits = rank(&[], &[], &[unavailable, upload], "bohemian rhapsody");
+        assert_eq!(titles(&hits), ["Live upload", "Bohemian Rhapsody"]);
+    }
+
+    #[test]
     fn saved_track_is_listed_once() {
         let saved = rhapsody();
         let library = [saved.clone()];
@@ -4473,17 +4562,6 @@ mod tests {
             (false, OutsideAction::Clear)
         );
     }
-    #[test]
-    fn guest_preview_fills_empty_results_without_replacing_primary_or_cached_songs() {
-        let mut pending = Catalog::default();
-        pending.apply_part(SearchPart::FallbackTracks(vec![dora()]));
-        assert_eq!(pending.tracks[0].name, dora().name);
-        pending.apply_part(SearchPart::Tracks(vec![rhapsody()]));
-        pending.apply_part(SearchPart::FallbackTracks(vec![dora()]));
-        assert_eq!(pending.tracks.len(), 1);
-        assert_eq!(pending.tracks[0].name, rhapsody().name);
-    }
-
     #[test]
     fn changed_query_isolates_previews_and_failed_categories() {
         let mut current = "queen".to_owned();
