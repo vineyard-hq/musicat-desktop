@@ -112,12 +112,11 @@ jiff = { version = "1.0", default-features = false, features = [
     "tzdb-zoneinfo",
 ] }
 kakasi = "0.1"
-keyring = { version = "3.6", features = [
-    "apple-native",
-    "windows-native",
-    "sync-secret-service",
-    "crypto-rust",
-] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
+# Use the synchronous store directly. keyring 3's crypto feature also resolves the
+# unused async Secret Service backend, which depends on unpatched zbus 4.
+keyring-core = "1"
+dbus-secret-service-keyring-store = { version = "1.1", features = ["crypto-rust"] }
 ksni = { version = "0.3", default-features = false, features = [
     "async-io",
     "blocking",
@@ -125,7 +124,7 @@ ksni = { version = "0.3", default-features = false, features = [
 # zbus 6 dropped its workarounds for xdg-dbus-proxy older than 0.1.6, which Ubuntu 24.04 and Linux
 # Mint 22 still ship, so every Flatpak bus connection fails its handshake there. Stay on zbus 5
 # until those releases carry a newer proxy.
-zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+zbus = { version = "5.19.1", default-features = false, features = ["async-io", "blocking-api"] }
 libc = "0.2"
 lofty = "0.26"
 log = "0.4"

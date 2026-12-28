@@ -9,6 +9,8 @@
 //! the epoch is still the same, so a refresh that lands after a sign-out never brings the
 //! sign-in back.
 
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+use keyring_core as keyring;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -347,8 +349,28 @@ impl Store {
 
 /// This instance's keychain entry by the name `entry_name` gave it, apart from the vault key
 /// and from every other instance.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
 fn entry(name: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(name, instance::Instance::current().folder())
+        .map_err(|error| anyhow!(error))
+        .context("cannot open the keychain entry")
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+fn entry(name: &str) -> Result<keyring::Entry> {
+    use keyring::api::CredentialStoreApi as _;
+
+    // Match keyring 3's service, username and target so upgrades and rollbacks
+    // address the same item, even when other collections contain similar entries.
+    let modifiers = HashMap::from([("target", "default")]);
+    dbus_secret_service_keyring_store::Store::new()
+        .and_then(|store| {
+            store.build(
+                name,
+                instance::Instance::current().folder(),
+                Some(&modifiers),
+            )
+        })
         .map_err(|error| anyhow!(error))
         .context("cannot open the keychain entry")
 }
