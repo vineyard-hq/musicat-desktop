@@ -11,7 +11,8 @@ use music::features::ArtistProfiles;
 use music::link::{self, Linked};
 use music::text::{fold_into, fold_non_ascii};
 use music::{
-    Album, ArtistRef, Found, ItemId, MusicApi, Playlist, SavedArtist, SearchPart, Track, TrackId,
+    Album, ArtistRef, Found, ItemId, MusicApi, Playlist, SavedArtist, SearchPart, SearchPriority,
+    Track, TrackId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -23,10 +24,10 @@ use crate::{
 };
 
 /// How long typing pauses before the query is asked, so each keystroke does not send a request.
-const TYPING_PAUSE: Duration = Duration::from_millis(150);
+const TYPING_PAUSE: Duration = Duration::from_millis(250);
 /// How long a burst of library pages settles before the results are ranked against them again.
 const LIBRARY_PAUSE: Duration = Duration::from_millis(250);
-/// How long a complete provider answer is reused when the same query is asked again.
+/// How long provider answers can supply results when the same query is asked again.
 const RECENT_FOR: Duration = Duration::from_secs(5 * 60);
 /// How many recent provider answers one search keeps.
 const RECENT_ANSWERS: usize = 32;
@@ -103,6 +104,15 @@ pub enum Hit {
 }
 
 impl Hit {
+    fn priority(&self) -> SearchPriority {
+        match self {
+            Self::Song(track) => track.search_priority(),
+            Self::Artist(artist) => SearchPriority::for_item(artist.id.as_ref()),
+            Self::Album(album) => SearchPriority::for_item(Some(&album.id)),
+            Self::Playlist(list) => SearchPriority::for_item(Some(&list.id)),
+        }
+    }
+
     /// The page the hit opens that is worth reading ahead while the pointer rests on it.
     pub fn peek(&self) -> Option<Peek> {
         match self {
@@ -225,6 +235,40 @@ pub(crate) struct Catalog {
     pub(crate) artists: Vec<SavedArtist>,
 }
 
+/// Only the categories this request has actually delivered. A following search
+/// can have a different cached answer, even when both share the same library.
+#[derive(Clone, Default)]
+struct PreviewParts {
+    tracks: Option<Vec<Track>>,
+    albums: Option<Vec<Album>>,
+    playlists: Option<Vec<Playlist>>,
+    artists: Option<Vec<SavedArtist>>,
+}
+
+impl PreviewParts {
+    fn apply_part(&mut self, part: SearchPart) {
+        match part {
+            SearchPart::Tracks(rows) => self.tracks = Some(rows),
+            SearchPart::Albums(rows) => self.albums = Some(rows),
+            SearchPart::Artists(rows) => self.artists = Some(rows),
+            SearchPart::Playlists(rows) => self.playlists = Some(rows),
+        }
+    }
+
+    fn over(&self, retained: &Catalog) -> Catalog {
+        Catalog {
+            tracks: self.tracks.as_ref().unwrap_or(&retained.tracks).clone(),
+            albums: self.albums.as_ref().unwrap_or(&retained.albums).clone(),
+            playlists: self
+                .playlists
+                .as_ref()
+                .unwrap_or(&retained.playlists)
+                .clone(),
+            artists: self.artists.as_ref().unwrap_or(&retained.artists).clone(),
+        }
+    }
+}
+
 impl Catalog {
     /// The found songs whose credits and album may stand as cards of their own, leaving out
     /// what a guest catalogue found.
@@ -281,22 +325,11 @@ impl Catalog {
         }
     }
 
-    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.tracks.is_empty()
             && self.albums.is_empty()
             && self.playlists.is_empty()
             && self.artists.is_empty()
-    }
-
-    /// Replaces one category with a streamed preview part.
-    fn apply_part(&mut self, part: SearchPart) {
-        match part {
-            SearchPart::Tracks(rows) => self.tracks = rows,
-            SearchPart::Albums(rows) => self.albums = rows,
-            SearchPart::Artists(rows) => self.artists = rows,
-            SearchPart::Playlists(rows) => self.playlists = rows,
-        }
     }
 
     /// Whether `found` successfully replaces at least one category that already holds rows.
@@ -411,6 +444,7 @@ impl Query {
 /// A candidate with what orders it. Ranking keeps `T` borrowed from the library while it picks
 /// the best and builds a `Hit` only for those.
 struct Scored<T = Hit> {
+    priority: SearchPriority,
     score: u32,
     popularity: u32,
     from_library: bool,
@@ -420,6 +454,7 @@ struct Scored<T = Hit> {
 impl<T> Scored<T> {
     fn map<U>(self, into: impl FnOnce(T) -> U) -> Scored<U> {
         Scored {
+            priority: self.priority,
             score: self.score,
             popularity: self.popularity,
             from_library: self.from_library,
@@ -513,10 +548,9 @@ impl Ranked {
     }
 }
 
-/// Complete provider answers to recent plain-text queries, all from one browsing client, so
-/// asking a query again within [`RECENT_FOR`] ranks the kept answer instead of sending a
-/// request. An answer is kept as the provider sent it, hidden songs included, so the library of
-/// the moment filters and ranks it each time it is reused.
+/// Recent plain-text answers from one browsing client. Complete answers save a request,
+/// while partial answers supply a preview during retry. Each reuse applies today's library
+/// filters to the original provider rows.
 struct RecentAnswers<C: ?Sized = dyn MusicApi> {
     /// The client every kept answer came from. Holding it weakly keeps its address from being
     /// reused by another client while answers are kept.
@@ -524,11 +558,12 @@ struct RecentAnswers<C: ?Sized = dyn MusicApi> {
     answers: VecDeque<RecentAnswer>,
 }
 
-/// One complete answer, with the revision of the request that brought it.
+/// One answer, with the revision of the request that brought it.
 struct RecentAnswer {
     query: String,
     at: Instant,
     revision: u64,
+    complete: bool,
     catalog: Arc<Catalog>,
 }
 
@@ -544,46 +579,54 @@ impl<C: ?Sized> Default for RecentAnswers<C> {
 impl<C: ?Sized> RecentAnswers<C> {
     /// The revision and catalog `client` answered `query` with, unless it is older than
     /// [`RECENT_FOR`] at `now`.
-    fn get(&mut self, client: &Arc<C>, query: &str, now: Instant) -> Option<(u64, Arc<Catalog>)> {
+    fn get(&mut self, client: &Arc<C>, query: &str, now: Instant) -> Option<&RecentAnswer> {
         if !self.serves(client) {
             return None;
         }
         self.answers
             .retain(|answer| now.saturating_duration_since(answer.at) < RECENT_FOR);
-        self.answers
-            .iter()
-            .find(|answer| answer.query == query)
-            .map(|answer| (answer.revision, answer.catalog.clone()))
+        self.answers.iter().find(|answer| answer.query == query)
     }
 
-    /// Keeps `client`'s complete answer to `query`, forgetting every answer of another client
-    /// and the oldest one past [`RECENT_ANSWERS`]. A late answer never replaces a newer one.
-    fn keep(
-        &mut self,
-        client: &Arc<C>,
-        query: &str,
-        revision: u64,
-        catalog: Arc<Catalog>,
-        now: Instant,
-    ) {
+    /// As in the visible catalog, an empty success clears that category and a failure
+    /// keeps its previous rows. A retry cannot extend the lifetime of retained rows.
+    fn keep(&mut self, client: &Arc<C>, query: &str, revision: u64, found: &Found, now: Instant) {
         if !self.serves(client) {
             self.answers.clear();
             self.client = Some(Arc::downgrade(client));
         }
-        if let Some(at) = self.answers.iter().position(|answer| answer.query == query) {
-            if self.answers[at].revision > revision {
-                return;
-            }
-            self.answers.remove(at);
+        if found.is_failed() {
+            return;
         }
+        let previous = self.get(client, query, now);
+        if previous.is_some_and(|answer| answer.revision > revision) {
+            return;
+        }
+        let complete = all_categories_answered(found);
+        let empty = Catalog::default();
+        let kept = previous.map_or(&empty, |answer| answer.catalog.as_ref());
+        let catalog = Catalog {
+            tracks: found.tracks.as_ref().unwrap_or(&kept.tracks).clone(),
+            albums: found.albums.as_ref().unwrap_or(&kept.albums).clone(),
+            playlists: found.playlists.as_ref().unwrap_or(&kept.playlists).clone(),
+            artists: found.artists.as_ref().unwrap_or(&kept.artists).clone(),
+        };
+        if !complete && previous.is_none() && catalog.is_empty() {
+            return;
+        }
+        let at = previous
+            .filter(|_| !complete)
+            .map_or(now, |answer| answer.at);
+        self.answers.retain(|answer| answer.query != query);
         if self.answers.len() >= RECENT_ANSWERS {
             self.answers.pop_front();
         }
         self.answers.push_back(RecentAnswer {
             query: query.to_owned(),
-            at: now,
+            at,
             revision,
-            catalog,
+            complete,
+            catalog: Arc::new(catalog),
         });
     }
 
@@ -702,6 +745,7 @@ pub struct Search {
     /// Keys of hits in `hits` that came from the listener's library during the last rank.
     library_keys: HashSet<String>,
     preview_hits: Option<Ranked>,
+    preview_parts: Option<Arc<PreviewParts>>,
     preview_generation: u64,
     loading: bool,
     error: Option<String>,
@@ -861,6 +905,7 @@ impl Search {
             hits: Vec::new(),
             library_keys: HashSet::new(),
             preview_hits: None,
+            preview_parts: None,
             preview_generation: 0,
             loading: false,
             error: None,
@@ -951,7 +996,11 @@ impl Search {
     }
 
     pub fn best(&self) -> Option<&Hit> {
-        self.hits.first()
+        self.hits
+            .first()
+            .into_iter()
+            .chain(self.visible_hits().first())
+            .min_by_key(|hit| hit.priority())
     }
 
     pub fn is_loading(&self) -> bool {
@@ -983,6 +1032,7 @@ impl Search {
         self.hits.clear();
         self.library_keys.clear();
         self.preview_hits = None;
+        self.preview_parts = None;
         self.loading = false;
         self.error = None;
         self.sections.clear();
@@ -1088,6 +1138,7 @@ impl Search {
         self.hits = from.hits.clone();
         self.library_keys = from.library_keys.clone();
         self.preview_hits = None;
+        self.preview_parts = None;
         self.loading = false;
         self.error = None;
         adopt_portraits(&mut self.portraits, &from.portraits, &mut self.hits);
@@ -1123,10 +1174,21 @@ impl Search {
                 return;
             }
             Handoff::Wait => {
-                if let Some(preview) = &from.preview_hits {
+                if self.catalog.is_empty() {
+                    let Some(preview) = &from.preview_hits else {
+                        return;
+                    };
                     self.preview_hits = Some(preview.clone());
                     self.preview_generation = self.rank_generation;
                     cx.notify();
+                } else if let Some(parts) = &from.preview_parts
+                    && !self
+                        .preview_parts
+                        .as_ref()
+                        .is_some_and(|old| Arc::ptr_eq(old, parts))
+                {
+                    self.preview_parts = Some(parts.clone());
+                    self.rank(cx);
                 }
                 return;
             }
@@ -1172,6 +1234,7 @@ impl Search {
             self.library_keys.clear();
         }
         self.preview_hits = None;
+        self.preview_parts = None;
         self.matching = query.clone();
         self.linked = None;
         self.error = None;
@@ -1201,11 +1264,9 @@ impl Search {
             return true;
         }
 
-        self.rank(cx);
-
         let Some(client) = self.session.read(cx).browsing_client() else {
             self.loading = false;
-            cx.notify();
+            self.rank(cx);
             return true;
         };
         // an offline run searches the local files, which say nothing about the network
@@ -1215,23 +1276,28 @@ impl Search {
             && self.session.read(cx).provider_slug() != Some(*slug)
         {
             self.loading = false;
-            cx.notify();
+            self.rank(cx);
             return true;
         }
         let plain = linked.is_none() && !local;
         if plain
-            && let Some((revision, catalog)) = self.recent.get(&client, &query, Instant::now())
-            && self.answer_revision.is_none_or(|held| held < revision)
+            && let Some(answer) = self.recent.get(&client, &query, Instant::now())
+            && self
+                .answer_revision
+                .is_none_or(|held| held < answer.revision)
         {
-            self.loading = false;
-            self.served = Some(query.clone());
-            self.answer_revision = Some(revision);
-            self.catalog = catalog;
+            self.answer_revision = Some(answer.revision);
+            self.catalog = answer.catalog.clone();
             Self::filter_hidden(&mut self.catalog, self.library.read(cx));
-            self.rank(cx);
-            return true;
+            if answer.complete {
+                self.loading = false;
+                self.served = Some(query.clone());
+                self.rank(cx);
+                return true;
+            }
         }
         self.loading = true;
+        self.rank(cx);
         cx.notify();
         if let Some(source) = follow
             && plain
@@ -1321,25 +1387,26 @@ impl Search {
                 }
             }
 
-            let (preview, mut updates) = tokio::sync::mpsc::channel(4);
+            // One update per primary category plus the final song and video list.
+            let (preview, mut updates) = tokio::sync::mpsc::channel(5);
             let mut request =
                 io.spawn(async move { client.search_with_preview(&asked, preview).await });
             let _abort =
                 DropGuard::new(request.abort_handle(), |handle: AbortHandle| handle.abort());
             let found = {
                 let preview_loop = async {
-                    let mut pending = None;
+                    let mut started = false;
                     let mut updates_open = true;
                     loop {
                         let mut parts = Vec::new();
                         tokio::select! {
                             biased;
-                            () = preview_refresh.notified(), if pending.is_some() => {}
+                            () = preview_refresh.notified(), if started => {}
                             part = updates.recv(), if updates_open => match part {
                                 Some(part) => parts.push(part),
                                 None => {
                                     updates_open = false;
-                                    if pending.is_none() {
+                                    if !started {
                                         break;
                                     }
                                     continue;
@@ -1355,13 +1422,12 @@ impl Search {
                             if this.query != query {
                                 return None;
                             }
-                            let pending = pending.get_or_insert_with(|| this.catalog.clone());
+                            started = true;
+                            let pending = this.preview_parts.get_or_insert_with(Arc::default);
                             for part in parts {
                                 Arc::make_mut(pending).apply_part(part);
                             }
-                            let library = this.library.read(cx);
-                            Self::filter_hidden(pending, library);
-                            Some((this.rank_generation, this.rank_job(pending, cx)))
+                            Some((this.rank_generation, this.preview_job(cx)))
                         });
                         let Ok(Some((generation, job))) = job else {
                             return false;
@@ -1425,6 +1491,7 @@ impl Search {
                     return;
                 }
                 this.loading = false;
+                this.preview_parts = None;
 
                 // a part that failed keeps what it showed before, so a refused request
                 // never blanks the page; the query counts as served only once every part
@@ -1436,14 +1503,9 @@ impl Search {
                     &mut this.served,
                     &mut this.answer_revision,
                 );
-                if plain && let Some(complete) = complete_catalog(&found) {
-                    this.recent.keep(
-                        &answered_by,
-                        &query,
-                        revision,
-                        Arc::new(complete),
-                        Instant::now(),
-                    );
+                if plain {
+                    this.recent
+                        .keep(&answered_by, &query, revision, &found, Instant::now());
                 }
                 let library = this.library.read(cx);
                 let trouble = Self::accept_catalog(
@@ -1799,9 +1861,21 @@ impl Search {
         }
     }
 
+    fn preview_job(&self, cx: &Context<Self>) -> Option<RankJob> {
+        let mut catalog = Arc::new(self.preview_parts.as_ref()?.over(&self.catalog));
+        Self::filter_hidden(&mut catalog, self.library.read(cx));
+        self.rank_job(&catalog, cx)
+    }
+
     fn rank(&mut self, cx: &mut Context<Self>) {
         self.cancel_ranking();
-        let Some(job) = self.rank_job(&self.catalog, cx) else {
+        let following_preview = self.following.is_some() && self.preview_parts.is_some();
+        let job = if following_preview {
+            self.preview_job(cx)
+        } else {
+            self.rank_job(&self.catalog, cx)
+        };
+        let Some(job) = job else {
             self.hits.clear();
             self.library_keys.clear();
             self.preview_hits = None;
@@ -1835,6 +1909,12 @@ impl Search {
                     library,
                     &this.portraits,
                 );
+                if following_preview {
+                    this.preview_hits = Some(ranked);
+                    this.preview_generation = generation;
+                    cx.notify();
+                    return;
+                }
                 this.hits = ranked.hits;
                 this.library_keys = ranked.library_keys;
                 if !this.loading {
@@ -2059,26 +2139,16 @@ fn record_answer(
         || found.albums.is_ok()
         || found.playlists.is_ok()
         || found.artists.is_ok();
-    let all_ok = found.tracks.is_ok()
-        && found.albums.is_ok()
-        && found.playlists.is_ok()
-        && found.artists.is_ok();
     if any_ok {
         *answer_revision = Some(answer_revision.map_or(revision, |current| current.max(revision)));
     }
-    if all_ok {
+    if all_categories_answered(found) {
         *served = Some(query.to_owned());
     }
 }
 
-/// The whole answer as a catalog when every category came back, so it can be kept for reuse.
-fn complete_catalog(found: &Found) -> Option<Catalog> {
-    Some(Catalog {
-        tracks: found.tracks.as_ref().ok()?.clone(),
-        albums: found.albums.as_ref().ok()?.clone(),
-        playlists: found.playlists.as_ref().ok()?.clone(),
-        artists: found.artists.as_ref().ok()?.clone(),
-    })
+fn all_categories_answered(found: &Found) -> bool {
+    found.tracks.is_ok() && found.albums.is_ok() && found.playlists.is_ok() && found.artists.is_ok()
 }
 
 /// Waits out `pause` unless `hurry` is notified first. A notification sent before the wait
@@ -2440,9 +2510,34 @@ fn diversify_songs<'a>(
     }
 }
 
+/// Diversify within each provider so a saved upload or remix cannot displace a primary hit.
+fn shortlist(
+    hits: &[Hit],
+    limit: usize,
+    asked: &str,
+    albums: &[Album],
+    saved: impl Fn(&Hit) -> bool,
+) -> Vec<Hit> {
+    let split = hits
+        .iter()
+        .position(|hit| hit.priority() == SearchPriority::SoundCloud);
+    let (primary, fallback) = hits.split_at(split.unwrap_or(hits.len()));
+    let mut selected = shortlist_group(primary, limit, asked, albums, &saved);
+    if selected.len() < limit && !fallback.is_empty() {
+        selected.extend(shortlist_group(
+            fallback,
+            limit - selected.len(),
+            asked,
+            albums,
+            saved,
+        ));
+    }
+    selected
+}
+
 /// Let one unsaved playlist compete for a row. Take more in rank order only when
 /// music and saved playlists would otherwise leave the dropdown short.
-fn shortlist(
+fn shortlist_group(
     hits: &[Hit],
     limit: usize,
     asked: &str,
@@ -2762,6 +2857,7 @@ fn songs(
         };
 
         scored.push(Scored {
+            priority: track.search_priority(),
             score,
             popularity: track.popularity,
             from_library: rank.is_none(),
@@ -2902,6 +2998,7 @@ fn albums_of(
         seen.insert(row.id);
 
         scored.push(Scored {
+            priority: SearchPriority::for_item(Some(row.id)),
             score,
             popularity: row.popularity,
             from_library: row.rank.is_none(),
@@ -2954,6 +3051,7 @@ fn playlists_of(
         seen.insert(&playlist.id);
 
         scored.push(Scored {
+            priority: SearchPriority::for_item(Some(&playlist.id)),
             score,
             popularity: 0,
             from_library: rank.is_none(),
@@ -3058,6 +3156,7 @@ impl<'a> Tallies<'a> {
                 }
             }
             self.rows.push(Scored {
+                priority: SearchPriority::for_item(id),
                 score,
                 popularity,
                 from_library,
@@ -3081,6 +3180,7 @@ impl<'a> Tallies<'a> {
             && row.hit.id.is_none()
         {
             row.hit.id = Some(id);
+            row.priority = SearchPriority::for_item(Some(id));
             let name = row.hit.name;
             self.nameless.remove(name);
             self.identified(name, id, at);
@@ -3229,11 +3329,11 @@ fn order(scored: &mut [Scored], query: &Query) {
     });
 }
 
-/// Puts the higher score first, and the more popular of two equal scores.
+/// Apply provider priority before both the category limit and the final ranking.
 fn ahead<T>(left: &Scored<T>, right: &Scored<T>) -> std::cmp::Ordering {
-    right
-        .score
-        .cmp(&left.score)
+    left.priority
+        .cmp(&right.priority)
+        .then(right.score.cmp(&left.score))
         .then(right.popularity.cmp(&left.popularity))
 }
 
@@ -4030,6 +4130,54 @@ mod tests {
     }
 
     #[test]
+    fn youtube_beats_exact_popular_and_saved_soundcloud_hits_in_both_search_views() {
+        let mut upload = liked("Remix", "Producer", "Mix", u32::MAX);
+        upload.id = Some(TrackId::outside(music::SOUNDCLOUD, "42"));
+        upload.album_id = Some(ItemId::soundcloud("mix"));
+        let catalog = [upload.clone(), rhapsody(), dora()];
+        for library in [&[][..], std::slice::from_ref(&upload)] {
+            let hits = rank(library, &[], &catalog, "remix");
+            assert_eq!(titles(&hits), ["Bohemian Rhapsody", "Дорога", "Remix"]);
+            // Artist and album cards compete for dropdown slots alongside songs.
+            let primary_count = hits
+                .iter()
+                .take_while(|hit| hit.priority() == SearchPriority::Primary)
+                .count();
+            let quick = shortlist(&hits, primary_count, "remix", &[], |hit| {
+                !library.is_empty() && hit.priority() == SearchPriority::SoundCloud
+            });
+            assert_eq!(quick.len(), primary_count);
+            assert!(
+                quick
+                    .iter()
+                    .all(|hit| hit.priority() == SearchPriority::Primary)
+            );
+            assert_eq!(titles(&quick), ["Bohemian Rhapsody", "Дорога"]);
+        }
+    }
+
+    #[test]
+    fn a_soundcloud_hit_cannot_crowd_out_a_youtube_song_at_the_result_limit() {
+        let mut upload = track("Exact", "Someone", "Upload");
+        upload.id = Some(TrackId::outside(music::SOUNDCLOUD, "42"));
+        let mut catalog = vec![upload];
+        catalog.extend((0..LIMIT).map(|i| track(&format!("Song {i}"), "Group", "Record")));
+        let hits = rank(&[], &[], &catalog, "exact");
+        assert_eq!(count(&hits, Kind::Song), LIMIT);
+        assert!(!titles(&hits).contains(&"Exact"));
+    }
+
+    #[test]
+    fn playable_guest_is_available_when_youtube_only_has_an_unavailable_copy() {
+        let mut unavailable = rhapsody();
+        unavailable.playable = false;
+        let mut upload = track("Live upload", "Queen", "Live");
+        upload.id = Some(TrackId::outside(music::SOUNDCLOUD, "42"));
+        let hits = rank(&[], &[], &[unavailable, upload], "bohemian rhapsody");
+        assert_eq!(titles(&hits), ["Live upload", "Bohemian Rhapsody"]);
+    }
+
+    #[test]
     fn saved_track_is_listed_once() {
         let saved = rhapsody();
         let library = [saved.clone()];
@@ -4473,6 +4621,41 @@ mod tests {
         );
     }
     #[test]
+    fn following_an_album_preview_keeps_the_pages_own_songs_until_tracks_answer() {
+        let retained = Catalog {
+            tracks: vec![
+                rhapsody(),
+                track("Killer Queen", "Queen", "Sheer Heart Attack"),
+            ],
+            ..Catalog::default()
+        };
+        let quick = Catalog {
+            tracks: vec![dora()],
+            ..Catalog::default()
+        };
+        let mut stream = Arc::new(PreviewParts::default());
+        Arc::make_mut(&mut stream).apply_part(SearchPart::Albums(vec![local_album(
+            "a", "Queen II", "Queen",
+        )]));
+        let following = stream.clone();
+        let preview = following.over(&retained);
+        let hits = super::rank(&[], &[], &[], &preview, &HashMap::new(), "queen");
+        assert_eq!(titles(&hits), ["Bohemian Rhapsody", "Killer Queen"]);
+        assert!(
+            hits.iter()
+                .any(|hit| matches!(hit, Hit::Album(album) if album.name == "Queen II"))
+        );
+        assert_eq!(stream.over(&quick).tracks[0].name, dora().name);
+
+        Arc::make_mut(&mut stream).apply_part(SearchPart::Tracks(Vec::new()));
+        assert!(!Arc::ptr_eq(&following, &stream));
+        let updated = stream.over(&retained);
+        assert!(updated.tracks.is_empty());
+        assert_eq!(updated.albums.len(), 1);
+        assert_eq!(following.over(&retained).tracks.len(), 2);
+    }
+
+    #[test]
     fn changed_query_isolates_previews_and_failed_categories() {
         let mut current = "queen".to_owned();
         let mut served = Some("queen".to_owned());
@@ -4491,8 +4674,9 @@ mod tests {
             false,
             "дора",
         );
-        let mut pending = (*catalog).clone();
-        pending.apply_part(SearchPart::Tracks(vec![dora()]));
+        let mut parts = PreviewParts::default();
+        parts.apply_part(SearchPart::Tracks(vec![dora()]));
+        let pending = parts.over(&catalog);
         let preview = super::rank(&[], &[], &[], &pending, &HashMap::new(), &current);
         assert!(pending.albums.is_empty());
         assert_eq!(titles(&preview), ["Дорога"]);
@@ -4564,12 +4748,13 @@ mod tests {
         );
         assert_eq!(retry.as_deref(), Some("дора"));
 
-        let mut pending = (*catalog).clone();
-        pending.apply_part(SearchPart::Albums(vec![local_album(
+        let mut parts = PreviewParts::default();
+        parts.apply_part(SearchPart::Albums(vec![local_album(
             "a",
             "Дорадура",
             "Дора",
         )]));
+        let pending = parts.over(&catalog);
         assert_eq!((pending.tracks.len(), pending.albums.len()), (1, 1));
 
         hits.push(Hit::Song(Box::new(dora())));
@@ -5265,11 +5450,13 @@ mod tests {
         assert!(format!("{err:#}").contains("cannot resolve SoundCloud URL"));
     }
 
-    fn answer(title: &str) -> Arc<Catalog> {
-        Arc::new(Catalog {
-            tracks: vec![track(title, "Artist", "Album")],
-            ..Catalog::default()
-        })
+    fn answer(title: &str) -> Found {
+        Found {
+            tracks: Ok(vec![track(title, "Artist", "Album")]),
+            albums: Ok(Vec::new()),
+            playlists: Ok(Vec::new()),
+            artists: Ok(Vec::new()),
+        }
     }
 
     fn kept_title(
@@ -5280,7 +5467,7 @@ mod tests {
     ) -> Option<String> {
         recent
             .get(client, query, now)
-            .map(|(_, catalog)| catalog.tracks[0].name.clone())
+            .map(|answer| answer.catalog.tracks[0].name.clone())
     }
 
     #[test]
@@ -5289,7 +5476,7 @@ mod tests {
         let account = Arc::new(1u8);
         let other = Arc::new(2u8);
         let mut recent = RecentAnswers::<u8>::default();
-        recent.keep(&account, "queen", 1, answer("Bohemian"), start);
+        recent.keep(&account, "queen", 1, &answer("Bohemian"), start);
 
         let later = start + RECENT_FOR - Duration::from_secs(1);
         assert_eq!(
@@ -5304,8 +5491,8 @@ mod tests {
         );
 
         // An answer from another client drops everything the first one answered.
-        recent.keep(&account, "queen", 2, answer("Bohemian"), start);
-        recent.keep(&other, "abba", 3, answer("Waterloo"), start);
+        recent.keep(&account, "queen", 2, &answer("Bohemian"), start);
+        recent.keep(&other, "abba", 3, &answer("Waterloo"), start);
         assert_eq!(kept_title(&mut recent, &account, "queen", start), None);
         assert_eq!(
             kept_title(&mut recent, &other, "abba", start).as_deref(),
@@ -5321,17 +5508,17 @@ mod tests {
         let now = Instant::now();
         let client = Arc::new(0u8);
         let mut recent = RecentAnswers::<u8>::default();
-        recent.keep(&client, "queen", 5, answer("Newer"), now);
-        recent.keep(&client, "queen", 4, answer("Older"), now);
+        recent.keep(&client, "queen", 5, &answer("Newer"), now);
+        recent.keep(&client, "queen", 4, &answer("Older"), now);
         assert_eq!(
             recent
                 .get(&client, "queen", now)
-                .map(|(revision, _)| revision),
+                .map(|answer| answer.revision),
             Some(5)
         );
 
         for at in 0..RECENT_ANSWERS {
-            recent.keep(&client, &format!("query {at}"), 10, answer("Filler"), now);
+            recent.keep(&client, &format!("query {at}"), 10, &answer("Filler"), now);
         }
         assert_eq!(recent.answers.len(), RECENT_ANSWERS);
         assert!(recent.get(&client, "queen", now).is_none());
@@ -5339,22 +5526,78 @@ mod tests {
     }
 
     #[test]
-    fn only_a_complete_answer_is_kept_for_reuse() {
-        let complete = Found {
+    fn partial_retries_only_replace_categories_that_answered() {
+        let mut recent = RecentAnswers::<u8>::default();
+        let client = Arc::new(0u8);
+        let now = Instant::now();
+        let songs = Found {
             tracks: Ok(vec![dora()]),
-            albums: Ok(Vec::new()),
-            playlists: Ok(Vec::new()),
-            artists: Ok(Vec::new()),
+            ..Found::failed(anyhow::anyhow!("refused"))
         };
-        assert_eq!(
-            complete_catalog(&complete).map(|catalog| catalog.tracks.len()),
-            Some(1)
-        );
+        let albums = Found {
+            albums: Ok(vec![local_album("a", "Дорадура", "Дора")]),
+            ..Found::failed(anyhow::anyhow!("refused"))
+        };
+        recent.keep(&client, "dora", 1, &songs, now);
+        let later = now + Duration::from_secs(1);
+        recent.keep(&client, "dora", 2, &albums, later);
+        let preview = recent.get(&client, "dora", later).unwrap();
+        assert!(!preview.complete);
+        assert_eq!(preview.catalog.tracks.len(), 1);
+        assert_eq!(preview.catalog.albums.len(), 1);
+
+        let expired = now + RECENT_FOR;
+        recent.keep(&client, "dora", 3, &albums, expired);
+        let preview = recent.get(&client, "dora", expired).unwrap();
+        assert!(preview.catalog.tracks.is_empty());
+        assert_eq!(preview.catalog.albums.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_success_clears_cached_songs_even_if_every_other_category_failed() {
+        let mut recent = RecentAnswers::<u8>::default();
+        let client = Arc::new(0u8);
+        let now = Instant::now();
+        recent.keep(&client, "dora", 1, &answer("Dora"), now);
+        let empty = Found {
+            tracks: Ok(Vec::new()),
+            ..Found::failed(anyhow::anyhow!("refused"))
+        };
+        recent.keep(&client, "dora", 2, &empty, now);
+        let preview = recent.get(&client, "dora", now).unwrap();
+        assert!(!preview.complete);
+        assert!(preview.catalog.is_empty());
+        assert_eq!(preview.revision, 2);
+    }
+
+    #[test]
+    fn partial_answers_preview_immediately_but_stay_retryable_until_complete() {
+        let mut recent = RecentAnswers::<u8>::default();
+        let client = Arc::new(0u8);
+        let now = Instant::now();
         let partial = Found {
             tracks: Ok(vec![dora()]),
             ..Found::failed(anyhow::anyhow!("refused"))
         };
-        assert!(complete_catalog(&partial).is_none());
+        recent.keep(&client, "dora", 1, &partial, now);
+        let preview = recent.get(&client, "dora", now).unwrap();
+        assert!(!preview.complete);
+        assert_eq!(preview.catalog.tracks.len(), 1);
+
+        let failed = Found::failed(anyhow::anyhow!("still refused"));
+        recent.keep(&client, "dora", 2, &failed, now);
+        assert_eq!(recent.get(&client, "dora", now).unwrap().revision, 1);
+        recent.keep(&client, "other", 3, &failed, now);
+        assert!(recent.get(&client, "other", now).is_none());
+
+        let empty = Found {
+            tracks: Ok(Vec::new()),
+            ..answer("unused")
+        };
+        recent.keep(&client, "dora", 4, &empty, now);
+        let final_answer = recent.get(&client, "dora", now).unwrap();
+        assert!(final_answer.complete);
+        assert!(final_answer.catalog.is_empty());
     }
 
     fn leader(query: &str) -> Progress<'_> {

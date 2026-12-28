@@ -51,6 +51,7 @@ const PANEL_GRACE: Duration = Duration::from_secs(2);
 
 pub struct YouTubeClient {
     api: Arc<YtMusic>,
+    search_gate: search::SearchGate,
     account: String,
     /// The handle of the Cast devices playback can be handed to, for a client a session hands
     /// out.
@@ -62,6 +63,7 @@ impl YouTubeClient {
     pub fn new(api: Arc<YtMusic>) -> Self {
         Self {
             api,
+            search_gate: search::SearchGate::default(),
             account: String::new(),
             remote: None,
             sponsorblock: SponsorBlock::default(),
@@ -612,7 +614,7 @@ impl MusicApi for YouTubeClient {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Track>> {
-        search::tracks(&self.api, query, None).await
+        search::tracks(&self.api, &self.search_gate, query, None).await
     }
 
     async fn search_with_preview(
@@ -622,7 +624,8 @@ impl MusicApi for YouTubeClient {
     ) -> Found {
         let updates = Some(&preview);
         let (tracks, albums, playlists, artists) = tokio::join!(
-            search::tracks(&self.api, query, updates),
+            biased;
+            search::tracks(&self.api, &self.search_gate, query, updates),
             search::preview(self.search_albums(query), updates, SearchPart::Albums),
             search::preview(self.search_playlists(query), updates, SearchPart::Playlists),
             search::preview(self.search_artists(query), updates, SearchPart::Artists),
@@ -637,8 +640,8 @@ impl MusicApi for YouTubeClient {
 
     async fn search_albums(&self, query: &str) -> Result<Vec<Album>> {
         Ok(self
-            .api
-            .search_albums_with(query, false)
+            .search_gate
+            .run(self.api.search_albums_with(query, false))
             .await?
             .into_iter()
             .map(wire::album)
@@ -646,13 +649,15 @@ impl MusicApi for YouTubeClient {
     }
 
     async fn search_artists(&self, query: &str) -> Result<Vec<SavedArtist>> {
-        subscriptions::search(&self.api, query).await
+        self.search_gate
+            .run(subscriptions::search(&self.api, query))
+            .await
     }
 
     async fn search_playlists(&self, query: &str) -> Result<Vec<Playlist>> {
         Ok(self
-            .api
-            .search_playlists_with(query, false)
+            .search_gate
+            .run(self.api.search_playlists_with(query, false))
             .await?
             .into_iter()
             .map(|playlist| wire::playlist(playlist, false, false))

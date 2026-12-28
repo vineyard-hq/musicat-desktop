@@ -51,7 +51,6 @@ use jiff::fmt::temporal::DateTimeParser;
 
 pub use calendar::ReleaseDate;
 pub use features::{Feature, Features};
-pub use models::SearchPart;
 pub use models::{
     Album, AlbumCatalogue, AlbumDetail, Arrival, Artist, ArtistCatalogue, ArtistProfile, ArtistRef,
     Comment, ContentKind, Contributor, CoverOrigin, CoverSize, Credit, CreditSection, Fan, Fans,
@@ -62,6 +61,7 @@ pub use models::{
     SectionLink, SkipSegment, SongNotes, Track, TrackKey, TrackMeta, TrackTags, UpcomingRelease,
     UserDetail, UserProfile, Voice, WritingSystem, newest_first, share_text,
 };
+pub use models::{SearchPart, SearchPriority};
 pub use redact::redact;
 pub use smart::{
     Condition, FieldKind, Operand, OperandShape, Operator, Problem, Rule, RuleGroup, RuleProblem,

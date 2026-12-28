@@ -86,6 +86,13 @@ pub fn blocked(reason: &str) -> bool {
     reason.to_lowercase().contains(BLOCKED)
 }
 
+/// A flattened `ytmusic::NetworkBlocked` can be one of several category failures.
+pub fn youtube_blocked(reason: &str) -> bool {
+    reason
+        .to_lowercase()
+        .contains("youtube refuses requests from this network")
+}
+
 /// Only return fixed diagnostic labels. Provider errors can contain signed URLs,
 /// local paths and identifiers even when their outer context looks harmless.
 pub fn log_category(error: impl std::fmt::Display) -> &'static str {
@@ -105,6 +112,17 @@ pub fn log_category(error: impl std::fmt::Display) -> &'static str {
 
 #[cfg(test)]
 mod privacy_tests {
+    #[test]
+    fn only_a_youtube_refusal_names_youtube() {
+        assert!(super::youtube_blocked(
+            "incomplete catalogue search · search: youtube refuses requests from this network"
+        ));
+        assert!(!super::youtube_blocked(
+            "the provider refuses requests from this network"
+        ));
+        assert!(!super::youtube_blocked("search answered 403 Forbidden"));
+    }
+
     #[test]
     fn diagnostics_never_repeat_request_or_account_details() {
         let address = "https://example.org/tracks/123?token=secret";
